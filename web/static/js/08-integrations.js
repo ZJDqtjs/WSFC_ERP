@@ -2470,7 +2470,11 @@ function adpToggleExcludeOther(chk) {
 
 function adpQuick(kind) {
   const d = new Date();
-  if (kind === "today") {
+  if (kind === "yesterday") {
+    // 京东账单 19:00 才出，白天看「今天」几乎恒为 0：默认按昨天这一整天看
+    $("adpDateFrom").value = yesterday();
+    $("adpDateTo").value = yesterday();
+  } else if (kind === "today") {
     $("adpDateFrom").value = today();
     $("adpDateTo").value = today();
   } else if (kind === "lastmonth") {

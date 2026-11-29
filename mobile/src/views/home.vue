@@ -73,17 +73,18 @@
       </div>
     </div>
 
-    <!-- 经营数据（点卡片直接进财务报表，并带上对应口径：today / month） -->
+    <!-- 经营数据（点卡片直接进财务报表，并带上对应口径：yesterday / month）
+         京东账单每天 19:00 才出，白天看「今日」几乎恒为 0，所以默认展示昨天 -->
     <div class="stat-grid" style="margin-bottom:12px;">
-      <div class="stat accent tappable" @click="$router.push('/report?quick=today&tab=summary')">
-        <div class="label">今日收入</div>
-        <div class="value">{{ fmtMoney(todayStats.revenue) }}</div>
-        <div class="sub">{{ todayStats.orders || 0 }} 单</div>
+      <div class="stat accent tappable" @click="$router.push('/report?quick=yesterday&tab=summary')">
+        <div class="label">昨日收入</div>
+        <div class="value">{{ fmtMoney(yesterdayStats.revenue) }}</div>
+        <div class="sub">{{ yesterdayStats.orders || 0 }} 单</div>
       </div>
-      <div class="stat success tappable" @click="$router.push('/report?quick=today&tab=summary')">
-        <div class="label">今日毛利</div>
-        <div class="value">{{ fmtMoney(todayStats.gross) }}</div>
-        <div class="sub">净利 {{ fmtMoney(todayStats.net) }}</div>
+      <div class="stat success tappable" @click="$router.push('/report?quick=yesterday&tab=summary')">
+        <div class="label">昨日毛利</div>
+        <div class="value">{{ fmtMoney(yesterdayStats.gross) }}</div>
+        <div class="sub">净利 {{ fmtMoney(yesterdayStats.net) }}</div>
       </div>
       <div class="stat tappable" @click="$router.push('/report?quick=month&tab=summary')">
         <div class="label">本月收入</div>
@@ -113,7 +114,7 @@
         <div class="grow">
           <div class="muted">本月其他收支净额（支出 − 收入）</div>
           <div class="bold up" style="font-size:18px;margin-top:2px;">{{ fmtMoney(month.other_expense) }}</div>
-          <div class="muted">今日 {{ fmtMoney(todayStats.other_expense) }}</div>
+          <div class="muted">昨日 {{ fmtMoney(yesterdayStats.other_expense) }}</div>
         </div>
         <van-button size="small" plain type="primary" @click="$router.push('/otherexp')">其他收支</van-button>
         <van-button size="small" plain type="warning" @click="$router.push('/payables')">待付款账单</van-button>
@@ -375,7 +376,8 @@ import { NAV_MODULES, getHiddenNav } from '../utils/navModules'
 
 const userName = ref('')
 const todayDate = todayStr()
-const todayStats = ref({})
+/* 昨日经营数据：京东账单 19:00 才出，工作台默认看昨天，避免白天一直显示 0 */
+const yesterdayStats = ref({})
 const month = ref({})
 const stockValue = ref(0)
 const productCount = ref(0)
@@ -416,7 +418,7 @@ const load = async () => {
   try {
     const d = await api('/api/dashboard')
     userName.value = d.user_name || ''
-    todayStats.value = d.today_summary || {}
+    yesterdayStats.value = d.yesterday_summary || d.today_summary || {}
     month.value = d.month_summary || {}
     stockValue.value = d.stock_value || 0
     productCount.value = d.product_count || 0

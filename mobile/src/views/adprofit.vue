@@ -11,6 +11,7 @@
           <van-button size="small" plain icon="replay" :loading="loading" @click="load(true)" />
         </div>
         <div class="chip-row mt8">
+          <button type="button" class="chip-btn" :class="{ active: quickKey === 'yesterday' }" @click="quick('yesterday')">昨天</button>
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'today' }" @click="quick('today')">今天</button>
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'month' }" @click="quick('month')">本月</button>
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'lastmonth' }" @click="quick('lastmonth')">上月</button>
@@ -224,7 +225,7 @@ import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast } from 'vant'
 import api from '../api'
-import { fmtMoney, fmtNum, num, todayStr, monthStartStr } from '../utils/format'
+import { fmtMoney, fmtNum, num, todayStr, yesterdayStr, monthStartStr } from '../utils/format'
 
 const router = useRouter()
 function goBack() {
@@ -381,7 +382,8 @@ function lastMonthRange() {
 function quick(kind) {
   quickKey.value = kind
   const t = todayStr()
-  if (kind === 'today') { df.value = t; dt.value = t }
+  if (kind === 'yesterday') { df.value = yesterdayStr(); dt.value = yesterdayStr() }
+  else if (kind === 'today') { df.value = t; dt.value = t }
   else if (kind === 'month') { df.value = monthStartStr(); dt.value = t }
   else { const [a, b] = lastMonthRange(); df.value = a; dt.value = b }
   load()

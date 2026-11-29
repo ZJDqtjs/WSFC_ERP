@@ -289,9 +289,11 @@ def _pack_cost_breakdown(outbounds: list[Outbound]) -> dict[str, float]:
 
 @router.get("/dashboard")
 def dashboard(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    from datetime import date
+    from datetime import date, timedelta
 
     today = date.today().isoformat()
+    # 京东账单每天 19:00 才出，白天看「今日」几乎恒为 0：工作台默认展示昨天
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
     month = today[:8] + "01"
 
     def range_summary(f, t):
@@ -434,7 +436,9 @@ def dashboard(db: Session = Depends(get_db), user: User = Depends(get_current_us
     return {
         "user_name": user.name,
         "today": today,
+        "yesterday": yesterday,
         "today_summary": range_summary(today, today),
+        "yesterday_summary": range_summary(yesterday, yesterday),
         "month_summary": range_summary(month, today),
         "stock_value": stock_value,
         "low_stock": low_stock,

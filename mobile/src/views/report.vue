@@ -10,6 +10,7 @@
           <van-button size="small" type="primary" @click="load">查询</van-button>
         </div>
         <div class="chip-row mt8">
+          <button type="button" class="chip-btn" :class="{ active: quickKey === 'yesterday' }" @click="quick('yesterday')">昨天</button>
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'today' }" @click="quick('today')">今天</button>
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'month' }" @click="quick('month')">本月</button>
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'all' }" @click="quick('all')">全部</button>
@@ -533,7 +534,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { showToast, showConfirmDialog } from 'vant'
 import api from '../api'
 import OperatorField from '../components/OperatorField.vue'
-import { fmtMoney, fmtNum, num, todayStr } from '../utils/format'
+import { fmtMoney, fmtNum, num, todayStr, yesterdayStr } from '../utils/format'
 import { userName, ensureUserName } from '../utils/user'
 import { getExcludeOther, setExcludeOther, excludeOtherQs } from '../utils/reportPref'
 
@@ -554,9 +555,10 @@ function goBack() {
   else router.replace('/mine')
 }
 
-const df = ref(todayStr())
-const dt = ref(todayStr())
-const quickKey = ref('today')
+/* 默认区间 = 昨天：京东账单 19:00 才出，白天看「今天」几乎恒为 0 */
+const df = ref(yesterdayStr())
+const dt = ref(yesterdayStr())
+const quickKey = ref('yesterday')
 const rep = ref({})
 const finance = ref([])
 const fkw = ref('')
@@ -947,7 +949,8 @@ async function load() {
 
 function quick(kind) {
   quickKey.value = kind
-  if (kind === 'today') { df.value = todayStr(); dt.value = todayStr() }
+  if (kind === 'yesterday') { df.value = yesterdayStr(); dt.value = yesterdayStr() }
+  else if (kind === 'today') { df.value = todayStr(); dt.value = todayStr() }
   else if (kind === 'month') { df.value = todayStr().slice(0, 8) + '01'; dt.value = todayStr() }
   else { df.value = ''; dt.value = '' }
   load()
@@ -962,7 +965,7 @@ async function openFinance() {
   fin.type = 'expense'
   fin.category = '其他支出'
   fin.amount = ''
-  fin.date = dt.value || todayStr()
+  fin.date = todayStr()   // 记账日期默认今天（区间默认是昨天，不能跟着区间走）
   fin.operator = await ensureUserName()   // 操作员固定为当前登录账号
   fin.remark = ''
   finShow.value = true
@@ -996,13 +999,14 @@ async function delFinance(f) {
   } catch (e) { showToast(e.message || '删除失败') }
 }
 
-/** 工作台统计卡片深链进来时带上口径：/report?quick=month&tab=summary */
+/** 工作台统计卡片深链进来时带上口径：/report?quick=yesterday&tab=summary */
 function applyQuery() {
   const q = route.query || {}
   const k = String(q.quick || '')
-  if (k === 'today' || k === 'month' || k === 'all') {
+  if (k === 'yesterday' || k === 'today' || k === 'month' || k === 'all') {
     quickKey.value = k
-    if (k === 'today') { df.value = todayStr(); dt.value = todayStr() }
+    if (k === 'yesterday') { df.value = yesterdayStr(); dt.value = yesterdayStr() }
+    else if (k === 'today') { df.value = todayStr(); dt.value = todayStr() }
     else if (k === 'month') { df.value = todayStr().slice(0, 8) + '01'; dt.value = todayStr() }
     else { df.value = ''; dt.value = '' }
   }
