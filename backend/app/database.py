@@ -40,6 +40,12 @@ DB_PATH = DATA_DIR / "erp.db"
 def _set_sqlite_pragma(dbapi_connection, connection_record):
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA journal_mode=WAL")
+    # WAL 模式下 synchronous=NORMAL 兼顾数据安全与低盘 I/O；
+    # 默认 cache_size 仅 ~2MB，对百兆级业务库会频繁读盘，调至 ~16MB（兼容 1.6G 小内存）；
+    # temp_store=MEMORY 让 GROUP BY / 子查询临时表走内存不落盘。
+    cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.execute("PRAGMA cache_size=-16000")
+    cursor.execute("PRAGMA temp_store=MEMORY")
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.execute("PRAGMA busy_timeout=10000")
     cursor.close()

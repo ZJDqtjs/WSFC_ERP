@@ -120,7 +120,9 @@ async def auto_backup_loop():
             continue
         interval = max(0.5, float(cfg.get("interval_hours", 2))) * 3600
         if _time.monotonic() - last >= interval:
-            _backup_all_warehouses()
+            # 备份涉及百兆级 SQLite 复制与磁盘写入，必须放到工作线程执行，
+            # 否则会直接冻死主 asyncio 事件循环（连 4ms 的 /auth/me 都会卡成 7~8 秒）。
+            await asyncio.to_thread(_backup_all_warehouses)
             last = _time.monotonic()
 
 

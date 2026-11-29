@@ -103,7 +103,8 @@ def create_backup_file(key: str | None = None) -> str:
     src = sqlite3.connect(str(warehouse_db_path(key)))
     dst = sqlite3.connect(str(target))
     try:
-        src.backup(dst)
+        # 分片备份：每复制 200 页让出 20ms，避免百兆级库备份时打满磁盘 I/O 或长时间持锁影响在线查询
+        src.backup(dst, pages=200, sleep=0.02)
     finally:
         dst.close()
         src.close()
