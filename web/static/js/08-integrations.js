@@ -479,7 +479,7 @@ async function loadPopPending(d) {
     }
     const items = (t.items || []).map((it) => `<tr>
         <td class="mono">${esc(it.sku || "")}</td>
-        <td>${esc(it.name || "")}</td>
+        <td>${esc(it.name || "")}${it.reason ? `<div class="muted" style="font-size:11px;">${esc(it.reason)}</div>` : ""}</td>
         <td class="num">${it.count || 0}</td>
         <td><select class="pop-map" data-sku="${esc(it.sku || "")}"><option value="">（选择系统商品…）</option>${opts}</select></td>
       </tr>`).join("");

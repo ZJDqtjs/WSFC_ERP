@@ -136,6 +136,8 @@ def wh_of(d: dict[str, Any] | None, key: str) -> dict[str, Any]:
             "account": _clean_str(a.get("account"), 64),
             "customer": _clean_str(a.get("customer"), 64),
             "label": _clean_str(a.get("label"), 64),
+            # 跨仓标识：商品「仓储方」含这个词就从那个仓出库；空 = 用店铺名（customer）
+            "marker": _clean_str(a.get("marker"), 64),
         }
         for a in (raw.get("accounts") or [])
         if isinstance(a, dict) and _clean_str(a.get("account"), 64)
@@ -182,6 +184,7 @@ def patch(d: dict[str, Any], key: str, updates: dict[str, Any]) -> dict[str, Any
                     "account": _clean_str((a or {}).get("account"), 64),
                     "customer": _clean_str((a or {}).get("customer"), 64),
                     "label": _clean_str((a or {}).get("label"), 64),
+                    "marker": _clean_str((a or {}).get("marker"), 64),
                 }
                 for a in updates["accounts"]
                 if isinstance(a, dict) and _clean_str(a.get("account"), 64)
