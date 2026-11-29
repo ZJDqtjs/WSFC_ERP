@@ -295,9 +295,29 @@ def run_once(
         keys = [w.get("key") for w in get_warehouses() if w.get("key")]
     results = []
     for k in keys:
-        results.append(_run_warehouse(k, start=start, end=end, dry_run=dry_run,
-                                      trigger=trigger, account=account))
+        results.append(_run_with_retry(k, start=start, end=end, dry_run=dry_run,
+                                       trigger=trigger, account=account))
     return results[0] if key and results else {"ok": True, "results": results}
+
+
+# 聚水潭批量导入 / 自动备份 与 POP 导入可能撞在同一分钟写库；
+# SQLite 会报 database is locked，别让整晚的单白丢 —— 等一会儿整轮重跑（幂等）。
+_LOCK_HINTS = ("database is locked", "database table is locked", "database schema is locked")
+
+
+def _run_with_retry(key: str, *, attempts: int = 3, **kwargs) -> dict[str, Any]:
+    last: dict[str, Any] = {}
+    for i in range(attempts):
+        last = _run_warehouse(key, **kwargs)
+        if last.get("ok") is not False:
+            return last
+        err = str(last.get("error") or "").lower()
+        if not any(h in err for h in _LOCK_HINTS):
+            return last
+        if i < attempts - 1:
+            print(f"[京麦POP] {key} 写库被占用，{15 * (i + 1)} 秒后重试（{i + 1}/{attempts - 1}）", flush=True)
+            time.sleep(15 * (i + 1))
+    return last
 
 
 # ---------------------------------------------------------------- 跨仓路由
@@ -760,7 +780,7 @@ def _tick(now: datetime) -> None:
             if not st.mark_slot(key, stamp, day):
                 continue
             threading.Thread(
-                target=_run_warehouse, args=(key,),
+                target=_run_with_retry, args=(key,),
                 kwargs={"trigger": "定时"}, name=f"pop-run-{key}", daemon=True,
             ).start()
     st.prune_slots(day)

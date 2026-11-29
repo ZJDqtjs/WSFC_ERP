@@ -47,7 +47,8 @@ def _set_sqlite_pragma(dbapi_connection, connection_record):
     cursor.execute("PRAGMA cache_size=-16000")
     cursor.execute("PRAGMA temp_store=MEMORY")
     cursor.execute("PRAGMA foreign_keys=ON")
-    cursor.execute("PRAGMA busy_timeout=10000")
+    # 30 秒：聚水潭批量导入 / 备份等长事务并发时，报「database is locked」的窗口更小
+    cursor.execute("PRAGMA busy_timeout=30000")
     cursor.close()
 
 
