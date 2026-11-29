@@ -730,7 +730,9 @@ def resolve_pending(key: str, task_id: str, *, mappings: list[dict[str, Any]] | 
 
     stats = res.get("stats") or {}
     left = sorted(stats.get("unmapped") or []) if task.get("type") == "unmapped" else []
-    if res.get("ok") and not left:
+    built = int(stats.get("created") or 0)
+    dup = int(stats.get("duplicate_skipped") or 0)
+    if res.get("ok") and not left and (built or dup):
         st.close_pending(key, task_id, status="done",
                          note=f"已保存 {saved} 条关联；{res.get('message') or ''}")
     elif left:
@@ -738,6 +740,10 @@ def resolve_pending(key: str, task_id: str, *, mappings: list[dict[str, Any]] | 
         upd["items"] = stats.get("unmapped_detail") or []
         upd["message"] = f"还有 {len(left)} 种聚水潭商品未关联，补完后可继续重跑"
         st.upsert_pending(key, upd)
+    else:
+        # 没建单也没跳过任何已建单：说明这轮什么也没落地，待办保持打开
+        st.patch_pending_item(key, task_id, {
+            "note": f"已保存 {saved} 条关联；{res.get('message') or ''}（没有新建出库单，待办保留）"})
     log.info("待办 %s 处理结果：%s", task_id, res.get("message"))
     return {**res, "mappings_saved": saved, "pending_left": len(left), "task_id": task_id}
 

@@ -414,8 +414,10 @@ def pending_push_warehouse(task_id: str, data: PushWhIn, user: User = Depends(ge
             note += f"；目标仓仍缺关联 {len(left)} 种：{'、'.join(left[:5])}"
         if fails:
             note += f"；建单失败 {len(fails)} 条"
-        if left or fails:
-            # 还有单没建成：待办保持打开，避免整条待办被关掉后“单就消失了”
+        built = int(res.get("created") or 0)
+        dup = int(res.get("duplicate_skipped") or 0)
+        if left or fails or not (built or dup):
+            # 还有单没建成（或这轮什么都没落地）：待办保持打开，避免“单就消失了”
             st.patch_pending_item(key, task_id, {
                 "note": note + "（待办已保留：可在弹窗里试算并补选关联后重推）"})
         else:
