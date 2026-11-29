@@ -810,8 +810,33 @@ async function evaPushOtherRun(tid, dryRun) {
   const maps = evaPushCollectMaps();   // 试算时选的「目标仓关联」一起提交（也用于重算后回填）
   const btns = [$("pushWhTrial"), $("pushWhGo")].filter(Boolean);
   btns.forEach((b) => { b.disabled = true; });
-  if (out) out.innerHTML = `<div class="muted">${dryRun ? "正在试算" : "正在推送"}…（单多时可能要几十秒，别关窗口）</div>`;
+  if (out) out.innerHTML = `<div class="muted">${dryRun ? "正在试算" : "正在预检"}…（单多时可能要几十秒，别关窗口）</div>`;
   try {
+    // 推送前先预检：①目标仓缺关联就先让用户补选（不建单）；②本仓已建过的单要二次确认，避免两仓重复计成本/收入
+    if (!dryRun) {
+      const pre = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
+        { target_key: target, dry_run: true, mappings: maps });
+      if ((pre.unmapped || []).length) {
+        if (out) {
+          out.innerHTML = evaPushResultHtml(pre) + evaPushMapHtml(pre);
+          evaPushApplyMaps(maps);
+          try { bindSearchable(out); } catch (e) {}
+        }
+        toast(`目标仓还缺 ${pre.unmapped.length} 种商品关联：先在下面选好对应商品，再点「确认推送」`);
+        return;
+      }
+      if ((pre.already_in_source || []).length) {
+        const codes = (pre.already_in_source || []).slice(0, 8).join("、");
+        const ok = window.confirm(
+          `注意：这 ${pre.already_in_source.length} 张单在本仓已经建过（当时只结算了已关联的商品）：\n${codes}\n\n`
+          + `推到目标仓会把整张单（含本仓已结算的行）再记一次成本和收入。\n`
+          + `正确做法：先在本仓补关联把整单补齐，或先删掉本仓那张单再推。\n\n确定仍要推送吗？`);
+        if (!ok) {
+          if (out) out.innerHTML = evaPushResultHtml(pre) + `<div class="alert err">已取消推送（本仓已建过这些单，推送会重复计成本）</div>`;
+          return;
+        }
+      }
+    }
     const r = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
       { target_key: target, dry_run: !!dryRun, mappings: maps });
     if (out) {
