@@ -333,16 +333,16 @@ def run_once(
     lock_wait：抢不到全局锁时最多排队等多少秒；定时任务传 SCHED_LOCK_WAIT（手动仍立即返回提示）。
     """
     started = datetime.now()
+    wait_text = f"{round(lock_wait / 60)} 分钟" if lock_wait >= 60 else f"{round(lock_wait)} 秒"
     if lock_wait > 0 and _JOB_LOCK.locked():
-        log.info("自动出库[%s] %s：另一轮还在跑，排队等待（最多 %d 分钟）",
-                 trigger, key, round(lock_wait / 60))
+        log.info("自动出库[%s] %s：另一轮还在跑，排队等待（最多 %s）", trigger, key, wait_text)
     got_lock = (
         _JOB_LOCK.acquire(timeout=lock_wait) if lock_wait > 0
         else _JOB_LOCK.acquire(blocking=False)
     )
     if not got_lock:
         msg = (
-            f"已有一轮自动出库在跑，排队 {round(lock_wait / 60)} 分钟仍未轮到，本次未执行"
+            f"已有一轮自动出库在跑，排队 {wait_text} 仍未轮到，本次未执行"
             if lock_wait > 0 else "已有一轮自动出库在跑，请稍后再试"
         )
         skipped: dict[str, Any] = {
