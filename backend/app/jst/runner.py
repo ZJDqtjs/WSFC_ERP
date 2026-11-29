@@ -58,6 +58,10 @@ EXPORT_DIR_NAME = "jst_exports"  # backend/data/jst_exports/<分仓 key>/
 _DOC_NO_RE = re.compile(r"聚水潭导入\s*单(\S+)")
 
 _JOB_LOCK = threading.Lock()  # 同一时间只允许一轮自动出库
+# 定时任务撞车（多个分仓同一个定时点）时最多排队等多久（秒）。
+# 原来抢不到锁就直接返回：既不排队、也不写执行记录，槽位却已标记完成 ——
+# 2026-11-28 昆明仓 19:30 那一轮就是这样被静默吞掉的（当天 2000+ 单没导进来）。
+SCHED_LOCK_WAIT = 30 * 60
 _STATE_LOCK = threading.Lock()
 STATE: dict[str, Any] = {
     "running": False,
@@ -321,15 +325,44 @@ def run_once(
     end: datetime | None = None,
     trigger: str = "手动",
     do_import: bool | None = None,
+    lock_wait: float = 0.0,
 ) -> dict[str, Any]:
     """跑一轮：导出所有勾选的聚水潭分仓 → （可选）导入当前 ERP 分仓。
 
     do_import=None 表示按分仓设置里的 auto_import；False 时只下载不建单（用于试跑）。
+    lock_wait：抢不到全局锁时最多排队等多少秒；定时任务传 SCHED_LOCK_WAIT（手动仍立即返回提示）。
     """
-    if not _JOB_LOCK.acquire(blocking=False):
-        return {"ok": False, "message": "已有一轮自动出库在跑，请稍后再试"}
-
     started = datetime.now()
+    if lock_wait > 0 and _JOB_LOCK.locked():
+        log.info("自动出库[%s] %s：另一轮还在跑，排队等待（最多 %d 分钟）",
+                 trigger, key, round(lock_wait / 60))
+    got_lock = (
+        _JOB_LOCK.acquire(timeout=lock_wait) if lock_wait > 0
+        else _JOB_LOCK.acquire(blocking=False)
+    )
+    if not got_lock:
+        msg = (
+            f"已有一轮自动出库在跑，排队 {round(lock_wait / 60)} 分钟仍未轮到，本次未执行"
+            if lock_wait > 0 else "已有一轮自动出库在跑，请稍后再试"
+        )
+        skipped: dict[str, Any] = {
+            "at": started.strftime("%Y-%m-%d %H:%M:%S"),
+            "trigger": trigger,
+            "ok": False,
+            "warehouse": key,
+            "warehouse_name": _wh_name(key),
+            "targets": [],
+            "files": [],
+            "message": msg,
+        }
+        # 必须留痕：无声跳过会让「这天没数据」变成一个查不到原因的谜
+        st.record_run(key, skipped)
+        log.warning("自动出库[%s] %s：%s", trigger, key, msg)
+        return skipped
+    if lock_wait > 0 and (datetime.now() - started).total_seconds() >= 1:
+        log.info("自动出库[%s] %s：排队 %.0f 秒后轮到，开始执行",
+                 trigger, key, (datetime.now() - started).total_seconds())
+
     _set_state(running=True, warehouse=key, trigger=trigger, step="准备中", started_at=started.strftime("%Y-%m-%d %H:%M:%S"))
     result: dict[str, Any] = {
         "at": started.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1077,7 +1110,7 @@ def _tick(now: datetime) -> None:
             threading.Thread(
                 target=run_once,
                 args=(key,),
-                kwargs={"window": slot.window or None, "trigger": "定时"},
+                kwargs={"window": slot.window or None, "trigger": "定时", "lock_wait": SCHED_LOCK_WAIT},
                 name=f"jst-auto-run-{key}",
                 daemon=True,
             ).start()
