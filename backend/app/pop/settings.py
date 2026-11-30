@@ -10,7 +10,7 @@
       "enabled": true,
       "accounts": [{"account": "acct4", "customer": "沛沛佳pop", "label": "沛沛佳pop"}],
       "price_mode": "supply",        # supply=京东供货价 / pay=买家实付
-      "statuses": [16, 19],          # 可导入的状态码：16 已出库、19 已完成
+      "statuses": [16, 19, 8],       # 可导入状态：16 已出库、19 已完成、8 待出库（按单统计口径）
       "days": 7,                     # 每次拉的滚动窗口（jdfenxi 每晚重抓最近 7 天）
       "schedule": ["19:40"],         # 每天执行时间（jdfenxi 19:00 抓完之后）
       "jitter_minutes": 10,
@@ -56,7 +56,9 @@ WH_DEFAULTS: dict[str, Any] = {
     "enabled": False,
     "accounts": [],          # [{account, customer, label}]
     "price_mode": "supply",
-    "statuses": [16, 19],
+    # 默认 16/19/8：POP 店的统计口径是「这一业务日下了多少单」，
+    # 待出库(8) 也要先记上，否则单量永远比京东后台少一截；取消时自动红冲。
+    "statuses": [16, 19, 8],
     # 日切时间（点）：16 = 「昨天 16:00 ~ 今天 16:00 下的单算今天」，0 = 自然日。
     # 出库单日期、每日单量、报表都已按这个业务日归集（见 runner._biz_date）。
     "day_cutoff_hour": 16,
