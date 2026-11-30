@@ -130,6 +130,10 @@ class Inbound(Base):
     # 保存后镜像记一笔「其他收支 → 供应商补偿」负数行（ref_type=inbound_comp），冲减期间费用、计入报表净利。
     # 不冲减货款/应付合计，也不影响批次成本（FIFO）。
     compensation: Mapped[float] = mapped_column(Float, default=0.0)
+    # 采购退货（退给供应商）：数量 / 金额记**负数**，库存按 FIFO 出库（见 services.create_purchase_return）。
+    # 复用入库表是为了让报表的「采购」天然按加法净额，不用到处加减项；退货单本身不再进待付款账单。
+    is_return: Mapped[bool] = mapped_column(Boolean, default=False)
+    return_of_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 退货对应的原入库单 id
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
     product: Mapped[Product] = relationship()

@@ -2,7 +2,7 @@ import re
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..auth import get_current_user
@@ -10,12 +10,14 @@ from ..database import get_db
 from ..models import FinanceRecord, Inbound, OtherExpense, Product, StockMovement, User
 from ..services import (
     create_inbound,
+    create_purchase_return,
     inbound_edit_impact,
     inbound_pay_fields,
     inbound_unit_factor,
     pay_due,
     purge_inbounds,
     recompute_product,
+    returned_qty_of_inbound,
     sync_compensation_expense,
     sync_doc_edit,
     sync_inbound_fee_expenses,
@@ -83,7 +85,7 @@ class InboundBatchIn(BaseModel):
     items: list[InboundIn] = []
 
 
-def _to_dict(r: Inbound) -> dict:
+def _to_dict(r: Inbound, returned: float = 0.0, return_code: str = "") -> dict:
     status = getattr(r, "pay_status", "paid") or "paid"
     adjust = round(getattr(r, "adjust_amount", 0.0) or 0.0, 2)
     freight = round(getattr(r, "freight", 0.0) or 0.0, 2)
@@ -97,6 +99,9 @@ def _to_dict(r: Inbound) -> dict:
         paid_amount = 0.0
     else:
         paid_amount = round(max(0.0, min(paid_amount, due)), 2)
+    is_return = bool(getattr(r, "is_return", False))
+    qty = float(r.quantity or 0.0)
+    can_return = (not is_return) and float(r.quantity_base or 0.0) > 0 and (qty - returned) > 1e-6
     return {
         "id": r.id,
         "code": r.code,
@@ -126,7 +131,23 @@ def _to_dict(r: Inbound) -> dict:
         "paid_amount": paid_amount,
         "unpaid_amount": round(max(due - paid_amount, 0.0), 2),
         "paid_at": getattr(r, "paid_at", "") or "",
+        # 采购退货（退给供应商）：退货单数量/金额是负数；原单带「已退多少、还能退多少」
+        "is_return": is_return,
+        "return_of_id": getattr(r, "return_of_id", None),
+        "return_of_code": return_code if is_return else "",
+        "returned_qty": round(returned, 6),
+        "can_return": can_return,
     }
+
+
+def _returned_map(db: Session) -> dict[int, float]:
+    """原入库单 id → 已退数量（退货单 quantity 记负数，取绝对值和）。"""
+    rows = db.execute(
+        select(Inbound.return_of_id, func.coalesce(func.sum(Inbound.quantity), 0.0))
+        .where(Inbound.is_return.is_(True), Inbound.return_of_id.isnot(None))
+        .group_by(Inbound.return_of_id)
+    ).all()
+    return {int(oid): abs(round(float(q or 0.0), 6)) for oid, q in rows if oid}
 
 
 @router.get("")
@@ -137,7 +158,10 @@ def list_inbounds(date_from: str = "", date_to: str = "", db: Session = Depends(
         q = q.where(Inbound.date >= date_from)
     if date_to:
         q = q.where(Inbound.date <= date_to)
-    return [_to_dict(r) for r in db.execute(q).scalars()]
+    ret = _returned_map(db)
+    rows = list(db.execute(q).scalars())
+    code_of = {r.id: r.code for r in rows}
+    return [_to_dict(r, ret.get(r.id, 0.0), code_of.get(getattr(r, "return_of_id", 0) or 0, "")) for r in rows]
 
 
 @router.post("/batch")
@@ -184,6 +208,81 @@ def create_inbound_api(data: InboundIn, db: Session = Depends(get_db), user: Use
     return _to_dict(rec)
 
 
+@router.get("/{rid}/returnable")
+def inbound_returnable(rid: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """采购退货弹窗的数据源：原单信息 + 已退数量 + 还能退多少 + 已生成的退货单。"""
+    rec = db.get(Inbound, rid)
+    if not rec:
+        raise HTTPException(404, "入库单不存在")
+    if getattr(rec, "is_return", False):
+        raise HTTPException(400, "退货单不能再退货")
+    product = db.get(Product, rec.product_id)
+    returns = [
+        {"id": x.id, "code": x.code, "date": x.date, "quantity": abs(float(x.quantity or 0.0)),
+         "total_amount": float(x.total_amount or 0.0), "remark": x.remark or ""}
+        for x in db.execute(
+            select(Inbound).where(Inbound.is_return.is_(True), Inbound.return_of_id == rid)
+            .order_by(Inbound.id)
+        ).scalars()
+    ]
+    returned = returned_qty_of_inbound(db, rid)
+    return {
+        "id": rec.id,
+        "code": rec.code,
+        "date": rec.date,
+        "product_id": rec.product_id,
+        "product_name": product.name if product else "",
+        "unit": rec.unit,
+        "quantity": float(rec.quantity or 0.0),
+        "unit_price": float(rec.unit_price or 0.0),
+        "supplier": rec.supplier or "",
+        "stock": float(product.stock or 0.0) if product else 0.0,
+        "base_unit": product.base_unit if product else "",
+        "returned": returned,
+        "remaining": round(float(rec.quantity or 0.0) - returned, 6),
+        "returns": returns,
+    }
+
+
+class InboundReturnIn(BaseModel):
+    quantity: float
+    unit_price: float | None = None   # 不填 = 按原进价退
+    date: str = ""
+    remark: str = ""
+
+
+@router.post("/{rid}/return")
+def create_inbound_return(rid: int, data: InboundReturnIn, db: Session = Depends(get_db),
+                          user: User = Depends(get_current_user)):
+    """把（部分）货退给供应商：生成一张负数入库单，库存按 FIFO 出库。"""
+    rec = db.get(Inbound, rid)
+    if not rec:
+        raise HTTPException(404, "入库单不存在")
+    date = (data.date or "").strip() or _today()
+    if not DATE_RE.match(date):
+        raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+    price = data.unit_price if data.unit_price is not None else float(rec.unit_price or 0.0)
+    try:
+        ret = create_purchase_return(db, rid, data.quantity, price, date,
+                                     operator=user.name, remark=(data.remark or "").strip())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.commit()
+    db.refresh(ret)
+    return {
+        "id": ret.id, "code": ret.code, "date": ret.date,
+        "product_name": (db.get(Product, ret.product_id).name if ret.product_id else ""),
+        "quantity": ret.quantity, "unit": ret.unit,
+        "unit_price": ret.unit_price, "total_amount": ret.total_amount,
+        "return_of_id": ret.return_of_id,
+    }
+
+
+def _today() -> str:
+    from datetime import date as _d
+    return _d.today().isoformat()
+
+
 @router.get("/{rid}/impact")
 def inbound_edit_impact_api(rid: int, quantity: float | None = None, unit_price: float | None = None,
                             date: str = "", freight: float | None = None,
@@ -215,6 +314,8 @@ def update_inbound(rid: int, data: InboundUpdate, db: Session = Depends(get_db),
     rec = db.get(Inbound, rid)
     if not rec:
         raise HTTPException(404, "入库单不存在")
+    if getattr(rec, "is_return", False):
+        raise HTTPException(400, "退货单不能修改；如需调整请删除后重新退货")
     date = (data.date or "").strip()
     if not DATE_RE.match(date):
         raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
@@ -242,6 +343,12 @@ def update_inbound(rid: int, data: InboundUpdate, db: Session = Depends(get_db),
             raise HTTPException(400, "单价不能为负数")
         if qty <= 0 and float(rec.quantity_base or 0.0) > 0:
             raise HTTPException(400, "已有库存的入库单数量必须大于 0；要撤销这笔入库请直接删除该单")
+        if not getattr(rec, "is_return", False):
+            already = returned_qty_of_inbound(db, rid)
+            if already > 0 and qty < already - 1e-6:
+                raise HTTPException(400, f"这张入库单已退货 {already:g}{rec.unit or ''}，数量不能改得比它小")
+            if already > 0 and abs(price - float(rec.unit_price or 0.0)) > 1e-9:
+                raise HTTPException(400, "已退货的入库单不能再改单价（退货金额按原单单价/退货单价单独记录）")
         factor = inbound_unit_factor(rec.product, rec)   # 必须在改 quantity 之前取（老单据靠原值折算）
         rec.quantity = qty
         rec.quantity_base = qty * factor
@@ -341,6 +448,14 @@ def delete_inbound(rid: int, db: Session = Depends(get_db), user: User = Depends
     rec = db.get(Inbound, rid)
     if not rec:
         raise HTTPException(404, "入库单不存在")
+    # 原单还有退货单时先拦住：否则库存会少扣一次、退货单也会变成孤儿
+    has_ret = db.scalar(
+        select(func.count()).select_from(Inbound).where(
+            Inbound.is_return.is_(True), Inbound.return_of_id == rid
+        )
+    ) or 0
+    if has_ret:
+        raise HTTPException(400, "这张入库单已有退货单，请先删除退货单再删原单")
     pid = rec.product_id
     for m in db.execute(select(StockMovement).where(StockMovement.ref_type == "inbound", StockMovement.ref_id == rid)).scalars():
         db.delete(m)
@@ -363,6 +478,16 @@ def delete_inbound(rid: int, db: Session = Depends(get_db), user: User = Depends
 
 @router.post("/batch-delete")
 def batch_delete_inbounds(data: BatchIds, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    blocked = [
+        code for (code,) in db.execute(
+            select(Inbound.code).where(
+                Inbound.return_of_id.in_([int(i) for i in data.ids]),
+                Inbound.is_return.is_(True),
+            )
+        ).all()
+    ]
+    if blocked:
+        raise HTTPException(400, "以下入库单已有退货单，请先删除退货单：" + "、".join(blocked[:5]))
     deleted, missing, _affected = purge_inbounds(db, data.ids)
     db.commit()
     return {"ok": True, "deleted": deleted, "missing": missing}

@@ -953,6 +953,14 @@ def gen_return_code(db: Session, date: str) -> str:
     return f"TH{date}-{count + 1:03d}"
 
 
+def gen_inbound_return_code(db: Session, date: str) -> str:
+    """采购退货单号 THR2026-11-03-001（与入库 RK…、销售退货 TH… 都分开编号）。"""
+    count = db.scalar(
+        select(func.count()).select_from(Inbound).where(Inbound.code.like(f"THR{date}%"))
+    )
+    return f"THR{date}-{count + 1:03d}"
+
+
 def pay_fields(payload: dict, date: str = "") -> dict:
     """付款状态：paid 已付款（默认）/ unpaid 待付款。
 
@@ -1344,6 +1352,91 @@ def create_inbound(db: Session, payload: dict, operator: str = "") -> Inbound:
     sync_compensation_expense(db, rec)
     if qty_base > 0:
         recompute_product(db, product.id)
+    db.flush()
+    return rec
+
+
+# ---------------- 采购退货（退给供应商） ----------------
+def returned_qty_of_inbound(db: Session, inbound_id: int) -> float:
+    """这张入库单已经退了多少（按退货单数量汇总，正数，单位同原单）。"""
+    total = db.scalar(
+        select(func.coalesce(func.sum(Inbound.quantity), 0.0)).where(
+            Inbound.is_return.is_(True), Inbound.return_of_id == inbound_id
+        )
+    ) or 0.0
+    return abs(round(float(total), 6))
+
+
+def create_purchase_return(db: Session, inbound_id: int, quantity: float, unit_price: float,
+                           date: str, operator: str = "", remark: str = "") -> Inbound:
+    """按原入库单生成一张采购退货单（退给供应商）。
+
+    - 数量、金额记**负数**（数量按原单单位，金额 = 数量 × 退货单价）；
+      退货单价可与原进价不同（次货折价），退款 = 数量 × 退货单价；
+    - 库存按 **FIFO 出库**（与销售出库同一套成本口径），流水计入退货单自身；
+    - 退货单 pay_status 固定 paid：钱要么供应商退给我们、要么直接冲抵应付，
+      待付款账单里按「原单应付 − 该单累计退款」收口（见 payables / report）；
+    - 不生成「采购支出」财务流水，也不镜像运费/补偿（原单那些已经记过）。
+    """
+    src = db.get(Inbound, inbound_id)
+    if not src:
+        raise ValueError("原入库单不存在")
+    if getattr(src, "is_return", False):
+        raise ValueError("退货单不能再退货")
+    product = db.get(Product, src.product_id)
+    if not product:
+        raise ValueError("商品不存在")
+    qty = round(float(quantity or 0.0), 6)
+    if qty <= 0:
+        raise ValueError("退货数量必须大于 0")
+    price = round(float(unit_price or 0.0), 6)
+    if price < 0:
+        raise ValueError("退货单价不能为负数")
+    remain = round(float(src.quantity or 0.0) - returned_qty_of_inbound(db, src.id), 6)
+    if qty > remain + 1e-6:
+        raise ValueError(f"这张入库单最多还能退 {fmt_qty(remain)}{src.unit or ''}，本次填了 {fmt_qty(qty)}{src.unit or ''}")
+    if float(src.quantity_base or 0.0) <= 0:
+        raise ValueError("零数量（仅记开支）的入库单没有货可退")
+    qty_base = round(unit_to_base(product, src.unit, qty), 6)
+    if qty_base <= 0:
+        raise ValueError("退货数量换算成基础单位后为 0，请检查单位")
+    refund = round(qty * price, 2)
+    op = (operator or "").strip() or src.operator or ""
+
+    rec = Inbound(
+        code=gen_inbound_return_code(db, date),
+        product_id=src.product_id,
+        unit=src.unit,
+        quantity=-qty,              # 负数：数量/金额全反向，报表按加法即净额
+        quantity_base=-qty_base,
+        unit_price=price,
+        total_amount=-refund,
+        adjust_amount=0.0,
+        freight=0.0, handling=0.0, fee=0.0, compensation=0.0,
+        supplier=src.supplier,
+        operator=op,
+        date=date,
+        remark=(remark or "").strip() or f"退货 {src.code}",
+        pay_status="paid",
+        paid_at=date,
+        is_return=True,
+        return_of_id=src.id,
+    )
+    db.add(rec)
+    db.flush()
+    db.add(StockMovement(
+        product_id=product.id,
+        move_type="out",
+        quantity_base=-qty_base,
+        amount=0.0,   # 由 FIFO 重放回写成本
+        ref_type="inbound",
+        ref_id=rec.id,
+        date=date,
+        operator=op,
+        remark=f"采购退货 {rec.code}（退 {src.code}，{fmt_qty(qty)}{src.unit or ''}）",
+    ))
+    db.flush()
+    recompute_product(db, product.id)
     db.flush()
     return rec
 

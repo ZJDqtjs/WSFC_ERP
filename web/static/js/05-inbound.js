@@ -530,7 +530,7 @@ async function loadInbounds() {
     <th></th></tr></thead><tbody>` +
     rows.map((r) => `<tr>
       <td class="cb-col"><input type="checkbox" value="${r.id}" ${inSel.has(r.id) ? "checked" : ""} onchange="toggleSel('in',${r.id},this.checked)" /></td>
-      <td class="mono">${r.code}${payTag(r.pay_status)}</td>
+      <td class="mono">${r.code}${r.is_return ? ' <span class="badge out">退货</span>' : ""}${r.return_of_code ? `<div class="muted" style="font-size:11px;">原单 ${esc(r.return_of_code)}</div>` : ""}${!r.is_return && r.returned_qty > 0 ? ` <span class="badge" title="已退 ${fmtNum(r.returned_qty)}${esc(r.unit)}，还能退 ${fmtNum(r.quantity - r.returned_qty)}${esc(r.unit)}">已退 ${fmtNum(r.returned_qty)}</span>` : ""}${r.is_return ? "" : payTag(r.pay_status)}</td>
       <td><b>${esc(r.product_name)}</b></td>
       <td>${fmtNum(r.quantity)} ${r.unit}${!(Number(r.quantity) > 0) ? ` <span class="badge" title="数量为 0：只记录运费/装卸费等开支，不入库存">仅开支</span>` : ""}</td>
       <td class="num mono">${fmtMoney(r.unit_price)}/${r.unit}</td>
@@ -539,7 +539,7 @@ async function loadInbounds() {
       <td>${esc(r.operator) || "—"}</td>
       <td>${r.date}</td>
       <td class="muted" style="max-width:150px;">${renderRemarkHtml(r.remark)}</td>
-      <td style="white-space:nowrap;"><button class="btn sm secondary" onclick="editInbound(${r.id})">改</button> <button class="btn sm danger" onclick="deleteInbound(${r.id})">删</button></td></tr>`).join("") + `</tbody>` +
+      <td style="white-space:nowrap;">${r.is_return ? "" : `<button class="btn sm secondary" onclick="editInbound(${r.id})">改</button> `}${r.can_return ? `<button class="btn sm secondary" onclick="returnInbound(${r.id})">退货</button> ` : ""}<button class="btn sm danger" onclick="deleteInbound(${r.id})">删</button></td></tr>`).join("") + `</tbody>` +
     (rows.length
       ? `<tfoot><tr>
           <td></td>
@@ -559,6 +559,79 @@ async function deleteInbound(id) {
   if (!(await uiConfirm("确认删除该入库单？将回退库存与成本。"))) return;
   try { await api("/api/inbounds/" + id, "DELETE"); toast("已删除"); loadInbounds(); loadStock(); }
   catch (e) { toast("删除失败：" + e.message); }
+}
+
+/* ---------- 采购退货（退给供应商）：生成负数入库单，库存按 FIFO 出库 ---------- */
+let IN_RT = null;   // 当前退货弹窗的原单信息
+
+async function returnInbound(id) {
+  let info;
+  try { info = await api(`/api/inbounds/${id}/returnable`); }
+  catch (e) { toast("读取可退信息失败：" + e.message); return; }
+  if (!(info.remaining > 0)) { toast("这张入库单已经退完了"); return; }
+  IN_RT = info;
+  const old = (info.returns || []).length
+    ? `<div class="muted" style="font-size:12px;margin-bottom:8px;">已生成退货单：${info.returns.map((x) => `${esc(x.code)}（${esc(x.date)}，${fmtNum(Math.abs(x.quantity))}${esc(info.unit)}，${fmtMoney(x.total_amount)}）`).join("、")}</div>`
+    : "";
+  openModal(`
+    <h3>采购退货 · 退给供应商 <button class="close" onclick="closeModal()">✕</button></h3>
+    <div class="muted" style="margin-bottom:10px;">
+      原单 ${esc(info.code)} · ${esc(info.product_name)} · 供应商 ${esc(info.supplier) || "—"} · ${esc(info.date)}<br>
+      退回的货按 FIFO 出库（不影响其它成本口径）；退款金额 = 退货数量 × 退货单价，并直接冲减这张入库单的应付（待付款账单自动扣掉）。
+    </div>
+    ${old}
+    <div class="form-grid">
+      <div class="field"><label>退货数量（${esc(info.unit)}）*</label>
+        <input id="inRtQty" type="number" min="0" step="any" value="${info.remaining}" oninput="inRtCalc()" />
+        <div class="field-hint">还能退 ${fmtNum(info.remaining)}${esc(info.unit)}（原入库 ${fmtNum(info.quantity)}，已退 ${fmtNum(info.returned)}）</div></div>
+      <div class="field"><label>退货单价（元/${esc(info.unit)}）</label>
+        <input id="inRtPrice" type="number" min="0" step="any" value="${info.unit_price}" oninput="inRtCalc()" />
+        <div class="field-hint">默认原进价；次货按约定折价退时改这里</div></div>
+      <div class="field"><label>退货日期 *</label><input id="inRtDate" type="date" value="${today()}" /></div>
+      <div class="field"><label>备注 / 原因</label><input id="inRtRemark" placeholder="如：次货 / 破损 / 规格不符" /></div>
+    </div>
+    <p class="hint" id="inRtHint"></p>
+    <div class="modal-foot">
+      <button class="btn secondary" onclick="closeModal()">取消</button>
+      <button class="btn green" onclick="submitInboundReturn(${id})">✓ 确认退货</button>
+    </div>`);
+  inRtCalc();
+}
+
+/** 退货数量 / 单价变化 → 实时算退款金额与和原进价的差额 */
+function inRtCalc() {
+  if (!IN_RT) return;
+  const qEl = $("inRtQty"), pEl = $("inRtPrice");
+  let q = parseFloat(qEl.value) || 0;
+  if (q < 0) q = 0;
+  if (q > IN_RT.remaining + 1e-9) { q = IN_RT.remaining; qEl.value = String(q); }
+  const price = Math.max(parseFloat(pEl.value) || 0, 0);
+  const refund = round2(q * price);
+  const base = round2(q * (IN_RT.unit_price || 0));
+  const diff = round2(refund - base);
+  const hint = $("inRtHint");
+  if (hint) hint.innerHTML = `退款 <b>¥${fmtMoney(refund)}</b>（= ${fmtNum(q)}${esc(IN_RT.unit)} × ¥${fmtMoney(price)}）`
+    + (Math.abs(diff) > 0.005 ? `，比按原进价退少收 <b>¥${fmtMoney(Math.abs(diff))}</b>（次货折价）` : "")
+    + `。库存按 FIFO 出库，报表「采购 / 支出」自动按净额。`;
+}
+
+async function submitInboundReturn(id) {
+  const qty = parseFloat($("inRtQty").value) || 0;
+  const price = parseFloat($("inRtPrice").value);
+  const date = $("inRtDate").value;
+  if (!(qty > 0)) { toast("请填写退货数量"); return; }
+  if (!Number.isFinite(price) || price < 0) { toast("退货单价不能为负数"); return; }
+  if (!date) { toast("请选择退货日期"); return; }
+  try {
+    const r = await api(`/api/inbounds/${id}/return`, "POST", {
+      quantity: qty, unit_price: price, date, remark: ($("inRtRemark").value || "").trim(),
+    });
+    IN_RT = null;
+    closeModal();
+    toast(`已退货，生成 ${r.code}：退款 ${fmtMoney(-r.total_amount)}（库存已按 FIFO 出库）`, 4200);
+    loadInbounds(); loadStock();
+    if (typeof loadReport === "function") loadReport();
+  } catch (e) { toast("退货失败：" + e.message); }
 }
 /* 手动修改入库单：可改 数量 / 单价 / 供应商 / 入库日期 / 付款状态 / 运费 / 装卸费 / 手续费；
    数量、单价改动会先核算影响范围（这批货是否已被出库/包装消耗用到）：
