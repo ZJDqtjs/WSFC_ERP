@@ -1850,7 +1850,7 @@ function payFeeCalc() {
   const fee = parseFloat(($("payFee") || {}).value) || 0;
   const day = ($("payFeeDate") || {}).value || today();
   tip.innerHTML = fee > 0
-    ? `将自动记一笔其他收支：<b>手续费 ¥${fmtMoney(fee)}</b>（${esc(day)}，已付款）`
+    ? `将自动记一笔其他收支：<b>手续费 ${fmtMoney(fee)}</b>（${esc(day)}，已付款）`
     : "不收手续费就留空，不影响记账。";
 }
 
@@ -1889,7 +1889,7 @@ async function submitPayDoc({ kind, id, paid, fee, date }) {
   const isDs = kind === "dropship" || kind === "dropship_item";
   try {
     const r = await api("/api/payables/pay", "POST", { kind, id, paid, fee, date });
-    const tail = r && r.fee ? `；手续费 ¥${fmtMoney(r.fee)} 已记「其他收支」` : "";
+    const tail = r && r.fee ? `；手续费 ${fmtMoney(r.fee)} 已记「其他收支」` : "";
     toast((paid
       ? (isDs ? "已标记代发成本已支付" : "已标记已支付，已按原日期计入财务报表")
       : (isDs ? "已撤销付款标记" : "已撤销，已移出财务报表")) + tail);
@@ -1962,7 +1962,7 @@ async function submitPayBatch(picked, paid, fee, date) {
       feeTotal += r.fee || 0;
     }
     toast(`已处理 ${updated} 笔${missing ? `，${missing} 笔已不存在` : ""}`
-      + (feeTotal ? `；手续费 ¥${fmtMoney(feeTotal)} 已记「其他收支」` : ""));
+      + (feeTotal ? `；手续费 ${fmtMoney(feeTotal)} 已记「其他收支」` : ""));
     await loadPayablesPage();
     if (DS_LOADED) loadDropshipBills();
   } catch (e) { toast("批量操作失败：" + e.message); }
@@ -2265,7 +2265,7 @@ async function submitDropshipPay(ids, paid, fee, date, okText) {
   try {
     const r = await api("/api/payables/pay-batch", "POST",
       { kind: "dropship_item", ids, paid, fee, date });
-    const tail = r && r.fee ? `；手续费 ¥${fmtMoney(r.fee)} 已记「其他收支」` : "";
+    const tail = r && r.fee ? `；手续费 ${fmtMoney(r.fee)} 已记「其他收支」` : "";
     toast((paid ? (okText || "已标记代发成本已支付") : "已撤销") + tail);
     await loadDropshipBills();
     await loadPayablesPage();

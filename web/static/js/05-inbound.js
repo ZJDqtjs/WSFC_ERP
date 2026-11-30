@@ -610,8 +610,8 @@ function inRtCalc() {
   const base = round2(q * (IN_RT.unit_price || 0));
   const diff = round2(refund - base);
   const hint = $("inRtHint");
-  if (hint) hint.innerHTML = `退款 <b>¥${fmtMoney(refund)}</b>（= ${fmtNum(q)}${esc(IN_RT.unit)} × ¥${fmtMoney(price)}）`
-    + (Math.abs(diff) > 0.005 ? `，比按原进价退少收 <b>¥${fmtMoney(Math.abs(diff))}</b>（次货折价）` : "")
+  if (hint) hint.innerHTML = `退款 <b style="color:var(--green)">${fmtMoney(refund)}</b>（= ${fmtNum(q)}${esc(IN_RT.unit)} × ${fmtMoney(price)}）`
+    + (Math.abs(diff) > 0.005 ? `，比按原进价退少收 <b style="color:var(--red)">${fmtMoney(Math.abs(diff))}</b>（次货折价）` : "")
     + `。库存按 FIFO 出库，报表「采购 / 支出」自动按净额。`;
 }
 
@@ -821,7 +821,7 @@ function edInCompHint() {
   if (!el) return;
   const v = parseFloat($("edInComp")?.value) || 0;
   el.innerHTML = v > 0
-    ? `保存后自动记一笔「其他收支 → 供应商补偿 <b class="mono">-¥${fmtMoney(v)}</b>」（日期=入库日期，已付款），冲减期间费用、计入财务报表净利；不改货款与批次成本`
+    ? `保存后自动记一笔「其他收支 → 供应商补偿 <b class="mono">-${fmtMoney(v)}</b>」（日期=入库日期，已付款），冲减期间费用、计入财务报表净利；不改货款与批次成本`
     : "选填：供应商退的钱 / 赔偿。保存后自动记一笔负数的其他收支计入财务报表；填 0 或清空即取消";
 }
 
@@ -911,7 +911,7 @@ async function saveInboundEdit(id) {
           ? `；运费/装卸/手续费 ${fmtMoney(freight + handling + fee)} 已计入成本`
           : `；运费/装卸/手续费 ${fmtMoney(freight + handling + fee)} 已记入「其他收支」`)
         : "")
-      + (compensation > 0 ? `；供应商补偿 ¥${fmtMoney(compensation)} 已计入财务报表` : ""));
+      + (compensation > 0 ? `；供应商补偿 ${fmtMoney(compensation)} 已计入财务报表` : ""));
     loadInbounds();
     loadStock();   // 成本变了，库存列表的均价/货值跟着刷新
     api("/api/products").then((ps) => { PRODUCTS = ps; }).catch(() => {});   // 参考成本/均价缓存同步

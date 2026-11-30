@@ -1233,8 +1233,8 @@ function applyPartialPay(box, paidInput) {
   setNum(ratioEl, due > 0 ? round2(paid / due * 100) : 0);
   setNum(unpaidEl, unpaid);
   const hint = box.querySelector(".pp-hint");
-  if (hint) hint.innerHTML = `应付合计 <b>¥${fmtMoney(due)}</b>（货款 + 调整 + 运费/装卸/手续费）：`
-    + `已付 <b>¥${fmtMoney(paid)}</b>，未付 <b>¥${fmtMoney(unpaid)}</b>`
+  if (hint) hint.innerHTML = `应付合计 <b>${fmtMoney(due)}</b>（货款 + 调整 + 运费/装卸/手续费）：`
+    + `已付 <b>${fmtMoney(paid)}</b>，未付 <b>${fmtMoney(unpaid)}</b>`
     + (paid > 0 && unpaid > 0 ? "" : "（已付填 0 按「待付款」记，填满应付按「已付款」记）");
 }
 

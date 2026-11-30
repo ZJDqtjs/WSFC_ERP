@@ -405,13 +405,13 @@
             <div class="card-head">
               <h3>出库记录 <span class="hint" id="outListHint"></span></h3>
               <div class="grow"></div>
-              <button class="btn secondary" onclick="openBatchModal('jushuitan')"><svg class="ic"><use href="#i-download"/></svg> 导入聚水潭</button>
+              <button class="btn secondary" onclick="openQuickRecovery()"><svg class="ic"><use href="#i-wallet"/></svg> 货款回收</button>
+              <button class="btn secondary" onclick="openBatchModal('brush')"><svg class="ic"><use href="#i-out"/></svg> 刷单出库</button>
               <div class="dropdown">
                 <button type="button" class="btn secondary dropdown-toggle">更多操作 <svg class="ic"><use href="#i-chev"/></svg></button>
                 <div class="dropdown-menu">
                   <button onclick="openBatchModal('outbound')"><svg class="ic"><use href="#i-out"/></svg> 批量出库</button>
-                  <button onclick="openQuickRecovery()"><svg class="ic"><use href="#i-wallet"/></svg> 货款回收</button>
-                  <button onclick="openBatchModal('brush')"><svg class="ic"><use href="#i-out"/></svg> 刷单出库</button>
+                  <button onclick="openBatchModal('jushuitan')"><svg class="ic"><use href="#i-download"/></svg> 导入聚水潭</button>
                   <button id="jstPendingBtn" onclick="openJstPending()"><svg class="ic"><use href="#i-todo"/></svg> 聚水潭待办</button>
                 </div>
               </div>
