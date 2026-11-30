@@ -67,6 +67,9 @@ export const daysAgoStr = (n) => {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
 }
 
+/** 昨天（京东账单 19:00 才出，工作台/报表默认看昨天） */
+export const yesterdayStr = () => daysAgoStr(1)
+
 /** 是否为合法的相对调整串：+100 / -1.5 */
 export const isRelAdjust = (s) => /^[+-]\d+(\.\d+)?$/.test((s || '').trim())
 

@@ -236,11 +236,12 @@ async function loadDashboard() {
     const week = ["日", "一", "二", "三", "四", "五", "六"][now.getDay()];
     $("dashGreeting").textContent = `你好，${d.user_name} 👋`;
     $("dashDate").textContent = `${d.today} 星期${week} · 欢迎回来`;
-    const t = d.today_summary, m = d.month_summary;
+    // 京东账单每天 19:00 才出，白天看「今日」几乎恒为 0：工作台默认展示昨天
+    const t = d.yesterday_summary || d.today_summary, m = d.month_summary;
     $("dashStats").innerHTML = `
-      <div class="stat accent"><div class="label">今日收入</div><div class="value">${fmtMoney(t.revenue)}</div><div class="sub">${t.orders} 单</div></div>
+      <div class="stat accent" title="京东账单每天 19:00 后出，工作台默认看昨天"><div class="label">昨日收入</div><div class="value">${fmtMoney(t.revenue)}</div><div class="sub">${t.orders} 单</div></div>
       <div class="stat success"><div class="label">本月毛利</div><div class="value">${fmtMoney(m.gross)}</div><div class="sub">本月净利 ${fmtMoney(m.net)}</div></div>
-      <div class="stat red"><div class="label">本月其他收支</div><div class="value">${fmtMoney(m.other_expense || 0)}</div><div class="sub">今日 ${fmtMoney(t.other_expense || 0)} · 已计入净利</div></div>
+      <div class="stat red"><div class="label">本月其他收支</div><div class="value">${fmtMoney(m.other_expense || 0)}</div><div class="sub">昨日 ${fmtMoney(t.other_expense || 0)} · 已计入净利</div></div>
       <div class="stat"><div class="label">本月收入</div><div class="value">${fmtMoney(m.revenue)}</div><div class="sub">${m.orders} 单</div></div>
       <div class="stat accent"><div class="label">当前库存总值</div><div class="value">${fmtMoney(d.stock_value)}</div><div class="sub">${d.product_count} 种商品</div></div>
       <div class="stat ${d.low_stock.length ? "danger" : "success"}"><div class="label">缺货商品</div><div class="value">${d.low_stock.length}</div><div class="sub">${d.low_stock.length ? "需要及时补货" : "库存充足"}</div></div>`;

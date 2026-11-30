@@ -18,13 +18,13 @@ const adPrepayNote = (o) => {
 
 /* =============== 报表统计区间偏好 ===============
    财务报表选过的区间存本机，其他收支页打开时直接跟随。
-   默认统一为「最近 7 天」（含今天），避免一打开就停在很久以前的区间、
-   新发生的收支/单据看不到。
+   默认统一为「昨天」：京东账单每天 19:00 才出，当天大部分时间看「今天」都是 0，
+   所以打开就落在昨天这一整天；想看别的区间点「今天 / 本月 / 全部」照常。
    只有财务报表写、其他收支读：其他收支页有「全部」（清空区间），
    写回去会把财务报表也拉成无界区间，所以不反向同步。
-   key 加 v2：让浏览器里旧版存下的历史区间（如 10 月整月）失效一次，
-   老用户升级后也能直接落到新的「最近 7 天」默认值；之后用户改的区间照常记住。 */
-const REPORT_RANGE_KEY = "erp_report_range_v2";
+   key 加 v3：让浏览器里旧版存下的区间（可能停在今天 / 很早以前的月份）失效一次，
+   老用户升级后也能直接落到新的「昨天」默认值；之后用户改的区间照常记住。 */
+const REPORT_RANGE_KEY = "erp_report_range_v3";
 const DATE_STR = /^\d{4}-\d{2}-\d{2}$/;
 
 function saveReportRange(from, to) {
@@ -183,7 +183,8 @@ async function loadAllWarehouses(from, to) {
 }
 
 function quickRange(kind) {
-  if (kind === "today") { $("repDateFrom").value = today(); $("repDateTo").value = today(); }
+  if (kind === "yesterday") { $("repDateFrom").value = yesterday(); $("repDateTo").value = yesterday(); }
+  else if (kind === "today") { $("repDateFrom").value = today(); $("repDateTo").value = today(); }
   else if (kind === "month") { $("repDateFrom").value = monthStart(); $("repDateTo").value = today(); }
   else { $("repDateFrom").value = ""; $("repDateTo").value = ""; }
   loadReport();
@@ -321,12 +322,12 @@ async function loadReport() {
 
 async function _loadReportInner() {
   REP_CASH = null;   // 区间/分仓变了，现金流缓存作废（切到现金流页时再按需加载）
-  // 首次进入沿用上次查过的区间（存本机，其他收支页会跟着它）；没存过默认最近 7 天
+  // 首次进入沿用上次查过的区间（存本机，其他收支页会跟着它）；没存过默认昨天
   if (!reportInited) {
     reportInited = true;
     const saved = savedReportRange();
-    if (!$("repDateFrom").value) $("repDateFrom").value = saved ? saved[0] : daysAgo(6);
-    if (!$("repDateTo").value) $("repDateTo").value = saved ? saved[1] : today();
+    if (!$("repDateFrom").value) $("repDateFrom").value = saved ? saved[0] : yesterday();
+    if (!$("repDateTo").value) $("repDateTo").value = saved ? saved[1] : yesterday();
     await repEnsureWhOptions();
   }
   const from = $("repDateFrom").value, to = $("repDateTo").value;
@@ -1386,10 +1387,10 @@ async function loadOtherExpensePage() {
   if (!oeInited) {
     oeInited = true;
     if (!$("oeDate").value) $("oeDate").value = today();
-    // 默认跟随财务报表查过的区间，两边对得上账；没存过默认最近 7 天
+    // 默认跟随财务报表查过的区间，两边对得上账；没存过默认「最近 7 天，截止昨天」
     const saved = savedReportRange();
-    if (!$("oeDateFrom").value) $("oeDateFrom").value = saved ? saved[0] : daysAgo(6);
-    if (!$("oeDateTo").value) $("oeDateTo").value = saved ? saved[1] : today();
+    if (!$("oeDateFrom").value) $("oeDateFrom").value = saved ? saved[0] : daysAgo(7);
+    if (!$("oeDateTo").value) $("oeDateTo").value = saved ? saved[1] : yesterday();
   }
   if ($("oeOperator")) $("oeOperator").value = operatorName();
   const from = $("oeDateFrom").value, to = $("oeDateTo").value;

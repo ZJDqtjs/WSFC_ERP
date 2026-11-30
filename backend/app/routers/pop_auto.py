@@ -35,6 +35,7 @@ class AccountIn(BaseModel):
     account: str
     customer: str = ""      # 写入出库单的店铺名（必须与扣点规则的 shop 一致）
     label: str = ""
+    marker: str = ""        # 跨仓标识：商品「仓储方」含它就从那个仓出库；空 = 用店铺名
 
 
 class SettingsIn(BaseModel):

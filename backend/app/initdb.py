@@ -573,6 +573,12 @@ _EXTRA_INDEXES = (
     # 报表「支出流水」按 type/ref_type + 日期过滤（原来是 OR 条件，只能整表扫 + 逐行判日期）
     "CREATE INDEX IF NOT EXISTS idx_finance_records_type_date ON finance_records(type, date)",
     "CREATE INDEX IF NOT EXISTS idx_finance_records_ref_date ON finance_records(ref_type, date)",
+    # 报表 first_sale / has_owner 覆盖索引：按 (outbound_id, line_type, product_id) 定位销售行免回表
+    "CREATE INDEX IF NOT EXISTS idx_outbound_lines_ob_type_prod ON outbound_lines(outbound_id, line_type, product_id, id)",
+    # 余额表历史库存重放 & 按日期查流水
+    "CREATE INDEX IF NOT EXISTS idx_stock_movements_date_prod ON stock_movements(date, product_id, id)",
+    # 财务流水按日期筛选 + id 倒序分页
+    "CREATE INDEX IF NOT EXISTS idx_finance_records_date_id ON finance_records(date, id)",
 )
 
 

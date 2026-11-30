@@ -202,10 +202,11 @@ def _order_lines(order: dict, price_mode: str) -> list[dict]:
 
 
 def _build_payload(db, order: dict, cfg: dict, customer: str, operator: str,
-                   day: str = "") -> tuple[dict | None, list[dict]]:
+                   day: str = "", resolved: dict | None = None) -> tuple[dict | None, list[dict]]:
     """一张订单 → create_outbound 的 payload；返回 (payload, 未匹配明细)。
 
     day：业务日（16:00 切日后的日期）；不传则回退订单的自然日。
+    resolved：跨仓路由已解析好的 {skuId: 商品}（商品属于目标仓的 db），为空时按本仓解析。
     """
     rows = _order_lines(order, cfg.get("price_mode") or "supply")
     if not rows:
@@ -213,7 +214,8 @@ def _build_payload(db, order: dict, cfg: dict, customer: str, operator: str,
     lines, unmapped = [], []
     notes: list[str] = []
     for r in rows:
-        p = _resolve_product(db, r["skuId"], r["name"])
+        p = (resolved or {}).get(r["skuId"]) or (None if resolved is not None
+                                                 else _resolve_product(db, r["skuId"], r["name"]))
         if not p:
             unmapped.append({"sku": r["skuId"], "name": r["name"], "qty": r["qty"]})
             continue
@@ -293,9 +295,127 @@ def run_once(
         keys = [w.get("key") for w in get_warehouses() if w.get("key")]
     results = []
     for k in keys:
-        results.append(_run_warehouse(k, start=start, end=end, dry_run=dry_run,
-                                      trigger=trigger, account=account))
+        results.append(_run_with_retry(k, start=start, end=end, dry_run=dry_run,
+                                       trigger=trigger, account=account))
     return results[0] if key and results else {"ok": True, "results": results}
+
+
+# 聚水潭批量导入 / 自动备份 与 POP 导入可能撞在同一分钟写库；
+# SQLite 会报 database is locked，别让整晚的单白丢 —— 等一会儿整轮重跑（幂等）。
+_LOCK_HINTS = ("database is locked", "database table is locked", "database schema is locked")
+
+
+def _run_with_retry(key: str, *, attempts: int = 3, **kwargs) -> dict[str, Any]:
+    last: dict[str, Any] = {}
+    for i in range(attempts):
+        last = _run_warehouse(key, **kwargs)
+        if last.get("ok") is not False:
+            return last
+        err = str(last.get("error") or "").lower()
+        if not any(h in err for h in _LOCK_HINTS):
+            return last
+        if i < attempts - 1:
+            print(f"[京麦POP] {key} 写库被占用，{15 * (i + 1)} 秒后重试（{i + 1}/{attempts - 1}）", flush=True)
+            time.sleep(15 * (i + 1))
+    return last
+
+
+# ---------------------------------------------------------------- 跨仓路由
+# 一个 POP 店的订单，商品可能建在不同分仓（商品「仓储方」填了店铺标识）。
+# 规则：按京东 skuId 在所有分仓里找「仓储方含本店标识」的商品，落在哪个仓就从哪个仓出库；
+#       找不到（没建档 / 没填仓储方 / 多个仓都有）→ 整单进待办，不建半张单。
+def _marker_of(acc: dict) -> str:
+    return (acc.get("marker") or acc.get("customer") or acc.get("label")
+            or acc.get("account") or "").strip()
+
+
+def _collect_skus(rows: list[dict]) -> list[str]:
+    out: dict[str, None] = {}
+    for o in rows:
+        for it in o.get("items") or []:
+            sku = str(it.get("skuId") or "").strip()
+            if sku:
+                out[sku] = None
+    return list(out)
+
+
+def _index_products(dbs: dict[str, Any], skus: list[str], marker: str) -> dict[str, dict[str, Product]]:
+    """sku → {分仓 key: 商品}，只收「仓储方含店铺标识」的商品。"""
+    idx: dict[str, dict[str, Product]] = {}
+    want = {s for s in skus if s}
+    if not want:
+        return idx
+    ordered = sorted(want)
+    for key, db in dbs.items():
+        found: dict[str, Product] = {}
+        for p in db.execute(select(Product).where(Product.code.in_(ordered))).scalars():
+            if p.code:
+                found[str(p.code)] = p
+        # 多端商品：codes=[{code, shop}] 里挂的编码
+        for p in db.execute(select(Product).where(Product.multi_code.is_(True))).scalars():
+            for it in (p.codes or []):
+                if not isinstance(it, dict):
+                    continue
+                c = str(it.get("code") or "").strip()
+                if c in want and c not in found:
+                    found[c] = p
+        # 人工在「待办」里指过的映射（source=jdpop）
+        for m in db.execute(select(CodeMapping).where(
+                CodeMapping.source == "jdpop", CodeMapping.external_code.in_(ordered))).scalars():
+            if m.external_code in found or not m.product_id:
+                continue
+            p = db.get(Product, m.product_id)
+            if p:
+                found[m.external_code] = p
+        for sku, p in found.items():
+            if marker and marker not in (p.warehouse_party or ""):
+                continue
+            idx.setdefault(sku, {})[key] = p
+    return idx
+
+
+def _route_order(order: dict, index: dict[str, dict[str, Product]],
+                 marker: str) -> tuple[str | None, dict[str, Product], list[dict]]:
+    """订单 → (目标分仓, 已解析商品, 未匹配明细)。"""
+    hits: dict[str, dict[str, Product]] = {}
+    bad: list[dict] = []
+    for it in order.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        sku = str(it.get("skuId") or "").strip()
+        name = str(it.get("name") or "").strip()
+        if not sku:
+            continue
+        cands = index.get(sku) or {}
+        if not cands:
+            bad.append({"sku": sku, "name": name,
+                        "reason": f"没有「仓储方含 {marker or '店铺标识'}」的商品（缺建档或没填仓储方）"})
+            continue
+        if len(cands) > 1:
+            bad.append({"sku": sku, "name": name,
+                        "reason": "多个仓都有这个商品（" + "、".join(sorted(cands)) + "），请只保留一个仓的标识"})
+            continue
+        key = next(iter(cands))
+        hits.setdefault(key, {})[sku] = cands[key]
+    if bad:
+        return None, {}, bad
+    if len(hits) > 1:
+        return None, {}, [{"sku": "", "name": "",
+                           "reason": "一单里多个商品落在不同仓（" + "、".join(sorted(hits)) + "）"}]
+    if not hits:
+        return None, {}, []
+    key = next(iter(hits))
+    return key, hits[key], []
+
+
+def _reverse_canceled_any(dbs: dict[str, Any], order: dict, operator: str,
+                          day: str) -> tuple[bool, str]:
+    """在任意分仓找原单并红冲（订单当初落在哪个仓就从哪个仓冲）。"""
+    for _key, db in dbs.items():
+        ok, msg = _reverse_canceled(db, order, operator, day=day)
+        if ok or msg:
+            return ok, msg
+    return False, ""
 
 
 def _run_warehouse(key: str, *, start=None, end=None, dry_run=False,
@@ -330,159 +450,202 @@ def _run_warehouse(key: str, *, start=None, end=None, dry_run=False,
     window_text = (f"业务日 {_iso(start_d)} ~ {_iso(end_d)}"
                    + (f"（{cutoff}:00 切日）" if cutoff else ""))
     stats = {"orders": 0, "created": 0, "duplicate_skipped": 0, "status_skipped": 0,
-             "unmapped": 0, "reversed": 0, "failed": 0, "dry_run": 0}
+             "unmapped": 0, "reversed": 0, "failed": 0, "dry_run": 0, "by_warehouse": {}}
     warnings: list[str] = []
     failed: list[dict] = []
     unmapped: dict[str, dict] = {}
     flapped: list[str] = []   # 已红冲过、状态又变回可导入的订单：不自动重建，进待办
     missing_days: list[str] = []
+    dbs: dict[str, Any] = {}
     try:
-        db = get_sessionmaker(key)()
-        try:
-            from ..jst.runner import _operator_user
+        from ..database import get_warehouses
+        from ..jst.runner import _operator_user
 
-            operator = getattr(_operator_user(db, cfg.get("operator") or ""), "name", "") or "自动出库"
-            group = f"pop{datetime.now():%Y%m%d}{uuid.uuid4().hex[:6]}"
-            affected: list[int] = []
-            # 已取消(29) 永远不导入（它只用于红冲判断），这里再兜一道，防止配置里误勾
-            statuses = {int(x) for x in (cfg.get("statuses") or [16, 19])} - {29}
-            auto_reverse = bool(cfg.get("auto_reverse", True))
+        for w in get_warehouses():
+            k = w.get("key")
+            if k:
+                dbs[k] = get_sessionmaker(k)()
+        if key not in dbs:
+            dbs[key] = get_sessionmaker(key)()
+        owner_db = dbs[key]
 
-            for acc in accounts:
-                acct = acc.get("account") or ""
-                customer = (acc.get("customer") or acc.get("label") or acct).strip()
-                _set_state(step=f"拉取 {acct} 订单", message=f"{start_d} ~ {end_d}")
-                data = client.fetch_orders(_iso(fetch_from), _iso(end_d), start_time=st_time,
-                                           end_time=et_time, account=acct,
-                                           url=st.service_url())
-                if not data.get("ok"):
-                    failed.append({"account": acct, "reason": data.get("error") or "拉取失败"})
-                    continue
-                missing_days += [str(d) for d in (data.get("missingDays") or [])]
-                rows = [r for r in (data.get("rows") or []) if isinstance(r, dict)]
-                stats["orders"] += len(rows)
-                if not rows:
-                    continue
+        op_cache: dict[str, str] = {}
 
-                # 已建单的平台单号（含红冲判断用）
-                ids = [str(r.get("orderId") or "").strip() for r in rows if r.get("orderId")]
-                existing: set[str] = set()
+        def _op_of(k: str) -> str:
+            if k not in op_cache:
+                name = getattr(_operator_user(dbs[k], cfg.get("operator") or ""), "name", "")
+                op_cache[k] = name or "自动出库"
+            return op_cache[k]
+
+        group = f"pop{datetime.now():%Y%m%d}{uuid.uuid4().hex[:6]}"
+        affected: dict[str, list[int]] = {k: [] for k in dbs}
+        # 已取消(29) 永远不导入（它只用于红冲判断），这里再兜一道，防止配置里误勾
+        statuses = {int(x) for x in (cfg.get("statuses") or [16, 19])} - {29}
+        auto_reverse = bool(cfg.get("auto_reverse", True))
+
+        for acc in accounts:
+            acct = acc.get("account") or ""
+            customer = (acc.get("customer") or acc.get("label") or acct).strip()
+            marker = _marker_of(acc)
+            _set_state(step=f"拉取 {acct} 订单", message=f"{start_d} ~ {end_d}")
+            data = client.fetch_orders(_iso(fetch_from), _iso(end_d), start_time=st_time,
+                                       end_time=et_time, account=acct,
+                                       url=st.service_url())
+            if not data.get("ok"):
+                failed.append({"account": acct, "reason": data.get("error") or "拉取失败"})
+                continue
+            missing_days += [str(d) for d in (data.get("missingDays") or [])]
+            rows = [r for r in (data.get("rows") or []) if isinstance(r, dict)]
+            stats["orders"] += len(rows)
+            if not rows:
+                continue
+
+            # 跨仓商品索引 + 已建单平台单号（所有分仓一起查，避免换仓后重复建单）
+            index = _index_products(dbs, _collect_skus(rows), marker)
+            ids = [str(r.get("orderId") or "").strip() for r in rows if r.get("orderId")]
+            existing: set[str] = set()
+            for _k, s in dbs.items():
                 for part in _chunks(sorted(set(ids))):
-                    existing |= set(db.execute(
+                    existing |= set(s.execute(
                         select(Outbound.external_no).where(Outbound.external_no.in_(part))
                     ).scalars())
 
-                for order in rows:
-                    ext = str(order.get("orderId") or "").strip()
-                    try:
-                        code = int(order.get("statusCode") or 0)
-                    except (TypeError, ValueError):
-                        code = 0
-                    # 按业务日归集：窗口边界外（如今天 16:00 之后下的单，属于明天）不导
-                    biz = _biz_date(order, cutoff)
-                    if cutoff > 0 and not (_iso(start_d) <= biz <= _iso(end_d)):
-                        stats["status_skipped"] += 1
+            for order in rows:
+                ext = str(order.get("orderId") or "").strip()
+                try:
+                    code = int(order.get("statusCode") or 0)
+                except (TypeError, ValueError):
+                    code = 0
+                # 按业务日归集：窗口边界外（如今天 16:00 之后下的单，属于明天）不导
+                biz = _biz_date(order, cutoff)
+                if cutoff > 0 and not (_iso(start_d) <= biz <= _iso(end_d)):
+                    stats["status_skipped"] += 1
+                    continue
+                if code in statuses:
+                    if not ext:
                         continue
-                    if code in statuses:
-                        if not ext:
-                            continue
-                        if ext in existing:
-                            stats["duplicate_skipped"] += 1
-                            # 之前红冲过、现在又变成可导入状态（取消→又出库）：不自动重建单，交给人工判断
-                            orig = db.scalar(select(Outbound).where(
+                    if ext in existing:
+                        stats["duplicate_skipped"] += 1
+                        # 之前红冲过、现在又变成可导入状态（取消→又出库）：不自动重建单，交给人工判断
+                        for s in dbs.values():
+                            orig = s.scalar(select(Outbound).where(
                                 Outbound.external_no == ext, Outbound.is_return.is_(False)))
-                            if orig and db.scalar(select(Outbound.id).where(
+                            if orig and s.scalar(select(Outbound.id).where(
                                     Outbound.return_of_id == orig.id)):
                                 flapped.append(ext)
-                            continue
-                        payload, bad = _build_payload(db, order, cfg, customer, operator, day=biz)
-                        if bad:
-                            for b in bad:
-                                d = unmapped.setdefault(b["sku"] or b["name"], {
-                                    "sku": b["sku"], "name": b["name"], "count": 0, "orders": []})
-                                d["count"] += 1
-                                if ext and ext not in d["orders"]:
-                                    d["orders"].append(ext)
-                            stats["unmapped"] += 1
-                            continue
-                        if not payload:
-                            stats["status_skipped"] += 1
-                            continue
-                        if dry_run:
-                            stats["dry_run"] += 1
-                            continue
-                        rec, warns = create_outbound(
-                            db, payload, operator=operator, import_group=group,
-                            defer_recompute=True, affected_out=affected,
-                        )
-                        db.flush()
-                        stats["created"] += 1
-                        existing.add(ext)
-                        for w in warns:
-                            warnings.append(f"{rec.code}: {w}")
-                    elif code == 29 and auto_reverse:
+                                break
+                        continue
+                    target, resolved, bad = _route_order(order, index, marker)
+                    if bad:
+                        for b in bad:
+                            d = unmapped.setdefault(b["sku"] or f"_o{ext}", {
+                                "sku": b["sku"], "name": b["name"], "count": 0,
+                                "orders": [], "reason": b.get("reason", "")})
+                            d["count"] += 1
+                            if not d.get("reason") and b.get("reason"):
+                                d["reason"] = b["reason"]
+                            if ext and ext not in d["orders"]:
+                                d["orders"].append(ext)
+                        stats["unmapped"] += 1
+                        continue
+                    if not target:
                         stats["status_skipped"] += 1
-                        if dry_run:
-                            continue
-                        ok, msg = _reverse_canceled(db, order, operator, day=_iso(end_d))
-                        if ok:
-                            stats["reversed"] += 1
-                        elif msg and "已红冲过" not in msg:
-                            warnings.append(f"单{ext} 取消：{msg}")
-                    else:
+                        continue
+                    tdb = dbs[target]
+                    t_op = _op_of(target)
+                    payload, bad2 = _build_payload(tdb, order, cfg, customer, t_op,
+                                                   day=biz, resolved=resolved)
+                    if bad2:
+                        for b in bad2:
+                            d = unmapped.setdefault(b["sku"] or b["name"], {
+                                "sku": b["sku"], "name": b["name"], "count": 0, "orders": []})
+                            d["count"] += 1
+                            if ext and ext not in d["orders"]:
+                                d["orders"].append(ext)
+                        stats["unmapped"] += 1
+                        continue
+                    if not payload:
                         stats["status_skipped"] += 1
+                        continue
+                    if dry_run:
+                        stats["dry_run"] += 1
+                        continue
+                    rec, warns = create_outbound(
+                        tdb, payload, operator=t_op, import_group=group,
+                        defer_recompute=True, affected_out=affected[target],
+                    )
+                    tdb.flush()
+                    stats["created"] += 1
+                    stats["by_warehouse"][target] = stats["by_warehouse"].get(target, 0) + 1
+                    existing.add(ext)
+                    for w in warns:
+                        warnings.append(f"{rec.code}: {w}")
+                elif code == 29 and auto_reverse:
+                    stats["status_skipped"] += 1
+                    if dry_run:
+                        continue
+                    ok, msg = _reverse_canceled_any(dbs, order, _op_of(key), _iso(end_d))
+                    if ok:
+                        stats["reversed"] += 1
+                    elif msg and "已红冲过" not in msg:
+                        warnings.append(f"单{ext} 取消：{msg}")
+                else:
+                    stats["status_skipped"] += 1
 
-            for pid in dict.fromkeys(affected):
-                recompute_product(db, pid)
+        for k, pids in affected.items():
+            for pid in dict.fromkeys(pids):
+                recompute_product(dbs[k], pid)
+        for s in dbs.values():
             if dry_run:
-                db.rollback()
+                s.rollback()
             else:
-                db.commit()
+                s.commit()
 
-            if unmapped:
-                st.upsert_pending(key, {
-                    "type": "pop_unmapped",
-                    "title": "POP 订单有商品没对上系统商品",
-                    "message": f"{len(unmapped)} 种京东 SKU 没匹配到 ERP 商品，对应订单已跳过（未建单）",
-                    "items": sorted(unmapped.values(), key=lambda x: -x["count"]),
-                })
-            if flapped:
-                st.upsert_pending(key, {
-                    "type": "pop_flap",
-                    "title": "POP 订单取消红冲后又变回已出库",
-                    "message": "这些订单已经红冲过，系统不会自动重新建单，请人工确认要不要补一张",
-                    "items": [{"sku": "", "name": f"单{x}", "count": 1, "orders": [x]}
-                              for x in sorted(set(flapped))[:50]],
-                })
-                stats["flapped"] = len(set(flapped))
-            if missing_days:
-                warnings.append("jdfenxi 有未抓取日期：" + "、".join(sorted(set(missing_days))[:7]))
-            if cutoff > 0 and _iso(fetch_from) in set(missing_days):
-                # 业务日 = 前一天 cutoff 点起，最早那天要用到「前一天」的缓存；jdfenxi 只留 7 天，
-                # 首轮补历史时这一段可能缺失 → 明确告警，别让人以为那天的单少了是没下单
-                warnings.append(
-                    f"缺 {_iso(fetch_from)} 缓存：最早业务日 {_iso(start_d)} 只统计了 "
-                    f"{cutoff}:00 之后的订单（可把「每次拉几天」调小后再补）")
+        if unmapped:
+            st.upsert_pending(key, {
+                "type": "pop_unmapped",
+                "title": "POP 订单有商品没对上系统商品",
+                "message": (f"{len(unmapped)} 种京东 SKU 建单失败，对应订单已跳过（未建单）；"
+                            f"建档时把商品「仓储方」填成店铺名，系统就会从那个仓出库"),
+                "items": sorted(unmapped.values(), key=lambda x: -x["count"]),
+            })
+        if flapped:
+            st.upsert_pending(key, {
+                "type": "pop_flap",
+                "title": "POP 订单取消红冲后又变回已出库",
+                "message": "这些订单已经红冲过，系统不会自动重新建单，请人工确认要不要补一张",
+                "items": [{"sku": "", "name": f"单{x}", "count": 1, "orders": [x]}
+                          for x in sorted(set(flapped))[:50]],
+            })
+            stats["flapped"] = len(set(flapped))
+        if missing_days:
+            warnings.append("jdfenxi 有未抓取日期：" + "、".join(sorted(set(missing_days))[:7]))
+        if cutoff > 0 and _iso(fetch_from) in set(missing_days):
+            # 业务日 = 前一天 cutoff 点起，最早那天要用到「前一天」的缓存；jdfenxi 只留 9 天左右，
+            # 首轮补历史时这一段可能缺失 → 明确告警，别让人以为那天的单少了是没下单
+            warnings.append(
+                f"缺 {_iso(fetch_from)} 缓存：最早业务日 {_iso(start_d)} 只统计了 "
+                f"{cutoff}:00 之后的订单（可把「每次拉几天」调小后再补）")
 
-            entry = {
-                "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "trigger": trigger, "ok": not failed, "warehouse": key,
-                "window": window_text,
-                "stats": stats,
-                "message": (f"新建 {stats['created']} 张，跳过重复 {stats['duplicate_skipped']}，"
-                            f"红冲 {stats['reversed']}，未匹配 {stats['unmapped']}"
-                            + (f"，状态反复 {stats.get('flapped')}" if stats.get("flapped") else "")),
-                "warnings": warnings[:20],
-                "failed": failed[:20],
-            }
-            st.record_run(key, entry, update_last=not dry_run)
-            out = {"ok": not failed, **entry}
-            _set_state(running=False, ok=out["ok"], step="完成", stats=stats,
-                       message=out["message"], error=None,
-                       finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-            return out
-        finally:
-            db.close()
+        wh_bits = "，".join(f"{k} {n} 张" for k, n in sorted(stats["by_warehouse"].items()))
+        entry = {
+            "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "trigger": trigger, "ok": not failed, "warehouse": key,
+            "window": window_text,
+            "stats": stats,
+            "message": (f"新建 {stats['created']} 张" + (f"（{wh_bits}）" if wh_bits else "")
+                        + f"，跳过重复 {stats['duplicate_skipped']}，"
+                        f"红冲 {stats['reversed']}，未匹配 {stats['unmapped']}"
+                        + (f"，状态反复 {stats.get('flapped')}" if stats.get("flapped") else "")),
+            "warnings": warnings[:20],
+            "failed": failed[:20],
+        }
+        st.record_run(key, entry, update_last=not dry_run)
+        out = {"ok": not failed, **entry}
+        _set_state(running=False, ok=out["ok"], step="完成", stats=stats,
+                   message=out["message"], error=None,
+                   finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        return out
     except Exception as exc:  # noqa: BLE001 - 定时线程不能因单仓异常退出
         err = f"{type(exc).__name__}: {exc}"
         st.record_run(key, {
@@ -493,6 +656,12 @@ def _run_warehouse(key: str, *, start=None, end=None, dry_run=False,
         _set_state(running=False, ok=False, step="失败", error=err,
                    finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         return {"ok": False, "error": err}
+    finally:
+        for s in dbs.values():
+            try:
+                s.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # ---------------------------------------------------------------- 连通检测
@@ -611,7 +780,7 @@ def _tick(now: datetime) -> None:
             if not st.mark_slot(key, stamp, day):
                 continue
             threading.Thread(
-                target=_run_warehouse, args=(key,),
+                target=_run_with_retry, args=(key,),
                 kwargs={"trigger": "定时"}, name=f"pop-run-{key}", daemon=True,
             ).start()
     st.prune_slots(day)

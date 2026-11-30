@@ -289,9 +289,11 @@ def _pack_cost_breakdown(outbounds: list[Outbound]) -> dict[str, float]:
 
 @router.get("/dashboard")
 def dashboard(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    from datetime import date
+    from datetime import date, timedelta
 
     today = date.today().isoformat()
+    # 京东账单每天 19:00 才出，白天看「今日」几乎恒为 0：工作台默认展示昨天
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
     month = today[:8] + "01"
 
     def range_summary(f, t):
@@ -434,7 +436,9 @@ def dashboard(db: Session = Depends(get_db), user: User = Depends(get_current_us
     return {
         "user_name": user.name,
         "today": today,
+        "yesterday": yesterday,
         "today_summary": range_summary(today, today),
+        "yesterday_summary": range_summary(yesterday, yesterday),
         "month_summary": range_summary(month, today),
         "stock_value": stock_value,
         "low_stock": low_stock,
@@ -471,18 +475,46 @@ def summary(
 
 
 # ---------------- 余额表 ----------------
-# 时点库存按 FIFO 重放回算（选 10 月不能拿今天的库存冒充 10-31），结果按（仓, 截止日）短缓存。
-_STOCK_ASOF_TTL = 60.0
-_STOCK_ASOF_CACHE: dict[tuple, tuple[float, dict]] = {}
+# 时点库存按 FIFO 重放回算（选 10 月不能拿今天的库存冒充 10-31）。
+# 历史日期的流水几乎不会变动：按「截至 as_of 的流水指纹 + 参考成本指纹」做自动失效缓存，
+# 数据未变时直接秒回（不再 60 秒就过期重算全历史），一旦补录/修改历史单据立刻失效重算。
+_STOCK_ASOF_LOCK = threading.Lock()
+_STOCK_ASOF_CACHE: dict[tuple, tuple[tuple, float, dict]] = {}
+_STOCK_ASOF_MAX = 128
 
 
 def _stock_value_at(db: Session, wh_key: str, as_of: str) -> dict:
     """按库存流水 FIFO 重放到 as_of（含）的结存价值与负库存统计。"""
+    from collections import defaultdict
+
+    mv_count, mv_max_id, mv_sum_qty, mv_sum_amt = db.execute(
+        select(
+            func.count(),
+            func.coalesce(func.max(StockMovement.id), 0),
+            func.coalesce(func.sum(StockMovement.quantity_base), 0.0),
+            func.coalesce(func.sum(StockMovement.amount), 0.0),
+        ).where(StockMovement.date <= as_of)
+    ).one()
+    p_cnt, p_cost_sum = db.execute(
+        select(func.count(), func.coalesce(func.sum(Product.unit_cost), 0.0))
+    ).one()
+    fingerprint = (
+        int(mv_count or 0),
+        int(mv_max_id or 0),
+        round(float(mv_sum_qty or 0.0), 4),
+        round(float(mv_sum_amt or 0.0), 2),
+        int(p_cnt or 0),
+        round(float(p_cost_sum or 0.0), 4),
+    )
     cache_key = (wh_key, as_of)
     now = time.time()
-    hit = _STOCK_ASOF_CACHE.get(cache_key)
-    if hit and now - hit[0] < _STOCK_ASOF_TTL:
-        return hit[1]
+    with _STOCK_ASOF_LOCK:
+        hit = _STOCK_ASOF_CACHE.get(cache_key)
+        if hit and hit[0] == fingerprint:
+            return hit[2]
+
+    # 按主键 id 顺序扫描即可（免去 SQLite 对几十万行做 TEMP B-TREE FOR ORDER BY product_id, id），
+    # 分桶后每个商品内的流水天然按 id 升序，与原 ORDER BY product_id, id 完全等价。
     rows = db.execute(
         select(
             StockMovement.product_id, StockMovement.id, StockMovement.move_type,
@@ -490,12 +522,12 @@ def _stock_value_at(db: Session, wh_key: str, as_of: str) -> dict:
             StockMovement.ref_type, StockMovement.ref_id,
         )
         .where(StockMovement.date <= as_of)
-        .order_by(StockMovement.product_id, StockMovement.id)
+        .order_by(StockMovement.id)
     ).all()
     costs = dict(db.execute(select(Product.id, Product.unit_cost)).all())
-    byp: dict[int, list] = {}
+    byp: dict[int, list] = defaultdict(list)
     for r in rows:
-        byp.setdefault(int(r.product_id), []).append(r)
+        byp[r.product_id].append(r)
     value = 0.0
     count = 0
     neg_count = 0
@@ -519,10 +551,11 @@ def _stock_value_at(db: Session, wh_key: str, as_of: str) -> dict:
         "basis": "as_of",
         "as_of": as_of,
     }
-    _STOCK_ASOF_CACHE[cache_key] = (now, result)
-    while len(_STOCK_ASOF_CACHE) > 32:
-        oldest = min(_STOCK_ASOF_CACHE, key=lambda k: _STOCK_ASOF_CACHE[k][0])
-        _STOCK_ASOF_CACHE.pop(oldest, None)
+    with _STOCK_ASOF_LOCK:
+        _STOCK_ASOF_CACHE[cache_key] = (fingerprint, now, result)
+        while len(_STOCK_ASOF_CACHE) > _STOCK_ASOF_MAX:
+            oldest = min(_STOCK_ASOF_CACHE, key=lambda k: _STOCK_ASOF_CACHE[k][1])
+            _STOCK_ASOF_CACHE.pop(oldest, None)
     return result
 
 
@@ -1382,11 +1415,21 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     ).all()
 
     # ② 有关联对象的结算行：归到「本单该销售商品所在的桶」
-    #    同单同商品只会有一个规格（实测），所以用 MIN(id) 定位那一行即可，不会重复计数
+    #    同单同商品只会有一个规格（实测），所以用 MIN(id) 定位那一行即可，不会重复计数。
+    #    必须把日期与付款状态条件下推到子查询，否则 SQLite 会全表扫描建库以来的所有历史 sale 行。
+    fs_ob = aliased(Outbound)
+    fs_conds = []
+    if date_from:
+        fs_conds.append(fs_ob.date >= date_from)
+    if date_to:
+        fs_conds.append(fs_ob.date <= date_to)
+    fs_paid = func.coalesce(fs_ob.pay_status, PAID) != "unpaid"
     first_sale = (
         select(OutboundLine.outbound_id.label("oid"), OutboundLine.product_id.label("pid"),
                func.min(OutboundLine.id).label("sid"))
-        .where(OutboundLine.line_type == "sale")
+        .select_from(OutboundLine)
+        .join(fs_ob, fs_ob.id == OutboundLine.outbound_id)
+        .where(OutboundLine.line_type == "sale", *fs_conds, fs_paid)
         .group_by(OutboundLine.outbound_id, OutboundLine.product_id)
         .subquery()
     )
@@ -2692,6 +2735,23 @@ def list_finance(
     db: Session = Depends(get_db_wh),
     user: User = Depends(get_current_user),
 ):
+    lim = int(limit or 0)
+    off = max(0, int(offset or 0))
+    # 单仓分页：直接在 SQL 层执行 COUNT(*) + LIMIT/OFFSET，
+    # 避免先把整月 5~6 万条流水全拉进 Python 构造成 dict 再切片丢弃（且因超 2000 条不进缓存反复重算）。
+    if wh != ALL_WH and lim > 0:
+        def _page():
+            total = int(db.execute(
+                _date_filter(select(func.count()).select_from(FinanceRecord), date_from, date_to)
+            ).scalar() or 0)
+            rows = _finance_of(db, date_from, date_to, limit=lim, offset=off)
+            return {"rows": rows, "total": total}
+        return _heavy_cached(
+            ("finance_page", resolve_key(wh), date_from, date_to, lim, off),
+            _page,
+            gate=_FIN_GATE,
+        )
+
     if wh == ALL_WH:
         rows = _heavy_cached(
             ("finance", "all", date_from, date_to),
@@ -2704,15 +2764,19 @@ def list_finance(
             lambda: _finance_of(db, date_from, date_to),
             gate=_FIN_GATE,
         )
-    # 分页只影响「回传多少」：计算仍是整月一次（结果进 60 秒缓存），
-    # 但一个月 5~6 万条流水序列化 + gzip + 公网传输要 3 秒左右，首屏没必要全拿。
-    if limit and limit > 0:
-        start = max(0, int(offset or 0))
-        return {"rows": rows[start:start + int(limit)], "total": len(rows)}
+    if lim > 0:
+        return {"rows": rows[off:off + lim], "total": len(rows)}
     return rows
 
 
-def _finance_of(db: Session, date_from: str, date_to: str, wh_name: str = "") -> list[dict]:
+def _finance_of(
+    db: Session,
+    date_from: str,
+    date_to: str,
+    wh_name: str = "",
+    limit: int = 0,
+    offset: int = 0,
+) -> list[dict]:
     """财务流水列表。
 
     商品名用 join 直接取列，不再 selectinload 出整棵对象树——流水动辄几千条，
@@ -2725,6 +2789,8 @@ def _finance_of(db: Session, date_from: str, date_to: str, wh_name: str = "") ->
         FinanceRecord.pay_status, FinanceRecord.paid_at,
     ).outerjoin(Product, Product.id == FinanceRecord.product_id)
     q = _date_filter(q, date_from, date_to).order_by(FinanceRecord.id.desc())
+    if limit and limit > 0:
+        q = q.limit(int(limit)).offset(max(0, int(offset or 0)))
     return [
         {
             "id": fid,

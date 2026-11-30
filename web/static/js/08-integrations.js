@@ -479,7 +479,7 @@ async function loadPopPending(d) {
     }
     const items = (t.items || []).map((it) => `<tr>
         <td class="mono">${esc(it.sku || "")}</td>
-        <td>${esc(it.name || "")}</td>
+        <td>${esc(it.name || "")}${it.reason ? `<div class="muted" style="font-size:11px;">${esc(it.reason)}</div>` : ""}</td>
         <td class="num">${it.count || 0}</td>
         <td><select class="pop-map" data-sku="${esc(it.sku || "")}"><option value="">（选择系统商品…）</option>${opts}</select></td>
       </tr>`).join("");
@@ -585,7 +585,7 @@ function evaUnmappedCard(t) {
   const opts = evaProductOptions();
   const rows = (t.items || []).map((it) => {
     const sug = (it.suggest || []).slice(0, 3).map((s) =>
-      `<button class="btn sm ghost" style="margin:2px 4px 0 0;" onclick="evaSuggest(this, ${s.product_id})">${esc(s.name)}${s.score ? `（${Math.round(s.score * 100)}%）` : ""}</button>`).join("");
+      `<button class="btn sm ghost" style="margin:2px 4px 0 0;" onclick="evaSuggest(this, ${s.id ?? s.product_id})">${esc(s.name)}${s.score ? `（${Math.round(s.score * 100)}%）` : ""}</button>`).join("");
     return `<tr>
       <td><b>${esc(it.external_code)}</b>
         ${it.spec ? `<div class="muted" style="font-size:11px;">规格 ${esc(it.spec)}</div>` : ""}
@@ -612,6 +612,8 @@ function evaUnmappedCard(t) {
       <button class="btn green" onclick="evaResolve('${t.id}')">✔ 完成并重新导入</button>
       <button class="btn" title="商品资料维护好之后点它：只自动关联名称/编码 100% 完全一致的商品，不做相似度猜测"
         onclick="evaRematch('${t.id}')">⚡ 重新完全匹配（100% 同名，自动出库）</button>
+      <button class="btn" title="这些商品在本仓没有关联结算、但别的分仓（如 wh01）里有：把本待办涉及的单推到那个分仓建出库单"
+        onclick="evaPushOther('${t.id}')">📦 推其他仓出库</button>
       <button class="btn secondary" onclick="location.hash='#/settings?tab=jushuitan';">去「聚水潭关联」维护</button>
       <button class="btn sm ghost" onclick="evaDismiss('${t.id}')">忽略</button>
       <span class="muted">区间 ${esc(t.window || "")} · 文件 ${esc((t.files || []).join("、"))} · ${esc(t.created_at || "")}</span>
@@ -761,6 +763,204 @@ async function evaDismiss(tid) {
   } catch (e) { toast("操作失败：" + e.message); }
 }
 
+/* =============== 推其他仓出库 ===============
+   这些单的商品在本仓没有商品资料 / 关联结算，但同样的商品在别的分仓（如 wh01）早就维护好了
+   （货其实是从那个仓发走的）。这里直接拿待办里已下载的聚水潭原始文件，用**目标分仓自己的**
+   商品 / 编码关联 / 打包规则重新解析建单，本仓数据不动。 */
+async function evaPushOther(tid) {
+  const t = (EVA_TASKS || []).find((x) => x.id === tid);
+  if (!t) { toast("待办已变化，请刷新后重试"); return; }
+  let list = [];
+  try {
+    const r = await api("/api/warehouses");
+    list = (r.warehouses || []).filter((w) => !w.is_current);
+  } catch (e) { toast("读取分仓列表失败：" + e.message); return; }
+  if (!list.length) { toast("只有当前分仓，没有其它分仓可推"); return; }
+  const items = t.items || [];
+  const names = items.slice(0, 3).map((it) => it.external_code).join("、");
+  const opts = list.map((w) => `<option value="${esc(w.key)}">${esc(w.name)}（${esc(w.key)}）</option>`).join("");
+  $("modalBox").classList.remove("wide");
+  openModal(`<h3>📦 推其他仓出库 <button class="close" onclick="closeModal()">✕</button></h3>
+    <div class="hint" style="margin-bottom:10px;">
+      把这条待办涉及的单推到别的分仓建出库单：用那个仓<b>自己的</b>商品资料与关联结算重新解析，
+      本仓的数据不动。<br>
+      · 只推「含有这些未关联商品」的单：${esc(names)}${items.length > 3 ? ` 等 ${items.length} 种` : ""}<br>
+      · 目标仓已经建过的单按出库单号自动跳过，重复点不会建两份。<br>
+      · 目标仓<b>也没有关联</b>的商品：那一行不会建（整张单一行都建不了就不建单）。先「试算」，下面会列出来让你现场选对应商品。
+    </div>
+    <div class="form-grid">
+      <div class="field"><label>推到哪个分仓出库</label>
+        <select id="pushWhSel" class="searchable">${opts}</select>
+        <div class="field-hint">建议先「试算」看一眼能建几张、目标仓还缺哪些关联，再「确认推送」。</div>
+      </div>
+    </div>
+    <div id="pushWhOut" style="margin:12px 0;"></div>
+    <div class="modal-foot">
+      <button class="btn secondary" id="pushWhTrial" onclick="evaPushOtherRun('${t.id}', true)">试算（不写库）</button>
+      <button class="btn green" id="pushWhGo" onclick="evaPushOtherRun('${t.id}', false)">确认推送</button>
+      <button class="btn" onclick="closeModal(); openJstPending();">返回待办</button>
+    </div>`);
+}
+
+async function evaPushOtherRun(tid, dryRun) {
+  const sel = $("pushWhSel");
+  const target = sel ? sel.value : "";
+  if (!target) { toast("请选择要推送到的分仓"); return; }
+  const out = $("pushWhOut");
+  const maps = evaPushCollectMaps();   // 试算时选的「目标仓关联」一起提交（也用于重算后回填）
+  const btns = [$("pushWhTrial"), $("pushWhGo")].filter(Boolean);
+  btns.forEach((b) => { b.disabled = true; });
+  if (out) out.innerHTML = `<div class="muted">${dryRun ? "正在试算" : "正在预检"}…（单多时可能要几十秒，别关窗口）</div>`;
+  try {
+    // 推送前先预检：①目标仓缺关联就先让用户补选（不建单）；②本仓已建过的单要二次确认，避免两仓重复计成本/收入
+    if (!dryRun) {
+      const pre = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
+        { target_key: target, dry_run: true, mappings: maps });
+      if ((pre.unmapped || []).length) {
+        if (out) {
+          out.innerHTML = evaPushResultHtml(pre) + evaPushMapHtml(pre);
+          evaPushApplyMaps(maps);
+          try { bindSearchable(out); } catch (e) {}
+        }
+        toast(`目标仓还缺 ${pre.unmapped.length} 种商品关联：先在下面选好对应商品，再点「确认推送」`);
+        return;
+      }
+      if ((pre.already_in_source || []).length) {
+        const codes = (pre.already_in_source || []).slice(0, 8).join("、");
+        const ok = window.confirm(
+          `注意：这 ${pre.already_in_source.length} 张单在本仓已经建过（当时只结算了已关联的商品）：\n${codes}\n\n`
+          + `推到目标仓会把整张单（含本仓已结算的行）再记一次成本和收入。\n`
+          + `正确做法：先在本仓补关联把整单补齐，或先删掉本仓那张单再推。\n\n确定仍要推送吗？`);
+        if (!ok) {
+          if (out) out.innerHTML = evaPushResultHtml(pre) + `<div class="alert err">已取消推送（本仓已建过这些单，推送会重复计成本）</div>`;
+          return;
+        }
+      }
+    }
+    const r = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
+      { target_key: target, dry_run: !!dryRun, mappings: maps });
+    if (out) {
+      out.innerHTML = evaPushResultHtml(r) + (dryRun ? evaPushMapHtml(r) : "");
+      if (dryRun) evaPushApplyMaps(maps);            // 重新试算后把刚才选好的关联填回去
+      try { bindSearchable(out); } catch (e) {}   // 补关联的下拉框也要能用搜索
+    }
+    // 推送后仍有单没建成：自动试算一次，把「补选关联」的选择框直接给出来（不用自己去点试算）
+    if (!dryRun && (r.unmapped || []).length) {
+      if (out) out.innerHTML = evaPushResultHtml(r) + `<div class="muted" style="margin-top:8px;">还有 ${r.unmapped.length} 种商品在目标仓没有关联，相关单没建成（待办已保留）。正在准备补选选项…</div>`;
+      try {
+        const r2 = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
+          { target_key: target, dry_run: true, mappings: maps });
+        if (out) {
+          out.innerHTML = evaPushResultHtml(r) + evaPushMapHtml(r2);
+          evaPushApplyMaps(maps);
+          try { bindSearchable(out); } catch (e) {}
+        }
+      } catch (e) { /* 自动试算失败不影响推送结果，用户可手动点「试算」 */ }
+    }
+    toast(r.message || "已处理");
+    // 推送后待办可能被保留（部分单没建成），刷新一下让状态同步
+    if (!dryRun) setTimeout(() => { renderJstPending(); checkJstPending(false); }, 800);
+  } catch (e) {
+    if (out) out.innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
+  } finally {
+    btns.forEach((b) => { b.disabled = false; });
+  }
+}
+
+/* 目标仓还缺关联的商品：在弹窗里直接选对应商品（保存到目标仓的聚水潭关联，之后自动带上） */
+function evaPushMapHtml(r) {
+  const items = r.unmapped_detail || [];
+  if (!items.length) return "";
+  const prods = r.products || [];
+  const label = (p) => `${p.name}${p.type === "order"
+    ? (p.settle ? "（订单·扣库存）" : "（订单·代发，无关联结算）")
+    : "（库存大类）"}`;
+  const opts = ['<option value="">（不关联，这些行不建）</option>']
+    .concat(prods.map((p) => `<option value="${p.id}">${esc(label(p))}</option>`)).join("");
+  const rows = items.map((it) => {
+    const sug = (it.suggest || []).slice(0, 3).map((s) =>
+      `<button class="btn sm ghost" style="margin:2px 4px 0 0;" onclick="pushPickSuggest(this, ${s.id ?? s.product_id})">${esc(s.name)}${s.score ? `（${Math.round(s.score * 100)}%）` : ""}</button>`).join("");
+    return `<tr class="push-map-row">
+      <td><b>${esc(it.external_code)}</b>
+        ${it.reason ? `<div class="muted" style="font-size:11px;">${esc(it.reason)}</div>` : ""}</td>
+      <td>
+        <select class="searchable push-map" data-code="${esc(it.external_code)}" style="min-width:260px;">${opts}</select>
+        ${sug ? `<div class="field-hint">目标仓候选：${sug}</div>` : ""}
+      </td>
+    </tr>`;
+  }).join("");
+  return `<div class="card" style="border:1px solid var(--amber, #f59e0b);margin-top:10px;">
+    <div class="card-head">
+      <h3>目标仓还缺 ${items.length} 种商品的关联</h3>
+      <span class="hint">选好后点上面「确认推送」，会一起保存到「${esc(r.target_name || "")}」的聚水潭关联</span>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th style="width:44%;">聚水潭商品名</th><th>在目标仓关联到</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>
+    <div class="field-hint">「订单·扣库存」会按该商品自己的关联结算扣库存并结转成本；
+      「订单·代发」不扣任何库存、成本按参考成本计；选「库存大类」会因没有关联结算建单失败。</div>
+  </div>`;
+}
+
+/** 收集弹窗里补选的目标仓关联 */
+function evaPushCollectMaps() {
+  return [...document.querySelectorAll("#pushWhOut select.push-map")]
+    .map((s) => ({ external_code: s.dataset.code || "", product_id: s.value ? +s.value : null }))
+    .filter((m) => m.external_code && m.product_id);
+}
+
+/** 重新试算后把刚才选好的关联填回下拉框（避免每点一次「试算」就得重选） */
+function evaPushApplyMaps(maps) {
+  const byCode = new Map((maps || []).map((m) => [m.external_code, String(m.product_id)]));
+  document.querySelectorAll("#pushWhOut select.push-map").forEach((sel) => {
+    const v = byCode.get(sel.dataset.code);
+    if (v) sel.value = v;
+  });
+}
+
+/** 点候选商品 → 选中该行的下拉（真正保存要等「确认推送」） */
+function pushPickSuggest(btn, pid) {
+  const row = btn.closest(".push-map-row");
+  const sel = row ? row.querySelector("select.push-map") : null;
+  if (!sel) return;
+  sel.value = String(pid);
+  sel.dispatchEvent(new Event("change", { bubbles: true }));
+  toast("已选中候选商品，点「确认推送」生效");
+}
+
+/* 推送结果 / 试算结果的展示 */
+function evaPushResultHtml(r) {
+  if (!r) return "";
+  const willCreate = Math.max(0, (r.requested || 0) - (r.duplicate_skipped || 0));
+  const line = (k, v, colorVar) => `<div style="display:flex;gap:8px;padding:3px 0;">
+      <span class="muted" style="min-width:130px;">${k}</span>
+      <span${colorVar ? ` style="color:var(--${colorVar})"` : ""}>${v}</span></div>`;
+  const un = (r.unmapped || []).slice(0, 5).map((x) => esc(x)).join("、");
+  const fails = (r.failed || []).slice(0, 3)
+    .map((f) => `${esc(f.doc || "")}${f.reason ? "：" + esc(f.reason) : ""}`).join("；");
+  return `<div class="card" style="border:1px solid ${r.dry_run ? "var(--line,#e5e7eb)" : "var(--green,#16a34a)"};">
+    <div class="card-head"><h3>${r.dry_run ? "试算结果（未写库）" : "推送结果"}</h3>
+      <span class="hint">${esc(r.message || "")}</span></div>
+    ${line("目标分仓", `<b>${esc(r.target_name || r.target || "")}</b>`)}
+    ${line("文件里的单", `${r.orders_in_file || 0} 张（涉及未关联商品 ${r.affected || 0} 张）`)}
+    ${line(r.dry_run ? "预计新建" : "已新建", `<b>${r.dry_run ? willCreate : (r.created || 0)} 张</b>`,
+      (r.dry_run ? willCreate : (r.created || 0)) ? "green" : "")}
+    ${line("目标仓已建过跳过", `${r.duplicate_skipped || 0} 张`)}
+    ${r.mappings_saved ? line("补存到目标仓的关联", `${r.mappings_saved} 条`, "green") : ""}
+    ${(r.unmapped || []).length
+      ? line("目标仓仍缺关联", `<b>${r.unmapped.length} 种</b>：${un}${r.unmapped.length > 5 ? " 等" : ""}（这些单没建成）`, "red")
+      : ""}
+    ${(r.failed || []).length ? line("解析失败", `${r.failed.length} 条：${fails}`, "red") : ""}
+    ${(r.already_in_source || []).length
+      ? line("本仓已建过的单", `${r.already_in_source.length} 张（多是只结算了已关联商品的部分单，建议核对后再决定是否红冲）`, "red")
+      : ""}
+    ${(r.skipped_files || []).length ? line("跳过的文件", esc(r.skipped_files.join("；"))) : ""}
+    <div class="muted" style="margin-top:6px;font-size:12px;">${r.dry_run
+      ? "试算不写库；确认无误后点下面「确认推送」。"
+      : `已用「${esc(r.target_name || r.target || "")}」的商品资料建单，可去那个分仓的「出库」页核对。`}</div>
+  </div>`;
+}
+
 /* 登录后/打开设置页时检查待办：有就弹窗提醒（站内，不依赖短信或邮箱） */
 async function checkJstPending(popup) {
   try {
@@ -848,7 +1048,9 @@ function renderMvTable(res) {
         : `<td class="num mono" style="color:${v >= 0 ? "var(--green)" : "var(--red)"}">${v >= 0 ? "+" : ""}${fmtNum(v)} ${esc(unit)}</td>`;
       const typeCell = mg
         ? `${typeBadge.out}<div class="muted" style="font-size:11px;">×${mg.count} 单</div>`
-        : (typeBadge[m.move_type] || m.move_type);
+        : (m.ref_type === "transfer"
+          ? '<span class="badge adjust">转移</span>'   // 分仓转移：本质是盘点增减，但口径要能一眼分开
+          : (typeBadge[m.move_type] || m.move_type));
       const noteCell = mg
         ? `<span class="muted">已合并 ${mg.count} 笔${mg.days > 1 ? `（跨 ${mg.days} 天）` : ""}</span>`
           + `<div class="muted" style="font-size:11px;" title="${esc(mg.codes.join("、"))}${mg.more ? `（另有 ${mg.more} 个单号）` : ""}">`
@@ -2293,7 +2495,11 @@ function adpToggleExcludeOther(chk) {
 
 function adpQuick(kind) {
   const d = new Date();
-  if (kind === "today") {
+  if (kind === "yesterday") {
+    // 京东账单 19:00 才出，白天看「今天」几乎恒为 0：默认按昨天这一整天看
+    $("adpDateFrom").value = yesterday();
+    $("adpDateTo").value = yesterday();
+  } else if (kind === "today") {
     $("adpDateFrom").value = today();
     $("adpDateTo").value = today();
   } else if (kind === "lastmonth") {

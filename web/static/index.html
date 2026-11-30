@@ -725,6 +725,7 @@
             <div class="toolbar" style="margin-bottom:0;">
               <input id="repDateFrom" type="date" /><span class="muted">至</span><input id="repDateTo" type="date" />
               <button class="btn sm" onclick="loadReport()">查询</button>
+              <button class="btn sm ghost" onclick="quickRange('yesterday')">昨天</button>
               <button class="btn sm ghost" onclick="quickRange('today')">今天</button>
               <button class="btn sm ghost" onclick="quickRange('month')">本月</button>
               <button class="btn sm ghost" onclick="quickRange('all')">全部</button>
@@ -924,6 +925,7 @@
             <div class="toolbar" style="margin-bottom:0;">
               <input id="adpDateFrom" type="date" /><span class="muted">至</span><input id="adpDateTo" type="date" />
               <button class="btn sm" onclick="loadAdProfit()">查询</button>
+              <button class="btn sm ghost" onclick="adpQuick('yesterday')">昨天</button>
               <button class="btn sm ghost" onclick="adpQuick('today')">今天</button>
               <button class="btn sm ghost" onclick="adpQuick('month')">本月</button>
               <button class="btn sm ghost" onclick="adpQuick('lastmonth')">上月</button>
@@ -1454,7 +1456,7 @@
                     </div>
                     <div class="form-grid compact-grid">
                       <div class="field"><label>服务地址</label><input id="popServiceUrl" placeholder="默认 127.0.0.1:18011" /><div class="field-hint" id="popServiceHint"></div></div>
-                      <div class="field"><label>POP 账号=店铺名（每行一条）</label><textarea id="popAccounts" rows="2" placeholder="acct4=沛沛佳pop"></textarea></div>
+                      <div class="field"><label>POP 账号=店铺名（每行一条）</label><textarea id="popAccounts" rows="2" placeholder="acct4=沛沛佳pop"></textarea><div class="field-hint">系统会在<b>所有分仓</b>里找「仓储方=店铺名」的商品，哪个仓有就从哪个仓出库；找不到的整单进待办。</div></div>
                     </div>
                     <div class="toolbar" style="margin-top:10px;margin-bottom:0;">
                       <button class="btn sm green" onclick="savePopAuto()"><svg class="ic"><use href="#i-save"/></svg> 保存</button>
@@ -1482,6 +1484,7 @@
                     <div class="field" style="margin-top:10px;">
                       <label>可导入订单状态</label>
                       <div id="popStatusBox" class="toolbar" style="margin-bottom:0;gap:12px;"></div>
+                      <div class="field-hint">按「这一业务日下了多少单」统计就把<b>待出库</b>也勾上（未发货先记出库、取消自动红冲）；只想要已发货口径就只勾已出库/已完成。</div>
                     </div>
                     <div class="toolbar" style="margin-top:10px;">
                       <label class="check-inline"><input type="checkbox" id="popAutoExpress" /> 自动算快递费</label>

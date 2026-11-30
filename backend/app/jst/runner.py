@@ -58,6 +58,10 @@ EXPORT_DIR_NAME = "jst_exports"  # backend/data/jst_exports/<分仓 key>/
 _DOC_NO_RE = re.compile(r"聚水潭导入\s*单(\S+)")
 
 _JOB_LOCK = threading.Lock()  # 同一时间只允许一轮自动出库
+# 定时任务撞车（多个分仓同一个定时点）时最多排队等多久（秒）。
+# 原来抢不到锁就直接返回：既不排队、也不写执行记录，槽位却已标记完成 ——
+# 2026-11-28 昆明仓 19:30 那一轮就是这样被静默吞掉的（当天 2000+ 单没导进来）。
+SCHED_LOCK_WAIT = 30 * 60
 _STATE_LOCK = threading.Lock()
 STATE: dict[str, Any] = {
     "running": False,
@@ -256,8 +260,15 @@ def imported_doc_nos(db, dates: set[str]) -> set[str]:
     return found
 
 
-def import_file(key: str, path: Path, operator: str = "", skip_imported: bool = True) -> dict[str, Any]:
-    """把一个聚水潭导出的 xlsx 导入指定分仓（复用现有导入链路）。"""
+def import_file(key: str, path: Path, operator: str = "", skip_imported: bool = True,
+                only_docs: set[str] | None = None, dry_run: bool = False,
+                mappings: dict[str, int] | None = None) -> dict[str, Any]:
+    """把一个聚水潭导出的 xlsx 导入指定分仓（复用现有导入链路）。
+
+    only_docs：只建这些聚水潭出库单号（推送其他仓时用：同一个文件里只推待办涉及的那几张单）；
+    dry_run：只解析不建单（试算，不写库）；
+    mappings：临时的「聚水潭商品名 → 商品 id」关联覆盖（推送弹窗补选的关联，试算也按它算）。
+    """
     from ..routers.imports import _confirm_orders, parse_jushuitan_draft
 
     maker = get_sessionmaker(key)
@@ -265,8 +276,12 @@ def import_file(key: str, path: Path, operator: str = "", skip_imported: bool = 
     try:
         user = _operator_user(db, operator)
         drafts, failed, skip, unmapped_codes, unmapped_list, unmatched_multi = parse_jushuitan_draft(
-            _UploadShim(path), db, user
+            _UploadShim(path), db, user, only_docs=only_docs, mapping_override=mappings
         )
+        in_file = len(drafts)
+        if only_docs is not None:
+            drafts = [o for o in drafts if o.doc_no in only_docs]
+        requested = len(drafts)
         dup: list[str] = []
         if skip_imported and drafts:
             done = imported_doc_nos(db, {o.date for o in drafts if o.date})
@@ -274,12 +289,19 @@ def import_file(key: str, path: Path, operator: str = "", skip_imported: bool = 
             for o in drafts:
                 (dup if (o.doc_no and o.doc_no in done) else keep).append(o)
             drafts = keep
-        res = _confirm_orders(db, user, drafts) if drafts else {"created": 0, "failed": [], "warnings": []}
+        if dry_run:
+            db.rollback()   # 试算：解析阶段可能改过会话状态，一律不落库
+            res: dict[str, Any] = {"created": 0, "failed": [], "warnings": []}
+        else:
+            res = _confirm_orders(db, user, drafts) if drafts else {"created": 0, "failed": [], "warnings": []}
         return {
             "orders": len(drafts) + len(dup),
+            "orders_in_file": in_file,
+            "requested": requested,       # 待建（已按 only_docs 过滤，未去重）
             "drafted": len(drafts),
             "created": res.get("created", 0),
             "duplicate_skipped": len(dup),
+            "duplicate_docs": [o.doc_no for o in dup if o.doc_no],
             "status_skipped": skip if isinstance(skip, dict) else {},
             "failed": (failed or []) + (res.get("failed") or []),
             "warnings": res.get("warnings") or [],
@@ -303,15 +325,44 @@ def run_once(
     end: datetime | None = None,
     trigger: str = "手动",
     do_import: bool | None = None,
+    lock_wait: float = 0.0,
 ) -> dict[str, Any]:
     """跑一轮：导出所有勾选的聚水潭分仓 → （可选）导入当前 ERP 分仓。
 
     do_import=None 表示按分仓设置里的 auto_import；False 时只下载不建单（用于试跑）。
+    lock_wait：抢不到全局锁时最多排队等多少秒；定时任务传 SCHED_LOCK_WAIT（手动仍立即返回提示）。
     """
-    if not _JOB_LOCK.acquire(blocking=False):
-        return {"ok": False, "message": "已有一轮自动出库在跑，请稍后再试"}
-
     started = datetime.now()
+    wait_text = f"{round(lock_wait / 60)} 分钟" if lock_wait >= 60 else f"{round(lock_wait)} 秒"
+    if lock_wait > 0 and _JOB_LOCK.locked():
+        log.info("自动出库[%s] %s：另一轮还在跑，排队等待（最多 %s）", trigger, key, wait_text)
+    got_lock = (
+        _JOB_LOCK.acquire(timeout=lock_wait) if lock_wait > 0
+        else _JOB_LOCK.acquire(blocking=False)
+    )
+    if not got_lock:
+        msg = (
+            f"已有一轮自动出库在跑，排队 {wait_text} 仍未轮到，本次未执行"
+            if lock_wait > 0 else "已有一轮自动出库在跑，请稍后再试"
+        )
+        skipped: dict[str, Any] = {
+            "at": started.strftime("%Y-%m-%d %H:%M:%S"),
+            "trigger": trigger,
+            "ok": False,
+            "warehouse": key,
+            "warehouse_name": _wh_name(key),
+            "targets": [],
+            "files": [],
+            "message": msg,
+        }
+        # 必须留痕：无声跳过会让「这天没数据」变成一个查不到原因的谜
+        st.record_run(key, skipped)
+        log.warning("自动出库[%s] %s：%s", trigger, key, msg)
+        return skipped
+    if lock_wait > 0 and (datetime.now() - started).total_seconds() >= 1:
+        log.info("自动出库[%s] %s：排队 %.0f 秒后轮到，开始执行",
+                 trigger, key, (datetime.now() - started).total_seconds())
+
     _set_state(running=True, warehouse=key, trigger=trigger, step="准备中", started_at=started.strftime("%Y-%m-%d %H:%M:%S"))
     result: dict[str, Any] = {
         "at": started.strftime("%Y-%m-%d %H:%M:%S"),
@@ -712,7 +763,9 @@ def resolve_pending(key: str, task_id: str, *, mappings: list[dict[str, Any]] | 
 
     stats = res.get("stats") or {}
     left = sorted(stats.get("unmapped") or []) if task.get("type") == "unmapped" else []
-    if res.get("ok") and not left:
+    built = int(stats.get("created") or 0)
+    dup = int(stats.get("duplicate_skipped") or 0)
+    if res.get("ok") and not left and (built or dup):
         st.close_pending(key, task_id, status="done",
                          note=f"已保存 {saved} 条关联；{res.get('message') or ''}")
     elif left:
@@ -720,8 +773,241 @@ def resolve_pending(key: str, task_id: str, *, mappings: list[dict[str, Any]] | 
         upd["items"] = stats.get("unmapped_detail") or []
         upd["message"] = f"还有 {len(left)} 种聚水潭商品未关联，补完后可继续重跑"
         st.upsert_pending(key, upd)
+    else:
+        # 没建单也没跳过任何已建单：说明这轮什么也没落地，待办保持打开
+        st.patch_pending_item(key, task_id, {
+            "note": f"已保存 {saved} 条关联；{res.get('message') or ''}（没有新建出库单，待办保留）"})
     log.info("待办 %s 处理结果：%s", task_id, res.get("message"))
     return {**res, "mappings_saved": saved, "pending_left": len(left), "task_id": task_id}
+
+
+# ---------------------------------------------------------------- 推其他仓出库
+def _product_briefs(key: str) -> list[dict[str, Any]]:
+    """目标分仓的商品清单（推送弹窗里补选关联用）。
+
+    settle=True 表示这个商品配了扣减关联（能真扣库存）；订单小类没配扣减 = 代发（不扣库存，
+    成本按参考成本计），库存大类没配关联则会在建单时报错 —— 前端按这个标记提示，避免选错。
+    """
+    from ..models import Product
+
+    db = get_sessionmaker(key)()
+    try:
+        rows = db.execute(select(Product)).scalars()
+        out = []
+        for p in rows:
+            if getattr(p, "is_active", True) is False:
+                continue
+            has_ded = bool(getattr(p, "stock_links", None)) or bool(getattr(p, "stock_product_id", None))
+            out.append({
+                "id": p.id,
+                "name": p.name,
+                "type": p.product_type or "stock",
+                "category": p.category or "",
+                "settle": has_ded,
+                "pack": len(getattr(p, "pack_items", None) or []),
+                "cost": round(float(p.unit_cost or 0), 4),
+            })
+        return sorted(out, key=lambda x: (x["type"] != "order", x["name"]))
+    finally:
+        db.close()
+
+
+def _enrich_unmapped(target_key: str, detail: list[dict[str, Any]]) -> None:
+    """给目标仓还缺关联的商品补上「候选系统商品」（用目标仓自己的商品库算相似度）。"""
+    if not detail:
+        return
+    from ..routers.imports import _suggest_candidates
+
+    db = get_sessionmaker(target_key)()
+    try:
+        for it in detail:
+            code = str(it.get("external_code") or "")
+            if not code:
+                continue
+            it["suggest"] = _suggest_candidates(db, code)
+    finally:
+        db.close()
+
+
+def push_to_warehouse(
+    src_key: str,
+    target_key: str,
+    *,
+    files: list[str] | None = None,
+    codes: list[str] | None = None,
+    mappings: list[dict[str, Any]] | None = None,
+    operator: str = "",
+    user_name: str = "",
+    dry_run: bool = False,
+    only_affected: bool = True,
+    skip_imported: bool = True,
+) -> dict[str, Any]:
+    """把「商品资料待补全」待办里的单推到另一个分仓建出库单。
+
+    场景：这些单的商品在本仓没有商品资料 / 关联结算，但同样的商品在别的分仓（如 wh01）
+    早就维护好了 —— 货实际上是从那个仓发走的。这里直接拿聚水潭原始导出文件，用
+    **目标分仓自己的**商品 / 编码关联 / 打包规则重新解析并建单，本仓数据一概不动。
+
+    - mappings：在弹窗里给「目标仓也缺关联」的商品补选的关联（保存到**目标仓**的聚水潭关联，
+      以后同一个商品名在该仓自动带上）；
+    - only_affected=True（默认）：只推「含有待办里那些未关联商品」的单；同一文件里
+      其它已经在本仓正常出库的单不会重复推到目标仓；
+    - 目标仓已建过的单按出库单号跳过（幂等，重复点不会建两份）；
+    - dry_run=True：只解析给预览（能建几张 / 目标仓还缺哪些关联 / 可选的系统商品），不写任何库。
+    """
+    from ..routers.imports import jushuitan_rows, parse_jushuitan_name, read_rows
+
+    paths = [Path(p) for p in (files or []) if p]
+    exists = [p for p in paths if p.exists()]
+    res: dict[str, Any] = {
+        "ok": False,
+        "dry_run": bool(dry_run),
+        "target": target_key,
+        "target_name": _wh_name(target_key),
+        "source_name": _wh_name(src_key),
+        "files": [p.name for p in exists],
+        "orders_in_file": 0,      # 文件里的单总数
+        "affected": 0,            # 含未关联商品的单数（只推这些）
+        "requested": 0,           # 目标仓解析出来、准备新建的单数（未去重）
+        "created": 0,
+        "duplicate_skipped": 0,
+        "failed": [],
+        "warnings": [],
+        "unmapped": [],
+        "unmapped_detail": [],
+        "already_in_source": [],  # 这些单在本仓已经建过（可能只建了已关联的几行）
+        "skipped_files": [],
+        "mappings_saved": 0,      # 本次在弹窗里补选、保存到目标仓的关联条数
+        "products": [],           # 目标仓商品清单（仅试算时返回，供弹窗补选关联）
+        "message": "",
+    }
+    if not exists:
+        res["message"] = "待办里的导出文件不在了（可能已被清理），请先在自动出库设置里重新导出一次"
+        return res
+    if target_key == src_key:
+        res["message"] = "目标分仓不能是当前分仓"
+        return res
+    if target_key not in {w.get("key") for w in get_warehouses()}:
+        res["message"] = f"分仓不存在：{target_key}"
+        return res
+    if not _JOB_LOCK.acquire(blocking=False):
+        res["message"] = "已有一轮自动出库在跑，请稍后再推"
+        return res
+
+    try:
+        _set_state(running=True, warehouse=target_key, trigger=f"推送其他仓·{user_name or '手动'}",
+                   step=f"正在推送到「{_wh_name(target_key)}」…",
+                   started_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        # 弹窗里补选的关联：写进**目标仓**的聚水潭关联（预览/试算不写）
+        if not dry_run and mappings:
+            res["mappings_saved"] = _save_mappings(target_key, mappings)
+        # 补选的关联在本次解析里直接生效（试算也能看到「补完还差什么」，不用先写库）
+        override = {
+            str(m.get("external_code") or "").strip(): int(m["product_id"])
+            for m in (mappings or [])
+            if m.get("external_code") and m.get("product_id")
+        }
+        want = {str(c).strip() for c in (codes or []) if str(c).strip()}
+        dup_docs: set[str] = set()
+        failed: list[dict[str, Any]] = []
+        warns: list[str] = []
+        detail: dict[str, dict[str, Any]] = {}
+        already_src: set[str] = set()
+        for f in exists:
+            _set_state(step=f"正在解析 {f.name} …")
+            try:
+                jrows, _skipped = jushuitan_rows(read_rows(_UploadShim(f)))
+            except Exception as e:  # noqa: BLE001 - 单个文件读不了不影响其它文件
+                res["skipped_files"].append(f"{f.name}（{e}）")
+                continue
+            docs = {str(r.get("doc_no")) for r in jrows if r.get("doc_no")}
+            res["orders_in_file"] += len(docs)
+            if only_affected:
+                affected = {
+                    str(r["doc_no"]) for r in jrows
+                    if r.get("doc_no") and want and ({n for n, _q in parse_jushuitan_name(r.get("name"))} & want)
+                }
+            else:
+                affected = set(docs)
+            if not affected:
+                res["skipped_files"].append(f"{f.name}（文件里没有涉及待办的未关联商品）")
+                continue
+            res["affected"] += len(affected)
+            # 这些单在本仓是不是已经建过（部分单只建了「已关联」的那几行）—— 只提示，不影响推送
+            src_db = get_sessionmaker(src_key)()
+            try:
+                dates = {str(r.get("date")) for r in jrows
+                         if str(r.get("doc_no")) in affected and r.get("date")}
+                already_src |= (imported_doc_nos(src_db, dates) & affected)
+            except Exception as e:  # noqa: BLE001 - 只是提示信息，取不到就算了
+                log.info("推送前查本仓已建单失败：%s", e)
+            finally:
+                src_db.close()
+
+            _set_state(step=f"正在用「{_wh_name(target_key)}」的商品资料导入 {f.name} …")
+            try:
+                stt = import_file(target_key, f, operator=operator, skip_imported=skip_imported,
+                                  only_docs=affected, dry_run=dry_run, mappings=override or None)
+            except Exception as e:  # noqa: BLE001 - 单个文件失败不影响其它文件
+                failed.append({"doc": f.name, "reason": f"{type(e).__name__}: {e}"})
+                continue
+            res["requested"] += int(stt.get("requested") or 0)
+            res["created"] += int(stt.get("created") or 0)
+            dup_docs |= set(stt.get("duplicate_docs") or [])
+            failed += stt.get("failed") or []
+            warns += stt.get("warnings") or []
+            for it in stt.get("unmapped_detail") or []:
+                code = str(it.get("external_code") or "")
+                if code and code not in detail:
+                    detail[code] = it
+
+        res["duplicate_skipped"] = len(dup_docs)
+        res["failed"] = failed
+        res["warnings"] = warns
+        res["unmapped_detail"] = sorted(detail.values(), key=lambda x: -int(x.get("count") or 0))
+        res["unmapped"] = [str(it.get("external_code")) for it in res["unmapped_detail"]]
+        res["already_in_source"] = sorted(already_src)
+
+        if dry_run:
+            res["ok"] = True
+            # 试算顺带把「目标仓还能选哪些商品」给前端：缺关联的每种给候选，外加目标仓商品清单
+            _enrich_unmapped(target_key, res["unmapped_detail"])
+            res["products"] = _product_briefs(target_key)
+            if not res["affected"]:
+                res["message"] = "文件里没找到涉及这些未关联商品的单，没有需要推送的"
+            else:
+                parts = [
+                    f"「{res['target_name']}」预计可新建 {max(0, res['requested'] - len(dup_docs))} 张",
+                    f"已建过跳过 {len(dup_docs)} 张" if dup_docs else "",
+                    f"目标仓仍缺关联 {len(res['unmapped'])} 种" if res["unmapped"] else "",
+                    f"解析失败 {len(failed)} 条" if failed else "",
+                ]
+                res["message"] = "；".join([p for p in parts if p]) or "没有需要推送的单"
+        else:
+            res["ok"] = bool(res["created"]) or not res["requested"]
+            res["message"] = (
+                "文件里没找到涉及这些未关联商品的单，没有需要推送的" if not res["affected"] else
+                f"已推到「{res['target_name']}」新建出库单 {res['created']} 张"
+                + (f"，跳过已建 {len(dup_docs)} 张" if dup_docs else "")
+                + (f"，目标仓仍缺关联 {len(res['unmapped'])} 种（相关单没建成）" if res["unmapped"] else "")
+                + (f"，失败 {len(failed)} 条" if failed else "")
+            )
+            if res["created"]:
+                st.record_run(target_key, {
+                    "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "trigger": f"从「{_wh_name(src_key)}」推送·{user_name or '手动'}",
+                    "ok": True,
+                    "warehouse": target_key,
+                    "warehouse_name": _wh_name(target_key),
+                    "message": res["message"],
+                    "stats": {"created": res["created"], "duplicate_skipped": len(dup_docs),
+                              "failed": failed[:20], "unmapped": res["unmapped"]},
+                }, update_last=False)
+        log.info("推送到「%s」：%s", target_key, res["message"])
+        return res
+    finally:
+        _set_state(running=False, step="", warehouse="", trigger="")
+        _JOB_LOCK.release()
 
 
 # ---------------------------------------------------------------- 定时调度
@@ -824,7 +1110,7 @@ def _tick(now: datetime) -> None:
             threading.Thread(
                 target=run_once,
                 args=(key,),
-                kwargs={"window": slot.window or None, "trigger": "定时"},
+                kwargs={"window": slot.window or None, "trigger": "定时", "lock_wait": SCHED_LOCK_WAIT},
                 name=f"jst-auto-run-{key}",
                 daemon=True,
             ).start()
