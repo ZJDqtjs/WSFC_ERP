@@ -2875,13 +2875,22 @@ function renderAdProfit(d) {
 
   // ---- 概览统计 ----
   const netAfter = Number(p.net_after_ads) || 0;
-  // 广告缓存拼不满区间时，广告费被低估 → 净利润（广告后）偏高，必须在卡片上直接标出来
+  // 广告缓存拼不满区间时，广告费被低估 → 净利润（广告后）偏高，必须在卡片上直接标出来。
+  // 缺口是「2026-11-25~2026-11-30」/「2026-11-05」这样的段文本，按天数累加，别按段数。
+  const gapDayCount = (s) => {
+    const m = /^(\d{4}-\d{2}-\d{2})(?:~(\d{4}-\d{2}-\d{2}))?$/.exec(String(s || "").trim());
+    if (!m) return 0;
+    const a = Date.parse(m[1] + "T00:00:00"), b = Date.parse((m[2] || m[1]) + "T00:00:00");
+    return (isNaN(a) || isNaN(b)) ? 0 : Math.round((b - a) / 86400000) + 1;
+  };
   const gapDays = [ads.cps, ads.jzt].reduce((a, part) =>
-    a + ((part && part.accounts) || []).reduce((b, x) => b + ((x.gaps || []).length), 0), 0);
+    a + ((part && part.accounts) || []).reduce((b, x) =>
+      b + (x.gaps || []).reduce((c, g) => c + gapDayCount(g), 0), 0), 0);
+  const cpsSource = ads.cps_source_label || "付款佣金";
   $("adpStats").innerHTML = `
     <div class="stat blue"><div class="label">${pre}销售收入</div><div class="value">${fmtMoney(erp.revenue)}</div><div class="sub">${erp.order_count} 单</div></div>
     <div class="stat green"><div class="label">${pre}毛利（广告前）</div><div class="value">${fmtMoney(p.gross_before_ads)}</div><div class="sub">毛利率 ${rev ? ((Number(p.gross_before_ads) / rev) * 100).toFixed(1) + "%" : "—"}</div></div>
-    <div class="stat red"><div class="label">CPS 花费</div><div class="value">${fmtMoney(p.cps_total)}</div><div class="sub">付款佣金（挂载服务缓存）</div></div>
+    <div class="stat red"><div class="label">CPS 花费</div><div class="value">${fmtMoney(p.cps_total)}</div><div class="sub">${esc(cpsSource)}</div></div>
     <div class="stat red"><div class="label">京准通花费</div><div class="value">${fmtMoney(p.jzt_total)}</div><div class="sub">投放花费（挂载服务缓存）</div></div>
     <div class="stat amber"><div class="label">广告费合计</div><div class="value">${fmtMoney(p.ads_total)}</div><div class="sub">占收入 ${adpPct(p.ad_rate)}</div></div>
     <div class="stat ${Number(p.gross_after_ads) >= 0 ? "green" : "red"}"><div class="label">${pre}毛利（广告后）</div><div class="value">${fmtMoney(p.gross_after_ads)}</div><div class="sub">毛利 − 广告费</div></div>
@@ -2906,7 +2915,7 @@ function renderAdProfit(d) {
     rowOf("毛利（广告前）", p.gross_before_ads, "财务报表口径") +
     rowOf("期间费用", -(Number(erp.expense) || 0), `手工记账 ${fmtMoney(erp.manual_expense)} · 其他收支 ${fmtMoney(erp.other_expense)}${adPrepayNote(erp)}`) +
     rowOf("净利润（广告前）", p.net_before_ads, "毛利 − 期间费用") +
-    rowOf("CPS 花费", -(Number(p.cps_total) || 0), "付款佣金") +
+    rowOf("CPS 花费", -(Number(p.cps_total) || 0), cpsSource) +
     rowOf("京准通花费", -(Number(p.jzt_total) || 0), "京东京准通投放") +
     rowOf("广告费合计", -(Number(p.ads_total) || 0), "CPS + 京准通") +
     `<tr><td><strong>毛利（广告后）</strong></td><td class="num mono"><strong>${fmtMoney(p.gross_after_ads)}</strong></td><td class="num muted">${pctOf(p.gross_after_ads)}</td><td class="muted">毛利 − 广告费</td></tr>` +
@@ -3028,7 +3037,7 @@ function renderAdAccounts(ads, days) {
   const totalOf = (r) => (r.cps ? r.cps.total : 0) + (r.jzt ? r.jzt.total : 0);
   const covered = (a) => a ? `${a.covered_days}/${days}` : "—";
   const gapOf = (r) => {
-    if (!r.cps && !r.jzt) return r.configured ? "无花费缓存（去 jdfenxi 抓取）" : "";
+    if (!r.cps && !r.jzt) return r.configured ? "无花费缓存（点「补抓缺失花费」）" : "";
     const g = [];
     if (r.cps && r.cps.gaps && r.cps.gaps.length) g.push(`CPS 缺 ${r.cps.gaps.join("、")}`);
     if (r.jzt && r.jzt.gaps && r.jzt.gaps.length) g.push(`京准通缺 ${r.jzt.gaps.join("、")}`);

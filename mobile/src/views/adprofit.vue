@@ -43,7 +43,7 @@
           <div class="stat-grid cols2">
             <div class="stat accent"><div class="label">{{ pre }}销售收入</div><div class="value">{{ fmtMoney(erp.revenue) }}</div><div class="sub">{{ erp.order_count || 0 }} 单</div></div>
             <div class="stat success"><div class="label">{{ pre }}毛利（广告前）</div><div class="value">{{ fmtMoney(profit.gross_before_ads) }}</div><div class="sub">毛利率 {{ pctOf(profit.gross_before_ads) }}</div></div>
-            <div class="stat danger"><div class="label">CPS 花费</div><div class="value">{{ fmtMoney(profit.cps_total) }}</div><div class="sub">付款佣金</div></div>
+            <div class="stat danger"><div class="label">CPS 花费</div><div class="value">{{ fmtMoney(profit.cps_total) }}</div><div class="sub">{{ cpsSource }}</div></div>
             <div class="stat danger"><div class="label">京准通花费</div><div class="value">{{ fmtMoney(profit.jzt_total) }}</div><div class="sub">投放花费</div></div>
             <div class="stat warn"><div class="label">广告费合计</div><div class="value">{{ fmtMoney(profit.ads_total) }}</div><div class="sub">占收入 {{ pctOf(profit.ads_total) }}</div></div>
             <div class="stat" :class="num(profit.gross_after_ads) >= 0 ? 'success' : 'danger'">
@@ -253,6 +253,8 @@ const erp = computed(() => summary.value.erp || {})
 const profit = computed(() => summary.value.profit || {})
 const warnings = computed(() => summary.value.warnings || [])
 const pre = computed(() => (erp.value.is_all ? '全仓' : ''))
+// CPS 口径由后端给（团长活动按天缓存 / 花费一览缓存），前端只在缺省时回落到「付款佣金」
+const cpsSource = computed(() => (summary.value.ads || {}).cps_source_label || '付款佣金')
 const generatedAt = computed(() => (summary.value.generated_at ? `数据时间 ${summary.value.generated_at}` : ''))
 const rangeHint = computed(() => {
   const r = summary.value.range || {}
