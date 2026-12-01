@@ -820,7 +820,11 @@ def _parse_sku_xlsx(data: bytes, kind: str) -> list[dict]:
 
 
 def _sku_rows_of(kind: str, account: str, s: date, e: date, refresh: bool = False) -> list[dict]:
-    """某账号某缓存段的 SKU 明细（按落地文件解析，失败抛异常由调用方降级）。"""
+    """某账号某缓存段的 SKU 明细（按落地文件解析，失败抛异常由调用方降级）。
+
+    导出文件名里带真实区间：和请求不一致说明 jdfenxi 没命中该区间的缓存、回落到了
+    最近一次结果（可能是别的账号/区间），宁可报错跳过也绝不当成这个账号的数据。
+    """
     key = ("skurows", kind, account, s.isoformat(), e.isoformat())
     now = time.time()
     hit = _SKU_ROWS_CACHE.get(key)
@@ -829,7 +833,11 @@ def _sku_rows_of(kind: str, account: str, s: date, e: date, refresh: bool = Fals
     qs = urllib.parse.urlencode({
         "account": account, "start": s.isoformat(), "end": e.isoformat(), "dim": "sku",
     })
-    raw = _ad_get_bytes(f"/api/paycomm{'' if kind == 'cps' else '/spend'}/export?" + qs)
+    raw, headers = _ad_get_with_headers(
+        f"/api/paycomm{'' if kind == 'cps' else '/spend'}/export?" + qs)
+    rng = _xlsx_response_range(headers.get("content-disposition") or "")
+    if rng and rng != (s, e):
+        raise RuntimeError(f"导出返回的区间是 {_span_text(*rng)}，不是请求的 {_span_text(s, e)}")
     rows = _parse_sku_xlsx(raw, kind)
     _cache_put(_SKU_ROWS_CACHE, key, rows, _SKU_TTL)
     return rows
@@ -860,10 +868,18 @@ def _cps_sku_rows(account: str, s: date, e: date, refresh: bool = False) -> list
 
 def _merge_src_spans(chosen: list[tuple[date, date]],
                      slots: dict[tuple[date, date], dict]) -> list[tuple[tuple[date, date], str]]:
-    """把相邻的「按天缓存」段合并成一段（SKU 明细按段取，别一天一条请求）。"""
+    """把相邻的「按天缓存」段合成一段（/api/cps/skus 按段取，别一天一条请求）。
+
+    区间文件段**不合并**：jdfenxi 的导出接口遇到「没有精确文件」的区间会回落到最近一次
+    结果（哪怕账号不同），合并后 request 的区间就没文件了，会把京准通 SKU 明细算成别的
+    账号的数据。所以文件段一律按原段取，保证每次都是精确命中。
+    """
     out: list[tuple[tuple[date, date], str]] = []
     for span in chosen:
         src = "activity_orders" if slots[span].get("source") == "activity_orders" else "cache"
+        if src != "activity_orders":
+            out.append((span, src))
+            continue
         if out and out[-1][1] == src and out[-1][0][1] + timedelta(days=1) == span[0]:
             out[-1] = ((out[-1][0][0], span[1]), src)
         else:
