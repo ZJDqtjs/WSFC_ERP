@@ -275,7 +275,8 @@ def import_file(key: str, path: Path, operator: str = "", skip_imported: bool = 
     db = maker()
     try:
         user = _operator_user(db, operator)
-        drafts, failed, skip, unmapped_codes, unmapped_list, unmatched_multi = parse_jushuitan_draft(
+        (drafts, failed, skip, unmapped_codes, unmapped_list,
+         unmatched_multi, _meta) = parse_jushuitan_draft(
             _UploadShim(path), db, user, only_docs=only_docs, mapping_override=mappings
         )
         in_file = len(drafts)

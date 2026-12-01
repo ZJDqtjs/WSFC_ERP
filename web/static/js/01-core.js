@@ -267,9 +267,11 @@ async function api(path, method = "GET", body) {
   return res.json();
 }
 
-async function apiUpload(path, file) {
+async function apiUpload(path, file, fields) {
   const fd = new FormData();
   fd.append("file", file);
+  // 附加表单字段（如聚水潭/刷单预览的「商品名 → 分仓」选择 wh_choices）
+  Object.entries(fields || {}).forEach(([k, v]) => { if (v !== undefined && v !== null) fd.append(k, v); });
   const res = await fetch(routePath(path), { method: "POST", body: fd });
   if (res.status === 401) { showLogin(); throw new Error("请先登录"); }
   if (!res.ok) {

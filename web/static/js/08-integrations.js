@@ -1538,14 +1538,14 @@ const BATCH_MODAL = {
     tpl: "",
     preview: "/api/jushuitan/import/preview",
     confirm: "/api/jushuitan/import/confirm",
-    hint: "上传聚水潭导出的「销售出库单_*.xlsx」，自动识别商品并按件数×每件规格结算。先解析预览（自动试算 AI 新增方案），确认后才出库。未关联商品可点「去新增商品」在新标签页新建，或一键确认 AI 自动新增。「仓储方」为芳谊放单仓的订单，确认框里会逐单让你填刷单成本，并核算结算价与最终利润。",
+    hint: "上传聚水潭导出的「销售出库单_*.xlsx」，自动识别商品并按件数×每件规格结算。先解析预览（自动试算 AI 新增方案），确认后才出库。未关联商品可点「去新增商品」在新标签页新建，或一键确认 AI 自动新增。商品在本仓已停用 / 没建档的不会按本仓出库：预览里会列出各分仓的启用商品让你选，选中后这单就建到那个仓。「仓储方」为芳谊放单仓的订单，确认框里会逐单让你填刷单成本，并核算结算价与最终利润。",
   },
   brush: {
     title: "刷单出库",
     tpl: "",
     preview: "/api/brush-out/preview",
     confirm: "/api/brush-out/confirm",
-    hint: "放单仓刷单专用：上传聚水潭导出的「销售出库单_*.xlsx」，全部按刷单口径入账（不扣库存、不耗包材，成本 = 刷单成本 + 快递+包装固定费）。仓储方是芳谊放单仓的直接按刷单流程走；若是别的仓（如自持干货打单仓）且这些单已被自动出库当正常单出了库，会先回冲原单（删单回滚库存，并在「盘点记录」里留回冲明细），再建刷单单 —— 收入只保留刷单这一份。",
+    hint: "放单仓刷单专用：上传聚水潭导出的「销售出库单_*.xlsx」，全部按刷单口径入账（不扣库存、不耗包材，成本 = 刷单成本 + 快递+包装固定费）。仓储方是芳谊放单仓的直接按刷单流程走；若是别的仓（如自持干货打单仓）且这些单已被自动出库当正常单出了库，会先回冲原单（删单回滚库存，并在「盘点记录」里留回冲明细），再建刷单单 —— 收入只保留刷单这一份。商品在本仓已停用 / 没建档的不会按本仓出库：预览里会列出各分仓的启用商品让你选，选中后这单就建到那个仓（利润记在那个仓）。",
   },
 };
 /* 放单仓名单（后端下发，见 backend/app/brush.py 的 BRUSH_WAREHOUSES）：
@@ -1554,6 +1554,9 @@ let __BRUSH_WH__ = [];
 let __BRUSH_HIT__ = [];   // 本次解析里真正命中的放单仓（有它就不自动跑 AI 归并）
 /* 刷单出库专用（见 backend/app/routers/brush_out.py）：需要先回冲的已入账出库单 */
 let __BRUSH_REVERT__ = [];
+/* 跨仓：本仓停用/未建档的商品，用户在预览里选的「用哪个仓的启用商品」（{商品名: 分仓 key}）。
+   换一个文件就清空；改动后带它重新解析（同一次解析里定仓后单据就建到那个仓）。 */
+let __WH_PICK__ = {};
 function isBrushOrder(o) { return !!o && !!o.warehouse && __BRUSH_WH__.includes(o.warehouse); }
 function isBrushBatch() { return (__BRUSH_HIT__ || []).length > 0; }
 /* 聚水潭出库单两种入口：正常导入（jushuitan）/ 刷单出库（brush），解析与预览结构一致 */
@@ -1561,6 +1564,7 @@ function isJstLike(kind) { return kind === "jushuitan" || kind === "brush"; }
 function openBatchModal(kind) {
   const cfg = BATCH_MODAL[kind];
   if (!cfg) return;
+  if (isJstLike(kind)) __WH_PICK__ = {};   // 换文件/重开弹窗：清掉上次的跨仓选择
   $("modalBox").classList.remove("wide"); // 汇总预览会加宽弹窗，回到选文件界面时还原
   openModal(`
     <h3>${cfg.title} <button class="close" onclick="closeModal()">✕</button></h3>
@@ -1594,7 +1598,9 @@ async function runBatchModal(kind) {
   const box = $("bmResult") || $("modalBox");
   if (box) box.innerHTML = `<div class="alert ok">⏳ 正在解析…（同一文件）</div>`;
   try {
-    const r = await apiUpload(cfg.preview, file);
+    // 聚水潭/刷单：带上用户已选的「商品名 → 分仓」，本仓停用/没建档的商品按它定仓
+    const fields = isJstLike(kind) ? { wh_choices: JSON.stringify(__WH_PICK__ || {}) } : undefined;
+    const r = await apiUpload(cfg.preview, file, fields);
     if (isJstLike(kind)) {
       __BRUSH_WH__ = r.brush_warehouse_names || [];   // 放单仓名单（配置）
       __BRUSH_HIT__ = r.brush_warehouses || [];       // 本次解析命中的放单仓
@@ -1636,7 +1642,11 @@ function renderDraftReview(kind, r) {
     window.__LAST_UNMAPPED__ = [];
   }
   if (r.skip && Object.values(r.skip).some((v) => v > 0)) warn += `<div class="alert warn">⚠ 跳过：${Object.entries(r.skip).filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}单`).join("、")}</div>`;
-  if (r.failed && r.failed.length) warn += `<div class="alert err">解析失败 ${r.failed.length} 条：${r.failed.slice(0, 5).map((f) => esc(f.reason)).join("；")}</div>`;
+  // 跨仓被拦下的单（kind=warehouse）在下面的选仓区单独列出，这里只报其它解析失败
+  const failOther = (r.failed || []).filter((f) => f.kind !== "warehouse");
+  if (failOther.length) warn += `<div class="alert err">解析失败 ${failOther.length} 条：${failOther.slice(0, 5).map((f) => esc(f.reason)).join("；")}</div>`;
+  // 跨仓：本仓停用/没建档的商品 → 逐商品选「用哪个仓的启用商品」（选中后这单建到那个仓）
+  if (isJstLike(kind)) warn += whPickHtml(kind, r);
   if (!orders.length) {
     $("modalBox").innerHTML = `<h3>${BATCH_MODAL[kind].title} <button class="close" onclick="closeModal()">✕</button></h3>
       <div class="alert warn">未解析出可出库的单据。</div>${warn}
@@ -1648,7 +1658,7 @@ function renderDraftReview(kind, r) {
   }
   // 聚水潭 / 刷单出库：不逐单展示，改为汇总相同商品名的总体预览
   if (isJstLike(kind)) {
-    renderAggregateReview(kind, orders, warn);
+    renderAggregateReview(kind, orders, warn, r);
     scheduleAiAutoPreview(kind);
     return;
   }
@@ -1713,16 +1723,21 @@ function aggregateDraftLines(orders) {
 /* 芳谊放单仓：逐单刷单结算表（结算价 = 结算收入 − 快递+包装固定费；利润 = 结算价 − 刷单成本）
    每单一行：单号 / 日期 / 商品 / 结算收入（已扣店铺扣点） / 固定费（可改，默认系统自动值）/ 刷单成本（我填）/ 利润 */
 function brushRowsHtml(orders) {
+  const curWh = window.__CUR_WH__ || "";
   return orders.map((o) => {
     const lines = o.lines || [];
     const income = lines.reduce((s, l) => s + (+l.amount || 0), 0);
     const goods = lines.map((l) => `${l.product_name || ""} × ${fmtNum(l.quantity)}${esc(l.unit || "")}`).join(" ／ ");
+    // 跨仓：商品在本仓停用/没建档、用的是别的仓的启用商品 → 这单建到那个仓
+    const whNote = (o.warehouse_key && o.warehouse_key !== curWh)
+      ? `<div class="muted" style="font-size:11px;color:var(--brand);">建单到 ${esc(o.warehouse_name || o.warehouse_key)}</div>`
+      : "";
     // 「快递+包装」默认预填（后端 brush_fee_auto = brush.DEFAULT_BRUSH_FEE，通常 3.6），可逐单改
     const fee = +(o.brush_fee_auto || 0) || +(window.__BRUSH_DEFAULT_FEE__ || 0);
     return `<tr class="brush-row" data-doc="${esc(o.doc_no || "")}" data-income="${income.toFixed(2)}">
       <td class="mono">${esc(o.doc_no || "（无单号）")}</td>
       <td class="muted" style="white-space:nowrap;">${esc(o.date || "")}</td>
-      <td>${goods || "—"}</td>
+      <td>${goods || "—"}${whNote}</td>
       <td class="num mono">${fmtMoney(income)}</td>
       <td class="num"><input class="brush-fee" type="number" step="0.01" min="0" value="${fee.toFixed(2)}" oninput="brushCalc()" /></td>
       <td class="num"><input class="brush-cost" type="number" step="0.01" min="0" placeholder="我刷这单的成本" oninput="brushCalc()" /></td>
@@ -1808,8 +1823,9 @@ function brushApplyBlankClear() {
   brushCalc();
   toast(n ? `已清空 ${n} 单的刷单成本` : "本来就没填");
 }
-function renderAggregateReview(kind, orders, warn) {
+function renderAggregateReview(kind, orders, warn, r) {
   window.__DRAFT_ORDERS__ = orders; // 汇总视图不再逐单编辑，确认时按原单据整批出库
+  window.__CUR_WH__ = (r && r.current_wh) || "";   // 当前分仓 key：用于标出「建单到别的仓」的单
   const rows = aggregateDraftLines(orders);
   const sumQty = rows.reduce((s, x) => s + x.qty, 0);
   const sumAmt = rows.reduce((s, x) => s + x.amount, 0);
@@ -1891,7 +1907,7 @@ function renderAggregateReview(kind, orders, warn) {
             <th class="num" style="width:96px;">原收入</th><th class="num" style="width:96px;">原成本</th></tr></thead>
           <tbody>${revertRows.map((r) => `<tr>
             <td class="mono">${esc(r.doc_no || "")}</td>
-            <td class="mono">${esc(r.code || "")}${r.has_return ? `<div class="muted" style="font-size:11px;color:var(--red);">有退货单，需先删除</div>` : ""}</td>
+            <td class="mono">${esc(r.code || "")}${(r.wh_name && r.wh_key !== (window.__CUR_WH__ || "")) ? `<div class="muted" style="font-size:11px;">${esc(r.wh_name)}</div>` : ""}${r.has_return ? `<div class="muted" style="font-size:11px;color:var(--red);">有退货单，需先删除</div>` : ""}</td>
             <td class="muted">${esc(r.date || "")}</td>
             <td class="muted">${(r.lines || []).map((l) => `${esc(l.product_name)} ×${fmtNum(l.quantity)}${esc(l.unit || "")}`).join("　") || "—"}</td>
             <td class="num mono">${fmtMoney(r.total_amount || 0)}</td>
@@ -1901,8 +1917,13 @@ function renderAggregateReview(kind, orders, warn) {
       </div>
     </div>` : "";
   $("modalBox").classList.add("wide");
+  // 跨仓：这些单的商品在本仓停用/没建档，用的是别的仓的启用商品 → 单据与利润记在别的仓
+  const crossOrders = orders.filter((o) => o.warehouse_key && o.warehouse_key !== window.__CUR_WH__);
+  const crossNote = crossOrders.length
+    ? ` 其中 <b>${crossOrders.length}</b> 单将建到别的仓（${[...new Set(crossOrders.map((o) => o.warehouse_name || o.warehouse_key))].map(esc).join("、")}），利润记在那个仓。`
+    : "";
   $("modalBox").innerHTML = `<h3>${BATCH_MODAL[kind].title} — 商品汇总预览 <button class="close" onclick="closeModal()">✕</button></h3>
-    <div class="alert ok">共 <b>${orders.length}</b> 单${range ? `（${esc(range)}）` : ""}，商品 <b>${rows.length}</b> 种，合计金额 <b>${fmtMoney(sumAmt)}</b>${packFee ? `（另有打包费 ${fmtMoney(packFee)}）` : ""}。确认后按原单据整批出库。</div>
+    <div class="alert ok">共 <b>${orders.length}</b> 单${range ? `（${esc(range)}）` : ""}，商品 <b>${rows.length}</b> 种，合计金额 <b>${fmtMoney(sumAmt)}</b>${packFee ? `（另有打包费 ${fmtMoney(packFee)}）` : ""}。确认后按原单据整批出库。${crossNote}</div>
     ${warn}
     ${revertSection}
     ${brushSection}
@@ -1933,7 +1954,56 @@ function renderAggregateReview(kind, orders, warn) {
     </div>`;
   if (brushOrders.length) brushCalc();   // 初始化逐单利润与合计
 }
-/* 未关联商品：名称 + 「去新增商品」新标签页跳转按钮（新标签页直接打开新增商品弹窗并预填名称） */
+/* 跨仓选仓：本仓「已停用 / 没建档」的商品 → 选一个仓的启用商品来结算，单据就建到那个仓。
+   候选只列各分仓里**已启用**的同名商品；改完带 __WH_PICK__ 重新解析，金额/明细/目标仓当场刷新。 */
+function whPickHtml(kind, r) {
+  const items = r.wh_pick || [];
+  const blocked = r.blocked || [];
+  if (!items.length && !blocked.length) return "";
+  const rows = items.map((it) => {
+    const cands = it.candidates || [];
+    const chosen = it.chosen || (cands.length === 1 ? cands[0].wh_key : "");
+    const opts = cands.map((c) => `<option value="${esc(c.wh_key)}"${c.wh_key === chosen ? " selected" : ""}>` +
+      `${esc(c.wh_name)} · ${esc(c.product_name)}${c.unit ? `（${esc(c.unit)}）` : ""}` +
+      `${c.has_settle ? "" : " · 未配关联结算"}${c.current ? " · 本仓" : ""}</option>`).join("");
+    const none = cands.length ? "" : `<option value="">没有启用的同名商品</option>`;
+    return `<tr>
+      <td>${esc(it.external_code)}<div class="muted" style="font-size:11px;">${it.count || 1} 单</div></td>
+      <td class="muted" style="font-size:12px;">${esc(it.reason || "")}</td>
+      <td><select class="wh-pick" data-code="${esc(it.external_code)}" data-kind="${esc(kind)}"
+                  onchange="onWhPickChange(this)">${none}${opts}</select>
+        ${cands.length ? "" : `<div class="muted" style="font-size:11px;margin-top:4px;">先到「商品 / 关联结算」启用本仓这个商品，或到别的仓建一条同名的启用商品</div>`}
+      </td>
+    </tr>`;
+  }).join("");
+  const blockedHtml = blocked.length
+    ? `<div class="muted" style="font-size:12px;margin-top:8px;color:var(--red);">
+        被拦下、暂时不出库的 ${blocked.length} 单：${blocked.slice(0, 8).map((b) => `单${esc(b.doc)}（${esc(b.reason)}）`).join("；")}${blocked.length > 8 ? " …" : ""}
+       </div>`
+    : "";
+  return `<div class="alert warn">
+    <div>⚠ 有 <b>${items.length}</b> 个商品在本仓<b>已停用或没有建档</b>，不会按本仓出库。
+      请选一个仓的<b>启用</b>商品（就用它的关联结算）：选中后这些单会建到那个仓，收入和利润也记在那个仓。</div>
+    <div class="table-wrap" style="margin-top:8px;">
+      <table class="subtable" style="width:100%;">
+        <thead><tr><th style="width:200px;">商品</th><th style="width:120px;">本仓状态</th><th>用哪个仓的启用商品</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    ${blockedHtml}
+  </div>`;
+}
+/* 换了「用哪个仓」→ 记下来并整批重新解析（定仓要按整单算，不能局部改） */
+function onWhPickChange(sel) {
+  const code = sel.dataset.code || "";
+  const kind = sel.dataset.kind || "brush";
+  if (!code) return;
+  __WH_PICK__ = __WH_PICK__ || {};
+  if (sel.value) __WH_PICK__[code] = sel.value;
+  else delete __WH_PICK__[code];
+  runBatchModal(kind);
+}
+/* 未关联商品：名称 + 「去新增商品」新标签页跳转按钮 */
 function openProductTab(name) {
   const url = location.origin + location.pathname + "#/products/new?name=" + encodeURIComponent(name || "");
   const w = window.open(url, "_blank");
@@ -2144,6 +2214,8 @@ async function confirmAggregate(kind) {
     pack_fee: +o.pack_fee || 0,
     // 放单仓：仓储方 + 刷单成本 + 结算用的「快递+包装固定费」（其余单据为空值，口径不变）
     warehouse: o.warehouse || "",
+    // 建到哪个分仓（商品在本仓停用/没建档时用别的仓的启用商品，单据就建到那个仓）
+    warehouse_key: o.warehouse_key || "",
     brush_cost: brushMap[o.doc_no || ""]?.cost || 0,
     brush_fee: brushMap[o.doc_no || ""]?.fee || 0,
     pack_rule_id: o.pack_rule_id || null,
@@ -2178,6 +2250,9 @@ async function submitDraftOrders(kind, orders) {
     html += `</div>`;
     // 刷单出库：推错仓的原单已回冲（删单回滚库存，盘点记录留明细）
     if (r.revert_note) html += `<div class="alert ok">↩ ${esc(r.revert_note)}：原出库单已删除、库存与成本已回滚，「库存 → 盘点记录」里已留回冲明细。</div>`;
+    // 跨仓：商品在本仓停用/没建档而建到别的仓的，单独说明（利润也记在那个仓）
+    const otherWh = (r.by_warehouse || []).filter((w) => !w.current && w.created);
+    if (otherWh.length) html += `<div class="alert ok">📦 其中 ${otherWh.map((w) => `「${esc(w.wh_name)}」${w.created} 单`).join("、")} 已建到对应分仓（收入与利润记在那个仓）。</div>`;
     if (r.warnings && r.warnings.length) html += `<div class="alert warn">⚠ ${r.warnings.map(esc).join("；")}</div>`;
     if (r.failed && r.failed.length) html += `<div class="alert err">失败：${r.failed.map((f) => esc(f.reason)).join("；")}</div>`;
     $("modalBox").innerHTML = `<h3>${BATCH_MODAL[kind].title} <button class="close" onclick="closeModal()">✕</button></h3>${html}
