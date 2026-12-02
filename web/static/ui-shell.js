@@ -216,7 +216,7 @@
   /* ---------- 7. 顶部页头标题与分仓同步 ---------- */
   const PAGE_NAMES = {
     home: "工作台",
-    eva: "AI 待办处理",
+    eva: "待办中心",
     stock: "库存管理",
     inbound: "入库管理",
     outbound: "出库 / 销售",

@@ -451,14 +451,29 @@ async function loadPopHistory() {
   } catch (e) { /* 历史读不到不影响设置 */ }
 }
 
+let POP_PENDING_N = 0;          // 京东 POP 待办数（SKU 未匹配）
+let POP_PENDING_LIST = [];
+/** 单独拉一次 POP 待办（登录后 / 打开待办中心 / 处理完刷新用），不依赖设置页是否打开 */
+async function refreshPopPending() {
+  try { loadPopPending(await api("/api/pop-auto/settings")); } catch (e) { /* 无权限或未开通：忽略 */ }
+}
+
 async function loadPopPending(d) {
   if (!d) {
     try { d = await api("/api/pop-auto/settings"); } catch (e) { return; }
   }
-  const box = $("popPendingBox");
-  if (!box) return;
   const list = d.pending || [];
-  if (!list.length) { box.innerHTML = '<div class="hint" style="margin:0;">暂无待办</div>'; return; }
+  POP_PENDING_N = list.length;
+  POP_PENDING_LIST = list;
+  evaSyncBadges();
+  jstPendingBtnState();
+  const sbox = $("popPendingBox");   // 自动出库设置页里只留摘要，处理统一在待办中心
+  if (sbox) sbox.innerHTML = list.length
+    ? `<div class="hint" style="margin:0;">有 ${list.length} 项 SKU 未匹配待办　<button class="btn sm" onclick="goTodo('pop')">去待办中心处理</button></div>`
+    : '<div class="hint" style="margin:0;">暂无待办</div>';
+  const box = $("evaPopBox");
+  if (!box) return;
+  if (!list.length) { box.innerHTML = '<div class="empty">京东 POP 暂无待办 🎉</div>'; return; }
   if (!PRODUCTS.length) { try { PRODUCTS = await api("/api/products"); } catch (e) { /* 下拉拉不到也能看清单 */ } }
   const opts = PRODUCTS.filter((p) => p.is_active !== false)
     .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "zh"))
@@ -505,13 +520,13 @@ async function resolvePopPending(id) {
   if (!mappings.length) { toast("请先给至少一个 SKU 选择系统商品"); return; }
   try {
     const r = await api("/api/pop-auto/pending/resolve", "POST", { mappings, close_id: id || "" });
-    toast(`已保存 ${r.saved} 条关联，可重新导入`);
-    loadPopAutoPage();
+    toast(`已保存 ${r.saved} 条关联，可到「设置 → 自动出库设置」重新导入`);
+    refreshPopPending();
   } catch (e) { toast("保存失败：" + e.message); }
 }
 
 async function closePopPending(id) {
-  try { await api("/api/pop-auto/pending/close", "POST", { id, status: "ignored" }); toast("已忽略"); loadPopAutoPage(); }
+  try { await api("/api/pop-auto/pending/close", "POST", { id, status: "ignored" }); toast("已忽略"); refreshPopPending(); }
   catch (e) { toast("操作失败：" + e.message); }
 }
 
@@ -521,43 +536,24 @@ let EVA_TASKS = [];
 let JST_PENDING_N = 0;          // 当前分仓待办数（设置页状态区据此提示）
 let JST_PENDING_POPPED = false; // 本次登录只弹一次
 
-/* 出库页那个「待办处理」按钮：待办数 = 聚水潭待办（新商品没规则匹配 / 要验证码）+ AI 识别待办 */
+/* 出库页「待办中心」入口按钮 + 侧边栏角标：待办数 = 聚水潭 + 京东 POP + AI 识别 */
 function jstPendingBtnState() {
+  const c = evaCounts();
   const b = $("jstPendingBtn");
-  if (!b) return;
-  const jst = JST_PENDING_N || 0;
-  const ai = aiQueuePendingCount();
-  const n = jst + ai;
-  b.className = n ? "btn danger" : "btn secondary";
-  b.textContent = n ? `⚠ 待办处理（${n}）` : "待办处理";
-  b.title = n
-    ? [
-        jst ? `聚水潭待办 ${jst} 项（新商品没规则匹配 / 要验证码）` : "",
-        ai ? `AI 识别待办 ${ai} 项（识别完待审核提交）` : "",
-        "点这里处理",
-      ].filter(Boolean).join("；")
-    : "暂无待办；聚水潭遇到新商品没规则匹配、或需要验证码，以及 AI 识别完待审核时，都会在这里处理";
+  if (b) {
+    b.className = c.total ? "btn danger" : "btn secondary";
+    b.innerHTML = `<svg class="ic"><use href="#i-todo"/></svg> ${c.total ? `待办中心（${c.total}）` : "待办中心"}`;
+    b.title = c.total
+      ? [c.jst ? `聚水潭 ${c.jst} 项` : "", c.pop ? `京东 POP ${c.pop} 项` : "", c.ai ? `AI 识别 ${c.ai} 项` : ""].filter(Boolean).join("；")
+      : "暂无待办";
+  }
+  evaSyncBadges();
 }
 
-/* 打开待办弹层（出库页按钮、登录弹窗「去处理」、自动出库设置页的提示都走这里） */
-async function openJstPending() {
-  const d = await checkJstPending(false);
-  EVA_TASKS = (d && d.tasks) || [];
-  $("modalBox").classList.add("wide");
-  openModal(`<h3>待办处理 <span class="muted">${EVA_TASKS.length ? `（${EVA_TASKS.length} 项待处理）` : ""}</span>
-      <button class="close" onclick="closeModal()">✕</button></h3>
-    <div class="hint" style="margin-bottom:10px;">自动出库 / 导入聚水潭出库单时遇到「新商品没有规则匹配」「聚水潭要验证码」都在这里处理；
-      处理完点各项下面的按钮，系统会自动接着重跑（商品资料类只重新导入已下载的文件，不再去聚水潭导一遍）。</div>
-    <div id="jstPendingList"></div>
-    <div class="modal-foot">
-      <button class="btn secondary" onclick="openJstPending()">刷新</button>
-      <button class="btn" onclick="closeModal()">关闭</button>
-    </div>`);
-  renderEvaTasks(EVA_TASKS);
-  if (d && d.running) startJstPoll();
-}
-/* 兼容旧调用名（状态区提示、登录弹窗「去处理」） */
-function jstScrollPending() { openJstPending(); }
+/* 旧入口（出库页按钮、登录弹窗、自动出库设置页提示）统一跳到待办中心的聚水潭页 */
+function openJstPending() { goTodo("jst"); }
+/* 兼容旧调用名 */
+function jstScrollPending() { goTodo("jst"); }
 
 function evaProductOptions() {
   return ['<option value="">（选择系统商品…）</option>']
@@ -657,27 +653,11 @@ function evaTaskLabel(t) {
 function renderEvaTasks(tasks) {
   const box = $("jstPendingList");
   if (!box) return;
-  // ① AI 识别待办：一条一个按钮，左右排列；待审核的直接进审核框，其余进待办页
-  const aiItems = AI_QUEUE.filter((j) => ["waiting", "running", "done", "error"].includes(j.status));
-  const aiBlock = aiItems.length
-    ? `<div class="eva-sec-title">AI 识别待办（${aiItems.length}）</div>
-       <div class="eva-btn-row">` +
-      aiItems.slice(0, 30).map((j) => {
-        const st = j.status === "done" ? "待审核" : (j.status === "running" ? "识别中" : (j.status === "waiting" ? "排队中" : "失败"));
-        const click = j.status === "done" ? `evaReviewFromModal('${j.id}')` : "openEvaPage()";
-        return `<button class="btn sm ${j.status === "done" ? "" : "secondary"}" title="${esc(j.error || evaTitle(j))}" onclick="${click}">${esc(st)}·${esc(evaTitle(j).slice(0, 14))}</button>`;
-      }).join("") + `</div>`
-    : "";
-  const aiFoot = aiItems.length
-    ? `<div class="row" style="margin:-2px 0 10px;"><button class="btn sm secondary" onclick="openEvaPage()">打开 AI 待办页（批量审核 / 提交）→</button></div>`
-    : "";
   if (!tasks.length) {
-    box.innerHTML = aiBlock + aiFoot +
-      `<div class="empty">${aiItems.length ? "聚水潭待办已清空 🎉" : "当前没有待办 🎉　自动出库正常时这里是空的。"}</div>`;
+    box.innerHTML = `<div class="empty">聚水潭暂无待办 🎉　自动出库正常时这里是空的。</div>`;
     return;
   }
-  box.innerHTML = aiBlock + aiFoot +
-    `<div class="eva-sec-title">聚水潭待办（${tasks.length}）</div>` +
+  box.innerHTML =
     `<div class="alert warn">有 ${tasks.length} 项待处理，点按钮切换要处理的那条，处理完点下面的按钮，系统会自动接着重跑。</div>` +
     `<div class="eva-btn-row" id="evaTaskBtns">` +
     tasks.map((t, i) => `<button class="btn sm ${i === 0 ? "" : "secondary"}" data-i="${i}" onclick="evaShowTask(${i})">${esc(evaTaskLabel(t))}</button>`).join("") +
@@ -695,15 +675,16 @@ function evaShowTask(i) {
   });
   try { bindSearchable(box); } catch (e) {}
 }
-function openEvaPage() { closeModal(); goPage("eva"); }
-function evaReviewFromModal(id) { closeModal(); goPage("eva"); evaReview(id); }
+function openEvaPage() { closeModal(); goTodo("ai"); }
+function evaReviewFromModal(id) { closeModal(); goTodo("ai"); evaReview(id); }
 
 /* 刷新待办：更新按钮上的条数；弹层开着就顺带刷新里面的内容 */
 async function renderJstPending() {
   if (!PRODUCTS.length) { try { PRODUCTS = await api("/api/products"); } catch (e) {} }
   const d = await checkJstPending(false);   // 里面会同步按钮状态
   EVA_TASKS = (d && d.tasks) || [];
-  renderEvaTasks(EVA_TASKS);                // 弹层没开时 $("jstPendingList") 不存在，自动跳过
+  renderEvaTasks(EVA_TASKS);                // 待办中心没渲染时 $("jstPendingList") 不存在也无妨
+  evaSyncBadges();
   if (d && d.running) startJstPoll();
 }
 
@@ -975,7 +956,7 @@ async function checkJstPending(popup) {
         <ul style="margin:10px 0 0 20px;line-height:1.8;">${d.tasks.slice(0, 5).map((t) => `<li>${esc(t.message)}</li>`).join("")}</ul>
         <div class="modal-foot">
           <button class="btn secondary" onclick="closeModal()">稍后处理</button>
-          <button class="btn primary" onclick="closeModal(); jstScrollPending();">去处理（设置 → 自动出库设置）</button>
+          <button class="btn primary" onclick="closeModal(); goTodo('jst');">去待办中心处理</button>
         </div>`);
     }
     return d;
@@ -1482,6 +1463,7 @@ function startMaintenanceWatch() {
   refreshEvaBadge(); // 侧边栏「待办处理」角标：开机恢复的队列立刻可见
   applyHashRoute(); // 支持深链：登录后跳转到指定二级页
   checkJstPending(); // 自动出库待办（商品资料待补全 / 需要验证码）：有就弹窗提醒
+  refreshPopPending(); // 京东 POP 待办数 → 侧边栏角标
 })();
 
 /* =============== 批量导入 =============== */

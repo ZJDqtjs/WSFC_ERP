@@ -1871,7 +1871,7 @@ function renderAiQueueBar() {
   el.style.display = "";
   el.innerHTML =
     `<span class="grow">${running ? "⏳ 正在识别… · " : ""}排队 ${waiting} 项 · <b>待处理 ${done} 项</b>${errs ? ` · 失败 ${errs} 项` : ""}</span>` +
-    `<button class="btn sm" onclick="goPage('eva')">去待办处理 →</button>`;
+    `<button class="btn sm" onclick="goTodo('ai')">去待办中心 →</button>`;
 }
 /** AI 识别待办条数：排队 / 识别中 / 待审核（不含已提交与失败） */
 function aiQueuePendingCount() {
@@ -1883,30 +1883,116 @@ function refreshEvaBadge() {
   renderAiQueueBar();
 }
 
-/* ---------- 待办页渲染 ---------- */
-let EVA_TAB = "ai";   // 顶部三个横向按钮：ai 识别队列 / in 入库待办 / out 出库待办
+/* ---------- 待办中心渲染 ----------
+   顶层：all 全部 / ai AI 识别 / jst 聚水潭 / pop 京东 POP；
+   AI 识别下再分：ai 队列 / in 入库 / out 出库 / st 盘点（共用 EVA_TAB 一个状态）。 */
+let EVA_TAB = "all";
+let EVA_AI_LAST = "ai";                       // 回到「AI 识别」时停在上次的二级页
+const EVA_AI_TABS = ["ai", "in", "out", "st"];
+const EVA_TABS = ["all", "jst", "pop", ...EVA_AI_TABS];
+/** 任意入口跳转到待办中心的某一页（工作台 / 出库页 / 设置页 / 登录弹窗都走这里） */
+function goTodo(tab) { EVA_TAB = EVA_TABS.includes(tab) ? tab : "all"; goPage("eva"); }
 function evaTab(tab) {
-  EVA_TAB = ["ai", "in", "out", "st"].includes(tab) ? tab : "ai";
-  document.querySelectorAll("#evaSeg .seg-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === EVA_TAB));
-  [["ai", "evaPanelAi"], ["in", "evaPanelIn"], ["out", "evaPanelOut"], ["st", "evaPanelSt"]].forEach(([k, id]) => {
-    const el = $(id);
-    if (el) el.style.display = k === EVA_TAB ? "" : "none";
-  });
-  if (EVA_TAB !== "ai") { const c = $("evaLiveCard"); if (c) c.style.display = "none"; }
-  else evaRenderLive();
+  EVA_TAB = EVA_TABS.includes(tab) ? tab : "all";
+  if (EVA_AI_TABS.includes(EVA_TAB)) EVA_AI_LAST = EVA_TAB;
+  const group = EVA_AI_TABS.includes(EVA_TAB) ? "ai" : EVA_TAB;
+  document.querySelectorAll("#evaSeg .seg-item").forEach((b) => b.classList.toggle("active", b.dataset.group === group));
+  document.querySelectorAll("#evaSubSeg .seg-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === EVA_TAB));
+  const show = (id, on) => { const el = $(id); if (el) el.style.display = on ? "" : "none"; };
+  show("evaPanelAll", group === "all");
+  show("evaAiWrap", group === "ai");
+  show("evaPanelJst", group === "jst");
+  show("evaPanelPop", group === "pop");
+  [["ai", "evaPanelAi"], ["in", "evaPanelIn"], ["out", "evaPanelOut"], ["st", "evaPanelSt"]]
+    .forEach(([k, id]) => show(id, group === "ai" && k === EVA_TAB));
+  if (EVA_TAB === "ai") evaRenderLive(); else { const c = $("evaLiveCard"); if (c) c.style.display = "none"; }
+  if (group === "all") renderEvaOverview();
 }
 function loadEva() {
   renderEva();
   evaTab(EVA_TAB);
-  loadAiMemories(true);   // 待办页的「🧠 AI 记忆」（别名 / 装箱换算）
+  loadAiMemories(true);     // 「AI 记忆」（别名 / 装箱换算）
+  renderJstPending();       // 聚水潭待办（内联渲染到 #jstPendingList）
+  refreshPopPending();      // 京东 POP SKU 未匹配
 }
-function evaRefresh() { renderEva(); refreshEvaBadge(); aiQueueTick(); loadAiMemories(true); }
+function evaRefresh() { renderEva(); refreshEvaBadge(); aiQueueTick(); loadAiMemories(true); renderJstPending(); refreshPopPending(); }
 function evaRunQueue() {
   const waiting = AI_QUEUE.filter((j) => j.status === "waiting").length;
   toast(waiting ? `队列里还有 ${waiting} 项，继续识别…` : "队列已全部识别完");
   aiQueueTick();
 }
 function evaCancelCurrent() { if (AI_QUEUE_CTRL) { AI_QUEUE_CTRL.abort(); toast("已取消当前识别"); } }
+
+/** 各来源的待办数（侧边栏角标、顶部页签、概览卡片共用同一口径） */
+function evaCounts() {
+  const ai = AI_QUEUE.filter((j) => ["waiting", "running", "done", "error"].includes(j.status)).length;
+  const jst = (typeof JST_PENDING_N === "number" ? JST_PENDING_N : 0) || 0;
+  const pop = (typeof POP_PENDING_N === "number" ? POP_PENDING_N : 0) || 0;
+  return { ai, jst, pop, total: ai + jst + pop };
+}
+/** 同步所有角标：侧边栏 / 顶部页签 / 出库页入口按钮；待办中心打开着就顺带刷新概览 */
+function evaSyncBadges() {
+  const c = evaCounts();
+  const setBadge = (id, n) => { const el = $(id); if (!el) return; el.textContent = n ? String(n) : ""; el.style.display = n ? "" : "none"; };
+  setBadge("evaNavBadge", c.total);
+  setBadge("evaTabAll", c.total);
+  setBadge("evaTabAi", c.ai);
+  setBadge("evaTabJst", c.jst);
+  setBadge("evaTabPop", c.pop);
+  const pg = $("page-eva");
+  if (pg && pg.classList.contains("active") && EVA_TAB === "all") renderEvaOverview();
+}
+/** 全部待办：来源卡片 + 按紧急程度排序的处理清单（点一行直接进入处理） */
+function renderEvaOverview() {
+  const box = $("evaSources"), list = $("evaAllList");
+  if (!box || !list) return;
+  const c = evaCounts();
+  const aiDone = AI_QUEUE.filter((j) => j.status === "done").length;
+  const aiErr = AI_QUEUE.filter((j) => j.status === "error").length;
+  const aiRun = AI_QUEUE.filter((j) => ["waiting", "running"].includes(j.status)).length;
+  const card = (cls, ico, title, n, sub, tab) =>
+    `<button class="todo-card ${n ? cls : ""}" onclick="evaTab('${tab}')">
+       <div class="todo-card-top"><svg class="ic"><use href="#${ico}"/></svg><span>${title}</span></div>
+       <div class="todo-card-n">${n}</div><div class="todo-card-sub">${sub}</div></button>`;
+  box.innerHTML =
+    card("warn", "i-ai", "AI 识别", c.ai, `待审核 ${aiDone} · 识别中/排队 ${aiRun} · 失败 ${aiErr}`, EVA_AI_LAST) +
+    card("danger", "i-todo", "聚水潭", c.jst, "新商品没规则 / 要验证码", "jst") +
+    card("warn", "i-todo", "京东 POP", c.pop, "SKU 未匹配", "pop");
+
+  const rows = [];
+  (EVA_TASKS || []).forEach((t) => rows.push({
+    lv: 0, tag: "聚水潭", cls: "danger", title: evaTaskLabel(t).replace(/^⚠\s*/, ""),
+    meta: t.created_at || "", btn: "去处理", act: "evaTab('jst')",
+  }));
+  (POP_PENDING_LIST || []).forEach((t) => rows.push({
+    lv: 1, tag: "京东 POP", cls: "warn", title: t.title || "SKU 未匹配",
+    meta: t.message || "", btn: "去处理", act: "evaTab('pop')",
+  }));
+  AI_QUEUE.filter((j) => j.status === "error").forEach((j) => rows.push({
+    lv: 2, tag: "AI 失败", cls: "danger", title: evaTitle(j), meta: j.error || "识别失败",
+    btn: "重试", act: `evaRetry('${j.id}')`,
+  }));
+  AI_QUEUE.filter((j) => j.status === "done").forEach((j) => {
+    const ty = (j.result || {}).type;
+    rows.push({
+      lv: 3, tag: ty === "outbound" ? "出库待审" : (ty === "stocktake" ? "盘点待审" : "入库待审"), cls: "accent",
+      title: evaTitle(j), meta: `${((j.result || {}).lines || []).length} 行 · ${evaDateSpan(j)}`,
+      btn: "审核提交", act: `evaReview('${j.id}')`,
+    });
+  });
+  AI_QUEUE.filter((j) => ["running", "waiting"].includes(j.status)).forEach((j) => rows.push({
+    lv: 4, tag: j.status === "running" ? "识别中" : "排队中", cls: "", title: evaTitle(j), meta: "",
+    btn: "查看", act: "evaTab('ai')",
+  }));
+  rows.sort((x, y) => x.lv - y.lv);
+  $("evaAllHint").textContent = rows.length ? `共 ${rows.length} 项，按紧急程度排序` : "";
+  list.innerHTML = rows.length
+    ? rows.map((r) => `<div class="todo-row">
+        <span class="todo-tag ${r.cls}">${esc(r.tag)}</span>
+        <div class="todo-main"><b>${esc(r.title)}</b>${r.meta ? `<span class="muted">${esc(r.meta)}</span>` : ""}</div>
+        <button class="btn sm secondary" onclick="${r.act}">${r.btn}</button></div>`).join("")
+    : `<div class="empty">当前没有待办 🎉</div>`;
+}
 function renderEva() {
   const running = AI_QUEUE.filter((j) => j.status === "running");
   const waiting = AI_QUEUE.filter((j) => j.status === "waiting");
@@ -1922,9 +2008,8 @@ function renderEva() {
     <div class="stat warn"><div class="label">出库待办</div><div class="value">${outs.length}</div></div>
     <div class="stat"><div class="label">盘点待办</div><div class="value">${stocks.length}</div></div>
     <div class="stat ${errors.length ? "danger" : "success"}"><div class="label">识别失败</div><div class="value">${errors.length}</div><div class="sub">已提交 ${submitted} 条</div></div>`;
-  // 顶部三个横向按钮上的角标（没活就不显示，一眼看出哪一类有待办）
   const setBadge = (id, n) => { const el = $(id); if (!el) return; el.textContent = String(n); el.style.display = n ? "" : "none"; };
-  setBadge("evaTabAi", running.length + waiting.length + errors.length);
+  setBadge("evaTabAiQ", running.length + waiting.length + errors.length);
   setBadge("evaTabIn", ins.length);
   setBadge("evaTabOut", outs.length);
   setBadge("evaTabSt", stocks.length);
@@ -1937,13 +2022,8 @@ function renderEva() {
   $("evaInList").innerHTML = row(ins, "inbound", "暂无待审核的入库识别结果");
   $("evaOutList").innerHTML = row(outs, "outbound", "暂无待审核的出库识别结果");
   $("evaStList").innerHTML = row(stocks, "stocktake", "暂无待审核的盘点结果（说「盘点…」或传盘点表就会出现在这里）");
-  // 聚水潭待办（新商品没规则 / 要验证码）：在既有待办弹层里处理，这里只做入口与计数
-  const jb = $("evaJstBtn");
-  if (jb) {
-    jb.textContent = JST_PENDING_N ? `聚水潭待办（${JST_PENDING_N}）` : "聚水潭待办";
-    jb.className = JST_PENDING_N ? "btn danger" : "btn secondary";
-  }
   evaRenderLive();
+  evaSyncBadges();
 }
 /** 一条待办 = 一个按钮（左右排列）；点主按钮打开审核/详情，旁边的 ↻ 重试、✕ 删除 */
 function evaItemHtml(j, zone) {

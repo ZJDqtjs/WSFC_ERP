@@ -66,7 +66,7 @@
       </div>
       <nav class="side-nav">
         <button class="nav-item active" data-page="home"><span class="nav-ico"><svg class="ic"><use href="#i-home"/></svg></span><span class="nav-label">工作台</span></button>
-        <button class="nav-item" data-page="eva"><span class="nav-ico"><svg class="ic"><use href="#i-todo"/></svg></span><span class="nav-label">AI 待办</span></button>
+        <button class="nav-item" data-page="eva"><span class="nav-ico"><svg class="ic"><use href="#i-todo"/></svg></span><span class="nav-label">待办中心</span><span class="badge nav-badge" id="evaNavBadge" style="display:none;"></span></button>
 
         <div class="nav-group">业务管理</div>
         <button class="nav-item" data-page="stock"><span class="nav-ico"><svg class="ic"><use href="#i-box"/></svg></span><span class="nav-label">库存管理</span></button>
@@ -186,87 +186,124 @@
           </div>
         </section>
 
-        <!-- ==================== 待办处理（#/eva） ==================== -->
+        <!-- ==================== 待办中心（#/eva）：所有待办的唯一入口 ==================== -->
         <section id="page-eva" class="page">
           <div class="page-subbar">
             <div class="seg eva-seg" id="evaSeg">
-              <button class="seg-item active" data-tab="ai" onclick="evaTab('ai')">AI 识别队列<span class="badge" id="evaTabAi"></span></button>
-              <button class="seg-item" data-tab="in" onclick="evaTab('in')">入库待办<span class="badge" id="evaTabIn"></span></button>
-              <button class="seg-item" data-tab="out" onclick="evaTab('out')">出库待办<span class="badge" id="evaTabOut"></span></button>
-              <button class="seg-item" data-tab="st" onclick="evaTab('st')">盘点待办<span class="badge" id="evaTabSt"></span></button>
+              <button class="seg-item active" data-group="all" onclick="evaTab('all')">全部待办<span class="badge" id="evaTabAll"></span></button>
+              <button class="seg-item" data-group="ai" onclick="evaTab(EVA_AI_LAST)">AI 识别<span class="badge" id="evaTabAi"></span></button>
+              <button class="seg-item" data-group="jst" onclick="evaTab('jst')">聚水潭<span class="badge" id="evaTabJst"></span></button>
+              <button class="seg-item" data-group="pop" onclick="evaTab('pop')">京东 POP<span class="badge" id="evaTabPop"></span></button>
             </div>
             <div class="grow"></div>
             <button class="btn sm secondary" onclick="dsReconcileOpen()"><svg class="ic"><use href="#i-receipt"/></svg> 代发核对</button>
-            <button class="btn sm secondary" id="evaJstBtn" onclick="openJstPending()">聚水潭待办</button>
             <button class="btn sm secondary" onclick="evaRefresh()"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
           </div>
 
-          <div class="stat-grid" id="evaStats"></div>
-
-          <details class="ai-mem" id="aiMemBox">
-            <summary><b>AI 记忆</b><span class="muted" id="aiMemCount"></span><span class="muted">· 自动记住别名与装箱换算规则</span></summary>
-            <div class="toolbar" style="margin-top:10px;margin-bottom:8px;">
-              <input id="aiMemText" placeholder="添加规则，如：一件清芹就是13公斤水果西芹" style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter')aiMemAdd()" />
-              <button class="btn sm secondary" onclick="aiMemAdd()">＋ 记住</button>
-              <button class="btn sm ghost" onclick="loadAiMemories()">刷新</button>
+          <!-- 全部待办：按来源汇总 + 按紧急程度排好的处理清单 -->
+          <div class="eva-panel" id="evaPanelAll">
+            <div class="todo-grid" id="evaSources"></div>
+            <div class="card">
+              <div class="card-head"><h3><svg class="ic"><use href="#i-todo"/></svg> 需要你处理</h3><div class="grow"></div><span class="hint" id="evaAllHint"></span></div>
+              <div id="evaAllList"></div>
             </div>
-            <div id="aiMemList" class="ai-mem-list"><span class="muted">加载中…</span></div>
-          </details>
+          </div>
 
-          <div class="card eva-panel" id="evaPanelAi">
-            <div class="card-head">
-              <h3>
-                <svg class="ic"><use href="#i-ai"/></svg> AI 识别队列
-                <button type="button" class="help-btn" data-help="后台逐条识别队列（票据图片约 1~2 分钟/张）。识别成功后自动归入入库/出库/盘点待办，点击任务可核对修改。">?</button>
-              </h3>
-              <div class="grow"></div>
-              <button class="btn sm secondary" onclick="evaRunQueue()"><svg class="ic"><use href="#i-ai"/></svg> 继续识别</button>
+          <!-- AI 识别：二级切换 队列 / 入库 / 出库 / 盘点 -->
+          <div id="evaAiWrap" style="display:none;">
+            <div class="seg eva-subseg" id="evaSubSeg">
+              <button class="seg-item active" data-tab="ai" onclick="evaTab('ai')">识别队列<span class="badge" id="evaTabAiQ"></span></button>
+              <button class="seg-item" data-tab="in" onclick="evaTab('in')">入库<span class="badge" id="evaTabIn"></span></button>
+              <button class="seg-item" data-tab="out" onclick="evaTab('out')">出库<span class="badge" id="evaTabOut"></span></button>
+              <button class="seg-item" data-tab="st" onclick="evaTab('st')">盘点<span class="badge" id="evaTabSt"></span></button>
             </div>
-            <div class="inline-live" id="evaLiveCard" style="display:none;">
-              <div class="card-head compact">
-                <h3>⏳ 正在识别 <span class="hint" id="evaLiveHead"></span></h3>
-                <button class="btn sm secondary" onclick="evaCancelCurrent()"><svg class="ic"><use href="#i-x"/></svg> 取消</button>
+            <div class="stat-grid" id="evaStats"></div>
+
+            <details class="ai-mem" id="aiMemBox">
+              <summary><b>AI 记忆</b><span class="muted" id="aiMemCount"></span><span class="muted">· 自动记住别名与装箱换算规则</span></summary>
+              <div class="toolbar" style="margin-top:10px;margin-bottom:8px;">
+                <input id="aiMemText" placeholder="添加规则，如：一件清芹就是13公斤水果西芹" style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter')aiMemAdd()" />
+                <button class="btn sm secondary" onclick="aiMemAdd()">＋ 记住</button>
+                <button class="btn sm ghost" onclick="loadAiMemories()">刷新</button>
               </div>
-              <div class="ai-think-stage" id="evaLiveStage"></div>
-              <pre class="ai-think-body eva-live-think" id="evaLiveThink"></pre>
+              <div id="aiMemList" class="ai-mem-list"><span class="muted">加载中…</span></div>
+            </details>
+
+            <div class="card eva-panel" id="evaPanelAi">
+              <div class="card-head">
+                <h3>
+                  <svg class="ic"><use href="#i-ai"/></svg> AI 识别队列
+                  <button type="button" class="help-btn" data-help="后台逐条识别队列（票据图片约 1~2 分钟/张）。识别成功后自动归入入库/出库/盘点待办，点击任务可核对修改。">?</button>
+                </h3>
+                <div class="grow"></div>
+                <button class="btn sm secondary" onclick="evaRunQueue()"><svg class="ic"><use href="#i-ai"/></svg> 继续识别</button>
+              </div>
+              <div class="inline-live" id="evaLiveCard" style="display:none;">
+                <div class="card-head compact">
+                  <h3>⏳ 正在识别 <span class="hint" id="evaLiveHead"></span></h3>
+                  <button class="btn sm secondary" onclick="evaCancelCurrent()"><svg class="ic"><use href="#i-x"/></svg> 取消</button>
+                </div>
+                <div class="ai-think-stage" id="evaLiveStage"></div>
+                <pre class="ai-think-body eva-live-think" id="evaLiveThink"></pre>
+              </div>
+              <div id="evaAiList"></div>
             </div>
-            <div id="evaAiList"></div>
+
+            <div class="card eva-panel" id="evaPanelIn" style="display:none;">
+              <div class="card-head">
+                <h3>
+                  <svg class="ic"><use href="#i-in"/></svg> 入库待办
+                  <button type="button" class="help-btn" data-help="点击单条核对修改，或勾选后批量提交（按每行单据日期生成入库单）。">?</button>
+                </h3>
+                <div class="grow"></div>
+                <button class="btn green" onclick="evaSubmitChecked('inbound')"><svg class="ic"><use href="#i-check"/></svg> 批量提交入库</button>
+              </div>
+              <div id="evaInList"></div>
+            </div>
+
+            <div class="card eva-panel" id="evaPanelOut" style="display:none;">
+              <div class="card-head">
+                <h3>
+                  <svg class="ic"><use href="#i-out"/></svg> 出库待办
+                  <button type="button" class="help-btn" data-help="AI 识别的出库记录，支持逐条核对或勾选批量提交。">?</button>
+                </h3>
+                <div class="grow"></div>
+                <button class="btn green" onclick="evaSubmitChecked('outbound')"><svg class="ic"><use href="#i-check"/></svg> 批量提交出库</button>
+              </div>
+              <div id="evaOutList"></div>
+            </div>
+
+            <div class="card eva-panel" id="evaPanelSt" style="display:none;">
+              <div class="card-head">
+                <h3>
+                  <svg class="ic"><use href="#i-sliders"/></svg> 盘点待办
+                  <button type="button" class="help-btn" data-help="将「实盘数」改为实际数量，系统自动按「实盘数 − 当前库存」调整库存，提交后可在盘点记录中回退。">?</button>
+                </h3>
+                <div class="grow"></div>
+                <button class="btn green" onclick="evaSubmitChecked('stocktake')"><svg class="ic"><use href="#i-check"/></svg> 批量提交盘点</button>
+              </div>
+              <div id="evaStList"></div>
+            </div>
           </div>
 
-          <div class="card eva-panel" id="evaPanelIn" style="display:none;">
+          <!-- 聚水潭：新商品没规则匹配 / 要验证码 -->
+          <div class="card eva-panel" id="evaPanelJst" style="display:none;">
             <div class="card-head">
-              <h3>
-                <svg class="ic"><use href="#i-in"/></svg> 入库待办
-                <button type="button" class="help-btn" data-help="点击单条核对修改，或勾选后批量提交（按每行单据日期生成入库单）。">?</button>
-              </h3>
+              <h3><svg class="ic"><use href="#i-todo"/></svg> 聚水潭待办</h3>
               <div class="grow"></div>
-              <button class="btn green" onclick="evaSubmitChecked('inbound')"><svg class="ic"><use href="#i-check"/></svg> 批量提交入库</button>
+              <span class="hint">自动出库 / 导入聚水潭出库单时遇到「新商品没规则匹配」「要验证码」都在这里处理，处理完系统自动接着重跑</span>
             </div>
-            <div id="evaInList"></div>
+            <div id="jstPendingList"></div>
           </div>
 
-          <div class="card eva-panel" id="evaPanelOut" style="display:none;">
+          <!-- 京东 POP：SKU 未匹配 -->
+          <div class="card eva-panel" id="evaPanelPop" style="display:none;">
             <div class="card-head">
-              <h3>
-                <svg class="ic"><use href="#i-out"/></svg> 出库待办
-                <button type="button" class="help-btn" data-help="AI 识别的出库记录，支持逐条核对或勾选批量提交。">?</button>
-              </h3>
+              <h3><svg class="ic"><use href="#i-todo"/></svg> 京东 POP · SKU 未匹配</h3>
               <div class="grow"></div>
-              <button class="btn green" onclick="evaSubmitChecked('outbound')"><svg class="ic"><use href="#i-check"/></svg> 批量提交出库</button>
+              <button class="btn sm ghost" onclick="location.hash='#/settings?tab=jstauto'">去自动出库设置（立即导入）</button>
             </div>
-            <div id="evaOutList"></div>
-          </div>
-
-          <div class="card eva-panel" id="evaPanelSt" style="display:none;">
-            <div class="card-head">
-              <h3>
-                <svg class="ic"><use href="#i-sliders"/></svg> 盘点待办
-                <button type="button" class="help-btn" data-help="将「实盘数」改为实际数量，系统自动按「实盘数 − 当前库存」调整库存，提交后可在盘点记录中回退。">?</button>
-              </h3>
-              <div class="grow"></div>
-              <button class="btn green" onclick="evaSubmitChecked('stocktake')"><svg class="ic"><use href="#i-check"/></svg> 批量提交盘点</button>
-            </div>
-            <div id="evaStList"></div>
+            <div id="evaPopBox"></div>
           </div>
         </section>
 
@@ -412,7 +449,7 @@
                 <div class="dropdown-menu">
                   <button onclick="openBatchModal('outbound')"><svg class="ic"><use href="#i-out"/></svg> 批量出库</button>
                   <button onclick="openBatchModal('jushuitan')"><svg class="ic"><use href="#i-download"/></svg> 导入聚水潭</button>
-                  <button id="jstPendingBtn" onclick="openJstPending()"><svg class="ic"><use href="#i-todo"/></svg> 聚水潭待办</button>
+                  <button id="jstPendingBtn" onclick="goTodo('all')"><svg class="ic"><use href="#i-todo"/></svg> 待办中心</button>
                 </div>
               </div>
               <button class="btn" onclick="openDrawer('outboundDrawer')"><svg class="ic"><use href="#i-plus"/></svg> 新增出库</button>
@@ -1503,7 +1540,7 @@
 
                   <div class="grid-2">
                     <div class="card">
-                      <div class="card-head"><h3>SKU 未匹配待办</h3><div class="grow"></div><button class="btn sm ghost" onclick="loadPopPending()"><svg class="ic"><use href="#i-refresh"/></svg></button></div>
+                      <div class="card-head"><h3>SKU 未匹配待办</h3><div class="grow"></div><button class="btn sm ghost" onclick="goTodo('pop')">去待办中心</button><button class="btn sm ghost" onclick="refreshPopPending()"><svg class="ic"><use href="#i-refresh"/></svg></button></div>
                       <div id="popPendingBox"></div>
                     </div>
                     <div class="card">
