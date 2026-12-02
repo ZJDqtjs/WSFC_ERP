@@ -182,15 +182,20 @@ def preview_brush_out(
 
     revert: list[dict] = []
     origin: dict[str, str] = {}
+    seen_docs: set[str] = set()
+    fee_docs: set[str] = set()
     fee_default = round(float(DEFAULT_BRUSH_FEE), 2)
     for d in drafts:
         origin[d.doc_no] = d.warehouse or ""
-        # 仓储方本身就是放单仓 → 正常刷单流程，不需要回冲
-        if not is_brush_warehouse(d.warehouse):
+        # 仓储方本身就是放单仓 → 正常刷单流程，不需要回冲；拆单后同号多张，只查一次
+        if not is_brush_warehouse(d.warehouse) and d.doc_no not in seen_docs:
+            seen_docs.add(d.doc_no)
             for r in _find_existing_any(db, d.doc_no):
                 revert.append({**r, "doc_no": d.doc_no})
         d.warehouse = target          # 统一按放单仓入账（刷单口径）
-        d.brush_fee_auto = fee_default
+        # 拆单后同一张聚水潭单会出多张刷单单：固定费只预填在第一张上，避免重复计
+        d.brush_fee_auto = 0.0 if d.doc_no in fee_docs else fee_default
+        fee_docs.add(d.doc_no)
 
     return {
         "orders": [d.model_dump() for d in drafts],
@@ -324,11 +329,14 @@ def confirm_brush_out(
                 pass
     revert_note = "；".join(notes)
 
-    # 3) 按刷单口径建单：仓储方强制为放单仓，固定费没填就带默认值
+    # 3) 按刷单口径建单：仓储方强制为放单仓，固定费没传就按默认值
+    fee_docs: set[str] = set()
     for o in data.orders:
         o.warehouse = target
-        if not float(o.brush_fee or 0):
-            o.brush_fee = round(float(DEFAULT_BRUSH_FEE), 2)
+        if o.brush_fee is None:
+            # 一张聚水潭单拆成多张时，固定费只给第一张（其余 0），避免同一单重复计
+            o.brush_fee = 0.0 if o.doc_no in fee_docs else round(float(DEFAULT_BRUSH_FEE), 2)
+        fee_docs.add(o.doc_no)
 
     res = _confirm_orders(db, user, data.orders, current_key=cur, strict_active=True)
     note = "由「出库/销售 → 刷单出库」确认"

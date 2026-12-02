@@ -553,9 +553,13 @@ class DraftOrder(BaseModel):
     # 单据就建在那个仓（收入/成本/利润都记那边），见 parse_jushuitan_draft 的 block_inactive。
     warehouse_key: str = ""
     warehouse_name: str = ""     # 预览用：warehouse_key 对应的分仓名（前端展示「建单到 XX 仓」）
+    # 预览用：这张单是一张聚水潭单按仓拆出来的（同一单号会有多张，各自建在对应分仓）
+    split: bool = False
     brush_fee_auto: float = 0.0  # 预览用：建议的「快递+包装固定费」= 上次填过的值（不放单仓为 0）
     brush_cost: float = 0.0      # 确认时回传：我刷这单的成本
-    brush_fee: float = 0.0       # 确认时回传：本单结算用的「快递+包装固定费」（0=用系统自动值）
+    # 确认时回传：本单结算用的「快递+包装固定费」。None=没传（后端按默认 3.6 兜底）；
+    # 传 0 表示这单明确不收费（同一张聚水潭单拆成多张时，只给第一张，避免固定费重复计）。
+    brush_fee: float | None = None
     lines: list[DraftLine] = []
 
 
@@ -1004,69 +1008,77 @@ def _wh_product_candidates(pool: WhPool, ext_name: str, warehouse: str | None) -
     return out
 
 
-def _route_to_warehouse(
+def _split_order_items(
     pool: WhPool, order: dict, order_items: list[tuple[str, float]],
     wh_choices: dict[str, str] | None, pick_out: list[dict],
-) -> tuple[str | None, str]:
-    """这单该建在哪个分仓：本仓能整单结算就用本仓；有停用/未建档商品就换别的仓。
+) -> tuple[list[tuple[str, list[dict]]], str]:
+    """把一单的商品按「能出库的仓」分流：[(仓key, [{name, qty, p}])]；分不了返回 ([], 理由)。
 
-    判定：本仓解析不出、或解析到的商品已停用（is_active=False）→ 该商品需要换仓；
-    - 用户选了仓（wh_choices[商品名]）→ 用它；
-    - 只有一个仓有启用的同名商品 → 自动用它（「自动关联上其他仓的关联结算」）；
-    - 多个仓都有 → 不猜，返回 None 让用户在预览弹窗里选。
-    返回 (分仓 key, 不能建单的理由)；pick_out 里追加需要用户选仓的商品明细。
+    每条商品单独定仓：本仓有启用的记录就用本仓；本仓没有 / 已停用 → 去别的分仓找启用的同名商品
+    （用户选了仓就用它，只有一个仓有就自动用，多个仓都有让用户选）。
+    同一单的商品落在多个仓时，确认出库会**拆成多张单**，各自建在对应分仓（收入按比例分过去）。
     """
     cur_db = pool.session(pool.current)
     cur_map = pool.mapping(pool.current)
     warehouse = order.get("warehouse")
-    bad: dict[str, list[dict]] = {}
-    for name, _q in order_items:
-        if name in bad:
-            continue
+    groups: dict[str, list[dict]] = {}
+    order_keys: list[str] = []
+    for name, qty in order_items:
         p = _resolve_jst_product(cur_db, cur_map, name, warehouse)
         if p and p.is_active is not False:
-            continue
-        cands = pool.candidates(name, warehouse)
-        bad[name] = cands
-        pick_out.append({
-            "external_code": name,
-            "reason": ("本仓的商品已停用" if p else "本仓没有这个商品"),
-            "candidates": cands,
-            "chosen": str((wh_choices or {}).get(name) or ""),
-        })
-    if not bad:
-        return pool.current, ""
-
-    picked: dict[str, str] = {}
-    for name, cands in bad.items():
-        keys = [c["wh_key"] for c in cands]
-        ch = str((wh_choices or {}).get(name) or "").strip()
-        if ch and ch in keys:
-            picked[name] = ch
-        elif ch:
-            return None, (f"「{name}」在你选的「{_wh_name_of(ch)}」没有启用的同名商品，"
-                          f"请换一个仓，或先到该仓建档 / 启用这个商品")
-        elif len(keys) == 1:
-            picked[name] = keys[0]
-        elif not keys:
-            return None, f"「{name}」在本仓和其它分仓都没有启用的同名商品，请先建档或启用后再导入"
+            key, prod = pool.current, p
         else:
-            return None, (f"「{name}」在 {len(keys)} 个分仓都有启用的同名商品"
-                          f"（{'、'.join(_wh_name_of(k) for k in keys)}），请在预览里选一个仓")
+            cands = pool.candidates(name, warehouse)
+            keys = [c["wh_key"] for c in cands]
+            pick_out.append({
+                "external_code": name,
+                "reason": ("本仓的商品已停用" if p else "本仓没有这个商品"),
+                "candidates": cands,
+                "chosen": str((wh_choices or {}).get(name) or ""),
+            })
+            ch = str((wh_choices or {}).get(name) or "").strip()
+            if ch and ch in keys:
+                key = ch
+            elif ch:
+                return [], (f"「{name}」在你选的「{_wh_name_of(ch)}」没有启用的同名商品，"
+                            f"请换一个仓，或先到该仓建档 / 启用这个商品")
+            elif len(keys) == 1:
+                key = keys[0]
+            elif not keys:
+                return [], f"「{name}」在本仓和其它分仓都没有启用的同名商品，请先建档或启用后再导入"
+            else:
+                return [], (f"「{name}」在 {len(keys)} 个分仓都有启用的同名商品"
+                            f"（{'、'.join(_wh_name_of(k) for k in keys)}），请在预览里选一个仓")
+            prod = _resolve_jst_product(pool.session(key), pool.mapping(key), name, warehouse, active_only=True)
+            if prod is None:   # 理论上不会（候选就是按这个查出来的），兜底
+                return [], f"「{name}」在「{_wh_name_of(key)}」解析不到，请重新解析或先修商品资料"
+        if key not in groups:
+            groups[key] = []
+            order_keys.append(key)
+        groups[key].append({"name": name, "qty": qty, "p": prod})
+    return [(k, groups[k]) for k in order_keys], ""
 
-    keys = sorted(set(picked.values()))
-    if len(keys) > 1:
-        return None, (f"这单的商品落在不同仓（{'、'.join(_wh_name_of(k) for k in keys)}），"
-                      f"请把它们选成同一个仓")
-    key = keys[0]
-    miss = []
-    for name, _q in order_items:
-        if not _resolve_jst_product(pool.session(key), pool.mapping(key), name, warehouse, active_only=True):
-            miss.append(name)
-    if miss:
-        return None, (f"「{_wh_name_of(key)}」缺少这些商品的启用记录："
-                      f"{'、'.join(dict.fromkeys(miss))}，请先在该仓建档/启用")
-    return key, ""
+
+def _split_shares(groups: list[tuple[str, list[dict]]], total: float) -> list[float]:
+    """拆单时把这张单的实收按「售价×数量」权重分到各仓（尾差给最后一组，保证合计不变）。"""
+    weights: list[float] = []
+    for _key, items in groups:
+        w = 0.0
+        for it in items:
+            p = it["p"]
+            unit, per_item = pick_jst_unit(p, it["name"])
+            qb = 0.0
+            if unit and per_item and unit in (p.conversions or {}):
+                qb = unit_to_base(p, unit, round(it["qty"] * per_item, 4))
+            price = float(p.sale_price or p.avg_cost or p.unit_cost or 0)
+            w += (price * qb) if (qb > 0 and price > 0) else (qb or float(it["qty"] or 1))
+        weights.append(w)
+    sum_w = sum(weights) or 1.0
+    out = [round(total * w / sum_w, 2) for w in weights]
+    diff = round(total - sum(out), 2)
+    if diff and out:
+        out[-1] = round(out[-1] + diff, 2)
+    return out
 
 
 
@@ -1160,19 +1172,33 @@ def parse_jushuitan_draft(file: UploadFile, db: Session, user: User, statuses: t
     unmatched_multi: dict[str, dict] = {}
     shop_deductions = _load_shop_deductions()
 
-    # 跨仓路由：本仓停用/未建档的商品 → 用别的仓的启用商品，单据建到那个仓
+    # 跨仓分流：每条商品单独定仓（本仓启用的留在本仓，停用/没建档的去别的仓），
+    # 同一单的商品分属多个仓时拆成多张单，各自建在对应分仓（收入按比例分过去）。
     cur_key = get_current_key()
     pool = WhPool(cur_key, db) if block_inactive else None
-    routes: dict[str, str] = {}
     wh_picks: list[dict] = []
     blocked: list[dict] = []
+    tasks: list[dict] = []      # {order, key, items, split}
     if pool:
         for o in orders:
-            key, why = _route_to_warehouse(pool, o, parse_jushuitan_name(o["name"]), wh_choices, wh_picks)
-            routes[o["doc_no"]] = key or ""
-            if not key:
+            groups, why = _split_order_items(pool, o, parse_jushuitan_name(o["name"]), wh_choices, wh_picks)
+            if not groups:
                 blocked.append({"doc": o["doc_no"], "reason": why})
                 failed.append({"doc": o["doc_no"], "reason": why, "level": "fail", "kind": "warehouse"})
+                continue
+            split = len(groups) > 1
+            total = float(o.get("amount") or 0)
+            shares = _split_shares(groups, total) if split else [total]
+            for (key, gitems), amount in zip(groups, shares):
+                part = dict(o)
+                part["amount"] = amount
+                tasks.append({
+                    "order": part, "key": key, "split": split,
+                    "items": [(it["name"], it["qty"]) for it in gitems],
+                })
+    else:
+        tasks = [{"order": o, "key": cur_key, "split": False,
+                  "items": parse_jushuitan_name(o["name"])} for o in orders]
 
     rule_map = _load_pack_rule_map(db)
     batch_unit_price = _collect_batch_unit_price(db, orders, mapping_by_code)
@@ -1182,22 +1208,24 @@ def parse_jushuitan_draft(file: UploadFile, db: Session, user: User, statuses: t
         """该分仓的 (会话, 编码关联, 一单多货规则, 同批次单价)：本仓用现成的，别仓按需加载并缓存。"""
         if not pool or key == cur_key:
             return cur_ctx
-        group = [o for o in orders if routes.get(o["doc_no"]) == key]
+        group = [t["order"] for t in tasks if t["key"] == key]
         return pool.session(key), pool.mapping(key), pool.rules(key), pool.prices(key, group)
 
     try:
-        for o in orders:
-            if pool and not routes.get(o["doc_no"]):
-                continue                       # 定不了仓：已记入 blocked，不出库（等用户选仓）
-            target_key = routes.get(o["doc_no"]) or cur_key
+        for t in tasks:
+            o = t["order"]
+            target_key = t["key"]
             tdb, tmap, trule, tprice = _ctx(target_key)
-            order_items = parse_jushuitan_name(o["name"])
+            order_items = t["items"]
             shop_rule = shop_deductions.get(o["shop"])
             rule = trule.get(_jst_combo_key(order_items))
+            if t["split"]:
+                # 拆单后每张只是原单的一部分，一单多货规则（按整单组合维护）不该套用
+                rule = None
             # 一单多货（一个出库单含 ≥2 种商品）未命中规则时，不再跳过（否则不扣库存），
             # 而是回退到下方“逐商品关联结算”路径：按每个商品的编码关联扣库存大类 + 关联结算清单扣包材/人工。
             # 例如「香菇干货500g*1,鹿茸菇干货500g*1」无 *1 打包规则时，仍会正常扣减两种干货的库存。
-            if not rule and len({n for n, _ in order_items}) > 1:
+            if not rule and not t["split"] and len({n for n, _ in order_items}) > 1:
                 entry = unmatched_multi.setdefault(o["doc_no"], {"doc_no": o["doc_no"], "items": []})
                 for n, q in order_items:
                     base = next((it for it in entry["items"] if it["external_code"] == n), None)
@@ -1246,6 +1274,7 @@ def parse_jushuitan_draft(file: UploadFile, db: Session, user: User, statuses: t
                         pack_fee=round(labor, 2), pack_rule_id=rule.id, pack_rule_name=rule.name,
                         pack_lines=pack_lines, lines=draft_lines, warehouse=o["warehouse"],
                         warehouse_key=(target_key if pool else ""), warehouse_name=(_wh_name_of(target_key) if pool else ""),
+                        split=t["split"],
                     )
                 )
                 continue
@@ -1347,9 +1376,12 @@ def parse_jushuitan_draft(file: UploadFile, db: Session, user: User, statuses: t
                     doc_no=o["doc_no"], date=o["date"],
                     customer=o["customer"] or o["shop"],
                     operator=o["seller"] or user.name,
-                    remark=f"聚水潭导入 单{o['doc_no']} {o['express']}{o['track']}{_shop_deduction_note(shop_rule) if deducted else ''}",
+                    remark=(f"聚水潭导入 单{o['doc_no']} {o['express']}{o['track']}"
+                            f"{'（拆单·' + _wh_name_of(target_key) + '）' if t['split'] else ''}"
+                            f"{_shop_deduction_note(shop_rule) if deducted else ''}"),
                     pack_fee=0.0, lines=draft_lines, warehouse=o["warehouse"],
                     warehouse_key=(target_key if pool else ""), warehouse_name=(_wh_name_of(target_key) if pool else ""),
+                    split=t["split"],
                 )
             )
     finally:
@@ -1360,9 +1392,12 @@ def parse_jushuitan_draft(file: UploadFile, db: Session, user: User, statuses: t
     # 「快递+包装固定费」不做出库试算（刷单单不出货、没有自动成本），逐单预填默认值 3.6，
     # 用户可逐单改；确认时以用户传回的 brush_fee 为准。
     fee_default = _brush_fee_default()
+    seen_fee_docs: set[str] = set()
     for d in drafts:
         if is_brush_warehouse(d.warehouse):
-            d.brush_fee_auto = fee_default
+            # 一张聚水潭单拆成多张出库单时，固定费只给第一张（其余默认 0，用户可逐张改）
+            d.brush_fee_auto = 0.0 if d.doc_no in seen_fee_docs else fee_default
+            seen_fee_docs.add(d.doc_no)
     # 组装未关联商品明细：附带推荐候选，供导入页手动匹配
     unmapped_list = [
         {**unmapped_detail[code], "suggest": _suggest_candidates(db, code)}

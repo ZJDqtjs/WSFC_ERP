@@ -1735,8 +1735,10 @@ function brushRowsHtml(orders) {
     const whNote = (o.warehouse_key && o.warehouse_key !== curWh)
       ? `<div class="muted" style="font-size:11px;color:var(--brand);">建单到 ${esc(o.warehouse_name || o.warehouse_key)}</div>`
       : "";
-    // 「快递+包装」默认预填（后端 brush_fee_auto = brush.DEFAULT_BRUSH_FEE，通常 3.6），可逐单改
-    const fee = +(o.brush_fee_auto || 0) || +(window.__BRUSH_DEFAULT_FEE__ || 0);
+    // 「快递+包装」默认预填；后端明确给 0（拆单后续单）时不能回落成默认值，否则固定费会重复
+    const fee = (o.brush_fee_auto !== null && o.brush_fee_auto !== undefined)
+      ? +o.brush_fee_auto
+      : +(window.__BRUSH_DEFAULT_FEE__ || 0);
     // 同一张聚水潭单拆成多仓多单时单号会重复，用「单号@仓」做行标识，逐单填的金额才不会串
     const rowKey = `${o.doc_no || ""}@${o.warehouse_key || curWh}`;
     return `<tr class="brush-row" data-key="${esc(rowKey)}" data-income="${income.toFixed(2)}">
