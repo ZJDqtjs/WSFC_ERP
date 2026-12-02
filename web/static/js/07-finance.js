@@ -17,25 +17,29 @@ const adPrepayNote = (o) => {
 };
 
 /* =============== 报表统计区间偏好 ===============
-   财务报表选过的区间存本机，其他收支页打开时直接跟随。
+   财务报表选过的区间存本次会话，其他收支页打开时直接跟随。
    默认统一为「昨天」：京东账单每天 19:00 才出，当天大部分时间看「今天」都是 0，
    所以打开就落在昨天这一整天；想看别的区间点「今天 / 本月 / 全部」照常。
    只有财务报表写、其他收支读：其他收支页有「全部」（清空区间），
    写回去会把财务报表也拉成无界区间，所以不反向同步。
-   key 加 v3：让浏览器里旧版存下的区间（可能停在今天 / 很早以前的月份）失效一次，
-   老用户升级后也能直接落到新的「昨天」默认值；之后用户改的区间照常记住。 */
+   存储用 sessionStorage（不是 localStorage）：每个新会话（新标签页 / 关掉重开）都
+   从默认「昨天」开始，不会把上次停在本月 / 全部的大区间带进新会话 —— 全仓整月汇总
+   要 6 秒左右，新用户一进来不该先干等；同一个会话里切页、刷新仍保留上次选过的区间。
+   key 加 v3：让浏览器里旧版存下的区间（可能停在今天 / 很早以前的月份）失效一次。 */
 const REPORT_RANGE_KEY = "erp_report_range_v3";
 const DATE_STR = /^\d{4}-\d{2}-\d{2}$/;
+// 区间改为按会话保存后，清掉旧版留在 localStorage 里的跨会话区间，避免它继续被读到
+try { localStorage.removeItem(REPORT_RANGE_KEY); } catch (e) { /* 隐私模式忽略 */ }
 
 function saveReportRange(from, to) {
   if (!from || !to) return;   // 「全部」不写回，保留上一次的有界区间
-  try { localStorage.setItem(REPORT_RANGE_KEY, JSON.stringify([from, to])); } catch (e) { /* 隐私模式忽略 */ }
+  try { sessionStorage.setItem(REPORT_RANGE_KEY, JSON.stringify([from, to])); } catch (e) { /* 隐私模式忽略 */ }
 }
 
-/** 已存过的报表区间；没存过或格式不对返回 null（调用方回落到各自默认值） */
+/** 本次会话存过的报表区间；没存过或格式不对返回 null（调用方回落到各自默认值） */
 function savedReportRange() {
   try {
-    const v = JSON.parse(localStorage.getItem(REPORT_RANGE_KEY) || "null");
+    const v = JSON.parse(sessionStorage.getItem(REPORT_RANGE_KEY) || "null");
     if (Array.isArray(v) && DATE_STR.test(v[0] || "") && DATE_STR.test(v[1] || "") && v[0] <= v[1]) return v;
   } catch (e) { /* 脏数据按未存过处理 */ }
   return null;
@@ -322,7 +326,7 @@ async function loadReport() {
 
 async function _loadReportInner() {
   REP_CASH = null;   // 区间/分仓变了，现金流缓存作废（切到现金流页时再按需加载）
-  // 首次进入沿用上次查过的区间（存本机，其他收支页会跟着它）；没存过默认昨天
+  // 本次会话首次进入沿用上次查过的区间（存 sessionStorage，其他收支页会跟着它）；新会话默认昨天
   if (!reportInited) {
     reportInited = true;
     const saved = savedReportRange();
