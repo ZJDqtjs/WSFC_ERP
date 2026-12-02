@@ -795,6 +795,12 @@ function renderReportGoods() {
   };
   // 重量（kg）：后端给的是净重 kg（口径与出库结算快递费一致），保留 2 位；0 用「—」占位
   const fmtKg = (v) => { const n = Number(v) || 0; return n ? n.toFixed(2) : "—"; };
+  // 每件均值：金额 ÷ 销量，在金额下面加一行灰色小字（无销量时不显示）
+  const perPiece = (v, qty) => {
+    const n = Number(qty) || 0;
+    if (!n) return "";
+    return `<div class="muted" style="font-size:11px;font-weight:400;" title="每件均值 = 金额 ÷ 销量">${fmtMoney((Number(v) || 0) / n)}/件</div>`;
+  };
   if (!prodRows.length) {
     pt.innerHTML = `<tr><td class="empty" colspan="10">${all.length ? `没有匹配「${esc(kw)}」的商品，换个关键词试试` : "本期无销售"}</td></tr>`;
     pt._rows = [];
@@ -851,11 +857,11 @@ function renderReportGoods() {
       <td>${wayCell}</td>
       <td class="num mono">${fmtNum(p.qty)}${p.unit ? esc(p.unit) : ""}</td>
       <td class="num mono">${fmtKg(p.weight_kg)}</td>
-      <td class="num mono">${fmtMoney((Number(p.amount) || 0) + settle)}${settle ? `<div class="muted" style="font-size:11px;" title="客户随货款一起付的包材/人工/快递费（成本里已含，收入侧也计一笔）">含代收 ${fmtMoney(settle)}</div>` : ""}</td>
-      <td class="num mono">${fmtMoney(total)}</td>
-      <td class="num mono">${fmtMoney(goods)}</td>
+      <td class="num mono">${fmtMoney((Number(p.amount) || 0) + settle)}${settle ? `<div class="muted" style="font-size:11px;" title="客户随货款一起付的包材/人工/快递费（成本里已含，收入侧也计一笔）">含代收 ${fmtMoney(settle)}</div>` : ""}${perPiece(rowRevenue, p.qty)}</td>
+      <td class="num mono">${fmtMoney(total)}${perPiece(total, p.qty)}</td>
+      <td class="num mono">${fmtMoney(goods)}${perPiece(goods, p.qty)}</td>
       <td class="num muted">${goodsRate == null ? "—" : goodsRate.toFixed(1) + "%"}</td>
-      <td class="num mono" style="color:${color}">${fmtMoney(gp)}</td>
+      <td class="num mono" style="color:${color}">${fmtMoney(gp)}${perPiece(gp, p.qty)}</td>
       <td class="num mono" style="color:${color}">${gpRateOf(p)}</td></tr>`;
     }).join("") + `</tbody>
     <tfoot><tr>
@@ -863,11 +869,11 @@ function renderReportGoods() {
       <td></td>
       <td class="num mono"><b>${fmtNum(sum.qty)}</b></td>
       <td class="num mono"><b>${fmtKg(sum.weight)}</b></td>
-      <td class="num mono"><b>${fmtMoney(sum.amount + sum.settle)}</b>${sum.settle ? `<div class="muted" style="font-size:11px;">含代收 ${fmtMoney(sum.settle)}</div>` : ""}</td>
-      <td class="num mono"><b>${fmtMoney(sum.cogs)}</b></td>
-      <td class="num mono"><b>${fmtMoney(sum.goods)}</b></td>
+      <td class="num mono"><b>${fmtMoney(sum.amount + sum.settle)}</b>${sum.settle ? `<div class="muted" style="font-size:11px;">含代收 ${fmtMoney(sum.settle)}</div>` : ""}${perPiece(sum.amount + sum.settle, sum.qty)}</td>
+      <td class="num mono"><b>${fmtMoney(sum.cogs)}</b>${perPiece(sum.cogs, sum.qty)}</td>
+      <td class="num mono"><b>${fmtMoney(sum.goods)}</b>${perPiece(sum.goods, sum.qty)}</td>
       <td class="num mono"><b>${sumGoodsRate == null ? "—" : sumGoodsRate.toFixed(1) + "%"}</b></td>
-      <td class="num mono" style="color:${sumColor}"><b>${fmtMoney(sumGp)}</b></td>
+      <td class="num mono" style="color:${sumColor}"><b>${fmtMoney(sumGp)}</b>${perPiece(sumGp, sum.qty)}</td>
       <td class="num mono" style="color:${sumColor}"><b>${sum.amount + sum.settle ? ((sumGp / (sum.amount + sum.settle)) * 100).toFixed(1) + "%" : "—"}</b></td>
     </tr></tfoot>`;
   pt._rows = prodRows;
