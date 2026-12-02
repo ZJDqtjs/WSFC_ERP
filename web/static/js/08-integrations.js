@@ -22,6 +22,80 @@ function jstWindowChanged() {
   jstSetText("jstWindowHelp", fixedFrom && fixedTo ? "　⚠ 已填固定区间，将覆盖上面的时间段规则" : "");
 }
 
+/* ---------- 本分仓定时规则：没有「保存」按钮，改完即存 ----------
+   导出时间段 / 执行时间 / 目标分仓 / 固定区间等一改就自动提交（500ms 防抖），
+   不用再跑回上面的账号卡片点「保存」。 */
+let JST_WH_SAVE_TIMER = null;
+let JST_WH_SAVE_SEQ = 0;
+let JST_WH_BOUND = false;
+
+function jstWhHint(text, bad) {
+  const el = $("jstWhSaveHint");
+  if (!el) return;
+  el.textContent = text || "";
+  el.style.color = bad ? "#d9534f" : "";
+}
+
+function jstWhPayload() {
+  const sel = $("jstTargets");
+  return {
+    enabled: !!$("jstEnabled")?.checked,
+    targets: [...(sel?.selectedOptions || [])].filter((x) => x.value)
+      .map((x) => ({ co_id: x.value, name: x.dataset.name || x.textContent })),
+    window: $("jstWindow")?.value || "yesterday",
+    fixed_from: ($("jstFixedFrom")?.value || "").replace("T", " "),
+    fixed_to: ($("jstFixedTo")?.value || "").replace("T", " "),
+    schedule: ($("jstSchedule")?.value || "").split(",").map((s) => s.trim()).filter(Boolean),
+    jitter_minutes: Number($("jstJitter")?.value || 0),
+    operator: ($("jstOperator")?.value || "").trim(),
+    auto_import: !!$("jstAutoImport")?.checked,
+    skip_imported: !!$("jstSkipImported")?.checked,
+  };
+}
+
+function scheduleJstWhSave() {
+  if (JST_WH_SAVE_TIMER) clearTimeout(JST_WH_SAVE_TIMER);
+  jstWhHint("正在保存…");
+  JST_WH_SAVE_TIMER = setTimeout(saveJstWhAuto, 500);
+}
+
+async function saveJstWhAuto() {
+  JST_WH_SAVE_TIMER = null;
+  const seq = ++JST_WH_SAVE_SEQ;
+  const wh = jstWhPayload();
+  // 固定区间只改了一头：按「留空」存（后端要求成对；也让清空固定区间真的生效）
+  const partial = !!wh.fixed_from !== !!wh.fixed_to;
+  if (partial) wh.fixed_from = wh.fixed_to = "";
+  try {
+    const d = await api("/api/jst-auto/settings", "POST", { warehouse: wh });
+    if (seq !== JST_WH_SAVE_SEQ) return;   // 有更新的保存在后头，别用旧响应覆盖
+    JST_AUTO = d || JST_AUTO;
+    renderJstNextRuns((d && d.warehouse) || wh);
+    jstWhHint(partial ? "固定区间要起止都填才生效，已按留空保存"
+                      : `已自动保存 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`, partial);
+  } catch (e) {
+    if (seq !== JST_WH_SAVE_SEQ) return;
+    jstWhHint("自动保存失败：" + e.message, true);
+  }
+}
+
+function bindJstWhAutosave() {
+  if (JST_WH_BOUND) return;
+  JST_WH_BOUND = true;
+  ["jstEnabled", "jstTargets", "jstWindow", "jstOperator", "jstSchedule",
+   "jstJitter", "jstFixedFrom", "jstFixedTo", "jstAutoImport", "jstSkipImported"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("change", scheduleJstWhSave);
+  });
+}
+
+function renderJstNextRuns(wh) {
+  const jit = Number((wh || {}).jitter_minutes || 0);
+  jstSetText("jstNextRuns", (JST_AUTO.next_runs || []).length
+    ? `下次执行：${JST_AUTO.next_runs.join("、")}` + (jit ? `（已开启 ±${jit} 分钟随机浮动）` : "")
+    : ((wh || {}).enabled ? "⚠ 已启用定时但没填执行时间，不会自动跑" : "未启用定时（仍可手动执行）"));
+}
+
 function renderJstStatus(st, last) {
   const lines = [];
   if (st && st.scheduler === false) {
@@ -117,10 +191,9 @@ function fillJstAuto(d) {
   JST_PENDING_N = JST_AUTO.pending_count || 0;   // 状态区据此显示「去处理」按钮
   renderJstTargets(wh.targets || []);
   jstWindowChanged();
-  const jit = Number(wh.jitter_minutes || 0);
-  jstSetText("jstNextRuns", (JST_AUTO.next_runs || []).length
-    ? `下次执行：${JST_AUTO.next_runs.join("、")}` + (jit ? `（已开启 ±${jit} 分钟随机浮动）` : "")
-    : (wh.enabled ? "⚠ 已启用定时但没填执行时间，不会自动跑" : "未启用定时（仍可手动执行）"));
+  renderJstNextRuns(wh);
+  bindJstWhAutosave();
+  if (!($("jstWhSaveHint")?.textContent || "").trim()) jstWhHint("改动会自动保存");
   renderJstStatus(JST_AUTO.status || {}, JST_AUTO.last_run || {});
   if ((JST_AUTO.status || {}).running) startJstPoll(); else loadJstHistory();
 }
@@ -212,6 +285,13 @@ async function refreshJstStatus() {
   } catch (e) { toast("读取状态失败：" + e.message); }
 }
 
+/* 文件名太多时只列前 3 个：古法导入归集后可能带上百个文件名，全列出来会把表格撑爆 */
+function jstFilesBrief(files) {
+  const list = (files || []).filter(Boolean);
+  if (!list.length) return "";
+  return list.length > 3 ? `${list.slice(0, 3).join("、")} 等 ${list.length} 个文件` : list.join("、");
+}
+
 async function loadJstHistory() {
   const t = $("jstHistoryTable");
   if (!t) return;
@@ -224,14 +304,15 @@ async function loadJstHistory() {
       </tr></thead><tbody>` +
       (rows.length ? rows.map((r) => {
         const s = r.stats || {};
+        const n = Number(r.count || 0);
         return `<tr>
           <td class="mono">${esc(r.at || "")}</td>
-          <td>${esc(r.trigger || "")}</td>
+          <td>${esc(r.trigger || "")}${n > 1 ? `<div class="muted" style="font-size:11px;">归集 ${n} 次</div>` : ""}</td>
           <td>${r.ok ? '<span class="badge in">成功</span>' : '<span class="badge out">失败</span>'}</td>
           <td class="mono">${esc(r.window || "")}</td>
           <td class="num">${s.created != null ? s.created : "—"}</td>
           <td class="num">${s.duplicate_skipped != null ? s.duplicate_skipped : "—"}</td>
-          <td>${esc(r.message || "")}${(r.files || []).length ? `<div class="muted mono" style="font-size:11px;">${esc(r.files.join("、"))}</div>` : ""}</td>
+          <td>${esc(r.message || "")}${(r.files || []).length ? `<div class="muted mono" style="font-size:11px;">${esc(jstFilesBrief(r.files))}</div>` : ""}</td>
         </tr>`;
       }).join("") : `<tr><td colspan="7" class="empty">还没有执行记录</td></tr>`) + `</tbody>`;
   } catch (e) { /* 忽略：历史读不到不影响设置 */ }

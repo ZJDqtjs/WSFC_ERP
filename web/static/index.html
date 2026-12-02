@@ -1473,6 +1473,7 @@
                       <button class="btn sm green" onclick="runJstAuto(false)">立即执行</button>
                       <button class="btn sm secondary" onclick="runJstAuto(true)">只导出试跑</button>
                       <button class="btn sm ghost" onclick="refreshJstStatus()">刷新状态</button>
+                      <span class="muted" id="jstWhSaveHint" style="font-size:11.5px;"></span>
                     </div>
                     <div id="jstRunStatus" class="muted" style="white-space:pre-wrap;margin-top:8px;"></div>
                   </div>
@@ -1614,24 +1615,23 @@
         <section id="page-deduction" class="page">
           <div class="page-subbar">
             <div class="seg" id="deducTabSeg">
-              <button class="seg-item active" data-panel="deduc-panel-cat" onclick="switchDeducTab(this)">商品类目扣点</button>
+              <button class="seg-item active" data-panel="deduc-panel-shop" onclick="switchDeducTab(this)">店铺扣点规则</button>
               <button class="seg-item" data-panel="deduc-panel-wh" onclick="switchDeducTab(this)">入仓品扣点</button>
-              <button class="seg-item" data-panel="deduc-panel-shop" onclick="switchDeducTab(this)">店铺扣点规则</button>
+              <button class="seg-item" data-panel="deduc-panel-cat" onclick="switchDeducTab(this)">商品类目扣点</button>
             </div>
           </div>
 
-          <div id="deduc-panel-cat">
+          <div id="deduc-panel-shop">
             <div class="card">
               <div class="card-head">
                 <h3>
-                  商品类目扣点
-                  <button type="button" class="help-btn" data-help="入库时按 原价 × (1 − 扣点%) 折算为入库成本，影响库存均价与利润。">?</button>
+                  店铺扣点规则
+                  <button type="button" class="help-btn" data-help="聚水潭订单导入时按店铺名称扣减卖家实收，保存后立即生效。">?</button>
                 </h3>
                 <div class="grow"></div>
-                <button class="btn sm ghost" onclick="loadDeductionPage()"><svg class="ic"><use href="#i-refresh"/></svg></button>
-                <button class="btn sm green" onclick="deducAdd()"><svg class="ic"><use href="#i-plus"/></svg> 新增扣点</button>
+                <button class="btn sm green" onclick="shopDeducAdd()"><svg class="ic"><use href="#i-plus"/></svg> 新增店铺扣点</button>
               </div>
-              <div class="table-wrap"><table id="deducTable"></table></div>
+              <div class="table-wrap"><table id="shopDeducTable"></table></div>
             </div>
           </div>
 
@@ -1651,17 +1651,18 @@
             </div>
           </div>
 
-          <div id="deduc-panel-shop" style="display:none;">
+          <div id="deduc-panel-cat" style="display:none;">
             <div class="card">
               <div class="card-head">
                 <h3>
-                  店铺扣点规则
-                  <button type="button" class="help-btn" data-help="聚水潭订单导入时按店铺名称扣减卖家实收，保存后立即生效。">?</button>
+                  商品类目扣点
+                  <button type="button" class="help-btn" data-help="入库时按 原价 × (1 − 扣点%) 折算为入库成本，影响库存均价与利润。">?</button>
                 </h3>
                 <div class="grow"></div>
-                <button class="btn sm green" onclick="shopDeducAdd()"><svg class="ic"><use href="#i-plus"/></svg> 新增店铺扣点</button>
+                <button class="btn sm ghost" onclick="loadDeductionPage()"><svg class="ic"><use href="#i-refresh"/></svg></button>
+                <button class="btn sm green" onclick="deducAdd()"><svg class="ic"><use href="#i-plus"/></svg> 新增扣点</button>
               </div>
-              <div class="table-wrap"><table id="shopDeducTable"></table></div>
+              <div class="table-wrap"><table id="deducTable"></table></div>
             </div>
           </div>
         </section>

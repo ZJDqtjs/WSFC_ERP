@@ -29,7 +29,15 @@ from ..models import Outbound, User
 from . import settings as st
 from .client import BASE_URL, JstSession, NotLoggedIn
 from .config import JstConfig, parse_datetime, parse_schedule, resolve_window
-from .exporter import EXPORT_PAGE_PATH, SALEOUT_PATH, PAGE_QUERY, ExportError, Exporter, check_sms_code
+from .exporter import (
+    EXPORT_PAGE_PATH,
+    PAGE_QUERY,
+    SALEOUT_PATH,
+    ExportError,
+    Exporter,
+    NoDataError,
+    check_sms_code,
+)
 from .login import CaptchaRequired, LoginError, login, parse_warehouses
 
 log = logging.getLogger("jst")
@@ -400,16 +408,35 @@ def run_once(
         result["window"] = f"{rng[0]:%Y-%m-%d %H:%M} ~ {rng[1]:%Y-%m-%d %H:%M}"
 
         out_dir = export_dir(key)
+        empty: list[dict[str, str]] = []   # 本区间没有出库单的分仓（跳过，不影响其它仓）
         for t in targets:
             co_id = str(t.get("co_id"))
             name = t.get("name") or co_id
             _set_state(step=f"正在导出聚水潭分仓「{name}」…")
             cfg = _build_config(key, co_id, out_dir)
-            with Exporter(cfg, on_cookie=st.set_cookie) as exporter:
-                files.append(exporter.export_with_retries(*rng))
+            try:
+                with Exporter(cfg, on_cookie=st.set_cookie) as exporter:
+                    files.append(exporter.export_with_retries(*rng))
+            except NoDataError:
+                # 这个仓这段时间没有出库单：跳过继续导别的仓（以前会把整轮判失败，已导的也白导）
+                empty.append({"co_id": co_id, "name": name})
+                log.info("聚水潭分仓「%s」在 %s ~ %s 没有出库单，跳过", name,
+                         rng[0].strftime("%Y-%m-%d"), rng[1].strftime("%Y-%m-%d"))
+                continue
+            except (CaptchaRequired, NotLoggedIn):
+                raise
+            except ExportError as e:
+                raise ExportError(f"分仓「{name}」导出失败：{e}") from e
             result["targets"].append({"co_id": co_id, "name": name, "file": files[-1].name})
+        if empty:
+            result["empty_targets"] = empty
+        empty_names = "、".join(f"「{e['name']}」" for e in empty)
 
         result["files"] = [f.name for f in files]
+        if not files:
+            result["ok"] = True
+            result["message"] = f"各分仓在这段时间都没有出库单（{empty_names}），无需导入"
+            return result
         should_import = wh.get("auto_import", True) if do_import is None else do_import
         if should_import:
             agg: dict[str, Any] = {"orders": 0, "created": 0, "duplicate_skipped": 0, "failed": [], "unmapped": set()}
@@ -456,12 +483,14 @@ def run_once(
                 + (f"，未关联商品 {len(agg['unmapped'])} 种（已生成待办，补完关联后可一键重跑）" if agg["unmapped"] else "")
                 + (f"，提示 {len(soft)} 条（{soft_top[:40]}）" if soft else "")
                 + (f"，失败 {len(hard)} 条" if hard else "")
+                + (f"，{empty_names}没有出库单已跳过" if empty else "")
             )
             if agg["unmapped"]:
                 result["pending_id"] = _open_unmapped_task(key, files, rng, targets, agg)
         else:
             result["ok"] = True
-            result["message"] = f"已导出 {len(files)} 个文件（按设置未自动导入）"
+            result["message"] = (f"已导出 {len(files)} 个文件（按设置未自动导入）"
+                                 + (f"，{empty_names}没有出库单已跳过" if empty else ""))
     except CaptchaRequired as e:
         result["message"] = str(e)
         result["need"] = "captcha"
@@ -474,7 +503,9 @@ def run_once(
         result["need"] = "captcha"
         result["pending_id"] = _open_captcha_task(key, str(e), files, rng, targets, reason="not_logged_in")
     except (ExportError, LoginError, ValueError) as e:
-        result["message"] = str(e)
+        result["message"] = str(e) + (
+            f"（已下载 {len(files)} 个文件但未导入，修好后按原区间再跑一次即可）" if files else ""
+        )
     except Exception as e:  # noqa: BLE001 - 任何异常都要落到执行记录里，不能只进日志
         log.exception("自动出库执行失败")
         result["message"] = f"{type(e).__name__}: {e}"

@@ -67,6 +67,21 @@ class ExportError(RuntimeError):
     pass
 
 
+# 聚水潭「该分仓在这段时间没有出库单」时，导出页返回的是提示文案而不是 xlsx：
+#   <span id="lblMsg">下载失败：没查到数据：没有查询到相关的数据！</span>
+# 这不算故障（分仓当天确实可能没发货），单独抛出来让 runner 跳过这个分仓、继续导别的仓，
+# 别因为一个仓没单就把整轮（已经导好的其它仓文件）全废掉。
+_NO_DATA_MARKERS = ("没有查询到相关的数据", "没查到数据")
+
+
+class NoDataError(ExportError):
+    """该分仓在该区间没有出库单。"""
+
+
+def _is_no_data(text: str) -> bool:
+    return any(m in (text or "") for m in _NO_DATA_MARKERS)
+
+
 # 聚水潭「导出出库单要先过短信验证」的识别：
 # 返回 IsSuccess=false，且 Message=910001（msg 为「导出出库单要求验证身份，已发送验证码到您手机…」）。
 # 这类不是程序错误，而是要人工介入（填验证码 / 换 Cookie），必须归到「待办」而不是普通导出失败。
@@ -291,6 +306,8 @@ class Exporter:
         target = None
         for attempt in range(1, self.cfg.max_retries + 1):
             JstSession.ensure_logged_in(resp, redirect_ok=True)
+            if _is_no_data(resp.text):
+                raise NoDataError("这段时间没有出库单（聚水潭返回：没有查询到相关的数据）")
             target = self._extract_redirect(resp)
             if target:
                 break
@@ -310,8 +327,10 @@ class Exporter:
         download.raise_for_status()
 
         content_type = download.headers.get("content-type", "")
-        if "html" in content_type and not download.content.startswith(b"PK"):
-            raise ExportError(f"下载到的不是 Excel 文件：{download.text[:300]}")
+        if not download.content.startswith(b"PK"):
+            if _is_no_data(download.text):
+                raise NoDataError("这段时间没有出库单（聚水潭返回：没有查询到相关的数据）")
+            raise ExportError(f"下载到的不是 Excel 文件（{content_type}）：{download.text[:300]}")
 
         filename = self._extract_filename(download, target)
         return download.content, filename
@@ -374,6 +393,9 @@ class Exporter:
                 log.warning("Cookie 已失效并完成自动续登，重试导出")
             except CaptchaRequired:
                 # 需要人工过验证码：重试只会再发一条短信，还会把「待办」需要的信息吞掉，直接上报
+                raise
+            except NoDataError:
+                # 没数据重试也一样，直接上报让上层跳过这个分仓
                 raise
             except Exception as exc:  # noqa: BLE001 - 网络抖动等一律重试
                 last_error = exc

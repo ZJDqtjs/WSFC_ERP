@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime
@@ -75,6 +76,13 @@ WH_DEFAULTS: dict[str, Any] = {
 }
 
 MAX_RUNS = 50  # 每个分仓保留的执行记录条数
+
+# ---------------------------------------------------------------- 古法导入归集
+# 「古法导入」= 在出库/销售页手动上传聚水潭导出文件建单，一张单一条记录。
+# 手动导几十张就把 50 条的记录上限挤满，自动出库（定时）的历史反而看不见了。
+# 所以同一天的「古法导入」合并成一条：次数/建单张数/失败张数/文件清单累加，时间取当天最后一次。
+MANUAL_TRIGGER = "古法导入"
+MAX_MANUAL_FILES = 100  # 合并记录里保留的文件名条数（再多页面上也没人看）
 
 # 字段长度上限，防止误填超长内容把 json 写坏 / 页面撑爆
 _MAX_TEXT = 4000
@@ -228,6 +236,107 @@ def set_cookie(cookie: str) -> None:
         save(d)
 
 
+def _run_day(at: Any) -> str:
+    return str(at or "")[:10]
+
+
+def _window_dates(window: Any) -> tuple[str, str]:
+    m = re.findall(r"\d{4}-\d{2}-\d{2}", str(window or ""))
+    return (m[0], m[-1]) if m else ("", "")
+
+
+def _merge_window(a: Any, b: Any) -> str:
+    start = [s for s in (_window_dates(a)[0], _window_dates(b)[0]) if s]
+    end = [e for e in (_window_dates(a)[1], _window_dates(b)[1]) if e]
+    if not start:
+        return str(b or a or "")
+    return f"{min(start)} ~ {max(end or start)}"
+
+
+def _manual_message(cur: dict[str, Any]) -> str:
+    """合并后的说明文案（只导一次时保留原来的说明，含「刷单回冲」等细节）。"""
+    count = int(cur.get("count") or 1)
+    if count <= 1:
+        return str(cur.get("message") or "")
+    stats = cur.get("stats") or {}
+    created = int(stats.get("created") or 0)
+    failed = int(stats.get("failed") or 0)
+    first = str(cur.get("first_at") or "")[11:16]
+    last = str(cur.get("at") or "")[11:16]
+    span = f"（{first} ~ {last}）" if first and last and first != last else ""
+    return (f"古法导入：共 {count} 次，新建出库单 {created} 张"
+            + (f"，失败 {failed} 张" if failed else "") + span)
+
+
+def merge_manual_runs(runs: list[Any]) -> list[Any]:
+    """把同一天的「古法导入」记录归集成一条（占当天最新那条的位置）。
+
+    其它触发方式（定时 / 手动 / 待办重试 / 推送…）原样保留，顺序不变。
+    """
+    out: list[Any] = []
+    by_day: dict[str, dict[str, Any]] = {}
+    for r in runs:
+        if not isinstance(r, dict) or r.get("trigger") != MANUAL_TRIGGER:
+            out.append(r)
+            continue
+        day = _run_day(r.get("at"))
+        cur = by_day.get(day)
+        if cur is None:
+            stats = r.get("stats") if isinstance(r.get("stats"), dict) else {}
+            cur = {
+                "at": r.get("at") or "",
+                "first_at": r.get("first_at") or r.get("at") or "",
+                "trigger": MANUAL_TRIGGER,
+                "ok": bool(r.get("ok")),
+                "warehouse": r.get("warehouse") or "",
+                "warehouse_name": r.get("warehouse_name") or "",
+                "targets": [],
+                "window": r.get("window") or "",
+                "count": int(r.get("count") or 1),
+                "files": [f for f in (r.get("files") or []) if f],
+                "stats": {"created": int(stats.get("created") or 0),
+                          "failed": int(stats.get("failed") or 0)},
+                "message": r.get("message") or "",
+            }
+            by_day[day] = cur
+            out.append(cur)
+            continue
+        stats = r.get("stats") if isinstance(r.get("stats"), dict) else {}
+        cur["ok"] = bool(cur.get("ok")) and bool(r.get("ok"))
+        first = str(r.get("first_at") or r.get("at") or "")
+        if first and first < str(cur.get("first_at") or ""):
+            cur["first_at"] = first
+        cur["count"] = int(cur.get("count") or 1) + int(r.get("count") or 1)
+        cur["stats"]["created"] = int(cur["stats"].get("created") or 0) + int(stats.get("created") or 0)
+        cur["stats"]["failed"] = int(cur["stats"].get("failed") or 0) + int(stats.get("failed") or 0)
+        for f in r.get("files") or []:
+            if f and f not in cur["files"]:
+                cur["files"].append(f)
+        cur["window"] = _merge_window(cur.get("window"), r.get("window"))
+    for cur in by_day.values():
+        cur["files"] = cur["files"][:MAX_MANUAL_FILES]
+        cur["message"] = _manual_message(cur)
+    return out
+
+
+def compact_all() -> int:
+    """把所有分仓的历史记录里的「古法导入」按天归集一遍（一次性维护用）。返回合并掉的条数。"""
+    with LOCK:
+        d = load()
+        removed = 0
+        for wh in (d.get("warehouses") or {}).values():
+            if not isinstance(wh, dict):
+                continue
+            runs = wh.get("runs") if isinstance(wh.get("runs"), list) else []
+            merged = merge_manual_runs(runs)
+            if len(merged) != len(runs):
+                removed += len(runs) - len(merged)
+                wh["runs"] = merged
+        if removed:
+            save(d)
+        return removed
+
+
 def record_run(key: str, entry: dict[str, Any], update_last: bool = True) -> None:
     """追加一条执行记录（最新的在前，最多保留 MAX_RUNS 条）。
 
@@ -239,7 +348,8 @@ def record_run(key: str, entry: dict[str, Any], update_last: bool = True) -> Non
         wh = d.setdefault("warehouses", {}).setdefault(key, {})
         runs = wh.get("runs") if isinstance(wh.get("runs"), list) else []
         runs.insert(0, entry)
-        wh["runs"] = runs[:MAX_RUNS]
+        # 先归集同一天的「古法导入」再按上限截断：否则一天手动导几十张就把自动出库的历史挤没了
+        wh["runs"] = merge_manual_runs(runs)[:MAX_RUNS]
         if update_last:
             wh["last_run"] = entry
         save(d)
