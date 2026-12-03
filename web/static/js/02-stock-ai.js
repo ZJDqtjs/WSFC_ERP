@@ -2259,7 +2259,9 @@ function splitRemark(rmk) {
 
 /* 备注渲染：文本原样（换行转 <br>），图片附件显示缩略图，其他文件显示下载链接。
    opts.compact=true：附件只出标签、不加载缩略图（列表页一屏几十条备注全是票据图时，
-   浏览器会连发几十个图片请求、把接口请求都挤慢；点标签照样能预览）。 */
+   浏览器会连发几十个图片请求、把接口请求都挤慢；点标签照样能预览）。
+   缩略图用固定 64×64 方块裁切（样式见 style.css .remark-thumb）：票据多是竖长图，
+   若按固定高度缩放，宽度只剩几像素，看上去像附件丢了。 */
 function renderRemarkHtml(rmk, opts) {
   if (!rmk) return "—";
   const compact = !!(opts && opts.compact);
@@ -2272,7 +2274,7 @@ function renderRemarkHtml(rmk, opts) {
     if (compact) {
       return `<a class="attach-link" href="${u}" title="${esc(s.name)} — 点击预览" onclick="openAttachmentPreview('${s.url}','${esc(s.name)}');return false;">🖼 ${esc(s.name)}</a>`;
     }
-    return `<span style="cursor:zoom-in;display:inline-block;vertical-align:middle;" onclick="openAttachmentPreview('${s.url}','${esc(s.name)}')" title="${esc(s.name)} — 点击预览"><img src="${u}" alt="${esc(s.name)}" loading="lazy" decoding="async" style="height:34px;vertical-align:middle;border-radius:4px;margin-right:4px;border:1px solid var(--border-light);" /></span>`;
+    return `<span class="remark-thumb" onclick="openAttachmentPreview('${s.url}','${esc(s.name)}')" title="${esc(s.name)} — 点击查看大图"><img src="${u}" alt="${esc(s.name)}" loading="lazy" decoding="async" /></span>`;
   }).join("");
 }
 /* 附件点击预览：图片全屏浮层预览（点遮罩或按 Esc 关闭），非图片（PDF/Excel 等）新标签打开 */

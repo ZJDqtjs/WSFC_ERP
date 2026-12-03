@@ -538,7 +538,7 @@ async function loadInbounds() {
       <td>${esc(r.supplier) || "—"}</td>
       <td>${esc(r.operator) || "—"}</td>
       <td>${r.date}</td>
-      <td class="muted" style="max-width:150px;">${renderRemarkHtml(r.remark)}</td>
+      <td class="muted" style="max-width:210px;">${renderRemarkHtml(r.remark)}</td>
       <td style="white-space:nowrap;">${r.is_return ? "" : `<button class="btn sm secondary" onclick="editInbound(${r.id})">改</button> `}${r.can_return ? `<button class="btn sm secondary" onclick="returnInbound(${r.id})">退货</button> ` : ""}<button class="btn sm danger" onclick="deleteInbound(${r.id})">删</button></td></tr>`).join("") + `</tbody>` +
     (rows.length
       ? `<tfoot><tr>

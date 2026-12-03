@@ -1254,6 +1254,11 @@ tr.draft-off { opacity: 0.45; }
 .attach-preview { position: fixed; inset: 0; z-index: 2147483000; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; background: rgba(0,0,0,0.84); cursor: zoom-out; }
 .attach-preview-img { max-width: 92vw; max-height: 82vh; border-radius: 6px; background: #fff; cursor: default; }
 .attach-preview-cap { margin-top: 10px; color: #fff; font-size: 13px; }
+/* 备注里的图片附件缩略图：固定方块 + 顶部裁切。票据是竖长图，按高度缩放会细成一条，
+   用户会以为附件没显示出来。 */
+.remark-thumb { display: inline-block; width: 64px; height: 64px; margin: 3px 6px 3px 0; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--bg-soft); cursor: zoom-in; vertical-align: middle; }
+.remark-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top center; }
+.remark-thumb:hover { border-color: var(--primary); }
 
 /* Scrollbar */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
