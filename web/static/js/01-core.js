@@ -117,17 +117,36 @@ function bindSearchable(root = document) {
     });
     mo.observe(sel, { childList: true });
 
+    /* 命中档位：0 名称开头 / 1 词边界（空格、括号、横线等之后）/ 2 中间命中。
+       以前只按 option 原顺序列，输入「7」时「油性铜版纸胶带100g (5-7cm)」会排在「7号纸箱」前面。
+       select 带 data-cat-first="包材"（关联结算清单）时，该分类的命中项整体排在其它分类前，
+       同分类内仍按命中档位。 */
+    function hitRank(text, f) {
+      const t = text.toLowerCase();
+      const at = t.indexOf(f);
+      if (at <= 0) return at === 0 ? 0 : 2;
+      return /[\s(（\[【{·・\-_/+、,，:：|"'“”‘’]/.test(t[at - 1]) ? 1 : 2;
+    }
     function renderList(filter) {
       const f = (filter || "").toLowerCase().trim();
       if (f === rendered) return;
       rendered = f;
-      const items = [];
+      const catFirst = (sel.dataset.catFirst || "").split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
+      const hits = [];
+      let idx = 0;
       for (const o of sel.options) {
-        const text = o.text;
-        if (f && !text.toLowerCase().includes(f)) continue;
-        items.push(`<div class="scombo-item" data-v="${o.value}">${esc(text)}</div>`);
+        const text = o.text, lower = text.toLowerCase();
+        const i = idx++;
+        if (f && !lower.includes(f)) continue;
+        hits.push({
+          v: o.value, text, idx: i,
+          exact: f && lower === f ? 0 : 1,
+          cat: catFirst.length && !catFirst.includes(o.dataset.cat || "") ? 1 : 0,
+          rank: f ? hitRank(text, f) : 0,
+        });
       }
-      list.innerHTML = items.join("") || '<div class="scombo-empty">无匹配选项</div>';
+      if (f) hits.sort((a, b) => a.exact - b.exact || a.cat - b.cat || a.rank - b.rank || a.idx - b.idx);
+      list.innerHTML = hits.map((h) => `<div class="scombo-item" data-v="${h.v}">${esc(h.text)}</div>`).join("") || '<div class="scombo-empty">无匹配选项</div>';
       list.scrollTop = 0;
     }
     function openList(filter) {

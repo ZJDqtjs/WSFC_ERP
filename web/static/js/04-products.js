@@ -465,6 +465,15 @@ async function deleteUnit(id, name) {
   catch (e) { toast("删除失败：" + e.message); }
 }
 
+/** 「出库关联结算清单」的商品候选：包材排前面（配合 bindSearchable 的 data-cat-first，
+    输入「7」时先看到 7号纸箱，而不是名字中间带 5-7cm 的胶带）。 */
+function packProductOptionsHtml() {
+  const isPack = (p) => (p.category === "包材" ? 0 : 1);
+  return PRODUCTS.filter((p) => p.is_active)
+    .sort((a, b) => isPack(a) - isPack(b))
+    .map((p) => `<option value="${p.id}" data-cat="${esc(p.category || "")}">${esc(p.name)}${p.warehouse_party ? " · " + esc(p.warehouse_party) : ""}</option>`)
+    .join("");
+}
 function packRowsHtml(packItems) {
   const items = packItems || [];
   return items.map((it, i) => {
@@ -478,9 +487,9 @@ function packRowsHtml(packItems) {
     </div>`;
   }).join("") + `
     <div class="pack-row">
-      <select class="pack-product searchable" onchange="packProductChanged(this)">
+      <select class="pack-product searchable" data-cat-first="包材" onchange="packProductChanged(this)">
         <option value="">选择关联商品…</option>
-        ${PRODUCTS.filter((p) => p.is_active).map((p) => `<option value="${p.id}">${esc(p.name)}${p.warehouse_party ? " · " + esc(p.warehouse_party) : ""}</option>`).join("")}
+        ${packProductOptionsHtml()}
       </select>
       <select class="pack-unit searchable"><option>个</option></select>
       <input type="number" step="any" value="1" class="pack-qty" />
@@ -512,9 +521,9 @@ function addProductPackRow() {
     <button class="btn danger sm" onclick="this.closest('.pack-row').remove()">删</button>`;
   box.insertAdjacentHTML("beforeend", `
     <div class="pack-row">
-      <select class="pack-product searchable" onchange="packProductChanged(this)">
+      <select class="pack-product searchable" data-cat-first="包材" onchange="packProductChanged(this)">
         <option value="">选择关联商品…</option>
-        ${PRODUCTS.filter((p) => p.is_active).map((p) => `<option value="${p.id}">${esc(p.name)}${p.warehouse_party ? " · " + esc(p.warehouse_party) : ""}</option>`).join("")}
+        ${packProductOptionsHtml()}
       </select>
       <select class="pack-unit searchable"><option>个</option></select>
       <input type="number" step="any" value="1" class="pack-qty" />
