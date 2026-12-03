@@ -117,17 +117,36 @@ function bindSearchable(root = document) {
     });
     mo.observe(sel, { childList: true });
 
+    /* 命中档位：0 名称开头 / 1 词边界（空格、括号、横线等之后）/ 2 中间命中。
+       以前只按 option 原顺序列，输入「7」时「油性铜版纸胶带100g (5-7cm)」会排在「7号纸箱」前面。
+       select 带 data-cat-first="包材"（关联结算清单）时，该分类的命中项整体排在其它分类前，
+       同分类内仍按命中档位。 */
+    function hitRank(text, f) {
+      const t = text.toLowerCase();
+      const at = t.indexOf(f);
+      if (at <= 0) return at === 0 ? 0 : 2;
+      return /[\s(（\[【{·・\-_/+、,，:：|"'“”‘’]/.test(t[at - 1]) ? 1 : 2;
+    }
     function renderList(filter) {
       const f = (filter || "").toLowerCase().trim();
       if (f === rendered) return;
       rendered = f;
-      const items = [];
+      const catFirst = (sel.dataset.catFirst || "").split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
+      const hits = [];
+      let idx = 0;
       for (const o of sel.options) {
-        const text = o.text;
-        if (f && !text.toLowerCase().includes(f)) continue;
-        items.push(`<div class="scombo-item" data-v="${o.value}">${esc(text)}</div>`);
+        const text = o.text, lower = text.toLowerCase();
+        const i = idx++;
+        if (f && !lower.includes(f)) continue;
+        hits.push({
+          v: o.value, text, idx: i,
+          exact: f && lower === f ? 0 : 1,
+          cat: catFirst.length && !catFirst.includes(o.dataset.cat || "") ? 1 : 0,
+          rank: f ? hitRank(text, f) : 0,
+        });
       }
-      list.innerHTML = items.join("") || '<div class="scombo-empty">无匹配选项</div>';
+      if (f) hits.sort((a, b) => a.exact - b.exact || a.cat - b.cat || a.rank - b.rank || a.idx - b.idx);
+      list.innerHTML = hits.map((h) => `<div class="scombo-item" data-v="${h.v}">${esc(h.text)}</div>`).join("") || '<div class="scombo-empty">无匹配选项</div>';
       list.scrollTop = 0;
     }
     function openList(filter) {
@@ -267,9 +286,11 @@ async function api(path, method = "GET", body) {
   return res.json();
 }
 
-async function apiUpload(path, file) {
+async function apiUpload(path, file, fields) {
   const fd = new FormData();
   fd.append("file", file);
+  // 附加表单字段（如聚水潭/刷单预览的「商品名 → 分仓」选择 wh_choices）
+  Object.entries(fields || {}).forEach(([k, v]) => { if (v !== undefined && v !== null) fd.append(k, v); });
   const res = await fetch(routePath(path), { method: "POST", body: fd });
   if (res.status === 401) { showLogin(); throw new Error("请先登录"); }
   if (!res.ok) {
@@ -416,7 +437,7 @@ function daysAgo(n) {
 /* ---------- 导航 ---------- */
 const PAGE_TITLES = {
   home: "工作台", stock: "库存管理",   inbound: "入库", outbound: "出库 / 销售",
-  "warehouse-in": "入仓", "wingroup": "入仓批次明细", eva: "待办处理",
+  "warehouse-in": "入仓", "wingroup": "入仓批次明细", eva: "待办中心",
   products: "商品", report: "财务报表", adprofit: "广告利润", otherexp: "其他收支", payables: "待付款账单",
   import: "批量导入", jushuitan: "聚水潭关联",
   backup: "备份与恢复",
@@ -456,7 +477,7 @@ function goPage(name) {
     "fresh-in": loadFreshInbound,   // 鲜货入库（二级页，从出库/销售页进入，也可用 #/fresh-in 深链）
     deduction: loadDeductionPage, express: loadExpressPage, settings: loadSettingsPage,
     otherexp: loadOtherExpensePage, payables: loadPayablesPage,
-    eva: loadEva,   // 待办处理（AI 识别队列 / 入库待办 / 出库待办），也可用 #/eva 深链
+    eva: loadEva,   // 待办中心：全部 / AI 识别 / 聚水潭 / 京东 POP 的唯一入口，也可用 #/eva 深链
     adprofit: loadAdProfit,   // 广告利润（财务报表口径 + 挂载服务 CPS/京准通花费）
   };
   (loaders[name] || (() => {}))();
@@ -1108,6 +1129,9 @@ $("logoutBtn").addEventListener("click", async () => {
   AI_QUEUE_CURRENT = null;
   AI_CONFIRM = null;
   JST_PENDING_N = 0;   // 聚水潭待办计数也归零，避免侧边栏角标残留上一个分仓的数字
+  POP_PENDING_N = 0;
+  POP_PENDING_LIST = [];
+  EVA_TASKS = [];
   try { refreshEvaBadge(); renderEva(); } catch (e) {}
   showLogin();
 });
@@ -1233,8 +1257,8 @@ function applyPartialPay(box, paidInput) {
   setNum(ratioEl, due > 0 ? round2(paid / due * 100) : 0);
   setNum(unpaidEl, unpaid);
   const hint = box.querySelector(".pp-hint");
-  if (hint) hint.innerHTML = `应付合计 <b>¥${fmtMoney(due)}</b>（货款 + 调整 + 运费/装卸/手续费）：`
-    + `已付 <b>¥${fmtMoney(paid)}</b>，未付 <b>¥${fmtMoney(unpaid)}</b>`
+  if (hint) hint.innerHTML = `应付合计 <b>${fmtMoney(due)}</b>（货款 + 调整 + 运费/装卸/手续费）：`
+    + `已付 <b>${fmtMoney(paid)}</b>，未付 <b>${fmtMoney(unpaid)}</b>`
     + (paid > 0 && unpaid > 0 ? "" : "（已付填 0 按「待付款」记，填满应付按「已付款」记）");
 }
 

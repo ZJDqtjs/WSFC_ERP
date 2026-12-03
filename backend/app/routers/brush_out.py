@@ -22,16 +22,22 @@
 """
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..auth import get_current_user
 from ..brush import BRUSH_WAREHOUSES, DEFAULT_BRUSH_FEE, is_brush_warehouse
-from ..database import get_db
+from ..database import get_current_key, get_db, get_sessionmaker, get_warehouses
 from ..models import Outbound, Product, StockMovement, User
 from ..services import purge_outbounds
-from .imports import ConfirmOutIn, _confirm_orders, _log_manual_jst_import, parse_jushuitan_draft
+from .imports import (
+    ConfirmOutIn,
+    _confirm_orders,
+    _log_manual_jst_import,
+    parse_jushuitan_draft,
+    parse_wh_choices,
+)
 
 router = APIRouter(prefix="/api/brush-out", tags=["brush-out"])
 
@@ -156,6 +162,7 @@ def _write_revert_marks(db: Session, marks: list[dict], doc_no: str, operator: s
 @router.post("/preview")
 def preview_brush_out(
     file: UploadFile,
+    wh_choices: str = Form(""),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -164,25 +171,31 @@ def preview_brush_out(
     - 商品按文件里**原始仓储方**匹配（这样误推成「自持干货打单仓」的单也能找到对应商品）；
     - 草稿的 warehouse 统一改写成放单仓，确认时 create_outbound 才会走刷单口径
       （不扣库存、成本 = 刷单成本 + 快递+包装固定费）；
-    - 仓储方不是放单仓、且系统里已有同单号出库单的，列入 revert（确认时先回冲）。
+    - 仓储方不是放单仓、且系统里已有同单号出库单的，列入 revert（确认时先回冲）；
+    - 商品在本仓**已停用或没建档**时不再按本仓出库：去别的分仓找「已启用」的同名商品，
+      这单就建到那个仓（利润记那个仓）。wh_choices 是用户上次预览里选好的「商品名 → 仓」。
     """
-    drafts, failed, skip, unmapped, unmapped_list, unmatched_multi = parse_jushuitan_draft(file, db, user)
+    (drafts, failed, skip, unmapped, unmapped_list,
+     unmatched_multi, meta) = parse_jushuitan_draft(
+        file, db, user, block_inactive=True, wh_choices=parse_wh_choices(wh_choices))
     target = _brush_warehouse()
 
     revert: list[dict] = []
     origin: dict[str, str] = {}
+    seen_docs: set[str] = set()
+    fee_docs: set[str] = set()
     fee_default = round(float(DEFAULT_BRUSH_FEE), 2)
     for d in drafts:
         origin[d.doc_no] = d.warehouse or ""
-        # 仓储方本身就是放单仓 → 正常刷单流程，不需要回冲
-        if not is_brush_warehouse(d.warehouse):
-            for o in _find_existing(db, d.doc_no):
-                revert.append({**_revert_summary(o), "doc_no": d.doc_no})
+        # 仓储方本身就是放单仓 → 正常刷单流程，不需要回冲；拆单后同号多张，只查一次
+        if not is_brush_warehouse(d.warehouse) and d.doc_no not in seen_docs:
+            seen_docs.add(d.doc_no)
+            for r in _find_existing_any(db, d.doc_no):
+                revert.append({**r, "doc_no": d.doc_no})
         d.warehouse = target          # 统一按放单仓入账（刷单口径）
-        d.brush_fee_auto = fee_default
-    rets = _return_codes(db, [r["id"] for r in revert])
-    for r in revert:
-        r["has_return"] = bool(rets)
+        # 拆单后同一张聚水潭单会出多张刷单单：固定费只预填在第一张上，避免重复计
+        d.brush_fee_auto = 0.0 if d.doc_no in fee_docs else fee_default
+        fee_docs.add(d.doc_no)
 
     return {
         "orders": [d.model_dump() for d in drafts],
@@ -198,7 +211,46 @@ def preview_brush_out(
         # 需要先回冲的已入账出库单（仓储方推错仓时才会有）
         "revert": revert,
         "origin_warehouse": origin,
+        # 跨仓：需要选仓的商品（候选仓只含启用的）/ 被拦下的单 / 分仓清单
+        **meta,
     }
+
+
+def _warehouse_keys(cur: str) -> list[str]:
+    """全部分仓 key（当前仓排第一）：回冲要在所有仓里找原单（自动出库可能在任意仓建过）。"""
+    out = [cur]
+    for w in get_warehouses():
+        k = str(w.get("key") or "")
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
+def _wh_label(key: str) -> str:
+    for w in get_warehouses():
+        if w.get("key") == key:
+            return w.get("name") or key
+    return key
+
+
+def _find_existing_any(db: Session, doc_no: str) -> list[dict]:
+    """所有分仓里「同单号、还没按刷单口径入账」的出库单（预览用，带仓名与退货单提示）。"""
+    cur = get_current_key()
+    out: list[dict] = []
+    for key in _warehouse_keys(cur):
+        s = db if key == cur else get_sessionmaker(key)()
+        try:
+            rows = _find_existing(s, doc_no)
+            if not rows:
+                continue
+            rets = _return_codes(s, [o.id for o in rows])
+            for o in rows:
+                out.append({**_revert_summary(o), "wh_key": key, "wh_name": _wh_label(key),
+                            "has_return": bool(rets)})
+        finally:
+            if s is not db:
+                s.close()
+    return out
 
 
 @router.post("/confirm")
@@ -207,52 +259,90 @@ def confirm_brush_out(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """确认刷单出库：先把误建的原出库单回冲（删单 + 盘点留痕），再按刷单口径建单。"""
+    """确认刷单出库：先把误建的原出库单回冲（删单 + 盘点留痕），再按刷单口径建单。
+
+    原单可能建在任何分仓（自动出库误识别时按本仓商品出的库），所以回冲在**所有分仓**里找；
+    单据本身按草稿的 warehouse_key 落库 —— 商品在本仓停用/未建档、用的是别的仓启用商品的，
+    这单就建在那个仓（收入与利润记那边）。
+    """
     target = _brush_warehouse()
     if not data.orders:
         raise HTTPException(400, "没有可出库的单据")
 
+    cur = get_current_key()
     today = datetime.now().strftime("%Y-%m-%d")
-    purge_ids: list[int] = []
-    plans: list[tuple[int, str, list[dict]]] = []   # (原单id, 出库单号, 留痕快照)
+    keys = _warehouse_keys(cur)
+    aux: dict[str, Session] = {}
+    owned: list[Session] = []
+
+    def _sess(key: str) -> Session:
+        if key == cur:
+            return db
+        if key not in aux:
+            aux[key] = get_sessionmaker(key)()
+            owned.append(aux[key])
+        return aux[key]
+
+    purge_by_wh: dict[str, list[int]] = {}
+    plans: list[tuple[str, str, list[dict]]] = []   # (仓key, 出库单号, 留痕快照)
     revert_done: list[dict] = []
-    for o in data.orders:
-        for old in _find_existing(db, o.doc_no):
-            if old.id in purge_ids:
-                continue
-            purge_ids.append(old.id)
-            plans.append((old.id, o.doc_no, _revert_marks_snapshot(old)))
-            revert_done.append({**_revert_summary(old), "doc_no": o.doc_no})
-
-    if purge_ids:
-        rets = _return_codes(db, purge_ids)
-        if rets:
-            raise HTTPException(
-                400,
-                f"原出库单还挂着退货单（{('、'.join(rets))}），请先在出库记录里删掉这些退货单，再做刷单出库",
-            )
+    notes: list[str] = []
+    try:
+        seen: set[tuple[str, int]] = set()
+        for o in data.orders:
+            for key in keys:
+                for old in _find_existing(_sess(key), o.doc_no):
+                    if (key, old.id) in seen:
+                        continue
+                    seen.add((key, old.id))
+                    purge_by_wh.setdefault(key, []).append(old.id)
+                    plans.append((key, o.doc_no, _revert_marks_snapshot(old)))
+                    revert_done.append({**_revert_summary(old), "doc_no": o.doc_no,
+                                        "wh_key": key, "wh_name": _wh_label(key)})
         # 1) 回冲：删除原出库单（库存流水/财务/其他收支/代发账单随之删除，库存精确回滚）
-        deleted, missing, _affected = purge_outbounds(db, purge_ids)
-        db.flush()
-        # 2) 盘点记录里留回冲明细（数量 0，不改账，只做可追溯的痕迹）
-        for _oid, doc_no, marks in plans:
-            _write_revert_marks(db, marks, doc_no, user.name, today)
-        # 回冲先单独提交：一是删单后 session 里的旧对象不影响随后重建（避免 id 复用撞 identity map），
-        # 二是万一随后建单失败，回冲也已生效，重跑本流程即可（此时不再有 revert）。
-        db.commit()
-        revert_note = (f"回冲 {deleted} 单" if deleted == len(purge_ids)
-                       else f"回冲 {deleted} 单（{missing} 单已不存在）")
-    else:
-        revert_note = ""
+        for key, ids in purge_by_wh.items():
+            s = _sess(key)
+            rets = _return_codes(s, ids)
+            if rets:
+                raise HTTPException(
+                    400,
+                    f"原出库单还挂着退货单（{('、'.join(rets))}，{_wh_label(key)}），"
+                    f"请先在出库记录里删掉这些退货单，再做刷单出库",
+                )
+            deleted, missing, _affected = purge_outbounds(s, ids)
+            s.flush()
+            # 2) 盘点记录里留回冲明细（数量 0，不改账，只做可追溯的痕迹）
+            for wk, doc_no, marks in plans:
+                if wk == key:
+                    _write_revert_marks(s, marks, doc_no, user.name, today)
+            # 回冲先单独提交：一是删单后 session 里的旧对象不影响随后重建（避免 id 复用撞 identity map），
+            # 二是万一随后建单失败，回冲也已生效，重跑本流程即可（此时不再有 revert）。
+            s.commit()
+            label = "" if key == cur else f"{_wh_label(key)}："
+            notes.append(label + (f"回冲 {deleted} 单" if deleted == len(ids)
+                                  else f"回冲 {deleted} 单（{len(ids) - deleted} 单已不存在）"))
+    finally:
+        for s in owned:
+            try:
+                s.close()
+            except Exception:  # noqa: BLE001 - 关连接失败不影响结果
+                pass
+    revert_note = "；".join(notes)
 
-    # 3) 按刷单口径建单：仓储方强制为放单仓，固定费没填就带默认值
+    # 3) 按刷单口径建单：仓储方强制为放单仓，固定费没传就按默认值
+    fee_docs: set[str] = set()
     for o in data.orders:
         o.warehouse = target
-        if not float(o.brush_fee or 0):
-            o.brush_fee = round(float(DEFAULT_BRUSH_FEE), 2)
+        if o.brush_fee is None:
+            # 一张聚水潭单拆成多张时，固定费只给第一张（其余 0），避免同一单重复计
+            o.brush_fee = 0.0 if o.doc_no in fee_docs else round(float(DEFAULT_BRUSH_FEE), 2)
+        fee_docs.add(o.doc_no)
 
-    res = _confirm_orders(db, user, data.orders)
+    res = _confirm_orders(db, user, data.orders, current_key=cur, strict_active=True)
     note = "由「出库/销售 → 刷单出库」确认"
+    other = [w for w in (res.get("by_warehouse") or []) if not w.get("current") and w.get("created")]
+    if other:
+        note += "，建到别的仓：" + "、".join(f"{w['wh_name']} {w['created']} 单" for w in other)
     if revert_note:
         note += f"，{revert_note}（原单库存已回滚，盘点记录已留回冲明细）"
     _log_manual_jst_import((data.source or "").strip(), res, orders=data.orders, note=note)

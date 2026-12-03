@@ -22,6 +22,80 @@ function jstWindowChanged() {
   jstSetText("jstWindowHelp", fixedFrom && fixedTo ? "　⚠ 已填固定区间，将覆盖上面的时间段规则" : "");
 }
 
+/* ---------- 本分仓定时规则：没有「保存」按钮，改完即存 ----------
+   导出时间段 / 执行时间 / 目标分仓 / 固定区间等一改就自动提交（500ms 防抖），
+   不用再跑回上面的账号卡片点「保存」。 */
+let JST_WH_SAVE_TIMER = null;
+let JST_WH_SAVE_SEQ = 0;
+let JST_WH_BOUND = false;
+
+function jstWhHint(text, bad) {
+  const el = $("jstWhSaveHint");
+  if (!el) return;
+  el.textContent = text || "";
+  el.style.color = bad ? "#d9534f" : "";
+}
+
+function jstWhPayload() {
+  const sel = $("jstTargets");
+  return {
+    enabled: !!$("jstEnabled")?.checked,
+    targets: [...(sel?.selectedOptions || [])].filter((x) => x.value)
+      .map((x) => ({ co_id: x.value, name: x.dataset.name || x.textContent })),
+    window: $("jstWindow")?.value || "yesterday",
+    fixed_from: ($("jstFixedFrom")?.value || "").replace("T", " "),
+    fixed_to: ($("jstFixedTo")?.value || "").replace("T", " "),
+    schedule: ($("jstSchedule")?.value || "").split(",").map((s) => s.trim()).filter(Boolean),
+    jitter_minutes: Number($("jstJitter")?.value || 0),
+    operator: ($("jstOperator")?.value || "").trim(),
+    auto_import: !!$("jstAutoImport")?.checked,
+    skip_imported: !!$("jstSkipImported")?.checked,
+  };
+}
+
+function scheduleJstWhSave() {
+  if (JST_WH_SAVE_TIMER) clearTimeout(JST_WH_SAVE_TIMER);
+  jstWhHint("正在保存…");
+  JST_WH_SAVE_TIMER = setTimeout(saveJstWhAuto, 500);
+}
+
+async function saveJstWhAuto() {
+  JST_WH_SAVE_TIMER = null;
+  const seq = ++JST_WH_SAVE_SEQ;
+  const wh = jstWhPayload();
+  // 固定区间只改了一头：按「留空」存（后端要求成对；也让清空固定区间真的生效）
+  const partial = !!wh.fixed_from !== !!wh.fixed_to;
+  if (partial) wh.fixed_from = wh.fixed_to = "";
+  try {
+    const d = await api("/api/jst-auto/settings", "POST", { warehouse: wh });
+    if (seq !== JST_WH_SAVE_SEQ) return;   // 有更新的保存在后头，别用旧响应覆盖
+    JST_AUTO = d || JST_AUTO;
+    renderJstNextRuns((d && d.warehouse) || wh);
+    jstWhHint(partial ? "固定区间要起止都填才生效，已按留空保存"
+                      : `已自动保存 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`, partial);
+  } catch (e) {
+    if (seq !== JST_WH_SAVE_SEQ) return;
+    jstWhHint("自动保存失败：" + e.message, true);
+  }
+}
+
+function bindJstWhAutosave() {
+  if (JST_WH_BOUND) return;
+  JST_WH_BOUND = true;
+  ["jstEnabled", "jstTargets", "jstWindow", "jstOperator", "jstSchedule",
+   "jstJitter", "jstFixedFrom", "jstFixedTo", "jstAutoImport", "jstSkipImported"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("change", scheduleJstWhSave);
+  });
+}
+
+function renderJstNextRuns(wh) {
+  const jit = Number((wh || {}).jitter_minutes || 0);
+  jstSetText("jstNextRuns", (JST_AUTO.next_runs || []).length
+    ? `下次执行：${JST_AUTO.next_runs.join("、")}` + (jit ? `（已开启 ±${jit} 分钟随机浮动）` : "")
+    : ((wh || {}).enabled ? "⚠ 已启用定时但没填执行时间，不会自动跑" : "未启用定时（仍可手动执行）"));
+}
+
 function renderJstStatus(st, last) {
   const lines = [];
   if (st && st.scheduler === false) {
@@ -117,10 +191,9 @@ function fillJstAuto(d) {
   JST_PENDING_N = JST_AUTO.pending_count || 0;   // 状态区据此显示「去处理」按钮
   renderJstTargets(wh.targets || []);
   jstWindowChanged();
-  const jit = Number(wh.jitter_minutes || 0);
-  jstSetText("jstNextRuns", (JST_AUTO.next_runs || []).length
-    ? `下次执行：${JST_AUTO.next_runs.join("、")}` + (jit ? `（已开启 ±${jit} 分钟随机浮动）` : "")
-    : (wh.enabled ? "⚠ 已启用定时但没填执行时间，不会自动跑" : "未启用定时（仍可手动执行）"));
+  renderJstNextRuns(wh);
+  bindJstWhAutosave();
+  if (!($("jstWhSaveHint")?.textContent || "").trim()) jstWhHint("改动会自动保存");
   renderJstStatus(JST_AUTO.status || {}, JST_AUTO.last_run || {});
   if ((JST_AUTO.status || {}).running) startJstPoll(); else loadJstHistory();
 }
@@ -212,6 +285,13 @@ async function refreshJstStatus() {
   } catch (e) { toast("读取状态失败：" + e.message); }
 }
 
+/* 文件名太多时只列前 3 个：古法导入归集后可能带上百个文件名，全列出来会把表格撑爆 */
+function jstFilesBrief(files) {
+  const list = (files || []).filter(Boolean);
+  if (!list.length) return "";
+  return list.length > 3 ? `${list.slice(0, 3).join("、")} 等 ${list.length} 个文件` : list.join("、");
+}
+
 async function loadJstHistory() {
   const t = $("jstHistoryTable");
   if (!t) return;
@@ -224,14 +304,15 @@ async function loadJstHistory() {
       </tr></thead><tbody>` +
       (rows.length ? rows.map((r) => {
         const s = r.stats || {};
+        const n = Number(r.count || 0);
         return `<tr>
           <td class="mono">${esc(r.at || "")}</td>
-          <td>${esc(r.trigger || "")}</td>
+          <td>${esc(r.trigger || "")}${n > 1 ? `<div class="muted" style="font-size:11px;">归集 ${n} 次</div>` : ""}</td>
           <td>${r.ok ? '<span class="badge in">成功</span>' : '<span class="badge out">失败</span>'}</td>
           <td class="mono">${esc(r.window || "")}</td>
           <td class="num">${s.created != null ? s.created : "—"}</td>
           <td class="num">${s.duplicate_skipped != null ? s.duplicate_skipped : "—"}</td>
-          <td>${esc(r.message || "")}${(r.files || []).length ? `<div class="muted mono" style="font-size:11px;">${esc(r.files.join("、"))}</div>` : ""}</td>
+          <td>${esc(r.message || "")}${(r.files || []).length ? `<div class="muted mono" style="font-size:11px;">${esc(jstFilesBrief(r.files))}</div>` : ""}</td>
         </tr>`;
       }).join("") : `<tr><td colspan="7" class="empty">还没有执行记录</td></tr>`) + `</tbody>`;
   } catch (e) { /* 忽略：历史读不到不影响设置 */ }
@@ -451,67 +532,103 @@ async function loadPopHistory() {
   } catch (e) { /* 历史读不到不影响设置 */ }
 }
 
+let POP_PENDING_N = 0;          // 京东 POP 待办数（SKU 未匹配）
+let POP_PENDING_LIST = [];
+/** 单独拉一次 POP 待办（登录后 / 打开待办中心 / 处理完刷新用），不依赖设置页是否打开 */
+async function refreshPopPending() {
+  try { loadPopPending(await api("/api/pop-auto/settings")); } catch (e) { /* 无权限或未开通：忽略 */ }
+}
+
 async function loadPopPending(d) {
   if (!d) {
     try { d = await api("/api/pop-auto/settings"); } catch (e) { return; }
   }
-  const box = $("popPendingBox");
-  if (!box) return;
   const list = d.pending || [];
-  if (!list.length) { box.innerHTML = '<div class="hint" style="margin:0;">暂无待办</div>'; return; }
-  if (!PRODUCTS.length) { try { PRODUCTS = await api("/api/products"); } catch (e) { /* 下拉拉不到也能看清单 */ } }
-  const opts = PRODUCTS.filter((p) => p.is_active !== false)
-    .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "zh"))
-    .map((p) => `<option value="${p.id}">${esc(p.name)}${p.code ? "（" + esc(p.code) + "）" : ""}</option>`).join("");
-  box.innerHTML = list.map((t) => {
-    const head = `<div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;">
-        <b>${esc(t.title || "待办")}</b><span class="muted">${esc(t.message || "")}</span>
-      </div>`;
-    if (t.type !== "pop_unmapped") {
-      const names = (t.items || []).map((it) => it.name).filter(Boolean);
-      return `<div style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px;">
-        ${head}
-        <div class="mono" style="font-size:12px;margin-top:6px;">${esc(names.join("、"))}</div>
-        <div class="toolbar" style="margin-top:6px;">
-          <button class="btn sm ghost" onclick="closePopPending('${esc(t.id)}')">知道了</button>
-        </div>
-      </div>`;
-    }
-    const items = (t.items || []).map((it) => `<tr>
-        <td class="mono">${esc(it.sku || "")}</td>
-        <td>${esc(it.name || "")}${it.reason ? `<div class="muted" style="font-size:11px;">${esc(it.reason)}</div>` : ""}</td>
-        <td class="num">${it.count || 0}</td>
-        <td><select class="pop-map" data-sku="${esc(it.sku || "")}"><option value="">（选择系统商品…）</option>${opts}</select></td>
-      </tr>`).join("");
-    return `<div style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px;">
-      ${head}
-      <div class="table-wrap"><table><thead><tr>
-        <th>京东 SKU</th><th>商品</th><th class="num">出现次数</th><th>关联到系统商品</th>
-      </tr></thead><tbody>${items}</tbody></table></div>
-      <div class="toolbar" style="margin-top:6px;">
-        <button class="btn green sm" onclick="resolvePopPending('${esc(t.id)}')">保存关联</button>
-        <button class="btn sm ghost" onclick="closePopPending('${esc(t.id)}')">忽略这条</button>
-        <span class="muted" style="font-size:11px;">保存后点「立即导入」重跑，跳过重复不会重复建单</span>
-      </div>
-    </div>`;
-  }).join("");
+  POP_PENDING_N = list.length;
+  POP_PENDING_LIST = list;
+  POP_META = { days: (d.warehouse && d.warehouse.days) || 7, next: (d.next_runs || [])[0] || "" };
+  evaSyncBadges();
+  jstPendingBtnState();
+  renderPopTasks();
 }
 
-async function resolvePopPending(id) {
-  const mappings = [...document.querySelectorAll(".pop-map")].map((s) => ({
+/* 京东 POP 待办：与聚水潭待办同一套版式（任务按钮行 + 详情卡片）。
+   POP 每次定时导入都会重新回溯最近 N 天并跳过已建的单，所以保存关联后不需要「重新导入」。 */
+let POP_META = { days: 7, next: "" };
+function popTaskLabel(t) {
+  const name = (t.message || t.title || "").replace(/\s+/g, " ").slice(0, 16);
+  return "⚠ SKU 未匹配" + (name ? "：" + name : "");
+}
+async function renderPopTasks() {
+  const box = $("evaPopBox");
+  if (!box) return;
+  const list = POP_PENDING_LIST || [];
+  if (!list.length) { box.innerHTML = '<div class="empty">京东 POP 暂无待办 🎉　所有 SKU 都已关联。</div>'; return; }
+  if (!PRODUCTS.length) { try { PRODUCTS = await api("/api/products"); } catch (e) { /* 下拉拉不到也能看清单 */ } }
+  box.innerHTML =
+    '<div class="alert warn">有 ' + list.length + ' 项待处理，点按钮切换要处理的那条。保存关联后<b>无需手动重跑</b>：下次定时导入会回溯最近 ' + POP_META.days + ' 天自动补建出库单（已建的自动跳过）' +
+    (POP_META.next ? '，下次执行 ' + esc(POP_META.next) : '') + '；想马上建单可到「设置 → 自动出库设置 → 京麦」点「立即导入」。</div>' +
+    '<div class="eva-btn-row" id="evaPopBtns">' +
+    list.map((t, i) => '<button class="btn sm ' + (i === 0 ? '' : 'secondary') + '" data-i="' + i + '" onclick="evaPopShow(' + i + ')">' + esc(popTaskLabel(t)) + '</button>').join("") +
+    '</div><div id="evaPopDetail"></div>';
+  evaPopShow(0);
+}
+function popProductOptions() {
+  return ['<option value="">（选择系统商品…）</option>']
+    .concat((PRODUCTS || []).filter((p) => p.is_active !== false)
+      .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "zh"))
+      .map((p) => '<option value="' + p.id + '">' + esc(p.name) + (p.code ? "（" + esc(p.code) + "）" : "") + '</option>'))
+    .join("");
+}
+function evaPopShow(i) {
+  const box = $("evaPopDetail");
+  const t = (POP_PENDING_LIST || [])[i];
+  if (!box || !t) return;
+  document.querySelectorAll("#evaPopBtns .btn").forEach((b) => { b.className = "btn sm" + (+b.dataset.i === i ? "" : " secondary"); });
+  const idq = esc(t.id);
+  if (t.type !== "pop_unmapped") {
+    const names = (t.items || []).map((it) => it.name).filter(Boolean);
+    box.innerHTML = '<div class="card" style="border:1px solid var(--amber, #f59e0b);">' +
+      '<div class="card-head"><h3>ℹ️ ' + esc(t.title || "待办") + '</h3><span class="hint">' + esc(t.message || "") + '</span></div>' +
+      (names.length ? '<div class="mono" style="font-size:12px;">' + esc(names.join("、")) + '</div>' : "") +
+      '<div class="toolbar" style="margin-top:10px;"><button class="btn sm ghost" onclick="closePopPending(\'' + idq + '\')">知道了</button></div></div>';
+    return;
+  }
+  const opts = popProductOptions();
+  const rows = (t.items || []).map((it) => '<tr>' +
+    '<td><b>' + esc(it.sku || "") + '</b>' + (it.name ? '<div class="muted" style="font-size:11px;">' + esc(it.name) + '</div>' : "") +
+    (it.reason ? '<div class="muted" style="font-size:11px;">' + esc(it.reason) + '</div>' : "") + '</td>' +
+    '<td class="num">' + (it.count || 0) + '</td>' +
+    '<td><select class="searchable pop-map" data-sku="' + esc(it.sku || "") + '" style="min-width:240px;">' + opts + '</select></td></tr>').join("");
+  box.innerHTML = '<div class="card" style="border:1px solid var(--amber, #f59e0b);">' +
+    '<div class="card-head"><h3>🆕 京东 SKU 待关联（' + (t.items || []).length + ' 种）</h3><span class="hint">' + esc(t.message || "") + '</span></div>' +
+    '<div id="pop-body-' + i + '"><div class="table-wrap"><table>' +
+    '<thead><tr><th style="width:42%;">京东 SKU / 商品名</th><th class="num" style="width:80px;">出现次数</th><th>关联到系统商品</th></tr></thead>' +
+    '<tbody>' + (rows || '<tr><td colspan="3" class="empty">没有明细</td></tr>') + '</tbody></table></div></div>' +
+    '<div class="toolbar" style="margin-top:10px;">' +
+    '<button class="btn green" onclick="resolvePopPending(\'' + idq + '\', ' + i + ')">✔ 保存关联</button>' +
+    '<button class="btn sm ghost" onclick="closePopPending(\'' + idq + '\')">忽略</button>' +
+    '<span class="muted">' + esc(t.created_at || "") + '</span></div></div>';
+  try { bindSearchable(box); } catch (e) {}
+}
+
+async function resolvePopPending(id, i) {
+  const scope = $("pop-body-" + i) || document;
+  const mappings = [...scope.querySelectorAll(".pop-map")].map((s) => ({
     external_code: s.dataset.sku || "",
     product_id: Number(s.value || 0),
   })).filter((m) => m.external_code && m.product_id);
   if (!mappings.length) { toast("请先给至少一个 SKU 选择系统商品"); return; }
   try {
     const r = await api("/api/pop-auto/pending/resolve", "POST", { mappings, close_id: id || "" });
-    toast(`已保存 ${r.saved} 条关联，可重新导入`);
-    loadPopAutoPage();
+    toast("已保存 " + r.saved + " 条关联，下次定时导入会自动补建出库单");
+    refreshPopPending();
   } catch (e) { toast("保存失败：" + e.message); }
 }
 
 async function closePopPending(id) {
-  try { await api("/api/pop-auto/pending/close", "POST", { id, status: "ignored" }); toast("已忽略"); loadPopAutoPage(); }
+  if (!(await uiConfirm("忽略这条待办？不再提醒（已导入的数据不受影响）"))) return;
+  try { await api("/api/pop-auto/pending/close", "POST", { id, status: "ignored" }); toast("已忽略"); refreshPopPending(); }
   catch (e) { toast("操作失败：" + e.message); }
 }
 
@@ -521,43 +638,24 @@ let EVA_TASKS = [];
 let JST_PENDING_N = 0;          // 当前分仓待办数（设置页状态区据此提示）
 let JST_PENDING_POPPED = false; // 本次登录只弹一次
 
-/* 出库页那个「待办处理」按钮：待办数 = 聚水潭待办（新商品没规则匹配 / 要验证码）+ AI 识别待办 */
+/* 出库页「待办中心」入口按钮 + 侧边栏角标：待办数 = 聚水潭 + 京东 POP + AI 识别 */
 function jstPendingBtnState() {
+  const c = evaCounts();
   const b = $("jstPendingBtn");
-  if (!b) return;
-  const jst = JST_PENDING_N || 0;
-  const ai = aiQueuePendingCount();
-  const n = jst + ai;
-  b.className = n ? "btn danger" : "btn secondary";
-  b.textContent = n ? `⚠ 待办处理（${n}）` : "待办处理";
-  b.title = n
-    ? [
-        jst ? `聚水潭待办 ${jst} 项（新商品没规则匹配 / 要验证码）` : "",
-        ai ? `AI 识别待办 ${ai} 项（识别完待审核提交）` : "",
-        "点这里处理",
-      ].filter(Boolean).join("；")
-    : "暂无待办；聚水潭遇到新商品没规则匹配、或需要验证码，以及 AI 识别完待审核时，都会在这里处理";
+  if (b) {
+    b.className = c.total ? "btn danger" : "btn secondary";
+    b.innerHTML = `<svg class="ic"><use href="#i-todo"/></svg> ${c.total ? `待办中心（${c.total}）` : "待办中心"}`;
+    b.title = c.total
+      ? [c.jst ? `聚水潭 ${c.jst} 项` : "", c.pop ? `京东 POP ${c.pop} 项` : "", c.ai ? `AI 识别 ${c.ai} 项` : ""].filter(Boolean).join("；")
+      : "暂无待办";
+  }
+  evaSyncBadges();
 }
 
-/* 打开待办弹层（出库页按钮、登录弹窗「去处理」、自动出库设置页的提示都走这里） */
-async function openJstPending() {
-  const d = await checkJstPending(false);
-  EVA_TASKS = (d && d.tasks) || [];
-  $("modalBox").classList.add("wide");
-  openModal(`<h3>待办处理 <span class="muted">${EVA_TASKS.length ? `（${EVA_TASKS.length} 项待处理）` : ""}</span>
-      <button class="close" onclick="closeModal()">✕</button></h3>
-    <div class="hint" style="margin-bottom:10px;">自动出库 / 导入聚水潭出库单时遇到「新商品没有规则匹配」「聚水潭要验证码」都在这里处理；
-      处理完点各项下面的按钮，系统会自动接着重跑（商品资料类只重新导入已下载的文件，不再去聚水潭导一遍）。</div>
-    <div id="jstPendingList"></div>
-    <div class="modal-foot">
-      <button class="btn secondary" onclick="openJstPending()">刷新</button>
-      <button class="btn" onclick="closeModal()">关闭</button>
-    </div>`);
-  renderEvaTasks(EVA_TASKS);
-  if (d && d.running) startJstPoll();
-}
-/* 兼容旧调用名（状态区提示、登录弹窗「去处理」） */
-function jstScrollPending() { openJstPending(); }
+/* 旧入口（出库页按钮、登录弹窗、自动出库设置页提示）统一跳到待办中心的聚水潭页 */
+function openJstPending() { goTodo("jst"); }
+/* 兼容旧调用名 */
+function jstScrollPending() { goTodo("jst"); }
 
 function evaProductOptions() {
   return ['<option value="">（选择系统商品…）</option>']
@@ -657,27 +755,11 @@ function evaTaskLabel(t) {
 function renderEvaTasks(tasks) {
   const box = $("jstPendingList");
   if (!box) return;
-  // ① AI 识别待办：一条一个按钮，左右排列；待审核的直接进审核框，其余进待办页
-  const aiItems = AI_QUEUE.filter((j) => ["waiting", "running", "done", "error"].includes(j.status));
-  const aiBlock = aiItems.length
-    ? `<div class="eva-sec-title">AI 识别待办（${aiItems.length}）</div>
-       <div class="eva-btn-row">` +
-      aiItems.slice(0, 30).map((j) => {
-        const st = j.status === "done" ? "待审核" : (j.status === "running" ? "识别中" : (j.status === "waiting" ? "排队中" : "失败"));
-        const click = j.status === "done" ? `evaReviewFromModal('${j.id}')` : "openEvaPage()";
-        return `<button class="btn sm ${j.status === "done" ? "" : "secondary"}" title="${esc(j.error || evaTitle(j))}" onclick="${click}">${esc(st)}·${esc(evaTitle(j).slice(0, 14))}</button>`;
-      }).join("") + `</div>`
-    : "";
-  const aiFoot = aiItems.length
-    ? `<div class="row" style="margin:-2px 0 10px;"><button class="btn sm secondary" onclick="openEvaPage()">打开 AI 待办页（批量审核 / 提交）→</button></div>`
-    : "";
   if (!tasks.length) {
-    box.innerHTML = aiBlock + aiFoot +
-      `<div class="empty">${aiItems.length ? "聚水潭待办已清空 🎉" : "当前没有待办 🎉　自动出库正常时这里是空的。"}</div>`;
+    box.innerHTML = `<div class="empty">聚水潭暂无待办 🎉　自动出库正常时这里是空的。</div>`;
     return;
   }
-  box.innerHTML = aiBlock + aiFoot +
-    `<div class="eva-sec-title">聚水潭待办（${tasks.length}）</div>` +
+  box.innerHTML =
     `<div class="alert warn">有 ${tasks.length} 项待处理，点按钮切换要处理的那条，处理完点下面的按钮，系统会自动接着重跑。</div>` +
     `<div class="eva-btn-row" id="evaTaskBtns">` +
     tasks.map((t, i) => `<button class="btn sm ${i === 0 ? "" : "secondary"}" data-i="${i}" onclick="evaShowTask(${i})">${esc(evaTaskLabel(t))}</button>`).join("") +
@@ -695,15 +777,16 @@ function evaShowTask(i) {
   });
   try { bindSearchable(box); } catch (e) {}
 }
-function openEvaPage() { closeModal(); goPage("eva"); }
-function evaReviewFromModal(id) { closeModal(); goPage("eva"); evaReview(id); }
+function openEvaPage() { closeModal(); goTodo("ai"); }
+function evaReviewFromModal(id) { closeModal(); goTodo("ai"); evaReview(id); }
 
 /* 刷新待办：更新按钮上的条数；弹层开着就顺带刷新里面的内容 */
 async function renderJstPending() {
   if (!PRODUCTS.length) { try { PRODUCTS = await api("/api/products"); } catch (e) {} }
   const d = await checkJstPending(false);   // 里面会同步按钮状态
   EVA_TASKS = (d && d.tasks) || [];
-  renderEvaTasks(EVA_TASKS);                // 弹层没开时 $("jstPendingList") 不存在，自动跳过
+  renderEvaTasks(EVA_TASKS);                // 待办中心没渲染时 $("jstPendingList") 不存在也无妨
+  evaSyncBadges();
   if (d && d.running) startJstPoll();
 }
 
@@ -975,7 +1058,7 @@ async function checkJstPending(popup) {
         <ul style="margin:10px 0 0 20px;line-height:1.8;">${d.tasks.slice(0, 5).map((t) => `<li>${esc(t.message)}</li>`).join("")}</ul>
         <div class="modal-foot">
           <button class="btn secondary" onclick="closeModal()">稍后处理</button>
-          <button class="btn primary" onclick="closeModal(); jstScrollPending();">去处理（设置 → 自动出库设置）</button>
+          <button class="btn primary" onclick="closeModal(); goTodo('jst');">去待办中心处理</button>
         </div>`);
     }
     return d;
@@ -1482,6 +1565,7 @@ function startMaintenanceWatch() {
   refreshEvaBadge(); // 侧边栏「待办处理」角标：开机恢复的队列立刻可见
   applyHashRoute(); // 支持深链：登录后跳转到指定二级页
   checkJstPending(); // 自动出库待办（商品资料待补全 / 需要验证码）：有就弹窗提醒
+  refreshPopPending(); // 京东 POP 待办数 → 侧边栏角标
 })();
 
 /* =============== 批量导入 =============== */
@@ -1538,14 +1622,14 @@ const BATCH_MODAL = {
     tpl: "",
     preview: "/api/jushuitan/import/preview",
     confirm: "/api/jushuitan/import/confirm",
-    hint: "上传聚水潭导出的「销售出库单_*.xlsx」，自动识别商品并按件数×每件规格结算。先解析预览（自动试算 AI 新增方案），确认后才出库。未关联商品可点「去新增商品」在新标签页新建，或一键确认 AI 自动新增。「仓储方」为芳谊放单仓的订单，确认框里会逐单让你填刷单成本，并核算结算价与最终利润。",
+    hint: "上传聚水潭导出的「销售出库单_*.xlsx」，自动识别商品并按件数×每件规格结算。先解析预览（自动试算 AI 新增方案），确认后才出库。未关联商品可点「去新增商品」在新标签页新建，或一键确认 AI 自动新增。商品在本仓已停用 / 没建档的不会按本仓出库：预览里会列出各分仓的启用商品让你选，选中后这单就建到那个仓。「仓储方」为芳谊放单仓的订单，确认框里会逐单让你填刷单成本，并核算结算价与最终利润。",
   },
   brush: {
     title: "刷单出库",
     tpl: "",
     preview: "/api/brush-out/preview",
     confirm: "/api/brush-out/confirm",
-    hint: "放单仓刷单专用：上传聚水潭导出的「销售出库单_*.xlsx」，全部按刷单口径入账（不扣库存、不耗包材，成本 = 刷单成本 + 快递+包装固定费）。仓储方是芳谊放单仓的直接按刷单流程走；若是别的仓（如自持干货打单仓）且这些单已被自动出库当正常单出了库，会先回冲原单（删单回滚库存，并在「盘点记录」里留回冲明细），再建刷单单 —— 收入只保留刷单这一份。",
+    hint: "放单仓刷单专用：上传聚水潭导出的「销售出库单_*.xlsx」，全部按刷单口径入账（不扣库存、不耗包材，成本 = 刷单成本 + 快递+包装固定费）。仓储方是芳谊放单仓的直接按刷单流程走；若是别的仓（如自持干货打单仓）且这些单已被自动出库当正常单出了库，会先回冲原单（删单回滚库存，并在「盘点记录」里留回冲明细），再建刷单单 —— 收入只保留刷单这一份。商品在本仓已停用 / 没建档的不会按本仓出库：预览里会列出各分仓的启用商品让你选，选中后这单就建到那个仓（利润记在那个仓）。",
   },
 };
 /* 放单仓名单（后端下发，见 backend/app/brush.py 的 BRUSH_WAREHOUSES）：
@@ -1554,6 +1638,9 @@ let __BRUSH_WH__ = [];
 let __BRUSH_HIT__ = [];   // 本次解析里真正命中的放单仓（有它就不自动跑 AI 归并）
 /* 刷单出库专用（见 backend/app/routers/brush_out.py）：需要先回冲的已入账出库单 */
 let __BRUSH_REVERT__ = [];
+/* 跨仓：本仓停用/未建档的商品，用户在预览里选的「用哪个仓的启用商品」（{商品名: 分仓 key}）。
+   换一个文件就清空；改动后带它重新解析（同一次解析里定仓后单据就建到那个仓）。 */
+let __WH_PICK__ = {};
 function isBrushOrder(o) { return !!o && !!o.warehouse && __BRUSH_WH__.includes(o.warehouse); }
 function isBrushBatch() { return (__BRUSH_HIT__ || []).length > 0; }
 /* 聚水潭出库单两种入口：正常导入（jushuitan）/ 刷单出库（brush），解析与预览结构一致 */
@@ -1561,6 +1648,7 @@ function isJstLike(kind) { return kind === "jushuitan" || kind === "brush"; }
 function openBatchModal(kind) {
   const cfg = BATCH_MODAL[kind];
   if (!cfg) return;
+  if (isJstLike(kind)) __WH_PICK__ = {};   // 换文件/重开弹窗：清掉上次的跨仓选择
   $("modalBox").classList.remove("wide"); // 汇总预览会加宽弹窗，回到选文件界面时还原
   openModal(`
     <h3>${cfg.title} <button class="close" onclick="closeModal()">✕</button></h3>
@@ -1594,7 +1682,9 @@ async function runBatchModal(kind) {
   const box = $("bmResult") || $("modalBox");
   if (box) box.innerHTML = `<div class="alert ok">⏳ 正在解析…（同一文件）</div>`;
   try {
-    const r = await apiUpload(cfg.preview, file);
+    // 聚水潭/刷单：带上用户已选的「商品名 → 分仓」，本仓停用/没建档的商品按它定仓
+    const fields = isJstLike(kind) ? { wh_choices: JSON.stringify(__WH_PICK__ || {}) } : undefined;
+    const r = await apiUpload(cfg.preview, file, fields);
     if (isJstLike(kind)) {
       __BRUSH_WH__ = r.brush_warehouse_names || [];   // 放单仓名单（配置）
       __BRUSH_HIT__ = r.brush_warehouses || [];       // 本次解析命中的放单仓
@@ -1636,7 +1726,11 @@ function renderDraftReview(kind, r) {
     window.__LAST_UNMAPPED__ = [];
   }
   if (r.skip && Object.values(r.skip).some((v) => v > 0)) warn += `<div class="alert warn">⚠ 跳过：${Object.entries(r.skip).filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}单`).join("、")}</div>`;
-  if (r.failed && r.failed.length) warn += `<div class="alert err">解析失败 ${r.failed.length} 条：${r.failed.slice(0, 5).map((f) => esc(f.reason)).join("；")}</div>`;
+  // 跨仓被拦下的单（kind=warehouse）在下面的选仓区单独列出，这里只报其它解析失败
+  const failOther = (r.failed || []).filter((f) => f.kind !== "warehouse");
+  if (failOther.length) warn += `<div class="alert err">解析失败 ${failOther.length} 条：${failOther.slice(0, 5).map((f) => esc(f.reason)).join("；")}</div>`;
+  // 跨仓：本仓停用/没建档的商品 → 逐商品选「用哪个仓的启用商品」（选中后这单建到那个仓）
+  if (isJstLike(kind)) warn += whPickHtml(kind, r);
   if (!orders.length) {
     $("modalBox").innerHTML = `<h3>${BATCH_MODAL[kind].title} <button class="close" onclick="closeModal()">✕</button></h3>
       <div class="alert warn">未解析出可出库的单据。</div>${warn}
@@ -1648,7 +1742,7 @@ function renderDraftReview(kind, r) {
   }
   // 聚水潭 / 刷单出库：不逐单展示，改为汇总相同商品名的总体预览
   if (isJstLike(kind)) {
-    renderAggregateReview(kind, orders, warn);
+    renderAggregateReview(kind, orders, warn, r);
     scheduleAiAutoPreview(kind);
     return;
   }
@@ -1713,16 +1807,25 @@ function aggregateDraftLines(orders) {
 /* 芳谊放单仓：逐单刷单结算表（结算价 = 结算收入 − 快递+包装固定费；利润 = 结算价 − 刷单成本）
    每单一行：单号 / 日期 / 商品 / 结算收入（已扣店铺扣点） / 固定费（可改，默认系统自动值）/ 刷单成本（我填）/ 利润 */
 function brushRowsHtml(orders) {
+  const curWh = window.__CUR_WH__ || "";
   return orders.map((o) => {
     const lines = o.lines || [];
     const income = lines.reduce((s, l) => s + (+l.amount || 0), 0);
     const goods = lines.map((l) => `${l.product_name || ""} × ${fmtNum(l.quantity)}${esc(l.unit || "")}`).join(" ／ ");
-    // 「快递+包装」默认预填（后端 brush_fee_auto = brush.DEFAULT_BRUSH_FEE，通常 3.6），可逐单改
-    const fee = +(o.brush_fee_auto || 0) || +(window.__BRUSH_DEFAULT_FEE__ || 0);
-    return `<tr class="brush-row" data-doc="${esc(o.doc_no || "")}" data-income="${income.toFixed(2)}">
-      <td class="mono">${esc(o.doc_no || "（无单号）")}</td>
+    // 跨仓：商品在本仓停用/没建档、用的是别的仓的启用商品 → 这单建到那个仓
+    const whNote = (o.warehouse_key && o.warehouse_key !== curWh)
+      ? `<div class="muted" style="font-size:11px;color:var(--brand);">建单到 ${esc(o.warehouse_name || o.warehouse_key)}</div>`
+      : "";
+    // 「快递+包装」默认预填；后端明确给 0（拆单后续单）时不能回落成默认值，否则固定费会重复
+    const fee = (o.brush_fee_auto !== null && o.brush_fee_auto !== undefined)
+      ? +o.brush_fee_auto
+      : +(window.__BRUSH_DEFAULT_FEE__ || 0);
+    // 同一张聚水潭单拆成多仓多单时单号会重复，用「单号@仓」做行标识，逐单填的金额才不会串
+    const rowKey = `${o.doc_no || ""}@${o.warehouse_key || curWh}`;
+    return `<tr class="brush-row" data-key="${esc(rowKey)}" data-income="${income.toFixed(2)}">
+      <td class="mono">${esc(o.doc_no || "（无单号）")}${o.split ? `<div class="muted" style="font-size:11px;">拆单</div>` : ""}</td>
       <td class="muted" style="white-space:nowrap;">${esc(o.date || "")}</td>
-      <td>${goods || "—"}</td>
+      <td>${goods || "—"}${whNote}</td>
       <td class="num mono">${fmtMoney(income)}</td>
       <td class="num"><input class="brush-fee" type="number" step="0.01" min="0" value="${fee.toFixed(2)}" oninput="brushCalc()" /></td>
       <td class="num"><input class="brush-cost" type="number" step="0.01" min="0" placeholder="我刷这单的成本" oninput="brushCalc()" /></td>
@@ -1808,8 +1911,9 @@ function brushApplyBlankClear() {
   brushCalc();
   toast(n ? `已清空 ${n} 单的刷单成本` : "本来就没填");
 }
-function renderAggregateReview(kind, orders, warn) {
+function renderAggregateReview(kind, orders, warn, r) {
   window.__DRAFT_ORDERS__ = orders; // 汇总视图不再逐单编辑，确认时按原单据整批出库
+  window.__CUR_WH__ = (r && r.current_wh) || "";   // 当前分仓 key：用于标出「建单到别的仓」的单
   const rows = aggregateDraftLines(orders);
   const sumQty = rows.reduce((s, x) => s + x.qty, 0);
   const sumAmt = rows.reduce((s, x) => s + x.amount, 0);
@@ -1836,6 +1940,7 @@ function renderAggregateReview(kind, orders, warn) {
       <div class="muted" style="font-size:12px;margin:6px 0;">
         下面每一单都要填「刷单成本」（也可以只填本次总成本、用下面的「按总额分摊」自动摊到各单）；
         「快递+包装」已按默认值 <b>${fmtMoney(window.__BRUSH_DEFAULT_FEE__ || 0)}</b>/单预填（可逐单改），只影响这一单的结算口径。
+        同一张聚水潭单按仓拆成多张时，固定费只预填在第一张（其余为 0），按实际改即可。
         已填 <b id="brushFilled">0</b> / ${brushOrders.length} 单。这些金额会写进出库单，报表里一并从利润扣掉。
       </div>
       <!-- 一键批量：① 每单同一个成本；② 只填「本次刷单总成本」自动分摊，都不用逐单输 -->
@@ -1891,7 +1996,7 @@ function renderAggregateReview(kind, orders, warn) {
             <th class="num" style="width:96px;">原收入</th><th class="num" style="width:96px;">原成本</th></tr></thead>
           <tbody>${revertRows.map((r) => `<tr>
             <td class="mono">${esc(r.doc_no || "")}</td>
-            <td class="mono">${esc(r.code || "")}${r.has_return ? `<div class="muted" style="font-size:11px;color:var(--red);">有退货单，需先删除</div>` : ""}</td>
+            <td class="mono">${esc(r.code || "")}${(r.wh_name && r.wh_key !== (window.__CUR_WH__ || "")) ? `<div class="muted" style="font-size:11px;">${esc(r.wh_name)}</div>` : ""}${r.has_return ? `<div class="muted" style="font-size:11px;color:var(--red);">有退货单，需先删除</div>` : ""}</td>
             <td class="muted">${esc(r.date || "")}</td>
             <td class="muted">${(r.lines || []).map((l) => `${esc(l.product_name)} ×${fmtNum(l.quantity)}${esc(l.unit || "")}`).join("　") || "—"}</td>
             <td class="num mono">${fmtMoney(r.total_amount || 0)}</td>
@@ -1901,8 +2006,19 @@ function renderAggregateReview(kind, orders, warn) {
       </div>
     </div>` : "";
   $("modalBox").classList.add("wide");
+  // 跨仓：这些单的商品在本仓停用/没建档，用的是别的仓的启用商品 → 单据与利润记在别的仓
+  const crossOrders = orders.filter((o) => o.warehouse_key && o.warehouse_key !== window.__CUR_WH__);
+  const crossNote = crossOrders.length
+    ? ` 其中 <b>${crossOrders.length}</b> 张建在别的仓（${[...new Set(crossOrders.map((o) => o.warehouse_name || o.warehouse_key))].map(esc).join("、")}），利润记在那个仓。`
+    : "";
+  // 同一张聚水潭单的商品分属多个仓时会被拆成多张出库单（每个仓一张）
+  const docSeen = new Set(orders.map((o) => o.doc_no || ""));
+  const splitDocs = [...docSeen].filter((d) => orders.filter((o) => (o.doc_no || "") === d).length > 1).length;
+  const splitNote = splitDocs
+    ? `（来自 ${docSeen.size} 张聚水潭单，其中 <b>${splitDocs}</b> 张的商品分属多个仓、已按仓拆开）`
+    : "";
   $("modalBox").innerHTML = `<h3>${BATCH_MODAL[kind].title} — 商品汇总预览 <button class="close" onclick="closeModal()">✕</button></h3>
-    <div class="alert ok">共 <b>${orders.length}</b> 单${range ? `（${esc(range)}）` : ""}，商品 <b>${rows.length}</b> 种，合计金额 <b>${fmtMoney(sumAmt)}</b>${packFee ? `（另有打包费 ${fmtMoney(packFee)}）` : ""}。确认后按原单据整批出库。</div>
+    <div class="alert ok">共 <b>${orders.length}</b> 张出库单${splitNote}${range ? `（${esc(range)}）` : ""}，商品 <b>${rows.length}</b> 种，合计金额 <b>${fmtMoney(sumAmt)}</b>${packFee ? `（另有打包费 ${fmtMoney(packFee)}）` : ""}。确认后按原单据整批出库。${crossNote}</div>
     ${warn}
     ${revertSection}
     ${brushSection}
@@ -1933,7 +2049,56 @@ function renderAggregateReview(kind, orders, warn) {
     </div>`;
   if (brushOrders.length) brushCalc();   // 初始化逐单利润与合计
 }
-/* 未关联商品：名称 + 「去新增商品」新标签页跳转按钮（新标签页直接打开新增商品弹窗并预填名称） */
+/* 跨仓选仓：本仓「已停用 / 没建档」的商品 → 选一个仓的启用商品来结算，单据就建到那个仓。
+   候选只列各分仓里**已启用**的同名商品；改完带 __WH_PICK__ 重新解析，金额/明细/目标仓当场刷新。 */
+function whPickHtml(kind, r) {
+  const items = r.wh_pick || [];
+  const blocked = r.blocked || [];
+  if (!items.length && !blocked.length) return "";
+  const rows = items.map((it) => {
+    const cands = it.candidates || [];
+    const chosen = it.chosen || (cands.length === 1 ? cands[0].wh_key : "");
+    const opts = cands.map((c) => `<option value="${esc(c.wh_key)}"${c.wh_key === chosen ? " selected" : ""}>` +
+      `${esc(c.wh_name)} · ${esc(c.product_name)}${c.unit ? `（${esc(c.unit)}）` : ""}` +
+      `${c.has_settle ? "" : " · 未配关联结算"}${c.current ? " · 本仓" : ""}</option>`).join("");
+    const none = cands.length ? "" : `<option value="">没有启用的同名商品</option>`;
+    return `<tr>
+      <td>${esc(it.external_code)}<div class="muted" style="font-size:11px;">${it.count || 1} 单</div></td>
+      <td class="muted" style="font-size:12px;">${esc(it.reason || "")}</td>
+      <td><select class="wh-pick" data-code="${esc(it.external_code)}" data-kind="${esc(kind)}"
+                  onchange="onWhPickChange(this)">${none}${opts}</select>
+        ${cands.length ? "" : `<div class="muted" style="font-size:11px;margin-top:4px;">先到「商品 / 关联结算」启用本仓这个商品，或到别的仓建一条同名的启用商品</div>`}
+      </td>
+    </tr>`;
+  }).join("");
+  const blockedHtml = blocked.length
+    ? `<div class="muted" style="font-size:12px;margin-top:8px;color:var(--red);">
+        被拦下、暂时不出库的 ${blocked.length} 单：${blocked.slice(0, 8).map((b) => `单${esc(b.doc)}（${esc(b.reason)}）`).join("；")}${blocked.length > 8 ? " …" : ""}
+       </div>`
+    : "";
+  return `<div class="alert warn">
+    <div>⚠ 有 <b>${items.length}</b> 个商品在本仓<b>已停用或没有建档</b>，会按你在下面选的仓分流（用那个仓的启用商品与关联结算）：
+      同一张单里分属多个仓时，确认后会<b>拆成多张出库单</b>，各自建在对应分仓，收入和利润也记在那边。</div>
+    <div class="table-wrap" style="margin-top:8px;">
+      <table class="subtable" style="width:100%;">
+        <thead><tr><th style="width:200px;">商品</th><th style="width:120px;">本仓状态</th><th>用哪个仓的启用商品</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    ${blockedHtml}
+  </div>`;
+}
+/* 换了「用哪个仓」→ 记下来并整批重新解析（定仓要按整单算，不能局部改） */
+function onWhPickChange(sel) {
+  const code = sel.dataset.code || "";
+  const kind = sel.dataset.kind || "brush";
+  if (!code) return;
+  __WH_PICK__ = __WH_PICK__ || {};
+  if (sel.value) __WH_PICK__[code] = sel.value;
+  else delete __WH_PICK__[code];
+  runBatchModal(kind);
+}
+/* 未关联商品：名称 + 「去新增商品」新标签页跳转按钮 */
 function openProductTab(name) {
   const url = location.origin + location.pathname + "#/products/new?name=" + encodeURIComponent(name || "");
   const w = window.open(url, "_blank");
@@ -2130,10 +2295,10 @@ async function confirmDraft(kind) {
 async function confirmAggregate(kind) {
   if (window.__CONFIRMING__) return; // 防止重复提交
   const packMap = window.__DRAFT_PACK__ || {};
-  // 芳谊放单仓逐单填的「刷单成本 / 快递+包装固定费」（按单号取回）
+  // 芳谊放单仓逐单填的「刷单成本 / 快递+包装固定费」（按「单号@仓」取回，拆单也不会串）
   const brushMap = {};
   document.querySelectorAll("#modalBox tr.brush-row").forEach((tr) => {
-    brushMap[tr.dataset.doc || ""] = {
+    brushMap[tr.dataset.key || ""] = {
       cost: parseFloat(tr.querySelector(".brush-cost")?.value) || 0,
       fee: parseFloat(tr.querySelector(".brush-fee")?.value) || 0,
     };
@@ -2144,8 +2309,10 @@ async function confirmAggregate(kind) {
     pack_fee: +o.pack_fee || 0,
     // 放单仓：仓储方 + 刷单成本 + 结算用的「快递+包装固定费」（其余单据为空值，口径不变）
     warehouse: o.warehouse || "",
-    brush_cost: brushMap[o.doc_no || ""]?.cost || 0,
-    brush_fee: brushMap[o.doc_no || ""]?.fee || 0,
+    // 建到哪个分仓（商品分属多个仓的，同一张聚水潭单会拆成多张）
+    warehouse_key: o.warehouse_key || "",
+    brush_cost: brushMap[`${o.doc_no || ""}@${o.warehouse_key || window.__CUR_WH__ || ""}`]?.cost || 0,
+    brush_fee: brushMap[`${o.doc_no || ""}@${o.warehouse_key || window.__CUR_WH__ || ""}`]?.fee || 0,
     pack_rule_id: o.pack_rule_id || null,
     pack_rule_name: o.pack_rule_name || "",
     pack_lines: packMap[o.doc_no] || [],
@@ -2178,6 +2345,9 @@ async function submitDraftOrders(kind, orders) {
     html += `</div>`;
     // 刷单出库：推错仓的原单已回冲（删单回滚库存，盘点记录留明细）
     if (r.revert_note) html += `<div class="alert ok">↩ ${esc(r.revert_note)}：原出库单已删除、库存与成本已回滚，「库存 → 盘点记录」里已留回冲明细。</div>`;
+    // 跨仓：商品在本仓停用/没建档而建到别的仓的，单独说明（利润也记在那个仓）
+    const otherWh = (r.by_warehouse || []).filter((w) => !w.current && w.created);
+    if (otherWh.length) html += `<div class="alert ok">📦 其中 ${otherWh.map((w) => `「${esc(w.wh_name)}」${w.created} 单`).join("、")} 已建到对应分仓（收入与利润记在那个仓）。</div>`;
     if (r.warnings && r.warnings.length) html += `<div class="alert warn">⚠ ${r.warnings.map(esc).join("；")}</div>`;
     if (r.failed && r.failed.length) html += `<div class="alert err">失败：${r.failed.map((f) => esc(f.reason)).join("；")}</div>`;
     $("modalBox").innerHTML = `<h3>${BATCH_MODAL[kind].title} <button class="close" onclick="closeModal()">✕</button></h3>${html}
@@ -2800,13 +2970,22 @@ function renderAdProfit(d) {
 
   // ---- 概览统计 ----
   const netAfter = Number(p.net_after_ads) || 0;
-  // 广告缓存拼不满区间时，广告费被低估 → 净利润（广告后）偏高，必须在卡片上直接标出来
+  // 广告缓存拼不满区间时，广告费被低估 → 净利润（广告后）偏高，必须在卡片上直接标出来。
+  // 缺口是「2026-11-25~2026-11-30」/「2026-11-05」这样的段文本，按天数累加，别按段数。
+  const gapDayCount = (s) => {
+    const m = /^(\d{4}-\d{2}-\d{2})(?:~(\d{4}-\d{2}-\d{2}))?$/.exec(String(s || "").trim());
+    if (!m) return 0;
+    const a = Date.parse(m[1] + "T00:00:00"), b = Date.parse((m[2] || m[1]) + "T00:00:00");
+    return (isNaN(a) || isNaN(b)) ? 0 : Math.round((b - a) / 86400000) + 1;
+  };
   const gapDays = [ads.cps, ads.jzt].reduce((a, part) =>
-    a + ((part && part.accounts) || []).reduce((b, x) => b + ((x.gaps || []).length), 0), 0);
+    a + ((part && part.accounts) || []).reduce((b, x) =>
+      b + (x.gaps || []).reduce((c, g) => c + gapDayCount(g), 0), 0), 0);
+  const cpsSource = ads.cps_source_label || "付款佣金";
   $("adpStats").innerHTML = `
     <div class="stat blue"><div class="label">${pre}销售收入</div><div class="value">${fmtMoney(erp.revenue)}</div><div class="sub">${erp.order_count} 单</div></div>
     <div class="stat green"><div class="label">${pre}毛利（广告前）</div><div class="value">${fmtMoney(p.gross_before_ads)}</div><div class="sub">毛利率 ${rev ? ((Number(p.gross_before_ads) / rev) * 100).toFixed(1) + "%" : "—"}</div></div>
-    <div class="stat red"><div class="label">CPS 花费</div><div class="value">${fmtMoney(p.cps_total)}</div><div class="sub">付款佣金（挂载服务缓存）</div></div>
+    <div class="stat red"><div class="label">CPS 花费</div><div class="value">${fmtMoney(p.cps_total)}</div><div class="sub">${esc(cpsSource)}</div></div>
     <div class="stat red"><div class="label">京准通花费</div><div class="value">${fmtMoney(p.jzt_total)}</div><div class="sub">投放花费（挂载服务缓存）</div></div>
     <div class="stat amber"><div class="label">广告费合计</div><div class="value">${fmtMoney(p.ads_total)}</div><div class="sub">占收入 ${adpPct(p.ad_rate)}</div></div>
     <div class="stat ${Number(p.gross_after_ads) >= 0 ? "green" : "red"}"><div class="label">${pre}毛利（广告后）</div><div class="value">${fmtMoney(p.gross_after_ads)}</div><div class="sub">毛利 − 广告费</div></div>
@@ -2831,7 +3010,7 @@ function renderAdProfit(d) {
     rowOf("毛利（广告前）", p.gross_before_ads, "财务报表口径") +
     rowOf("期间费用", -(Number(erp.expense) || 0), `手工记账 ${fmtMoney(erp.manual_expense)} · 其他收支 ${fmtMoney(erp.other_expense)}${adPrepayNote(erp)}`) +
     rowOf("净利润（广告前）", p.net_before_ads, "毛利 − 期间费用") +
-    rowOf("CPS 花费", -(Number(p.cps_total) || 0), "付款佣金") +
+    rowOf("CPS 花费", -(Number(p.cps_total) || 0), cpsSource) +
     rowOf("京准通花费", -(Number(p.jzt_total) || 0), "京东京准通投放") +
     rowOf("广告费合计", -(Number(p.ads_total) || 0), "CPS + 京准通") +
     `<tr><td><strong>毛利（广告后）</strong></td><td class="num mono"><strong>${fmtMoney(p.gross_after_ads)}</strong></td><td class="num muted">${pctOf(p.gross_after_ads)}</td><td class="muted">毛利 − 广告费</td></tr>` +
@@ -2953,7 +3132,7 @@ function renderAdAccounts(ads, days) {
   const totalOf = (r) => (r.cps ? r.cps.total : 0) + (r.jzt ? r.jzt.total : 0);
   const covered = (a) => a ? `${a.covered_days}/${days}` : "—";
   const gapOf = (r) => {
-    if (!r.cps && !r.jzt) return r.configured ? "无花费缓存（去 jdfenxi 抓取）" : "";
+    if (!r.cps && !r.jzt) return r.configured ? "无花费缓存（点「补抓缺失花费」）" : "";
     const g = [];
     if (r.cps && r.cps.gaps && r.cps.gaps.length) g.push(`CPS 缺 ${r.cps.gaps.join("、")}`);
     if (r.jzt && r.jzt.gaps && r.jzt.gaps.length) g.push(`京准通缺 ${r.jzt.gaps.join("、")}`);

@@ -17,25 +17,29 @@ const adPrepayNote = (o) => {
 };
 
 /* =============== 报表统计区间偏好 ===============
-   财务报表选过的区间存本机，其他收支页打开时直接跟随。
+   财务报表选过的区间存本次会话，其他收支页打开时直接跟随。
    默认统一为「昨天」：京东账单每天 19:00 才出，当天大部分时间看「今天」都是 0，
    所以打开就落在昨天这一整天；想看别的区间点「今天 / 本月 / 全部」照常。
    只有财务报表写、其他收支读：其他收支页有「全部」（清空区间），
    写回去会把财务报表也拉成无界区间，所以不反向同步。
-   key 加 v3：让浏览器里旧版存下的区间（可能停在今天 / 很早以前的月份）失效一次，
-   老用户升级后也能直接落到新的「昨天」默认值；之后用户改的区间照常记住。 */
+   存储用 sessionStorage（不是 localStorage）：每个新会话（新标签页 / 关掉重开）都
+   从默认「昨天」开始，不会把上次停在本月 / 全部的大区间带进新会话 —— 全仓整月汇总
+   要 6 秒左右，新用户一进来不该先干等；同一个会话里切页、刷新仍保留上次选过的区间。
+   key 加 v3：让浏览器里旧版存下的区间（可能停在今天 / 很早以前的月份）失效一次。 */
 const REPORT_RANGE_KEY = "erp_report_range_v3";
 const DATE_STR = /^\d{4}-\d{2}-\d{2}$/;
+// 区间改为按会话保存后，清掉旧版留在 localStorage 里的跨会话区间，避免它继续被读到
+try { localStorage.removeItem(REPORT_RANGE_KEY); } catch (e) { /* 隐私模式忽略 */ }
 
 function saveReportRange(from, to) {
   if (!from || !to) return;   // 「全部」不写回，保留上一次的有界区间
-  try { localStorage.setItem(REPORT_RANGE_KEY, JSON.stringify([from, to])); } catch (e) { /* 隐私模式忽略 */ }
+  try { sessionStorage.setItem(REPORT_RANGE_KEY, JSON.stringify([from, to])); } catch (e) { /* 隐私模式忽略 */ }
 }
 
-/** 已存过的报表区间；没存过或格式不对返回 null（调用方回落到各自默认值） */
+/** 本次会话存过的报表区间；没存过或格式不对返回 null（调用方回落到各自默认值） */
 function savedReportRange() {
   try {
-    const v = JSON.parse(localStorage.getItem(REPORT_RANGE_KEY) || "null");
+    const v = JSON.parse(sessionStorage.getItem(REPORT_RANGE_KEY) || "null");
     if (Array.isArray(v) && DATE_STR.test(v[0] || "") && DATE_STR.test(v[1] || "") && v[0] <= v[1]) return v;
   } catch (e) { /* 脏数据按未存过处理 */ }
   return null;
@@ -322,7 +326,7 @@ async function loadReport() {
 
 async function _loadReportInner() {
   REP_CASH = null;   // 区间/分仓变了，现金流缓存作废（切到现金流页时再按需加载）
-  // 首次进入沿用上次查过的区间（存本机，其他收支页会跟着它）；没存过默认昨天
+  // 本次会话首次进入沿用上次查过的区间（存 sessionStorage，其他收支页会跟着它）；新会话默认昨天
   if (!reportInited) {
     reportInited = true;
     const saved = savedReportRange();
@@ -795,6 +799,12 @@ function renderReportGoods() {
   };
   // 重量（kg）：后端给的是净重 kg（口径与出库结算快递费一致），保留 2 位；0 用「—」占位
   const fmtKg = (v) => { const n = Number(v) || 0; return n ? n.toFixed(2) : "—"; };
+  // 每件均值：金额 ÷ 销量，在金额下面加一行灰色小字（无销量时不显示）
+  const perPiece = (v, qty) => {
+    const n = Number(qty) || 0;
+    if (!n) return "";
+    return `<div class="muted" style="font-size:11px;font-weight:400;" title="每件均值 = 金额 ÷ 销量">${fmtMoney((Number(v) || 0) / n)}/件</div>`;
+  };
   if (!prodRows.length) {
     pt.innerHTML = `<tr><td class="empty" colspan="10">${all.length ? `没有匹配「${esc(kw)}」的商品，换个关键词试试` : "本期无销售"}</td></tr>`;
     pt._rows = [];
@@ -851,11 +861,11 @@ function renderReportGoods() {
       <td>${wayCell}</td>
       <td class="num mono">${fmtNum(p.qty)}${p.unit ? esc(p.unit) : ""}</td>
       <td class="num mono">${fmtKg(p.weight_kg)}</td>
-      <td class="num mono">${fmtMoney((Number(p.amount) || 0) + settle)}${settle ? `<div class="muted" style="font-size:11px;" title="客户随货款一起付的包材/人工/快递费（成本里已含，收入侧也计一笔）">含代收 ${fmtMoney(settle)}</div>` : ""}</td>
-      <td class="num mono">${fmtMoney(total)}</td>
-      <td class="num mono">${fmtMoney(goods)}</td>
+      <td class="num mono">${fmtMoney((Number(p.amount) || 0) + settle)}${settle ? `<div class="muted" style="font-size:11px;" title="客户随货款一起付的包材/人工/快递费（成本里已含，收入侧也计一笔）">含代收 ${fmtMoney(settle)}</div>` : ""}${perPiece(rowRevenue, p.qty)}</td>
+      <td class="num mono">${fmtMoney(total)}${perPiece(total, p.qty)}</td>
+      <td class="num mono">${fmtMoney(goods)}${perPiece(goods, p.qty)}</td>
       <td class="num muted">${goodsRate == null ? "—" : goodsRate.toFixed(1) + "%"}</td>
-      <td class="num mono" style="color:${color}">${fmtMoney(gp)}</td>
+      <td class="num mono" style="color:${color}">${fmtMoney(gp)}${perPiece(gp, p.qty)}</td>
       <td class="num mono" style="color:${color}">${gpRateOf(p)}</td></tr>`;
     }).join("") + `</tbody>
     <tfoot><tr>
@@ -863,11 +873,11 @@ function renderReportGoods() {
       <td></td>
       <td class="num mono"><b>${fmtNum(sum.qty)}</b></td>
       <td class="num mono"><b>${fmtKg(sum.weight)}</b></td>
-      <td class="num mono"><b>${fmtMoney(sum.amount + sum.settle)}</b>${sum.settle ? `<div class="muted" style="font-size:11px;">含代收 ${fmtMoney(sum.settle)}</div>` : ""}</td>
-      <td class="num mono"><b>${fmtMoney(sum.cogs)}</b></td>
-      <td class="num mono"><b>${fmtMoney(sum.goods)}</b></td>
+      <td class="num mono"><b>${fmtMoney(sum.amount + sum.settle)}</b>${sum.settle ? `<div class="muted" style="font-size:11px;">含代收 ${fmtMoney(sum.settle)}</div>` : ""}${perPiece(sum.amount + sum.settle, sum.qty)}</td>
+      <td class="num mono"><b>${fmtMoney(sum.cogs)}</b>${perPiece(sum.cogs, sum.qty)}</td>
+      <td class="num mono"><b>${fmtMoney(sum.goods)}</b>${perPiece(sum.goods, sum.qty)}</td>
       <td class="num mono"><b>${sumGoodsRate == null ? "—" : sumGoodsRate.toFixed(1) + "%"}</b></td>
-      <td class="num mono" style="color:${sumColor}"><b>${fmtMoney(sumGp)}</b></td>
+      <td class="num mono" style="color:${sumColor}"><b>${fmtMoney(sumGp)}</b>${perPiece(sumGp, sum.qty)}</td>
       <td class="num mono" style="color:${sumColor}"><b>${sum.amount + sum.settle ? ((sumGp / (sum.amount + sum.settle)) * 100).toFixed(1) + "%" : "—"}</b></td>
     </tr></tfoot>`;
   pt._rows = prodRows;
@@ -1850,7 +1860,7 @@ function payFeeCalc() {
   const fee = parseFloat(($("payFee") || {}).value) || 0;
   const day = ($("payFeeDate") || {}).value || today();
   tip.innerHTML = fee > 0
-    ? `将自动记一笔其他收支：<b>手续费 ¥${fmtMoney(fee)}</b>（${esc(day)}，已付款）`
+    ? `将自动记一笔其他收支：<b>手续费 ${fmtMoney(fee)}</b>（${esc(day)}，已付款）`
     : "不收手续费就留空，不影响记账。";
 }
 
@@ -1889,7 +1899,7 @@ async function submitPayDoc({ kind, id, paid, fee, date }) {
   const isDs = kind === "dropship" || kind === "dropship_item";
   try {
     const r = await api("/api/payables/pay", "POST", { kind, id, paid, fee, date });
-    const tail = r && r.fee ? `；手续费 ¥${fmtMoney(r.fee)} 已记「其他收支」` : "";
+    const tail = r && r.fee ? `；手续费 ${fmtMoney(r.fee)} 已记「其他收支」` : "";
     toast((paid
       ? (isDs ? "已标记代发成本已支付" : "已标记已支付，已按原日期计入财务报表")
       : (isDs ? "已撤销付款标记" : "已撤销，已移出财务报表")) + tail);
@@ -1962,7 +1972,7 @@ async function submitPayBatch(picked, paid, fee, date) {
       feeTotal += r.fee || 0;
     }
     toast(`已处理 ${updated} 笔${missing ? `，${missing} 笔已不存在` : ""}`
-      + (feeTotal ? `；手续费 ¥${fmtMoney(feeTotal)} 已记「其他收支」` : ""));
+      + (feeTotal ? `；手续费 ${fmtMoney(feeTotal)} 已记「其他收支」` : ""));
     await loadPayablesPage();
     if (DS_LOADED) loadDropshipBills();
   } catch (e) { toast("批量操作失败：" + e.message); }
@@ -2265,7 +2275,7 @@ async function submitDropshipPay(ids, paid, fee, date, okText) {
   try {
     const r = await api("/api/payables/pay-batch", "POST",
       { kind: "dropship_item", ids, paid, fee, date });
-    const tail = r && r.fee ? `；手续费 ¥${fmtMoney(r.fee)} 已记「其他收支」` : "";
+    const tail = r && r.fee ? `；手续费 ${fmtMoney(r.fee)} 已记「其他收支」` : "";
     toast((paid ? (okText || "已标记代发成本已支付") : "已撤销") + tail);
     await loadDropshipBills();
     await loadPayablesPage();

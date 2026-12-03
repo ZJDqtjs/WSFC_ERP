@@ -4,9 +4,12 @@
 --------
 财务数据  ERP 本仓（或全仓合计）的报表口径：直接复用 report._summary_of / _summary_all，
           与「财务报表」页完全同一套计算与缓存（同一个 _heavy_cached key）。
-广告花费  挂载服务 jdfenxi（默认 http://127.0.0.1:18011，frp 隧道只绑本机）的「花费一览」本地缓存：
-            /api/paycomm/cache       CPS 花费（付款佣金）
-            /api/paycomm/spend/cache 京准通花费
+CPS 花费  挂载服务 jdfenxi（默认 http://127.0.0.1:18011，frp 隧道只绑本机）的
+          「团长活动 → 订单明细（完成日口径）」按天缓存 /api/cps/days。
+          一次抓一天、按天落盘，任意区间/子区间都能拼，夜间任务每天补前一天。
+          这份按天缓存拿不到（老版本挂载服务）时，回退到「花费一览」的区间缓存
+          /api/paycomm/cache（一次抓一个区间，换区间就要重抓）。
+京准通花费  挂载服务的「花费一览」本地缓存 /api/paycomm/spend/cache。
           只读缓存，**不触发**京东抓取：没有缓存的区间由前端提示去 jdfenxi 抓一次。
 
 口径
@@ -15,9 +18,9 @@
     广告后毛利 = 毛利 − 广告费合计
     广告后净利 = 净利润 − 广告费合计
 
-广告费按店铺账号汇总。缓存是「一次抓取 = 一个账号 + 一个区间」的落地文件，
-本接口只累加「能正好拼满所选区间」的缓存段（与 jdfenxi 月度利润页的读缓存规则一致），
-拼不满的日期单列为缺口，绝不用区间外的数据凑数。
+广告费按店铺账号汇总。按天 CPS 每天一条、京准通是「一次抓取 = 一个账号 + 一个区间」的
+落地文件，本接口只累加「能正好拼满所选区间」的缓存段（与 jdfenxi 月度利润页的读缓存
+规则一致），拼不满的日期单列为缺口，绝不用区间外的数据凑数。
 """
 from __future__ import annotations
 
@@ -196,6 +199,89 @@ def _load_accounts(refresh: bool = False) -> list[dict]:
     return _ad_cached("accounts", _load, refresh)
 
 
+# ---------------------------------------------------------------- CPS 按天缓存（团长活动）
+# jdfenxi 除「花费一览」的区间缓存外，还有一份「团长活动 → 订单明细（完成日口径）」的
+# **按天** CPS 缓存：抓一次一天，任意区间/子区间都能拼，夜间任务每天补前一天。
+# 月度利润页用的就是这份（区间缓存缺天时改取团长总佣金），ERP 广告利润也改成同一口径，
+# 免得每换一个区间就要去 jdfenxi 整段重抓。
+_CPS_DAYS_PATH = "/api/cps/days"
+_SOURCE_LABEL = {
+    "activity_orders": "团长活动 · 完成日佣金",
+    "cache": "花费一览缓存",
+    "mixed": "团长活动 + 花费一览",
+    "unknown": "来源未知",
+}
+
+
+def _load_cps_days(start: date, end: date, refresh: bool = False) -> list[dict]:
+    """按天 CPS 缓存 → 花费条目（每天一条，与花费一览缓存同形状）。
+
+    接口不可用（老版本挂载服务）时抛异常，由调用方决定是否回退旧缓存。
+    """
+    s_iso, e_iso = start.isoformat(), end.isoformat()
+
+    def _load():
+        data = _ad_get(f"{_CPS_DAYS_PATH}?start={s_iso}&end={e_iso}")
+        if not isinstance(data, dict) or not data.get("ok"):
+            raise RuntimeError(str((data or {}).get("error") or "按天 CPS 接口返回异常"))
+        out: list[dict] = []
+        for acc in data.get("accounts") or []:
+            key = str(acc.get("key") or "")
+            if not key:
+                continue
+            label = str(acc.get("label") or key)
+            for d in acc.get("daily") or []:
+                day = str(d.get("date") or "")[:10]
+                if not day or not d.get("good"):
+                    continue
+                out.append({
+                    "account": key, "accountLabel": label,
+                    "start": day, "end": day, "rows": 0,
+                    "total": round(float(d.get("total") or 0), 2),
+                    "savedAt": str(acc.get("savedAt") or ""),
+                    "source": "activity_orders",
+                })
+        return out
+
+    return _ad_cached(f"cpsdays:{s_iso}:{e_iso}", _load, refresh)
+
+
+def _cps_entries(start: date, end: date, refresh: bool = False) -> tuple[list[dict], bool]:
+    """CPS 花费条目 = 团长活动按天缓存（主）+ 花费一览区间缓存（补/回退）。
+
+    返回 (entries, days_ok)。days_ok=False 表示按天接口不可用（老版本挂载服务），
+    此时只用旧缓存，页面按原口径提示。某个账号的按天缓存已经铺满整个区间时，
+    直接丢掉它的区间文件（口径统一走团长活动，也不再受旧文件「一次抓一个区间」的拖累）。
+    """
+    entries = _load_entries("cps", refresh)
+    try:
+        daily = _load_cps_days(start, end, refresh)
+    except Exception as exc:  # noqa: BLE001 - 按天接口缺失/异常不影响旧缓存路径
+        print(f"[广告利润] 读取团长活动按天 CPS 缓存失败：{exc}")
+        return entries, False
+    if daily:
+        got: dict[str, set[date]] = {}
+        for e in daily:
+            d = _day(e.get("start"))
+            if d and start <= d <= end:
+                got.setdefault(str(e.get("account") or ""), set()).add(d)
+        need = (end - start).days + 1
+        full = {k for k, days in got.items() if len(days) >= need}
+        if full:
+            entries = [e for e in entries if str(e.get("account") or "") not in full]
+    return entries + daily, True
+
+
+def _part_source(accounts: list[dict]) -> str:
+    """按账号的来源汇总出整块花费的来源（全按天 / 全旧缓存 / 混合）。"""
+    used = {a.get("source") for a in accounts if a.get("source")}
+    if used == {"activity_orders"}:
+        return "activity_orders"
+    if used == {"cache"} or not used:
+        return "cache"
+    return "mixed"
+
+
 # ---------------------------------------------------------------- 广告费流水（jdfenxi 财务记录）
 # jdfenxi 的「广告费流水」页直接抓京准通账户中心 → 财务记录，包含每个账号的
 # 当前可用余额、区间充值、区间消费、每日消耗与结余。余额表的「广告充值预付余额」
@@ -361,27 +447,53 @@ def _tile_spans(spans: list[tuple[date, date]], start: date, end: date):
     return chosen, gaps
 
 
-def _spend_part(kind: str, start: date, end: date, refresh: bool):
-    """某一类花费（cps / 京准通）在区间内的账号明细与合计。"""
-    label = "CPS 花费" if kind == "cps" else "京准通花费"
-    try:
-        entries = _load_entries(kind, refresh)
-    except Exception as exc:  # noqa: BLE001 - 挂载服务不可用时降级，不报 500
-        print(f"[广告利润] 读取{label}缓存失败：{exc}")
-        return {"ok": False, "error": f"挂载服务的「{label}」缓存读取失败，广告费未计入",
-                "total": 0.0, "accounts": []}
+def _entry_source(e: dict) -> str:
+    """条目来源：团长活动按天缓存 / 花费一览区间文件。"""
+    return "activity_orders" if e.get("source") == "activity_orders" else "cache"
 
-    # 同账号同区间可能有多份历史文件：取最新抓取的那份
+
+def _entries_by_account(entries: list[dict]) -> dict[str, dict[tuple[date, date], dict]]:
+    """按账号归并缓存条目：同账号同区间取最新，同一天两种来源都有时以区间文件为准。
+
+    条目是「区间文件 + 按天缓存」拼起来的，同一天可能两边都有：保留先到的（区间文件
+    在前），免得同一天的口径在两个来源之间来回跳；更长的段仍由 _tile_spans 优先选。
+    """
     by_acc: dict[str, dict[tuple[date, date], dict]] = {}
+    srcs: dict[tuple[str, date, date], str] = {}
     for e in entries:
         s, t = _day(e.get("start")), _day(e.get("end"))
         if not s or not t or s > t:
             continue
         key = str(e.get("account") or "")
+        src = _entry_source(e)
+        have = srcs.get((key, s, t))
+        if have is not None and have != src:
+            continue
         slot = by_acc.setdefault(key, {})
         old = slot.get((s, t))
         if old is None or str(e.get("savedAt") or "") >= str(old.get("savedAt") or ""):
             slot[(s, t)] = e
+            srcs[(key, s, t)] = src
+    return by_acc
+
+
+def _spend_part(kind: str, start: date, end: date, refresh: bool):
+    """某一类花费（cps / 京准通）在区间内的账号明细与合计。"""
+    label = "CPS 花费" if kind == "cps" else "京准通花费"
+    days_ok = False
+    try:
+        if kind == "cps":
+            entries, days_ok = _cps_entries(start, end, refresh)
+        else:
+            entries = _load_entries(kind, refresh)
+    except Exception as exc:  # noqa: BLE001 - 挂载服务不可用时降级，不报 500
+        print(f"[广告利润] 读取{label}缓存失败：{exc}")
+        return {"ok": False, "error": f"挂载服务的「{label}」缓存读取失败，广告费未计入",
+                "total": 0.0, "accounts": [],
+                "source": "unknown", "source_label": _SOURCE_LABEL["unknown"],
+                "days_ok": False}
+
+    by_acc = _entries_by_account(entries)
 
     accounts: list[dict] = []
     total = 0.0
@@ -392,6 +504,10 @@ def _spend_part(kind: str, start: date, end: date, refresh: bool):
         picked = [slots[span] for span in chosen]
         amount = round(sum(float(x.get("total") or 0) for x in picked), 2)
         total += amount
+        # 这一段是「团长活动按天」还是「花费一览区间文件」，页面要标清楚
+        srcs = {_entry_source(x) for x in picked}
+        source = ("activity_orders" if srcs == {"activity_orders"}
+                  else ("cache" if srcs == {"cache"} else "mixed"))
         accounts.append({
             "key": key,
             "label": str((picked[-1].get("accountLabel") or key)),
@@ -401,9 +517,16 @@ def _spend_part(kind: str, start: date, end: date, refresh: bool):
             "gaps": [_span_text(s, e) for s, e in gaps],
             "saved_at": max((str(x.get("savedAt") or "") for x in picked), default=""),
             "sku_rows": sum(int(x.get("rows") or 0) for x in picked),
+            "source": source,
+            "source_label": _SOURCE_LABEL[source],
         })
     accounts.sort(key=lambda a: -a["total"])
-    return {"ok": True, "error": None, "total": round(total, 2), "accounts": accounts}
+    part_source = "cache"
+    if kind == "cps" and days_ok:
+        part_source = _part_source(accounts)
+    return {"ok": True, "error": None, "total": round(total, 2), "accounts": accounts,
+            "source": part_source, "source_label": _SOURCE_LABEL[part_source],
+            "days_ok": days_ok if kind == "cps" else False}
 
 
 # ---------------------------------------------------------------- 缺失花费自动补抓
@@ -471,19 +594,14 @@ def _bf_tasks(start: date, end: date) -> list[dict]:
     tasks: list[dict] = []
     for kind, label in (("cps", "CPS 花费"), ("spend", "京准通花费")):
         try:
-            entries = _load_entries(kind, True)
+            if kind == "cps":
+                # CPS 以团长活动按天缓存为主，缺的天数比旧区间缓存少很多
+                entries, _days_ok = _cps_entries(start, end, True)
+            else:
+                entries = _load_entries(kind, True)
         except Exception:  # noqa: BLE001
             continue
-        slots_by_acc: dict[str, dict[tuple[date, date], dict]] = {}
-        for e in entries:
-            s, t = _day(e.get("start")), _day(e.get("end"))
-            if not s or not t or s > t:
-                continue
-            acc = str(e.get("account") or "")
-            slot = slots_by_acc.setdefault(acc, {})
-            old = slot.get((s, t))
-            if old is None or str(e.get("savedAt") or "") >= str(old.get("savedAt") or ""):
-                slot[(s, t)] = e
+        slots_by_acc = _entries_by_account(entries)
         accs = accounts or sorted(slots_by_acc)
         for acc in accs:
             _chosen, gaps = _tile_spans(sorted(slots_by_acc.get(acc, {})), start, end)
@@ -702,7 +820,11 @@ def _parse_sku_xlsx(data: bytes, kind: str) -> list[dict]:
 
 
 def _sku_rows_of(kind: str, account: str, s: date, e: date, refresh: bool = False) -> list[dict]:
-    """某账号某缓存段的 SKU 明细（按落地文件解析，失败抛异常由调用方降级）。"""
+    """某账号某缓存段的 SKU 明细（按落地文件解析，失败抛异常由调用方降级）。
+
+    导出文件名里带真实区间：和请求不一致说明 jdfenxi 没命中该区间的缓存、回落到了
+    最近一次结果（可能是别的账号/区间），宁可报错跳过也绝不当成这个账号的数据。
+    """
     key = ("skurows", kind, account, s.isoformat(), e.isoformat())
     now = time.time()
     hit = _SKU_ROWS_CACHE.get(key)
@@ -711,15 +833,64 @@ def _sku_rows_of(kind: str, account: str, s: date, e: date, refresh: bool = Fals
     qs = urllib.parse.urlencode({
         "account": account, "start": s.isoformat(), "end": e.isoformat(), "dim": "sku",
     })
-    raw = _ad_get_bytes(f"/api/paycomm{'' if kind == 'cps' else '/spend'}/export?" + qs)
+    raw, headers = _ad_get_with_headers(
+        f"/api/paycomm{'' if kind == 'cps' else '/spend'}/export?" + qs)
+    rng = _xlsx_response_range(headers.get("content-disposition") or "")
+    if rng and rng != (s, e):
+        raise RuntimeError(f"导出返回的区间是 {_span_text(*rng)}，不是请求的 {_span_text(s, e)}")
     rows = _parse_sku_xlsx(raw, kind)
     _cache_put(_SKU_ROWS_CACHE, key, rows, _SKU_TTL)
     return rows
 
 
+def _cps_sku_rows(account: str, s: date, e: date, refresh: bool = False) -> list[dict]:
+    """团长活动按天缓存拼出的区间 CPS 按 SKU 明细（JSON 接口，比导出 xlsx 稳）。
+
+    与 _sku_rows_of 返回同形状：[{sku, name, amount}]，调用方不用区分来源。
+    """
+    key = ("cpsskus", account, s.isoformat(), e.isoformat())
+    now = time.time()
+    hit = _SKU_ROWS_CACHE.get(key)
+    if not refresh and hit and now - hit[0] < _SKU_TTL:
+        return hit[1]
+    qs = urllib.parse.urlencode({
+        "account": account, "start": s.isoformat(), "end": e.isoformat(),
+    })
+    data = _ad_get("/api/cps/skus?" + qs)
+    if not isinstance(data, dict) or not data.get("ok"):
+        raise RuntimeError(str((data or {}).get("error") or "按天 CPS 明细接口返回异常"))
+    rows = [{"sku": str(r.get("sku") or ""), "name": str(r.get("name") or ""),
+             "amount": round(float(r.get("amount") or 0), 2)}
+            for r in data.get("rows") or [] if str(r.get("sku") or "")]
+    _cache_put(_SKU_ROWS_CACHE, key, rows, _SKU_TTL)
+    return rows
+
+
+def _merge_src_spans(chosen: list[tuple[date, date]],
+                     slots: dict[tuple[date, date], dict]) -> list[tuple[tuple[date, date], str]]:
+    """把相邻的「按天缓存」段合成一段（/api/cps/skus 按段取，别一天一条请求）。
+
+    区间文件段**不合并**：jdfenxi 的导出接口遇到「没有精确文件」的区间会回落到最近一次
+    结果（哪怕账号不同），合并后 request 的区间就没文件了，会把京准通 SKU 明细算成别的
+    账号的数据。所以文件段一律按原段取，保证每次都是精确命中。
+    """
+    out: list[tuple[tuple[date, date], str]] = []
+    for span in chosen:
+        src = "activity_orders" if slots[span].get("source") == "activity_orders" else "cache"
+        if src != "activity_orders":
+            out.append((span, src))
+            continue
+        if out and out[-1][1] == src and out[-1][0][1] + timedelta(days=1) == span[0]:
+            out[-1] = ((out[-1][0][0], span[1]), src)
+        else:
+            out.append((span, src))
+    return out
+
+
 def _sku_ads_map(start: date, end: date, refresh: bool) -> tuple[dict[str, dict], list[str]]:
     """区间内各 SKU 的两类广告花费（按缓存段整段读取，拼不满的段不取）。
 
+    CPS 段来自团长活动按天缓存时走 /api/cps/skus，其余（京准通、旧的区间文件）走导出。
     返回 ({sku: {cps, jzt, name}}, warnings)；某项读取失败只降级该项，不阻塞另一项。
     """
     ads: dict[str, dict] = {}
@@ -727,28 +898,25 @@ def _sku_ads_map(start: date, end: date, refresh: bool) -> tuple[dict[str, dict]
     for kind, label in (("cps", "CPS 花费"), ("spend", "京准通花费")):
         field = "cps" if kind == "cps" else "jzt"
         try:
-            entries = _load_entries(kind, refresh)
+            if kind == "cps":
+                entries, _days_ok = _cps_entries(start, end, refresh)
+            else:
+                entries = _load_entries(kind, refresh)
         except Exception as exc:  # noqa: BLE001 - 挂载服务不可用时降级
             print(f"[广告利润] 读取{label}缓存清单失败：{exc}")
             warnings.append(f"挂载服务的「{label}」缓存读取失败，该部分未计入 SKU 明细")
             continue
 
-        by_acc: dict[str, dict[tuple[date, date], dict]] = {}
-        for e in entries:
-            s, t = _day(e.get("start")), _day(e.get("end"))
-            if not s or not t or s > t:
-                continue
-            acc = str(e.get("account") or "")
-            slot = by_acc.setdefault(acc, {})
-            old = slot.get((s, t))
-            if old is None or str(e.get("savedAt") or "") >= str(old.get("savedAt") or ""):
-                slot[(s, t)] = e
+        by_acc = _entries_by_account(entries)
 
         for acc, slots in by_acc.items():
             chosen, _gaps = _tile_spans(sorted(slots), start, end)
-            for span in chosen:
+            for span, src in _merge_src_spans(chosen, slots):
                 try:
-                    rows = _sku_rows_of(kind, acc, span[0], span[1], refresh)
+                    if src == "activity_orders":
+                        rows = _cps_sku_rows(acc, span[0], span[1], refresh)
+                    else:
+                        rows = _sku_rows_of(kind, acc, span[0], span[1], refresh)
                 except Exception as exc:  # noqa: BLE001
                     print(f"[广告利润] 读取 {acc} 的{label} SKU 明细失败：{exc}")
                     warnings.append(f"{label}（{acc}）{_span_text(*span)} 的 SKU 明细读取失败，已跳过")
@@ -1085,7 +1253,8 @@ def ad_profit_summary(
         if not jzt["ok"]:
             warnings.append(jzt["error"])
     elif ads_total <= 0:
-        warnings.append("所选区间没有任何可用的花费缓存，广告费按 0 计入；请到挂载服务「花费一览」按该区间抓取一次")
+        warnings.append("所选区间没有任何可用的花费缓存，广告费按 0 计入；"
+                        "请到挂载服务按该区间抓取一次（CPS 看「团长活动 → 订单明细」按天缓存）")
 
     # ---- 账号清单：所有已配置店铺都进列表；该区间没有缓存的单列提醒 ----
     # 新加的店铺即使一次都没抓过，也要显示出来（0 + 无缓存），否则页面会一直停留在老账号。
@@ -1156,6 +1325,8 @@ def ad_profit_summary(
             "total": ads_total,
             "cps": cps,
             "jzt": jzt,
+            "cps_source": cps.get("source"),
+            "cps_source_label": cps.get("source_label"),
             "missing_accounts": missing_accounts,
             "all_accounts": all_accounts,
         },

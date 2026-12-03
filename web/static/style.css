@@ -1254,6 +1254,11 @@ tr.draft-off { opacity: 0.45; }
 .attach-preview { position: fixed; inset: 0; z-index: 2147483000; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; background: rgba(0,0,0,0.84); cursor: zoom-out; }
 .attach-preview-img { max-width: 92vw; max-height: 82vh; border-radius: 6px; background: #fff; cursor: default; }
 .attach-preview-cap { margin-top: 10px; color: #fff; font-size: 13px; }
+/* 备注里的图片附件缩略图：固定方块 + 顶部裁切。票据是竖长图，按高度缩放会细成一条，
+   用户会以为附件没显示出来。 */
+.remark-thumb { display: inline-block; width: 64px; height: 64px; margin: 3px 6px 3px 0; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--bg-soft); cursor: zoom-in; vertical-align: middle; }
+.remark-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top center; }
+.remark-thumb:hover { border-color: var(--primary); }
 
 /* Scrollbar */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
@@ -1307,3 +1312,26 @@ tr.draft-off { opacity: 0.45; }
 }
 .confirm-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 
+
+
+/* ---------- 待办中心 ---------- */
+.eva-subseg { margin: 0 0 12px; }
+.eva-subseg .seg-item { display: inline-flex; align-items: center; gap: 6px; }
+.eva-subseg .seg-item .badge { background: rgba(0,0,0,0.08); color: inherit; }
+.todo-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.todo-card { text-align: left; border: 1px solid var(--border); background: var(--card); border-radius: var(--radius); padding: 14px 16px; cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+.todo-card:hover { border-color: var(--primary); box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+.todo-card.warn { border-color: #f59e0b; }
+.todo-card.danger { border-color: var(--red); background: var(--red-light); }
+.todo-card-top { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-secondary); font-weight: 600; }
+.todo-card-n { font-size: 30px; font-weight: 700; line-height: 1.3; color: var(--text); }
+.todo-card-sub { font-size: 12px; color: var(--text-secondary); }
+.todo-row { display: flex; align-items: center; gap: 10px; padding: 9px 2px; border-bottom: 1px solid var(--border); }
+.todo-row:last-child { border-bottom: none; }
+.todo-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.todo-main b { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.todo-main .muted { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.todo-tag { flex: none; min-width: 68px; text-align: center; padding: 2px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; background: rgba(0,0,0,0.06); color: var(--text-secondary); }
+.todo-tag.danger { background: var(--red-light); color: var(--red); }
+.todo-tag.warn { background: #fef3c7; color: #b45309; }
+.todo-tag.accent { background: var(--primary-light); color: var(--primary); }

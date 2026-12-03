@@ -484,6 +484,9 @@ _EXTRA_COLUMNS = {
         ("compensation", "FLOAT DEFAULT 0"),
         # 转账手续费：付款给供应商产生的手续费，同运费/装卸费（计入到岸成本 + 镜像记其他收支备查）
         ("fee", "FLOAT DEFAULT 0"),
+        # 采购退货（退给供应商）：数量/金额记负数、库存按 FIFO 出库，见 services.create_purchase_return
+        ("is_return", "BOOLEAN DEFAULT 0"),
+        ("return_of_id", "INTEGER"),
     ),
     "outbounds": _PAY_COLUMNS + (
         ("adjust_amount", "FLOAT DEFAULT 0"),

@@ -209,7 +209,15 @@ def _not_return(model):
 def _pending_stats(inbounds: list, outbounds: list, others: list, finances: list,
                    warehouse_ins: list | None = None) -> dict:
     """未计入本报表的待付款/待收款汇总（按来源单据算，避免自动流水重复计数）。"""
-    payables = [_inbound_unpaid(i) for i in inbounds]                       # 入库（采购，部分付款只算未付余额）
+    # 采购退货（负数入库单）冲减对应原单的未付余额；退货单本身不算一笔待付款
+    ret_of: dict[int, float] = {}
+    for i in inbounds:
+        if getattr(i, "is_return", False) and getattr(i, "return_of_id", None):
+            ret_of[i.return_of_id] = ret_of.get(i.return_of_id, 0.0) + abs(float(i.total_amount or 0.0))
+    payables = [
+        max(_inbound_unpaid(i) - ret_of.get(i.id, 0.0), 0.0)
+        for i in inbounds if not getattr(i, "is_return", False)
+    ]                                                                       # 入库（采购，部分付款只算未付余额）
     payables += [e.amount or 0.0 for e in others]                           # 其他收支
     payables += [f.amount or 0.0 for f in finances if f.type == "expense" and f.ref_type == "manual"]
     receivables = [_income_of(o) for o in outbounds]                         # 出库（销售，含客户代收的包材等）
@@ -1300,7 +1308,8 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     # 数量为 0 的入库单只是「先记运费」的开支，不进库存/不算进货（它的运费走其他收支期间费用，避免重复）
     purchase_db = sum(
         _inbound_landed(i) for i in inbounds
-        if float(getattr(i, "quantity_base", 0.0) or 0.0) > 0
+        if abs(float(getattr(i, "quantity_base", 0.0) or 0.0)) > 1e-9
+        # 采购退货（负数入库单）也计入 → 本期进货按净额；零数量开支单仍排除
     )
     net = round(gross - expense, 2)
     # 库存总值直接让 SQL 求和：不必把全部商品实例化成 ORM 对象再在 Python 里加
@@ -1939,11 +1948,12 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         name = i.product.name if i.product else ""
         if not name:
             return i.code or "入库"
-        return f"{name} × {_fmt_qty(i.quantity)}{i.unit or ''}"
+        prefix = "退货 " if getattr(i, "is_return", False) else ""
+        return f"{prefix}{name} × {_fmt_qty(i.quantity)}{i.unit or ''}"
 
     expense_items: list[dict] = []
     for i in inbounds:
-        if float(getattr(i, "quantity_base", 0.0) or 0.0) <= 0:
+        if abs(float(getattr(i, "quantity_base", 0.0) or 0.0)) <= 1e-9:
             continue   # 零数量 = 只记运费的开支单，从「其他收支」行列出，避免重复
         fee = round((getattr(i, "freight", 0.0) or 0.0) + (getattr(i, "handling", 0.0) or 0.0)
                     + (getattr(i, "fee", 0.0) or 0.0), 2)

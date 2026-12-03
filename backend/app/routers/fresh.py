@@ -177,7 +177,7 @@ def fresh_plan(
           直接销售的库存蔬菜 → 按原数量折算。只统计蔬菜分类。
     """
     # statuses=None：接受「待出库/已出库」等全部状态（需求预演算），仅排除作废单
-    drafts, failed, skip, unmapped = parse_jushuitan_draft(file, db, user, statuses=None)
+    drafts, failed, skip, unmapped, *_rest = parse_jushuitan_draft(file, db, user, statuses=None)
 
     consume: dict[int, float] = {}  # 蔬菜 product_id -> 需求(基础单位)
     detail: list[dict] = []

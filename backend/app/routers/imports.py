@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from openpyxl import Workbook, load_workbook
 from pydantic import BaseModel
@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from ..auth import get_current_user
 from ..brush import BRUSH_WAREHOUSES, DEFAULT_BRUSH_FEE, is_brush_warehouse
-from ..database import get_current_key, get_db, get_warehouses
+from ..database import get_current_key, get_db, get_sessionmaker, get_warehouses
 from ..jst import settings as jst_settings
 from ..models import CodeMapping, Deduction, PackRule, Product, User
 from .ai import _chat, _extract_json, _llm_config
@@ -549,9 +549,17 @@ class DraftOrder(BaseModel):
     pack_lines: list = []  # 一单多货规则带出的包材/纸箱行 [{product_id, unit, quantity, name, sale_product_id, cogs}]
     # 聚水潭「仓储方」：值为 芳谊放单仓 时，确认框里要给这单填刷单成本（口径见 app/brush.py）
     warehouse: str = ""
+    # 建到哪个分仓（key）：空 = 当前分仓。商品在本仓停用/未建档时，用别的仓的启用商品结算，
+    # 单据就建在那个仓（收入/成本/利润都记那边），见 parse_jushuitan_draft 的 block_inactive。
+    warehouse_key: str = ""
+    warehouse_name: str = ""     # 预览用：warehouse_key 对应的分仓名（前端展示「建单到 XX 仓」）
+    # 预览用：这张单是一张聚水潭单按仓拆出来的（同一单号会有多张，各自建在对应分仓）
+    split: bool = False
     brush_fee_auto: float = 0.0  # 预览用：建议的「快递+包装固定费」= 上次填过的值（不放单仓为 0）
     brush_cost: float = 0.0      # 确认时回传：我刷这单的成本
-    brush_fee: float = 0.0       # 确认时回传：本单结算用的「快递+包装固定费」（0=用系统自动值）
+    # 确认时回传：本单结算用的「快递+包装固定费」。None=没传（后端按默认 3.6 兜底）；
+    # 传 0 表示这单明确不收费（同一张聚水潭单拆成多张时，只给第一张，避免固定费重复计）。
+    brush_fee: float | None = None
     lines: list[DraftLine] = []
 
 
@@ -600,14 +608,24 @@ def _log_manual_jst_import(source: str, res: dict, orders=None, note: str = "") 
         pass
 
 
-def _confirm_orders(db: Session, user: User, orders: list[DraftOrder]) -> dict:
-    """按用户确认后的草稿创建出库单（自动结转成本与关联商品）。同一批导入共用一个批次号，方便在出库列表合并展示。"""
+def _confirm_batch(db: Session, user: User, orders: list[DraftOrder], strict_active: bool = False) -> dict:
+    """用同一个会话把这批草稿建成出库单（同仓批量，共用一个批次号）。"""
     group = f"imp{uuid.uuid4().hex[:10]}"
     created, warnings, failed = 0, [], []
     pending_recompute: list[int] = []
     for o in orders:
         if not o.lines:
             continue
+        if strict_active:
+            # 商品可能在这之后被停用：已停用的商品不再出库（预览那边已拦过一次，这里是兜底）
+            dead = []
+            for l in o.lines:
+                p = db.get(Product, l.product_id)
+                if p is not None and p.is_active is False:
+                    dead.append(l.product_name or str(l.product_id))
+            if dead:
+                failed.append({"doc": o.doc_no, "reason": f"商品已停用，不能出库：{'、'.join(dead)}"})
+                continue
         try:
             rec, warns = create_outbound(
                 db,
@@ -644,6 +662,41 @@ def _confirm_orders(db: Session, user: User, orders: list[DraftOrder]) -> dict:
         recompute_product(db, pid)
     db.commit()
     return {"ok": True, "created": created, "failed": failed, "warnings": warnings, "failed_count": len(failed)}
+
+
+def _confirm_orders(db: Session, user: User, orders: list[DraftOrder], current_key: str | None = None,
+                    strict_active: bool = False) -> dict:
+    """按用户确认后的草稿创建出库单（自动结转成本与关联商品）。
+
+    草稿带 warehouse_key（商品在本仓停用/未建档时改用别的仓的启用商品，单据建在那个仓）：
+    按仓分组，本仓用请求会话，别的仓各自开会话建单，最后合并结果。
+    """
+    cur = current_key or get_current_key()
+    buckets: dict[str, list[DraftOrder]] = {}
+    for o in orders:
+        buckets.setdefault((getattr(o, "warehouse_key", "") or cur), []).append(o)
+
+    out = {"ok": True, "created": 0, "failed": [], "warnings": [], "failed_count": 0, "by_warehouse": []}
+    for key, group in buckets.items():
+        own = key != cur
+        s = get_sessionmaker(key)() if own else db
+        try:
+            res = _confirm_batch(s, user, group, strict_active=strict_active)
+        except Exception as e:  # noqa: BLE001 - 某个仓建单失败不影响其它仓
+            res = {"ok": False, "created": 0, "failed": [{"doc": "", "reason": f"{_wh_name_of(key)}：{e}"}],
+                   "warnings": [], "failed_count": 1}
+        finally:
+            if own:
+                s.close()
+        out["created"] += int(res.get("created") or 0)
+        out["failed"] += list(res.get("failed") or [])
+        out["warnings"] += list(res.get("warnings") or [])
+        out["by_warehouse"].append({
+            "wh_key": key, "wh_name": _wh_name_of(key), "current": key == cur,
+            "created": int(res.get("created") or 0), "failed": len(res.get("failed") or []),
+        })
+    out["failed_count"] = len(out["failed"])
+    return out
 
 
 def parse_outbound_draft(file: UploadFile, db: Session, user: User) -> tuple[list[DraftOrder], list[dict]]:
@@ -782,7 +835,8 @@ def _pick_by_warehouse(cands: list[Product], warehouse: str | None) -> Product |
 
 
 def _resolve_jst_product(
-    db: Session, mapping_by_code: dict[str, CodeMapping], ext_name: str, warehouse: str | None = None
+    db: Session, mapping_by_code: dict[str, CodeMapping], ext_name: str, warehouse: str | None = None,
+    active_only: bool = False,
 ) -> Product | None:
     """聚水潭商品名 → 系统商品。
 
@@ -794,12 +848,19 @@ def _resolve_jst_product(
     3) 同名的**通用**订单商品（未绑定仓储方）——小类才有规格、关联结算与「代发」语义；
     4) 同名商品都存在但都绑定了别的仓储方 → 不猜，返回 None 交给「未关联商品」；
     5) 再回退按名称/编码精确匹配。
+
+    active_only=True：跳过已停用（is_active=False）的商品。手动导入（聚水潭/刷单）用它在
+    「本仓停用 → 换别的仓的启用商品」时只认启用记录；自动出库不传，口径不变。
     """
     m = mapping_by_code.get(ext_name)
     pid = m.product_id if m else None
     mapped = db.get(Product, pid) if pid else None
+    if active_only and mapped is not None and mapped.is_active is False:
+        mapped = None
     w = str(warehouse or "").strip()
     same = _same_name_order_products(db, ext_name)
+    if active_only:
+        same = [p for p in same if p.is_active is not False]
 
     # 1) 仓储方精确命中优先（含映射指向的那条）
     if w:
@@ -829,7 +890,196 @@ def _resolve_jst_product(
         return None
     # 未配置编码关联时，回退按商品名称/编码精确匹配（如「佛手柑中果2个」）；
     # 多端商品的额外编码（多店铺 skuId）也要能命中
-    return resolve_product(db, ext_name)
+    p = resolve_product(db, ext_name)
+    if active_only and p is not None and p.is_active is False:
+        return None
+    return p
+
+
+# ---------------- 跨分仓：本仓停用/未建档 → 用别的仓的启用商品 ----------------
+def _wh_name_of(key: str) -> str:
+    """分仓 key → 显示名（找不到就用 key 本身）。"""
+    for w in get_warehouses():
+        if w.get("key") == key:
+            return w.get("name") or key
+    return key or ""
+
+
+class WhPool:
+    """按需打开其他分仓的会话，并缓存该仓的聚水潭关联 / 一单多货规则 / 同批次单价。
+
+    「本仓没有或已停用的商品，用别的仓的启用商品结算」要读多个分仓的商品库；
+    预览一次可能涉及几十单，这里按仓缓存，用完统一 close()。
+    """
+
+    def __init__(self, current_key: str, db: Session):
+        self.current = current_key
+        self.db = db
+        self._sess: dict[str, Session] = {current_key: db}
+        self._own: list[Session] = []
+        self._mapping: dict[str, dict[str, CodeMapping]] = {}
+        self._rules: dict[str, dict] = {}
+        self._price: dict[str, dict[int, float]] = {}
+        self._cand: dict[tuple, list[dict]] = {}
+
+    def keys(self) -> list[str]:
+        """全部分仓 key，当前仓排在最前（其余按注册表顺序）。"""
+        out = [self.current]
+        for w in get_warehouses():
+            k = str(w.get("key") or "")
+            if k and k not in out:
+                out.append(k)
+        return out
+
+    def session(self, key: str) -> Session:
+        if key not in self._sess:
+            s = get_sessionmaker(key)()
+            self._sess[key] = s
+            self._own.append(s)
+        return self._sess[key]
+
+    def mapping(self, key: str) -> dict[str, CodeMapping]:
+        if key not in self._mapping:
+            rows = list(self.session(key).execute(select(CodeMapping)).scalars())
+            self._mapping[key] = {m.external_code: m for m in rows}
+        return self._mapping[key]
+
+    def rules(self, key: str) -> dict:
+        if key not in self._rules:
+            self._rules[key] = _load_pack_rule_map(self.session(key))
+        return self._rules[key]
+
+    def prices(self, key: str, orders: list[dict]) -> dict[int, float]:
+        if key not in self._price:
+            self._price[key] = _collect_batch_unit_price(self.session(key), orders, self.mapping(key))
+        return self._price[key]
+
+    def close(self) -> None:
+        for s in self._own:
+            try:
+                s.close()
+            except Exception:  # noqa: BLE001 - 关连接失败不影响结果
+                pass
+        self._own.clear()
+
+    def candidates(self, ext_name: str, warehouse: str | None) -> list[dict]:
+        """该商品名在各仓的启用候选（同一次解析里按「商品名+仓储方」缓存，几十单不用重复查）。"""
+        ck = (ext_name, str(warehouse or "").strip())
+        got = self._cand.get(ck)
+        if got is None:
+            got = _wh_product_candidates(self, ext_name, warehouse)
+            self._cand[ck] = got
+        return got
+
+
+def parse_wh_choices(raw: str | None) -> dict[str, str]:
+    """解析前端传回的「商品名 → 分仓 key」选择（JSON 字符串）；坏数据当作没选。"""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except Exception:  # noqa: BLE001 - 前端传坏就当没选，不影响解析
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items() if str(k).strip() and str(v).strip()}
+
+
+def _wh_product_candidates(pool: WhPool, ext_name: str, warehouse: str | None) -> list[dict]:
+    """该平台商品名在各分仓「已启用」的同名商品（本仓排第一）。
+
+    前端按这个列表让用户选「用哪个仓的关联结算」；只有启用的商品才会出现。
+    """
+    out: list[dict] = []
+    for key in pool.keys():
+        p = _resolve_jst_product(pool.session(key), pool.mapping(key), ext_name, warehouse, active_only=True)
+        if not p:
+            continue
+        out.append({
+            "wh_key": key,
+            "wh_name": _wh_name_of(key),
+            "product_id": p.id,
+            "product_name": p.name,
+            "unit": p.default_unit or p.base_unit,
+            "type": p.product_type or "stock",
+            "has_settle": bool((p.pack_items or []) or (p.stock_links or []) or p.stock_product_id),
+            "current": key == pool.current,
+        })
+    return out
+
+
+def _split_order_items(
+    pool: WhPool, order: dict, order_items: list[tuple[str, float]],
+    wh_choices: dict[str, str] | None, pick_out: list[dict],
+) -> tuple[list[tuple[str, list[dict]]], str]:
+    """把一单的商品按「能出库的仓」分流：[(仓key, [{name, qty, p}])]；分不了返回 ([], 理由)。
+
+    每条商品单独定仓：本仓有启用的记录就用本仓；本仓没有 / 已停用 → 去别的分仓找启用的同名商品
+    （用户选了仓就用它，只有一个仓有就自动用，多个仓都有让用户选）。
+    同一单的商品落在多个仓时，确认出库会**拆成多张单**，各自建在对应分仓（收入按比例分过去）。
+    """
+    cur_db = pool.session(pool.current)
+    cur_map = pool.mapping(pool.current)
+    warehouse = order.get("warehouse")
+    groups: dict[str, list[dict]] = {}
+    order_keys: list[str] = []
+    for name, qty in order_items:
+        p = _resolve_jst_product(cur_db, cur_map, name, warehouse)
+        if p and p.is_active is not False:
+            key, prod = pool.current, p
+        else:
+            cands = pool.candidates(name, warehouse)
+            keys = [c["wh_key"] for c in cands]
+            pick_out.append({
+                "external_code": name,
+                "reason": ("本仓的商品已停用" if p else "本仓没有这个商品"),
+                "candidates": cands,
+                "chosen": str((wh_choices or {}).get(name) or ""),
+            })
+            ch = str((wh_choices or {}).get(name) or "").strip()
+            if ch and ch in keys:
+                key = ch
+            elif ch:
+                return [], (f"「{name}」在你选的「{_wh_name_of(ch)}」没有启用的同名商品，"
+                            f"请换一个仓，或先到该仓建档 / 启用这个商品")
+            elif len(keys) == 1:
+                key = keys[0]
+            elif not keys:
+                return [], f"「{name}」在本仓和其它分仓都没有启用的同名商品，请先建档或启用后再导入"
+            else:
+                return [], (f"「{name}」在 {len(keys)} 个分仓都有启用的同名商品"
+                            f"（{'、'.join(_wh_name_of(k) for k in keys)}），请在预览里选一个仓")
+            prod = _resolve_jst_product(pool.session(key), pool.mapping(key), name, warehouse, active_only=True)
+            if prod is None:   # 理论上不会（候选就是按这个查出来的），兜底
+                return [], f"「{name}」在「{_wh_name_of(key)}」解析不到，请重新解析或先修商品资料"
+        if key not in groups:
+            groups[key] = []
+            order_keys.append(key)
+        groups[key].append({"name": name, "qty": qty, "p": prod})
+    return [(k, groups[k]) for k in order_keys], ""
+
+
+def _split_shares(groups: list[tuple[str, list[dict]]], total: float) -> list[float]:
+    """拆单时把这张单的实收按「售价×数量」权重分到各仓（尾差给最后一组，保证合计不变）。"""
+    weights: list[float] = []
+    for _key, items in groups:
+        w = 0.0
+        for it in items:
+            p = it["p"]
+            unit, per_item = pick_jst_unit(p, it["name"])
+            qb = 0.0
+            if unit and per_item and unit in (p.conversions or {}):
+                qb = unit_to_base(p, unit, round(it["qty"] * per_item, 4))
+            price = float(p.sale_price or p.avg_cost or p.unit_cost or 0)
+            w += (price * qb) if (qb > 0 and price > 0) else (qb or float(it["qty"] or 1))
+        weights.append(w)
+    sum_w = sum(weights) or 1.0
+    out = [round(total * w / sum_w, 2) for w in weights]
+    diff = round(total - sum(out), 2)
+    if diff and out:
+        out[-1] = round(out[-1] + diff, 2)
+    return out
+
 
 
 def _collect_batch_unit_price(db: Session, orders: list[dict], mapping_by_code: dict[str, CodeMapping]) -> dict[int, float]:
@@ -888,14 +1138,23 @@ def _brush_fee_default() -> float:
 
 def parse_jushuitan_draft(file: UploadFile, db: Session, user: User, statuses: tuple | None = ("已出库",),
                           only_docs: set[str] | None = None,
-                          mapping_override: dict[str, int] | None = None
-                          ) -> tuple[list[DraftOrder], list[dict], dict, set]:
+                          mapping_override: dict[str, int] | None = None,
+                          block_inactive: bool = False,
+                          wh_choices: dict[str, str] | None = None,
+                          ) -> tuple[list[DraftOrder], list[dict], dict, set, list, list, dict]:
     """解析聚水潭出库单 → 草稿单（不建单）。
 
     statuses 为 None 时接受全部状态（鲜货需求预演算用），默认只取「已出库」（正式导入用）。
     only_docs：只解析这些出库单号（推送其他仓时用：失败明细/未关联商品也只统计这些单）。
     mapping_override：临时的「聚水潭商品名 → 商品 id」覆盖（推送弹窗里补选关联时用，
         试算即按补选的关联算，不用先写库）。
+    block_inactive：手动导入（聚水潭/刷单）为 True —— 商品在本仓已停用或没有建档时不再按本仓出库，
+        而是去别的分仓找「已启用」的同名商品，并把这张单建到那个仓（见 _route_to_warehouse）。
+        自动出库保持 False，口径不变。
+    wh_choices：用户在上一次预览里选好的「商品名 → 分仓 key」，重新解析时按它定仓。
+
+    返回 (drafts, failed, skip, unmapped_codes, unmapped_list, unmatched_multi, meta)；
+    meta 里带跨仓信息（候选仓 / 需要选仓的商品 / 被拦下的单 / 分仓清单），供预览弹窗渲染。
     """
     rows = read_rows(file)
     orders, skip = jushuitan_rows(rows, statuses)
@@ -911,176 +1170,234 @@ def parse_jushuitan_draft(file: UploadFile, db: Session, user: User, statuses: t
     drafts, failed, unmapped_codes = [], [], set()
     unmapped_detail: dict[str, dict] = {}
     unmatched_multi: dict[str, dict] = {}
-    rule_map = _load_pack_rule_map(db)
     shop_deductions = _load_shop_deductions()
-    batch_unit_price = _collect_batch_unit_price(db, orders, mapping_by_code)
-    for o in orders:
-        order_items = parse_jushuitan_name(o["name"])
-        shop_rule = shop_deductions.get(o["shop"])
-        rule = rule_map.get(_jst_combo_key(order_items))
-        # 一单多货（一个出库单含 ≥2 种商品）未命中规则时，不再跳过（否则不扣库存），
-        # 而是回退到下方“逐商品关联结算”路径：按每个商品的编码关联扣库存大类 + 关联结算清单扣包材/人工。
-        # 例如「香菇干货500g*1,鹿茸菇干货500g*1」无 *1 打包规则时，仍会正常扣减两种干货的库存。
-        if not rule and len({n for n, _ in order_items}) > 1:
-            entry = unmatched_multi.setdefault(o["doc_no"], {"doc_no": o["doc_no"], "items": []})
-            for n, q in order_items:
-                base = next((it for it in entry["items"] if it["external_code"] == n), None)
-                if base:
-                    base["quantity"] += q
-                else:
-                    entry["items"].append({"external_code": n, "quantity": q, "suggest": _suggest_candidates(db, n)})
-            # 未命中规则：记录为该订单暂未配置一单多货规则（仅作为提示），但仍需照常结算库存，不再 continue
-        if rule:
-            # 一单多货：命中打包规则 → 自动用规则内维护的商品/纸箱/人工结算
-            sale_lines, pack_lines, labor, pack_issues = _pack_rule_settle(db, rule, order_items)
-            for iss in pack_issues:
-                failed.append({"doc": o["doc_no"], "reason": iss})
-            if not sale_lines:
-                failed.append({"doc": o["doc_no"], "reason": "一单多货规则未关联到可用商品"})
+
+    # 跨仓分流：每条商品单独定仓（本仓启用的留在本仓，停用/没建档的去别的仓），
+    # 同一单的商品分属多个仓时拆成多张单，各自建在对应分仓（收入按比例分过去）。
+    cur_key = get_current_key()
+    pool = WhPool(cur_key, db) if block_inactive else None
+    wh_picks: list[dict] = []
+    blocked: list[dict] = []
+    tasks: list[dict] = []      # {order, key, items, split}
+    if pool:
+        for o in orders:
+            groups, why = _split_order_items(pool, o, parse_jushuitan_name(o["name"]), wh_choices, wh_picks)
+            if not groups:
+                blocked.append({"doc": o["doc_no"], "reason": why})
+                failed.append({"doc": o["doc_no"], "reason": why, "level": "fail", "kind": "warehouse"})
                 continue
-            _settle_revenue(sale_lines, o["amount"], batch_unit_price)
-            for ln in sale_lines:
-                ln["gross_sales"] = round(ln["amount"], 2)  # 扣点前的原始金额
-            deducted = False
-            if shop_rule:
+            split = len(groups) > 1
+            total = float(o.get("amount") or 0)
+            shares = _split_shares(groups, total) if split else [total]
+            for (key, gitems), amount in zip(groups, shares):
+                part = dict(o)
+                part["amount"] = amount
+                tasks.append({
+                    "order": part, "key": key, "split": split,
+                    "items": [(it["name"], it["qty"]) for it in gitems],
+                })
+    else:
+        tasks = [{"order": o, "key": cur_key, "split": False,
+                  "items": parse_jushuitan_name(o["name"])} for o in orders]
+
+    rule_map = _load_pack_rule_map(db)
+    batch_unit_price = _collect_batch_unit_price(db, orders, mapping_by_code)
+    cur_ctx = (db, mapping_by_code, rule_map, batch_unit_price)
+
+    def _ctx(key: str):
+        """该分仓的 (会话, 编码关联, 一单多货规则, 同批次单价)：本仓用现成的，别仓按需加载并缓存。"""
+        if not pool or key == cur_key:
+            return cur_ctx
+        group = [t["order"] for t in tasks if t["key"] == key]
+        return pool.session(key), pool.mapping(key), pool.rules(key), pool.prices(key, group)
+
+    try:
+        for t in tasks:
+            o = t["order"]
+            target_key = t["key"]
+            tdb, tmap, trule, tprice = _ctx(target_key)
+            order_items = t["items"]
+            shop_rule = shop_deductions.get(o["shop"])
+            rule = trule.get(_jst_combo_key(order_items))
+            if t["split"]:
+                # 拆单后每张只是原单的一部分，一单多货规则（按整单组合维护）不该套用
+                rule = None
+            # 一单多货（一个出库单含 ≥2 种商品）未命中规则时，不再跳过（否则不扣库存），
+            # 而是回退到下方“逐商品关联结算”路径：按每个商品的编码关联扣库存大类 + 关联结算清单扣包材/人工。
+            # 例如「香菇干货500g*1,鹿茸菇干货500g*1」无 *1 打包规则时，仍会正常扣减两种干货的库存。
+            if not rule and not t["split"] and len({n for n, _ in order_items}) > 1:
+                entry = unmatched_multi.setdefault(o["doc_no"], {"doc_no": o["doc_no"], "items": []})
+                for n, q in order_items:
+                    base = next((it for it in entry["items"] if it["external_code"] == n), None)
+                    if base:
+                        base["quantity"] += q
+                    else:
+                        entry["items"].append({"external_code": n, "quantity": q, "suggest": _suggest_candidates(tdb, n)})
+                # 未命中规则：记录为该订单暂未配置一单多货规则（仅作为提示），但仍需照常结算库存，不再 continue
+            if rule:
+                # 一单多货：命中打包规则 → 自动用规则内维护的商品/纸箱/人工结算
+                sale_lines, pack_lines, labor, pack_issues = _pack_rule_settle(tdb, rule, order_items)
+                for iss in pack_issues:
+                    failed.append({"doc": o["doc_no"], "reason": iss})
+                if not sale_lines:
+                    failed.append({"doc": o["doc_no"], "reason": "一单多货规则未关联到可用商品"})
+                    continue
+                _settle_revenue(sale_lines, o["amount"], tprice)
                 for ln in sale_lines:
-                    pct = _shop_line_percent(shop_rule, _line_deduct_stock_category(db, ln["product"], ln.get("stock_product_id")))
-                    if pct > 0:
-                        ln["amount"] = round(ln["amount"] * (1 - pct / 100.0), 2)
-                        ln["price"] = round(ln["amount"] / ln["qty"], 4) if ln["qty"] else 0
-                        deducted = True
-            draft_lines = [
-                DraftLine(
-                    product_id=ln["product"].id, product_name=ln["product"].name, unit=ln["unit"],
-                    quantity=ln["qty"], price=ln["price"], amount=ln["amount"],
-                    gross_sales=ln.get("gross_sales") or ln["amount"],
-                    deduct=f"一单多货：“{ln['ext_name']}”每件{fmt_qty(ln['per_item'])}{ln['unit']}",
-                    spec=ln.get("spec", ""),
-                    stock_product_id=ln.get("stock_product_id"),
-                    multiplier=ln.get("multiplier", 1.0),
+                    ln["gross_sales"] = round(ln["amount"], 2)  # 扣点前的原始金额
+                deducted = False
+                if shop_rule:
+                    for ln in sale_lines:
+                        pct = _shop_line_percent(shop_rule, _line_deduct_stock_category(tdb, ln["product"], ln.get("stock_product_id")))
+                        if pct > 0:
+                            ln["amount"] = round(ln["amount"] * (1 - pct / 100.0), 2)
+                            ln["price"] = round(ln["amount"] / ln["qty"], 4) if ln["qty"] else 0
+                            deducted = True
+                draft_lines = [
+                    DraftLine(
+                        product_id=ln["product"].id, product_name=ln["product"].name, unit=ln["unit"],
+                        quantity=ln["qty"], price=ln["price"], amount=ln["amount"],
+                        gross_sales=ln.get("gross_sales") or ln["amount"],
+                        deduct=f"一单多货：“{ln['ext_name']}”每件{fmt_qty(ln['per_item'])}{ln['unit']}",
+                        spec=ln.get("spec", ""),
+                        stock_product_id=ln.get("stock_product_id"),
+                        multiplier=ln.get("multiplier", 1.0),
+                    )
+                    for ln in sale_lines
+                ]
+                drafts.append(
+                    DraftOrder(
+                        doc_no=o["doc_no"], date=o["date"],
+                        customer=o["customer"] or o["shop"],
+                        operator=o["seller"] or user.name,
+                        remark=f"聚水潭导入 单{o['doc_no']} {o['express']}{o['track']}（一单多货·规则：{rule.name}）{_shop_deduction_note(shop_rule) if deducted else ''}",
+                        pack_fee=round(labor, 2), pack_rule_id=rule.id, pack_rule_name=rule.name,
+                        pack_lines=pack_lines, lines=draft_lines, warehouse=o["warehouse"],
+                        warehouse_key=(target_key if pool else ""), warehouse_name=(_wh_name_of(target_key) if pool else ""),
+                        split=t["split"],
+                    )
                 )
-                for ln in sale_lines
-            ]
+                continue
+            lines = []
+            for ext_name, qty in order_items:
+                p = _resolve_jst_product(tdb, tmap, ext_name, o.get("warehouse"))
+                if not p:
+                    unmapped_codes.add(ext_name)
+                    d = unmapped_detail.setdefault(ext_name, {"external_code": ext_name, "count": 0})
+                    d["count"] += 1
+                    if d["count"] == 1:
+                        su, sq = parse_jst_spec(ext_name)
+                        d["spec"] = f"{fmt_qty(sq)} {su}/件" if su and sq else ""
+                        same = _same_name_order_products(tdb, ext_name)
+                        w = str(o.get("warehouse") or "").strip()
+                        if same and w:
+                            d["reason"] = (
+                                f"已有 {len(same)} 个同名商品，但都没有绑定仓储方「{w}」"
+                                f"（请到商品里把仓储方填成这个值，导入时才能按仓储方区分代发/库存）"
+                            )
+                            d["warehouse"] = w
+                    continue
+                if (p.product_type or "stock") == "stock":
+                    # 平台商品名只匹配到「库存大类」⇒ 这一行没有关联结算清单（大类在商品编辑页不允许配关联）。
+                    # 旧逻辑会兜底扣掉大类自身库存（已去掉），这里也**不算解析失败**，而是与「未关联商品」
+                    # 走同一套流程：汇总进待匹配列表 → 前端渲染「去新增商品」按钮并自动跑 AI 归并方案，
+                    # 用户建好订单小类（关联该大类）后点「↻ 重新解析」即可正常结算。
+                    unmapped_codes.add(ext_name)
+                    d = unmapped_detail.setdefault(ext_name, {"external_code": ext_name, "count": 0})
+                    d["count"] += 1
+                    if d["count"] == 1:
+                        su, sq = parse_jst_spec(ext_name)
+                        d["spec"] = f"{fmt_qty(sq)} {su}/件" if su and sq else ""
+                        d["reason"] = f"只匹配到库存大类「{p.name}」，缺少关联结算的订单小类"
+                        d["stock_product_id"] = p.id
+                        d["stock_product_name"] = p.name
+                    continue
+                unit, per_item = pick_jst_unit(p, ext_name)
+                if unit is None or per_item is None:
+                    failed.append({"doc": o["doc_no"], "reason": f"「{ext_name}」未配置每件重量换算（如 1个=1000克 或 每件2斤），请在商品管理中补充换算后重试"})
+                    continue
+                if unit not in (p.conversions or {}):
+                    failed.append({"doc": o["doc_no"], "reason": f"「{ext_name}」换算单位「{unit}」未配置"})
+                    continue
+                # 消耗量 = 件数 × 每件数量（如 1件×2斤=2斤）
+                lines.append({"p": p, "ext_name": ext_name, "unit": unit, "per_item": per_item, "qty": round(qty * per_item, 4)})
+            if not lines:
+                failed.append({"doc": o["doc_no"], "reason": "无已关联商品（未关联编码）"})
+                continue
+
+            # 金额按商品实收单价/默认售价比例分摊卖家实收（一单多货按各自单价拆分，避免均分）
+            revenue = o["amount"]
+            qty_bases = []
+            for ln in lines:
+                qb = unit_to_base(ln["p"], ln["unit"], ln["qty"])
+                ln["qty_base"] = qb
+                qty_bases.append(qb)
+            # 收入分摊：有售价的商品按「估计单价×数量」取值（总价超出实收时按比例压缩）；
+            # 无售价商品分得剩余实收（按数量占比），避免金额被算成 0。
+            ests = [float(tprice.get(ln["p"].id) or (ln["p"].sale_price or 0) or 0) for ln in lines]
+            priced_amt = 0.0
+            priced_idx, res_idx, res_qb = [], [], 0.0
+            for i, (est, qb) in enumerate(zip(ests, qty_bases)):
+                if est > 0:
+                    priced_idx.append(i)
+                    priced_amt += qb * est
+                else:
+                    res_idx.append(i)
+                    res_qb += qb
+            ratio = 1.0 if priced_amt <= revenue else (revenue / priced_amt if priced_amt > 0 else 1.0)
+            alloc = [0.0] * len(lines)
+            for i in priced_idx:
+                alloc[i] = qty_bases[i] * ests[i] * ratio
+            residual = revenue - sum(alloc[i] for i in priced_idx)
+            for i in res_idx:
+                alloc[i] = residual * qty_bases[i] / res_qb if res_qb > 0 else (residual / len(res_idx) if res_idx else 0)
+            draft_lines = []
+            deducted = False
+            for ln, amt in zip(lines, alloc):
+                amt = round(amt, 2)
+                gross_amount = amt  # 扣点前的原始金额
+                # 店铺扣点：命中店铺规则时，按扣减库存分类扣减该行收入（如 卖家实收 × (1 - 扣点%)）
+                if shop_rule:
+                    pct = _shop_line_percent(shop_rule, _line_deduct_stock_category(tdb, ln["p"]))
+                    if pct > 0:
+                        amt = round(amt * (1 - pct / 100.0), 2)
+                        deducted = True
+                draft_lines.append(
+                    DraftLine(
+                        product_id=ln["p"].id, product_name=ln["p"].name, unit=ln["unit"],
+                        quantity=ln["qty"], price=round(amt / ln["qty"], 4) if ln["qty"] else 0,
+                        amount=amt, gross_sales=gross_amount,
+                        deduct=f"{ln['ext_name']} 每件{fmt_qty(ln['per_item'])}{ln['unit']}" if ln["per_item"] else "",
+                        spec=jst_spec_label(ln["ext_name"], ln["unit"], ln["per_item"]),
+                    )
+                )
             drafts.append(
                 DraftOrder(
                     doc_no=o["doc_no"], date=o["date"],
                     customer=o["customer"] or o["shop"],
                     operator=o["seller"] or user.name,
-                    remark=f"聚水潭导入 单{o['doc_no']} {o['express']}{o['track']}（一单多货·规则：{rule.name}）{_shop_deduction_note(shop_rule) if deducted else ''}",
-                    pack_fee=round(labor, 2), pack_rule_id=rule.id, pack_rule_name=rule.name,
-                    pack_lines=pack_lines, lines=draft_lines, warehouse=o["warehouse"],
+                    remark=(f"聚水潭导入 单{o['doc_no']} {o['express']}{o['track']}"
+                            f"{'（拆单·' + _wh_name_of(target_key) + '）' if t['split'] else ''}"
+                            f"{_shop_deduction_note(shop_rule) if deducted else ''}"),
+                    pack_fee=0.0, lines=draft_lines, warehouse=o["warehouse"],
+                    warehouse_key=(target_key if pool else ""), warehouse_name=(_wh_name_of(target_key) if pool else ""),
+                    split=t["split"],
                 )
             )
-            continue
-        lines = []
-        for ext_name, qty in order_items:
-            p = _resolve_jst_product(db, mapping_by_code, ext_name, o.get("warehouse"))
-            if not p:
-                unmapped_codes.add(ext_name)
-                d = unmapped_detail.setdefault(ext_name, {"external_code": ext_name, "count": 0})
-                d["count"] += 1
-                if d["count"] == 1:
-                    su, sq = parse_jst_spec(ext_name)
-                    d["spec"] = f"{fmt_qty(sq)} {su}/件" if su and sq else ""
-                    same = _same_name_order_products(db, ext_name)
-                    w = str(o.get("warehouse") or "").strip()
-                    if same and w:
-                        d["reason"] = (
-                            f"已有 {len(same)} 个同名商品，但都没有绑定仓储方「{w}」"
-                            f"（请到商品里把仓储方填成这个值，导入时才能按仓储方区分代发/库存）"
-                        )
-                        d["warehouse"] = w
-                continue
-            if (p.product_type or "stock") == "stock":
-                # 平台商品名只匹配到「库存大类」⇒ 这一行没有关联结算清单（大类在商品编辑页不允许配关联）。
-                # 旧逻辑会兜底扣掉大类自身库存（已去掉），这里也**不算解析失败**，而是与「未关联商品」
-                # 走同一套流程：汇总进待匹配列表 → 前端渲染「去新增商品」按钮并自动跑 AI 归并方案，
-                # 用户建好订单小类（关联该大类）后点「↻ 重新解析」即可正常结算。
-                unmapped_codes.add(ext_name)
-                d = unmapped_detail.setdefault(ext_name, {"external_code": ext_name, "count": 0})
-                d["count"] += 1
-                if d["count"] == 1:
-                    su, sq = parse_jst_spec(ext_name)
-                    d["spec"] = f"{fmt_qty(sq)} {su}/件" if su and sq else ""
-                    d["reason"] = f"只匹配到库存大类「{p.name}」，缺少关联结算的订单小类"
-                    d["stock_product_id"] = p.id
-                    d["stock_product_name"] = p.name
-                continue
-            unit, per_item = pick_jst_unit(p, ext_name)
-            if unit is None or per_item is None:
-                failed.append({"doc": o["doc_no"], "reason": f"「{ext_name}」未配置每件重量换算（如 1个=1000克 或 每件2斤），请在商品管理中补充换算后重试"})
-                continue
-            if unit not in (p.conversions or {}):
-                failed.append({"doc": o["doc_no"], "reason": f"「{ext_name}」换算单位「{unit}」未配置"})
-                continue
-            # 消耗量 = 件数 × 每件数量（如 1件×2斤=2斤）
-            lines.append({"p": p, "ext_name": ext_name, "unit": unit, "per_item": per_item, "qty": round(qty * per_item, 4)})
-        if not lines:
-            failed.append({"doc": o["doc_no"], "reason": "无已关联商品（未关联编码）"})
-            continue
+    finally:
+        if pool:
+            pool.close()
 
-        # 金额按商品实收单价/默认售价比例分摊卖家实收（一单多货按各自单价拆分，避免均分）
-        revenue = o["amount"]
-        qty_bases = []
-        for ln in lines:
-            qb = unit_to_base(ln["p"], ln["unit"], ln["qty"])
-            ln["qty_base"] = qb
-            qty_bases.append(qb)
-        # 收入分摊：有售价的商品按「估计单价×数量」取值（总价超出实收时按比例压缩）；
-        # 无售价商品分得剩余实收（按数量占比），避免金额被算成 0。
-        ests = [float(batch_unit_price.get(ln["p"].id) or (ln["p"].sale_price or 0) or 0) for ln in lines]
-        priced_amt = 0.0
-        priced_idx, res_idx, res_qb = [], [], 0.0
-        for i, (est, qb) in enumerate(zip(ests, qty_bases)):
-            if est > 0:
-                priced_idx.append(i)
-                priced_amt += qb * est
-            else:
-                res_idx.append(i)
-                res_qb += qb
-        ratio = 1.0 if priced_amt <= revenue else (revenue / priced_amt if priced_amt > 0 else 1.0)
-        alloc = [0.0] * len(lines)
-        for i in priced_idx:
-            alloc[i] = qty_bases[i] * ests[i] * ratio
-        residual = revenue - sum(alloc[i] for i in priced_idx)
-        for i in res_idx:
-            alloc[i] = residual * qty_bases[i] / res_qb if res_qb > 0 else (residual / len(res_idx) if res_idx else 0)
-        draft_lines = []
-        deducted = False
-        for ln, amt in zip(lines, alloc):
-            amt = round(amt, 2)
-            gross_amount = amt  # 扣点前的原始金额
-            # 店铺扣点：命中店铺规则时，按扣减库存分类扣减该行收入（如 卖家实收 × (1 - 扣点%)）
-            if shop_rule:
-                pct = _shop_line_percent(shop_rule, _line_deduct_stock_category(db, ln["p"]))
-                if pct > 0:
-                    amt = round(amt * (1 - pct / 100.0), 2)
-                    deducted = True
-            draft_lines.append(
-                DraftLine(
-                    product_id=ln["p"].id, product_name=ln["p"].name, unit=ln["unit"],
-                    quantity=ln["qty"], price=round(amt / ln["qty"], 4) if ln["qty"] else 0,
-                    amount=amt, gross_sales=gross_amount,
-                    deduct=f"{ln['ext_name']} 每件{fmt_qty(ln['per_item'])}{ln['unit']}" if ln["per_item"] else "",
-                    spec=jst_spec_label(ln["ext_name"], ln["unit"], ln["per_item"]),
-                )
-            )
-        drafts.append(
-            DraftOrder(
-                doc_no=o["doc_no"], date=o["date"],
-                customer=o["customer"] or o["shop"],
-                operator=o["seller"] or user.name,
-                remark=f"聚水潭导入 单{o['doc_no']} {o['express']}{o['track']}{_shop_deduction_note(shop_rule) if deducted else ''}",
-                pack_fee=0.0, lines=draft_lines, warehouse=o["warehouse"],
-            )
-        )
     # 芳谊放单仓：确认框里要按「每一单」核算 刷单成本 vs 结算价；
     # 「快递+包装固定费」不做出库试算（刷单单不出货、没有自动成本），逐单预填默认值 3.6，
     # 用户可逐单改；确认时以用户传回的 brush_fee 为准。
     fee_default = _brush_fee_default()
+    seen_fee_docs: set[str] = set()
     for d in drafts:
         if is_brush_warehouse(d.warehouse):
-            d.brush_fee_auto = fee_default
+            # 一张聚水潭单拆成多张出库单时，固定费只给第一张（其余默认 0，用户可逐张改）
+            d.brush_fee_auto = 0.0 if d.doc_no in seen_fee_docs else fee_default
+            seen_fee_docs.add(d.doc_no)
     # 组装未关联商品明细：附带推荐候选，供导入页手动匹配
     unmapped_list = [
         {**unmapped_detail[code], "suggest": _suggest_candidates(db, code)}
@@ -1090,8 +1407,27 @@ def parse_jushuitan_draft(file: UploadFile, db: Session, user: User, statuses: t
     # 把「提示」和「失败」分开：关联/换算没配好只是少建了明细行（单子照建），
     # 真正建不出单的才算失败。以前混在一起报「失败 N 条」，用户会误以为单子没建出来（也可能是作废单）。
     for f in failed:
-        f["level"] = _issue_level(str(f.get("reason") or ""))
-    return drafts, failed, skip, unmapped_codes, unmapped_list, list(unmatched_multi.values())
+        f.setdefault("level", _issue_level(str(f.get("reason") or "")))
+    # 跨仓信息：需要用户选仓的商品（含候选仓，只有启用的）/ 被拦下的单 / 分仓清单
+    # 同一个商品名可能在很多单里出现，按名字合并成一条（count 记涉及多少单），前端只展示一次。
+    merged_pick: dict[str, dict] = {}
+    for it in wh_picks:
+        cur_it = merged_pick.get(it["external_code"])
+        if cur_it is None:
+            merged_pick[it["external_code"]] = {**it, "count": 1}
+        else:
+            cur_it["count"] += 1
+            if it.get("chosen") and not cur_it.get("chosen"):
+                cur_it["chosen"] = it["chosen"]
+    meta = {
+        "wh_pick": list(merged_pick.values()),
+        "blocked": blocked,
+        "wh_choices": {str(k): str(v) for k, v in (wh_choices or {}).items() if k and v},
+        "current_wh": cur_key,
+        "warehouses": [{"key": k, "name": _wh_name_of(k)} for k in (pool.keys() if pool else [cur_key])],
+    }
+    return (drafts, failed, skip, unmapped_codes, unmapped_list,
+            list(unmatched_multi.values()), meta)
 
 
 @router.post("/import/outbounds/preview")
@@ -1101,8 +1437,17 @@ def preview_import_outbounds(file: UploadFile, db: Session = Depends(get_db), us
 
 
 @router.post("/jushuitan/import/preview")
-def preview_import_jushuitan(file: UploadFile, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    drafts, failed, skip, unmapped, unmapped_list, unmatched_multi = parse_jushuitan_draft(file, db, user)
+def preview_import_jushuitan(
+    file: UploadFile, wh_choices: str = Form(""),
+    db: Session = Depends(get_db), user: User = Depends(get_current_user),
+):
+    """解析聚水潭出库单 → 预览（不建单）。
+
+    wh_choices：前端在预览里给「本仓停用/未建档的商品」选的仓（JSON：{商品名: 分仓 key}）。
+    选中后这单就建到那个仓（用该仓启用的同名商品的关联结算），利润也记在那个仓。
+    """
+    drafts, failed, skip, unmapped, unmapped_list, unmatched_multi, meta = parse_jushuitan_draft(
+        file, db, user, block_inactive=True, wh_choices=parse_wh_choices(wh_choices))
     return {
         "orders": [o.model_dump() for o in drafts],
         "skip": skip, "failed": failed, "failed_count": len(failed),
@@ -1116,6 +1461,7 @@ def preview_import_jushuitan(file: UploadFile, db: Session = Depends(get_db), us
         "brush_warehouse_names": list(BRUSH_WAREHOUSES),
         # 「快递+包装」默认值（元/单）：前端逐单预填这个数，用户可改
         "brush_default_fee": round(float(DEFAULT_BRUSH_FEE), 2),
+        **meta,
     }
 
 
@@ -1179,7 +1525,7 @@ def confirm_import_outbounds(data: ConfirmOutIn, db: Session = Depends(get_db), 
 
 @router.post("/jushuitan/import/confirm")
 def confirm_import_jushuitan(data: ConfirmOutIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    res = _confirm_orders(db, user, data.orders)
+    res = _confirm_orders(db, user, data.orders, strict_active=True)
     # 手动（古法）导入也要在「自动出库设置 → 执行记录」里留痕，触发=古法导入
     _log_manual_jst_import((data.source or "").strip(), res, orders=data.orders,
                            note="由「出库/销售 → 导入聚水潭出库单」逐单确认")
@@ -2184,7 +2530,8 @@ def import_jushuitan(file: UploadFile, db: Session = Depends(get_db), user: User
     与「代发」结算，导致出库明细里各规格挤在一个库存大类上、代发商品标不出来。
     现在直接复用「出库页 → 导入聚水潭出库单」的同一套解析 + 落库，口径完全一致。
     """
-    drafts, failed, skip, unmapped, unmapped_list, unmatched_multi = parse_jushuitan_draft(file, db, user)
+    drafts, failed, skip, unmapped, unmapped_list, unmatched_multi, _meta = parse_jushuitan_draft(
+        file, db, user, block_inactive=True)
     # 注意：_confirm_orders 按对象属性取字段（o.lines / o.customer…），必须传 DraftOrder 本身，
     # 传 model_dump() 出来的 dict 会在 o.lines 处 AttributeError（这条旧入口以前就是这么挂的）
     res = _confirm_orders(db, user, drafts)

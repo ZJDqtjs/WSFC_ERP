@@ -225,30 +225,47 @@ def _collect(db: Session, *, include_paid: bool = False, cutoff: str = "") -> li
     """汇总待办来源（付款状态过滤已在 SQL 层完成）。"""
     rows: list[dict] = []
 
+    # 采购退货（退货单 = 负数入库单）：原单的未付余额里直接扣掉已退金额，退货单本身不进待付款账单
+    ret_of: dict[int, float] = {}
+    for oid, amt in db.execute(
+        select(Inbound.return_of_id, func.coalesce(func.sum(Inbound.total_amount), 0.0))
+        .where(Inbound.is_return.is_(True), Inbound.return_of_id.isnot(None))
+        .group_by(Inbound.return_of_id)
+    ).all():
+        if oid:
+            ret_of[int(oid)] = abs(round(float(amt or 0.0), 2))
+
     for r in db.execute(
         select(Inbound).options(selectinload(Inbound.product))
         .where(_pay_filter(Inbound, include_paid, cutoff))
     ).scalars():
+        if getattr(r, "is_return", False):
+            continue   # 退货单不是应付
         name = r.product.name if r.product else ""
         # 应付 = 实付（含抹零/凑整调整 + 运费/装卸费/手续费；这些「其他收支」镜像行不单独列为待办）
         due = round((r.total_amount or 0.0) + (getattr(r, "adjust_amount", 0.0) or 0.0)
                     + (getattr(r, "freight", 0.0) or 0.0) + (getattr(r, "handling", 0.0) or 0.0)
                     + (getattr(r, "fee", 0.0) or 0.0), 2)
+        refunded = ret_of.get(r.id, 0.0)
         status = (getattr(r, "pay_status", "paid") or "paid")
         paid_amount = round(getattr(r, "paid_amount", 0.0) or 0.0, 2)
         sub = "供应商 " + r.supplier if r.supplier else "采购入库"
+        if refunded > 0.005:
+            sub += f" · 已退货 ¥{refunded:.2f}"
         if status == "partial":
             # 部分付款：账单上只留没付的余额，已付多少写在副标题上，方便核对
             paid_amount = max(0.0, min(paid_amount, due))
             sub += f" · 部分付款：应付 ¥{due:.2f}，已付 ¥{paid_amount:.2f}"
-            amount = round(due - paid_amount, 2)
+            amount = round(due - paid_amount - refunded, 2)
         elif status == "unpaid":
             paid_amount = 0.0
-            amount = due
+            amount = round(due - refunded, 2)
         else:
             # 已结清：金额取结清值（不能是 0），否则「含最近已结清」视图里筛选合计全是 0
             paid_amount = due
             amount = due
+        if status != "paid" and amount <= 0.005:
+            continue   # 退货已经把这笔应付冲平，不再挂待办
         row = _row(
             "inbound", r.id, r.date,
             f"{name} × {_qty(r.quantity)}{r.unit or ''}".strip(),

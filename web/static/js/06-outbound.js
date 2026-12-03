@@ -842,8 +842,8 @@ function rtCalc() {
     if (cell) cell.textContent = fmtMoney(a);
   });
   const hint = $("rtHint");
-  if (hint) hint.innerHTML = `合计：退货金额 <b>¥${fmtMoney(amt)}</b>，冲减成本 <b>¥${fmtMoney(cogs)}</b>`
-    + `（按原单结转成本），毛利反向 <b>¥${fmtMoney(amt - cogs)}</b>`;
+  if (hint) hint.innerHTML = `合计：退货金额 <b>${fmtMoney(amt)}</b>，冲减成本 <b>${fmtMoney(cogs)}</b>`
+    + `（按原单结转成本），毛利反向 <b>${fmtMoney(amt - cogs)}</b>`;
 }
 
 async function submitReturn(id) {
