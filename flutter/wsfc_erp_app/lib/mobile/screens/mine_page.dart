@@ -141,6 +141,7 @@ class _MobileMinePageState extends State<MobileMinePage> {
             child: Column(
               children: [
                 _EntryTile(title: '商品', subtitle: '建品 / 改价 / 停用 / 批量', route: '/products', icon: Icons.category_outlined),
+                _EntryTile(title: '出库记录', subtitle: '查历史出库单 / 销售退货', route: '/outbound-records', icon: Icons.list_alt),
                 _EntryTile(title: '待付款', subtitle: '入库·出库·开支的挂账与代发账单', route: '/payables', icon: Icons.account_balance_wallet_outlined),
                 _EntryTile(title: '其他开支', subtitle: '房租水电装卸等零星支出', route: '/expenses', icon: Icons.receipt_long_outlined),
                 _EntryTile(title: '财务报表', subtitle: '利润表 / 现金流量表 / 余额表', route: '/report', icon: Icons.bar_chart_rounded),

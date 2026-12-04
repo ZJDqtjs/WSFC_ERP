@@ -19,6 +19,7 @@ import 'screens/ai_entry_screen.dart';
 import 'screens/home_page.dart';
 import 'screens/login_page.dart';
 import 'screens/mine_page.dart';
+import 'screens/outbound_records_page.dart';
 import 'screens/report_page.dart';
 
 /// 移动端外壳：玻璃主题 + 五段底部导航（StatefulShellRoute 保留各 Tab 状态）。
@@ -123,6 +124,10 @@ GoRouter buildMobileRouter(AuthProvider auth) => GoRouter(
         // 二级页：整屏 push，返回即回到来源 Tab。
         // 转场沿用 Material 默认的淡入 + 缩放（go_router 13.x 没有自定义转场钩子）。
         GoRoute(path: '/fresh', name: 'fresh', builder: (c, s) => const FreshScreen()),
+        GoRoute(
+            path: '/outbound-records',
+            name: 'outbound-records',
+            builder: (c, s) => const OutboundRecordsPage()),
         GoRoute(path: '/products', name: 'products', builder: (c, s) => const ProductsScreen()),
         GoRoute(path: '/payables', name: 'payables', builder: (c, s) => const PayablesScreen()),
         GoRoute(path: '/expenses', name: 'expenses', builder: (c, s) => const ExpensesScreen()),
