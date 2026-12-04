@@ -551,6 +551,39 @@ function cancelAI() {
   if (waitNext) { waitNext(); waitNext = null }
 }
 
+// AI 识别结果入本地队列（待办中心可查看）；按分仓隔离
+const AI_Q_KEY = 'wsfc_ai_queue'
+function loadAiQueue() {
+  try {
+    const v = JSON.parse(localStorage.getItem(AI_Q_KEY) || '[]')
+    return Array.isArray(v) ? v : []
+  } catch (e) { return [] }
+}
+function saveAiQueue(q) {
+  try { localStorage.setItem(AI_Q_KEY, JSON.stringify((q || []).slice(-100))) } catch (e) { /* 忽略 */ }
+}
+function queueAiResult(type) {
+  const q = loadAiQueue()
+  q.push({
+    id: Date.now(),
+    at: new Date().toISOString(),
+    type,
+    date: aiForm.date,
+    count: aiForm.lines.length,
+    summary: aiForm.lines.map((l) => l.product_name).filter(Boolean).slice(0, 5).join('、'),
+    status: 'pending',
+  })
+  saveAiQueue(q)
+}
+function markAiQueueSubmitted() {
+  const q = loadAiQueue()
+  if (q.length) {
+    q[q.length - 1].status = 'submitted'
+    q[q.length - 1].submitted_at = new Date().toISOString()
+    saveAiQueue(q)
+  }
+}
+
 const aiTitle = computed(() => ({
   inbound: '确认入库',
   outbound: '确认出库',
@@ -795,6 +828,7 @@ async function openConfirm(r) {
     }
   })
   confirmShow.value = true
+  queueAiResult(type)   // 入本地待办队列（待办中心可查看）
   // 出库：带上识别阶段算好的包材 / 快递 / 固定成本，供确认框核对与提交
   if (type === 'outbound') initAiOut(r)
   else aiOut.value = null
@@ -929,6 +963,7 @@ async function submitAI() {
       showToast('出库成功')
     }
     confirmShow.value = false
+    markAiQueueSubmitted()
     aiText.value = ''
     aiForm.lines = []
     load()

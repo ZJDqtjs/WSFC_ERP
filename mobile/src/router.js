@@ -1,4 +1,5 @@
 import Login from './views/login.vue'
+import Eva from './views/eva.vue'
 import Home from './views/home.vue'
 import Fresh from './views/fresh.vue'
 import Outbound from './views/outbound.vue'
@@ -34,6 +35,7 @@ const routes = [
   { path: '/packrules', component: PackRules, meta: { title: '一单多货' } },
   { path: '/report', component: Report, meta: { title: '财务报表' } },
   { path: '/adprofit', component: AdProfit, meta: { title: '广告利润' } },
+  { path: '/eva', component: Eva, meta: { title: '待办中心' } },
   { path: '/otherexp', component: OtherExp, meta: { title: '其他收支' } },
   { path: '/payables', component: Payables, meta: { title: '待付款账单' } },
   { path: '/deduction', component: Deduction, meta: { title: '扣点设置' } },
