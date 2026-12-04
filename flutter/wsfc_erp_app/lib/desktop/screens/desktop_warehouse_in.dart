@@ -1793,6 +1793,63 @@ class _DesktopWarehouseInScreenState extends State<DesktopWarehouseInScreen> {
         children: [wsCell('$label  '), wsCell(value, bold: true, color: color)],
       );
 
+  /// 入仓运费账单：导入运输转运费账单，按采购单号对上入仓记录并重算运费
+  Future<void> _openFreightBill() async {
+    final picked = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['xlsx', 'xls'],
+    );
+    final path = picked?.files.single.path;
+    if (path == null) return;
+
+    Map<String, dynamic> preview;
+    try {
+      preview = await ApiService.warehouseFreightPreview(path);
+    } on ApiException catch (e) {
+      if (mounted) wsToast(context, '解析失败：${e.message}', error: true);
+      return;
+    }
+    if (!mounted) return;
+    final orders = [
+      for (final r in (preview['purchase_orders'] as List? ?? const []))
+        if (r is Map) Map<String, dynamic>.from(r),
+    ];
+    if (orders.isEmpty) {
+      wsToast(context, '账单里没有命中任何采购单，请确认文件是运输转运费账单', error: true);
+      return;
+    }
+    final totals = preview['totals'] is Map
+        ? (preview['totals'] as Map).cast<String, dynamic>()
+        : <String, dynamic>{};
+    final unmatched = (preview['unmatched_excel'] as List? ?? const []).length;
+    final ok = await wsConfirm(
+      context,
+      title: '按运费账单重算',
+      message: '工作表「${wsS(preview['sheet'])}」\n'
+          '命中采购单 ${orders.length} 个 / 入仓记录 ${wsI(totals['records'])} 条 / 袋数 ${wsTrim(wsD(totals['bags']), digits: 4)}\n'
+          '账单运费 ${wsMoney(wsD(totals['amount']))}，原运费 ${wsMoney(wsD(totals['old_freight']))}'
+          '${unmatched > 0 ? '\n账单里另有 $unmatched 行未匹配采购单，将跳过' : ''}\n\n'
+          '确认重算？只改命中记录，并标记来源为「实际账单」。',
+      okLabel: '重算',
+    );
+    if (!ok || !mounted) return;
+    try {
+      final r = await ApiService.warehouseFreightApply([
+        for (final x in orders)
+          {'purchase_no': wsS(x['purchase_no']), 'total': wsD(x['total'])},
+      ]);
+      if (!mounted) return;
+      wsToast(
+        context,
+        '运费重算完成：更新 ${wsI(r['updated'])} 条记录，'
+        '运费 ${wsMoney(wsD(r['old_sum']))} → ${wsMoney(wsD(r['new_sum']))}',
+      );
+      await _loadAll();
+    } on ApiException catch (e) {
+      if (mounted) wsToast(context, '重算失败：${e.message}', error: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return DesktopPage(
@@ -1801,6 +1858,7 @@ class _DesktopWarehouseInScreenState extends State<DesktopWarehouseInScreen> {
           '成本按关联库存商品或手填代发成本，随货包材按 FIFO 结转并扣减库存',
       actions: [
         DesktopButton(label: '导入$_autoSheet', icon: SolarIconsOutline.download, onPressed: _openImport),
+        DesktopButton(label: '运费账单', icon: SolarIconsOutline.billList, onPressed: _openFreightBill),
         DesktopButton(label: '手动入仓', icon: SolarIconsOutline.plus, kind: DesktopButtonKind.primary, onPressed: () => _openInboundForm()),
       ],
       body: Column(

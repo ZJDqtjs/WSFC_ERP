@@ -733,6 +733,19 @@ class ApiService {
     return Map<String, dynamic>.from(data as Map);
   }
 
+  /// 入仓运费账单：解析 Excel（按采购单号对上入仓记录）
+  static Future<Map<String, dynamic>> warehouseFreightPreview(String filePath) async {
+    final data = await upload('/api/warehouse-in/freight/preview', filePath);
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  /// 按账单金额重算命中采购单的运费（items: [{purchase_no, total}]）
+  static Future<Map<String, dynamic>> warehouseFreightApply(
+      List<Map<String, dynamic>> items) async {
+    final data = await post('/api/warehouse-in/freight/apply', data: {'items': items});
+    return Map<String, dynamic>.from(data as Map);
+  }
+
   static Future<Map<String, dynamic>> expressRule() async {
     final data = await get('/api/express/rule');
     return Map<String, dynamic>.from(data as Map);

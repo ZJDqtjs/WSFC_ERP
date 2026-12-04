@@ -1,5 +1,6 @@
 import '../mobile/widgets/mobile_page.dart';
 import '../mobile/widgets/parts.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
@@ -541,6 +542,152 @@ class _ProductsScreenState extends State<ProductsScreen> with SingleTickerProvid
 
   // ---------------- 界面 ----------------
 
+  /// Excel 导入商品（先按模板填写；导入结果直接刷新列表）
+  Future<void> _importProducts() async {
+    final picked = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['xlsx', 'xls'],
+    );
+    final path = picked?.files.single.path;
+    if (path == null) return;
+    try {
+      final r = await ApiService.importProducts(path);
+      if (!mounted) return;
+      _toast('导入完成：新建 ${r['created'] ?? 0}，更新 ${r['updated'] ?? 0}'
+          '${r['failed'] != null ? '，失败 ${r['failed']}' : ''}');
+      await _loadProducts(refresh: true);
+    } on ApiException catch (e) {
+      _toast('导入失败：${e.message}', error: true);
+    }
+  }
+
+  /// 计量单位管理：新增 / 删除（重量类需填每单位克数）
+  Future<void> _manageUnits() async {
+    List<dynamic> list = [];
+    try {
+      list = await ApiService.units();
+    } on ApiException catch (e) {
+      _toast('读取单位失败：${e.message}', error: true);
+      return;
+    }
+    final nameCtl = TextEditingController();
+    final gramCtl = TextEditingController();
+    String category = 'count';
+    await showDialog<void>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, sd) => AlertDialog(
+          title: const Text('计量单位管理'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 240),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      children: [
+                        for (final u in list)
+                          if (u is Map && u['id'] != null)
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text('${u['name']}（${u['category']}）',
+                                      style: const TextStyle(fontSize: 13)),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.delete_outline, size: 18),
+                                  onPressed: () async {
+                                    try {
+                                      await ApiService.deleteUnit(u['id'] is int
+                                          ? u['id'] as int
+                                          : int.tryParse('${u['id']}') ?? 0);
+                                      list = await ApiService.units();
+                                      sd(() {});
+                                    } on ApiException catch (e) {
+                                      _toast('删除失败：${e.message}', error: true);
+                                    }
+                                  },
+                                ),
+                              ],
+                            ),
+                        if (list.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 10),
+                            child: Text('暂无单位', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: nameCtl,
+                        decoration: const InputDecoration(
+                            isDense: true, labelText: '单位名称', labelStyle: TextStyle(fontSize: 12)),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    DropdownButton<String>(
+                      value: category,
+                      items: const [
+                        DropdownMenuItem(value: 'count', child: Text('计数')),
+                        DropdownMenuItem(value: 'weight', child: Text('重量')),
+                      ],
+                      onChanged: (v) => sd(() => category = v ?? 'count'),
+                    ),
+                  ],
+                ),
+                if (category == 'weight')
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: TextField(
+                      controller: gramCtl,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                          isDense: true, labelText: '每单位克数', labelStyle: TextStyle(fontSize: 12)),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c), child: const Text('关闭')),
+            TextButton(
+              onPressed: () async {
+                final name = nameCtl.text.trim();
+                if (name.isEmpty) { _toast('请填写单位名称', error: true); return; }
+                try {
+                  await ApiService.createUnit({
+                    'name': name,
+                    'category': category,
+                    'gram_per_unit': double.tryParse(gramCtl.text.trim()) ?? 0,
+                  });
+                  list = await ApiService.units();
+                  nameCtl.clear();
+                  gramCtl.clear();
+                  sd(() {});
+                  _toast('单位已新增');
+                } on ApiException catch (e) {
+                  _toast('新增失败：${e.message}', error: true);
+                }
+              },
+              child: const Text('新增'),
+            ),
+          ],
+        ),
+      ),
+    );
+    nameCtl.dispose();
+    gramCtl.dispose();
+    await _loadProducts(refresh: true);
+  }
+
   @override
   Widget build(BuildContext context) {
     return MobilePage(
@@ -564,6 +711,8 @@ class _ProductsScreenState extends State<ProductsScreen> with SingleTickerProvid
             ]
           : [
               pageAction(Icons.refresh_rounded, () => _loadProducts(refresh: true), tooltip: '刷新'),
+              pageAction(Icons.upload_file_outlined, _importProducts, tooltip: 'Excel 导入商品'),
+              pageAction(Icons.straighten_outlined, _manageUnits, tooltip: '计量单位管理'),
             ],
       underBar: AnimatedBuilder(
         animation: _tabController,

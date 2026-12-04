@@ -50,11 +50,14 @@ class _StockScreenState extends State<StockScreen> with SingleTickerProviderStat
 
   List<dynamic> _adjustments = [];
   bool _adjLoading = false;
+  Map<String, dynamic> _workload = const {};
+  List<dynamic> _chartSeries = const [];
+  bool _wlLoading = false;
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 3, vsync: this);
+    _tabController = TabController(length: 4, vsync: this);
     _tabController.addListener(() {
       if (!_tabController.indexIsChanging) _loadTab(_tabController.index);
     });
@@ -73,8 +76,10 @@ class _StockScreenState extends State<StockScreen> with SingleTickerProviderStat
       _loadStock();
     } else if (index == 1) {
       _loadMovements();
-    } else {
+    } else if (index == 2) {
       _loadAdjustments();
+    } else {
+      _loadWorkload();
     }
   }
 
@@ -246,6 +251,159 @@ class _StockScreenState extends State<StockScreen> with SingleTickerProviderStat
     return '日期';
   }
 
+  static double _d(dynamic v) =>
+      v is num ? v.toDouble() : (double.tryParse(v?.toString() ?? '') ?? 0);
+  static String _q(num v) =>
+      v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(2);
+
+  Future<void> _loadWorkload() async {
+    final range = _dateRange();
+    setState(() => _wlLoading = true);
+    try {
+      final res = await Future.wait([
+        ApiService.workload(dateFrom: range[0], dateTo: range[1]),
+        ApiService.movementsChart(dateFrom: range[0], dateTo: range[1]),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _workload = (res[0] as Map).cast<String, dynamic>();
+        _chartSeries = (res[1]['series'] as List?) ?? const [];
+        _wlLoading = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _wlLoading = false);
+      _toast('加载失败：${e.message}', error: true);
+    }
+  }
+
+  Widget _buildWorkload() {
+    if (_wlLoading && _workload.isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    final byProduct = (_workload['by_product'] as List?) ?? const [];
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 24),
+      children: [
+        GCard(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('工作量',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 6),
+                Text(
+                  '总工作量 ${_q(_d(_workload['total_workload']))} · '
+                  '人工成本 ${_money.format(_d(_workload['total_cost']))}',
+                  style: const TextStyle(fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        GCard(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('按商品',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 6),
+                if (byProduct.isEmpty)
+                  const Text('暂无数据', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                for (final p in byProduct)
+                  if (p is Map)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text('${p['name'] ?? ''}',
+                                style: const TextStyle(fontSize: 13)),
+                          ),
+                          Text('${_q(_d(p['workload']))}${p['unit'] ?? ''}',
+                              style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                        ],
+                      ),
+                    ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        _buildChartCard(),
+      ],
+    );
+  }
+
+  Widget _buildChartCard() {
+    final series = _chartSeries.whereType<Map>().toList();
+    return GCard(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('库存变动（入库 / 出库）',
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 4),
+            const Text('只统计真实库存进出；上下独立刻度',
+                style: TextStyle(fontSize: 11.5, color: Colors.grey)),
+            const SizedBox(height: 10),
+            if (series.isEmpty)
+              const Text('暂无变动数据', style: TextStyle(fontSize: 12, color: Colors.grey)),
+            for (final s in series) ...[
+              Text(
+                '${s['unit'] ?? ''} · 入库 ${_q(_d(s['total_in']))} / 出库 ${_q(_d(s['total_out']))}',
+                style: const TextStyle(fontSize: 12),
+              ),
+              const SizedBox(height: 6),
+              SizedBox(
+                height: 132,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      for (final d in ((s['days'] as List?) ?? const []))
+                        if (d is Map) _chartBar(d.cast<String, dynamic>()),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _chartBar(Map<String, dynamic> d) {
+    final inV = _d(d['in']);
+    final outV = _d(d['out']);
+    final peak = inV > outV ? inV : outV;
+    final hIn = peak > 0 ? (inV / peak * 50).clamp(0.0, 50.0).toDouble() : 0.0;
+    final hOut = peak > 0 ? (outV / peak * 50).clamp(0.0, 50.0).toDouble() : 0.0;
+    return SizedBox(
+      width: 26,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.end,
+        children: [
+          Container(width: 10, height: hIn, color: Colors.green.shade400),
+          Container(width: 10, height: hOut, color: Colors.red.shade400),
+          const SizedBox(height: 2),
+          Text('${(d['date'] ?? '').toString().substring(5)}',
+              style: const TextStyle(fontSize: 9)),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return MobilePage(
@@ -259,6 +417,7 @@ class _StockScreenState extends State<StockScreen> with SingleTickerProviderStat
           GlassSegment(label: '库存总览'),
           GlassSegment(label: '库存流水'),
           GlassSegment(label: '盘点记录'),
+          GlassSegment(label: '工作量 / 图表'),
         ],
       ),
       floating: GlassButton(
@@ -278,6 +437,7 @@ class _StockScreenState extends State<StockScreen> with SingleTickerProviderStat
                 _buildStockOverview(),
                 _buildMovements(),
                 _buildAdjustments(),
+                _buildWorkload(),
               ],
             ),
           ),
