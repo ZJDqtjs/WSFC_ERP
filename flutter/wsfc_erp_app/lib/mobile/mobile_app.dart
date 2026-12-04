@@ -21,6 +21,8 @@ import 'screens/login_page.dart';
 import 'screens/mine_page.dart';
 import 'screens/outbound_records_page.dart';
 import 'screens/report_page.dart';
+import 'screens/settings_page.dart';
+import 'screens/warehouse_in_page.dart';
 
 /// 移动端外壳：玻璃主题 + 五段底部导航（StatefulShellRoute 保留各 Tab 状态）。
 /// 桌面端不走这里，见 desktop/DesktopApp。
@@ -128,6 +130,14 @@ GoRouter buildMobileRouter(AuthProvider auth) => GoRouter(
             path: '/outbound-records',
             name: 'outbound-records',
             builder: (c, s) => const OutboundRecordsPage()),
+        GoRoute(
+            path: '/warehouse-in',
+            name: 'warehouse-in',
+            builder: (c, s) => const WarehouseInPage()),
+        GoRoute(
+            path: '/settings',
+            name: 'settings',
+            builder: (c, s) => const SettingsPage()),
         GoRoute(path: '/products', name: 'products', builder: (c, s) => const ProductsScreen()),
         GoRoute(path: '/payables', name: 'payables', builder: (c, s) => const PayablesScreen()),
         GoRoute(path: '/expenses', name: 'expenses', builder: (c, s) => const ExpensesScreen()),
