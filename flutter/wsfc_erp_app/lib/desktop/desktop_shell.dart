@@ -7,6 +7,8 @@ import 'desktop_command_palette.dart';
 import 'desktop_style.dart';
 import 'nav_model.dart';
 import 'screens/desktop_deduction.dart';
+import 'screens/desktop_adprofit.dart';
+import 'screens/desktop_eva.dart';
 import 'screens/desktop_express.dart';
 import 'screens/desktop_fresh.dart';
 import 'screens/desktop_home.dart';
@@ -215,6 +217,10 @@ class _DesktopShellState extends State<DesktopShell> {
             auth: widget.auth, onNavigate: _go, initialPanel: 'flow');
       case '/report':
         return DesktopReportScreen(auth: widget.auth, onNavigate: _go);
+      case '/adprofit':
+        return DesktopAdProfitScreen(auth: widget.auth, onNavigate: _go);
+      case '/eva':
+        return DesktopEvaScreen(auth: widget.auth, onNavigate: _go);
       case '/expenses':
         return DesktopExpensesScreen(auth: widget.auth, onNavigate: _go);
       case '/payables':

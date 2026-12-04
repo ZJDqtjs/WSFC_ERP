@@ -109,6 +109,8 @@ class _DesktopReportScreenState extends State<DesktopReportScreen> {
   // ---------------- 数据 ----------------
   Map<String, dynamic> _summary = const {};
   List<dynamic> _flow = const [];
+  int _flowTotal = 0;
+  final int _flowLimit = 300;
   Map<String, dynamic> _allWhData = const {};
   Map<String, dynamic> _specData = const {};
   List<dynamic> _prodRows = const [];
@@ -192,7 +194,8 @@ class _DesktopReportScreenState extends State<DesktopReportScreen> {
     final List<Future<dynamic>> requests = <Future<dynamic>>[
       ApiService.reportSummary(
           dateFrom: _dateFrom, dateTo: _dateTo, wh: wh, excludeOther: _excludeOther),
-      ApiService.finance(dateFrom: _dateFrom, dateTo: _dateTo, wh: wh),
+      ApiService.financePaged(
+          dateFrom: _dateFrom, dateTo: _dateTo, wh: wh, limit: _flowLimit, offset: 0),
       ApiService.reportSalesBySpec(dateFrom: _dateFrom, dateTo: _dateTo, wh: wh),
     ];
     if (_allWh) {
@@ -203,13 +206,16 @@ class _DesktopReportScreenState extends State<DesktopReportScreen> {
       final List<dynamic> res = await Future.wait(requests);
       if (!mounted) return;
       final Map<String, dynamic> summary = res[0] as Map<String, dynamic>;
-      final List<dynamic> flow = (res[1] as List?)?.cast<dynamic>() ?? const [];
+      final Map<String, dynamic> flowPage =
+          (res[1] as Map?)?.cast<String, dynamic>() ?? const {};
+      final List<dynamic> flow = (flowPage['rows'] as List?)?.cast<dynamic>() ?? const [];
       final Map<String, dynamic> spec = (res[2] as Map?)?.cast<String, dynamic>() ?? const {};
       final Map<String, dynamic> allWh =
           (_allWh && res.length > 3 ? (res[3] as Map?) : null)?.cast<String, dynamic>() ?? const {};
       setState(() {
         _summary = summary;
         _flow = flow;
+        _flowTotal = wsI(flowPage['total']);
         _specData = spec;
         _allWhData = allWh;
         _prodRows = (summary['by_product'] as List?)?.cast<dynamic>() ?? const [];
@@ -2305,6 +2311,29 @@ class _DesktopReportScreenState extends State<DesktopReportScreen> {
 
   // ==================== 分区 4：流水 ====================
 
+  /// 财务流水：首屏 300 条，点「加载更多」按 offset 续拉（与 web 同口径）
+  Future<void> _loadMoreFlow() async {
+    if (_loading) return;
+    final offset = _flow.length;
+    try {
+      final r = await ApiService.financePaged(
+        dateFrom: _dateFrom,
+        dateTo: _dateTo,
+        wh: _allWh ? 'all' : _wh,
+        limit: _flowLimit,
+        offset: offset,
+      );
+      final rows = (r['rows'] as List?) ?? const [];
+      if (!mounted) return;
+      setState(() {
+        _flow = [..._flow, ...rows];
+        _flowTotal = wsI(r['total']);
+      });
+    } on ApiException catch (e) {
+      if (mounted) wsToast(context, '加载失败：${e.message}', error: true);
+    }
+  }
+
   List<Widget> _flowPanel() {
     final String kw = _flowKwCtrl.text.trim().toLowerCase();
     final List<Map<String, dynamic>> all = _toMaps(_flow);
@@ -2394,6 +2423,24 @@ class _DesktopReportScreenState extends State<DesktopReportScreen> {
                 }),
                 rows: [for (final f in rows) _flowRow(f, withWh)],
               ),
+              if (_flowTotal > _flow.length)
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text('已显示 ${_flow.length} / $_flowTotal 条',
+                          style: const TextStyle(
+                              fontSize: 12, color: WsTokens.mutedLight)),
+                      const SizedBox(width: 12),
+                      DesktopButton(
+                        label: '加载更多（${_flowTotal - _flow.length > _flowLimit ? _flowLimit : _flowTotal - _flow.length}）',
+                        small: true,
+                        onPressed: _loadMoreFlow,
+                      ),
+                    ],
+                  ),
+                ),
             ],
           ),
         ),

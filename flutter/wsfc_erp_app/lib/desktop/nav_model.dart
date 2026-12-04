@@ -67,7 +67,9 @@ const List<DesktopNavSection> kDesktopNav = [
   DesktopNavSection(
     title: '经营分析',
     items: [
+      DesktopNavItem(title: '待办中心', icon: SolarIconsOutline.inbox, route: '/eva'),
       DesktopNavItem(title: '财务报表', icon: SolarIconsOutline.presentationGraph, route: '/report'),
+      DesktopNavItem(title: '广告利润', icon: SolarIconsOutline.chartSquare, route: '/adprofit'),
       DesktopNavItem(title: '其他开支', icon: SolarIconsOutline.banknote, route: '/expenses'),
       DesktopNavItem(title: '待付款账单', icon: SolarIconsOutline.card, route: '/payables'),
     ],

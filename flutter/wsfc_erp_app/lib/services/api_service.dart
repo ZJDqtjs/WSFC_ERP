@@ -801,6 +801,66 @@ class ApiService {
     return data as List<dynamic>;
   }
 
+  /// 财务流水分页：limit>0 时后端返回 {rows,total}，避免整月几万条一次拉完
+  static Future<Map<String, dynamic>> financePaged({
+    String? dateFrom,
+    String? dateTo,
+    String wh = '',
+    required int limit,
+    required int offset,
+  }) async {
+    final data = await get('/api/finance', queryParameters: _clean({
+      'date_from': dateFrom,
+      'date_to': dateTo,
+      'wh': wh,
+      'limit': limit,
+      'offset': offset,
+    }));
+    if (data is Map) return Map<String, dynamic>.from(data);
+    final list = (data as List?) ?? const [];
+    return {'rows': list, 'total': list.length};
+  }
+
+  /// 京麦 POP 自动出库设置（含 pending 待办列表）
+  static Future<Map<String, dynamic>> popAutoSettings() async {
+    final data = await get('/api/pop-auto/settings');
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  // ---------------- 广告利润（含 CPS + 京准通花费） ----------------
+
+  static Future<Map<String, dynamic>> adProfitSummary({
+    String? dateFrom,
+    String? dateTo,
+    String wh = '',
+    bool excludeOther = true,
+  }) async {
+    final data = await get('/api/adprofit/summary', queryParameters: _clean({
+      'date_from': dateFrom,
+      'date_to': dateTo,
+      'wh': wh,
+      'exclude_other': excludeOther ? 1 : 0,
+    }));
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  static Future<Map<String, dynamic>> adProfitSkus({
+    String? dateFrom,
+    String? dateTo,
+    String wh = '',
+    bool excludeOther = true,
+    String sort = 'ads',
+  }) async {
+    final data = await get('/api/adprofit/skus', queryParameters: _clean({
+      'date_from': dateFrom,
+      'date_to': dateTo,
+      'wh': wh,
+      'exclude_other': excludeOther ? 1 : 0,
+      'sort': sort,
+    }));
+    return Map<String, dynamic>.from(data as Map);
+  }
+
   static Future<Map<String, dynamic>> createFinance(Map<String, dynamic> body) async {
     final data = await post('/api/finance', data: body);
     return Map<String, dynamic>.from(data as Map);
