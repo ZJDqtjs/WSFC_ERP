@@ -1,0 +1,16 @@
+{
+  "llm": {
+    "api_key": "在这里填你的密钥（留空则 AI 录入不可用）"
+  },
+  "accounts": [
+    {
+      "username": "admin1",
+      "password": "改成强口令",
+      "name": "管理员",
+      "role": "admin"
+    }
+  ],
+  "open_api": {
+    "token": "给外部投放工具用的只读令牌（留空则 /api/open/sku-costs 返回 503）"
+  }
+}
