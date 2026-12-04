@@ -733,6 +733,19 @@ class ApiService {
     return Map<String, dynamic>.from(data as Map);
   }
 
+  /// 入仓运费账单：解析 Excel（按采购单号对上入仓记录）
+  static Future<Map<String, dynamic>> warehouseFreightPreview(String filePath) async {
+    final data = await upload('/api/warehouse-in/freight/preview', filePath);
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  /// 按账单金额重算命中采购单的运费（items: [{purchase_no, total}]）
+  static Future<Map<String, dynamic>> warehouseFreightApply(
+      List<Map<String, dynamic>> items) async {
+    final data = await post('/api/warehouse-in/freight/apply', data: {'items': items});
+    return Map<String, dynamic>.from(data as Map);
+  }
+
   static Future<Map<String, dynamic>> expressRule() async {
     final data = await get('/api/express/rule');
     return Map<String, dynamic>.from(data as Map);
@@ -799,6 +812,66 @@ class ApiService {
   static Future<List<dynamic>> finance({String? dateFrom, String? dateTo, String wh = ''}) async {
     final data = await get('/api/finance', queryParameters: _clean({'date_from': dateFrom, 'date_to': dateTo, 'wh': wh}));
     return data as List<dynamic>;
+  }
+
+  /// 财务流水分页：limit>0 时后端返回 {rows,total}，避免整月几万条一次拉完
+  static Future<Map<String, dynamic>> financePaged({
+    String? dateFrom,
+    String? dateTo,
+    String wh = '',
+    required int limit,
+    required int offset,
+  }) async {
+    final data = await get('/api/finance', queryParameters: _clean({
+      'date_from': dateFrom,
+      'date_to': dateTo,
+      'wh': wh,
+      'limit': limit,
+      'offset': offset,
+    }));
+    if (data is Map) return Map<String, dynamic>.from(data);
+    final list = (data as List?) ?? const [];
+    return {'rows': list, 'total': list.length};
+  }
+
+  /// 京麦 POP 自动出库设置（含 pending 待办列表）
+  static Future<Map<String, dynamic>> popAutoSettings() async {
+    final data = await get('/api/pop-auto/settings');
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  // ---------------- 广告利润（含 CPS + 京准通花费） ----------------
+
+  static Future<Map<String, dynamic>> adProfitSummary({
+    String? dateFrom,
+    String? dateTo,
+    String wh = '',
+    bool excludeOther = true,
+  }) async {
+    final data = await get('/api/adprofit/summary', queryParameters: _clean({
+      'date_from': dateFrom,
+      'date_to': dateTo,
+      'wh': wh,
+      'exclude_other': excludeOther ? 1 : 0,
+    }));
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  static Future<Map<String, dynamic>> adProfitSkus({
+    String? dateFrom,
+    String? dateTo,
+    String wh = '',
+    bool excludeOther = true,
+    String sort = 'ads',
+  }) async {
+    final data = await get('/api/adprofit/skus', queryParameters: _clean({
+      'date_from': dateFrom,
+      'date_to': dateTo,
+      'wh': wh,
+      'exclude_other': excludeOther ? 1 : 0,
+      'sort': sort,
+    }));
+    return Map<String, dynamic>.from(data as Map);
   }
 
   static Future<Map<String, dynamic>> createFinance(Map<String, dynamic> body) async {

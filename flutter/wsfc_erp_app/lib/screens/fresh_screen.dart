@@ -1,3 +1,4 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../services/api_service.dart';
@@ -14,6 +15,7 @@ class FreshScreen extends StatefulWidget {
 class _FreshScreenState extends State<FreshScreen> {
   List<dynamic> _items = [];
   bool _loading = false;
+  bool _planBusy = false;
 
 
   @override
@@ -51,6 +53,106 @@ class _FreshScreenState extends State<FreshScreen> {
     }
   }
 
+  Future<void> _importPlan() async {
+    final picked = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['xlsx', 'xls'],
+    );
+    final path = picked?.files.single.path;
+    if (path == null) return;
+    setState(() => _planBusy = true);
+    try {
+      final r = await ApiService.freshPlan(path);
+      final items = [
+        for (final x in (r['items'] as List? ?? const []))
+          if (x is Map) Map<String, dynamic>.from(x),
+      ];
+      final skip = r['skip'];
+      final skipN = skip is Map
+          ? skip.values.fold<num>(0, (a, b) => a + (b is num ? b : 0))
+          : (skip is num ? skip : 0);
+      final failed = r['failed_count'] ?? 0;
+      final unmapped = (r['unmapped'] as List? ?? const []);
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('今日订单需求预演算'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '解析订单 ${r['order_count'] ?? 0} 单 · 跳过 $skipN 单'
+                  '${failed != 0 ? ' · 失败 $failed 条' : ''}',
+                  style: const TextStyle(fontSize: 12, color: Colors.grey),
+                ),
+                if (unmapped.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      '未关联编码：${unmapped.take(8).map((e) => e.toString()).join('、')}'
+                      '${unmapped.length > 8 ? ' 等' : ''}',
+                      style: const TextStyle(fontSize: 12, color: Color(0xFFE6A23C)),
+                    ),
+                  ),
+                const SizedBox(height: 8),
+                if (items.isEmpty)
+                  const Text('没有需要采购的鲜货', style: TextStyle(fontSize: 12.5))
+                else
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 320),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (final p in items)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 3),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Text('${p['name'] ?? ''}',
+                                        style: const TextStyle(fontSize: 12.5)),
+                                  ),
+                                  Text(
+                                    (p['suggest'] ?? 0) > 0
+                                        ? '建议采购 ${_fmtNum(p['suggest'])} ${p['unit'] ?? ''}'
+                                        : '库存充足',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: (p['suggest'] ?? 0) > 0
+                                          ? const Color(0xFFE6A23C)
+                                          : const Color(0xFF07C160),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c), child: const Text('知道了')),
+          ],
+        ),
+      );
+    } on ApiException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('预演算失败：${e.message}')));
+      }
+    } finally {
+      if (mounted) setState(() => _planBusy = false);
+    }
+  }
+
   String _fmtNum(dynamic value) {
     final n = (value ?? 0).toDouble();
     if (n % 1 == 0) return n.toStringAsFixed(0);
@@ -63,6 +165,16 @@ class _FreshScreenState extends State<FreshScreen> {
       title: '鲜货现采',
       back: true,
       onRefresh: _loadFresh,
+      actions: [
+        IconButton(
+          onPressed: _planBusy ? null : _importPlan,
+          icon: _planBusy
+              ? const SizedBox(
+                  width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.upload_file),
+          tooltip: '导入今日订单预演算',
+        ),
+      ],
       body: _loading && _items.isEmpty
           ? const Center(child: CircularProgressIndicator())
           : _items.isEmpty

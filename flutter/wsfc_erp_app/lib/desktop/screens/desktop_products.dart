@@ -642,6 +642,7 @@ class _DesktopProductsScreenState extends State<DesktopProductsScreen> {
     String target = wsS(whs.first['key']);
     bool deps = true;
     bool disable = false;
+    bool transfer = false;
     BuildContext? dlg;
     final bool? go = await desktopDialog<bool>(
       context,
@@ -670,6 +671,25 @@ class _DesktopProductsScreenState extends State<DesktopProductsScreen> {
                   ],
                   onChanged: (v) => sd(() => target = v ?? target),
                 ),
+              ),
+              Row(
+                children: [
+                  Checkbox(
+                    value: transfer,
+                    visualDensity: VisualDensity.compact,
+                    onChanged: (_) => sd(() {
+                      transfer = !transfer;
+                      // 库存搬空后不该再在原仓被出库扣一次 → 默认勾上「停用」
+                      if (transfer) disable = true;
+                    }),
+                  ),
+                  const Expanded(
+                    child: Text(
+                      '连同当前库存一起转到目标仓（原仓清零、按结存成本转过去；负库存不转移，只在原仓盘盈归零）',
+                      style: TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                ],
               ),
               Row(
                 children: [
@@ -712,6 +732,33 @@ class _DesktopProductsScreenState extends State<DesktopProductsScreen> {
     );
     if (go != true || !mounted) return;
     try {
+      if (transfer) {
+        final Map<String, dynamic> r = await ApiService.transferProductsToWarehouse({
+          'target_wh': target,
+          'ids': ids,
+          'include_dependencies': deps,
+          'disable_source': disable,
+          'transfer_stock': true,
+        });
+        final List<dynamic> moved = (r['stock_moved'] as List?) ?? const [];
+        final List<dynamic> zeroed = (r['stock_zeroed'] as List?) ?? const [];
+        final List<dynamic> created = (r['created'] as List?) ?? const [];
+        _selected.clear();
+        await _load();
+        if (!mounted) return;
+        final movedText = moved
+            .whereType<Map>()
+            .map((x) =>
+                '${wsS(x['name'])} ${wsTrim(wsD(x['quantity']), digits: 4)}${wsS(x['unit'])}（${wsMoney(wsD(x['value']))}）')
+            .join('、');
+        wsToast(
+          context,
+          '转移完成：新建 ${created.length} 个商品，搬走 ${moved.length} 个库存'
+          '${movedText.isEmpty ? '（原仓库存为 0）' : '（$movedText）'}'
+          '${zeroed.isNotEmpty ? '；${zeroed.length} 个负库存已归零' : ''}',
+        );
+        return;
+      }
       final Map<String, dynamic> r = await ApiService.copyProductsToWarehouse(
         targetWh: target,
         ids: ids,

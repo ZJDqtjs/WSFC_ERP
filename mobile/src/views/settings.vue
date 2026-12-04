@@ -199,6 +199,11 @@ const batchStore = {
 
       <template v-else-if="panel === 'jstauto'">
         <!-- 自动出库设置 -->
+        <div class="seg" style="margin-bottom:10px;">
+          <div class="seg-item" :class="{ active: autoModule === 'jst' }" @click="autoModule = 'jst'">聚水潭</div>
+          <div class="seg-item" :class="{ active: autoModule === 'pop' }" @click="openPopAuto">京麦 · POP 店</div>
+        </div>
+        <template v-if="autoModule === 'jst'">
         <div class="card">
           <div class="card-title">自动出库设置（聚水潭定时导出 + 导入当前分仓）</div>
           <div class="muted" style="margin-bottom:8px;">
@@ -260,6 +265,68 @@ const batchStore = {
             <div v-if="h.message" class="item-meta">{{ h.message }}</div>
           </div>
         </div>
+      </template>
+
+        <template v-else>
+          <!-- 京麦 POP 店：定时导入并出库 -->
+          <div class="card">
+            <div class="card-title">京麦 · POP 店定时导入并出库</div>
+            <div class="muted" style="margin-bottom:8px;">
+              当前分仓：<b>{{ pop.warehouse_name || '—' }}</b>。按「店铺名 = 仓储方」在本仓建单；找不到 / 多仓命中的单据进「待办中心」。
+            </div>
+            <van-cell-group inset>
+              <van-field v-model="popCfg.service_url" label="数据源地址" placeholder="默认 127.0.0.1:18011" />
+              <van-field
+                v-model="popAccountsText"
+                type="textarea"
+                rows="2"
+                autosize
+                label="店铺账号"
+                placeholder="每行：账号=店铺名"
+              />
+              <van-field v-model="popCfg.days" type="number" label="窗口天数" />
+              <van-field v-model="popCfg.day_cutoff_hour" type="number" label="日切时间(点)" />
+              <van-field v-model="popCfg.schedule" label="定时规则" placeholder="多个时间用逗号分隔" />
+              <van-field v-model="popCfg.jitter_minutes" type="number" label="定时浮动(分钟)" />
+            </van-cell-group>
+            <div class="row" style="gap:10px;align-items:center;margin-top:8px;">
+              <span class="lbl">启用定时</span><div class="grow"></div>
+              <van-switch v-model="popCfg.enabled" size="20" />
+            </div>
+            <div class="row" style="gap:10px;align-items:center;margin-top:6px;">
+              <span class="lbl">自动计快递费</span><div class="grow"></div>
+              <van-switch v-model="popCfg.auto_express" size="20" />
+            </div>
+            <div class="row" style="gap:10px;align-items:center;margin-top:6px;">
+              <span class="lbl">自动红冲已取消订单</span><div class="grow"></div>
+              <van-switch v-model="popCfg.auto_reverse" size="20" />
+            </div>
+            <div class="row" style="gap:10px;align-items:center;margin-top:6px;">
+              <span class="lbl">跳过已导入单据</span><div class="grow"></div>
+              <van-switch v-model="popCfg.skip_imported" size="20" />
+            </div>
+            <div class="muted" style="margin-top:8px;">
+              下次执行：{{ (pop.next_runs || []).join('、') || (popCfg.enabled ? '（未设定时时间，不会自动跑）' : '未启用定时（仍可手动导入）') }}
+            </div>
+            <div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap;">
+              <van-button size="small" type="primary" :loading="popSaving" @click="savePop">保存设置</van-button>
+              <van-button size="small" plain :loading="popChecking" @click="checkPop">检查数据源</van-button>
+              <van-button size="small" type="success" :loading="popRunning" @click="runPop">立即导入</van-button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">最近执行记录</div>
+            <div v-if="!popHistory.length" class="empty">暂无执行记录</div>
+            <div v-for="(h, i) in popHistory" :key="i" class="list-item">
+              <div class="row">
+                <span class="grow">{{ h.at || h.started_at || h.time || '—' }}</span>
+                <van-tag plain :type="h.ok === false ? 'danger' : 'success'">{{ h.ok === false ? '失败' : '成功' }}</van-tag>
+              </div>
+              <div class="muted">{{ h.message || h.summary || '' }}</div>
+            </div>
+          </div>
+        </template>
       </template>
 
       <template v-else-if="panel === 'modules'">
@@ -518,6 +585,104 @@ async function runJst() {
     showToast('已开始执行，稍后点「刷新」查看结果')
   } catch (e) { showToast('执行失败：' + e.message) }
   jstRunning.value = false
+}
+
+/* ==================== 京麦 POP 自动出库 ==================== */
+const autoModule = ref('jst')
+const pop = ref({})
+const popCfg = reactive({
+  service_url: '', days: 7, day_cutoff_hour: 16, schedule: '', jitter_minutes: 10,
+  enabled: false, auto_express: true, auto_reverse: true, skip_imported: true,
+})
+const popAccountsText = ref('')
+const popSaving = ref(false)
+const popChecking = ref(false)
+const popRunning = ref(false)
+const popHistory = ref([])
+
+function parsePopAccounts(text) {
+  return String(text || '').split('\n').map((s) => s.trim()).filter(Boolean).map((line) => {
+    const parts = line.split(/[=＝]/)
+    const account = (parts[0] || '').trim()
+    const customer = (parts[1] || '').trim()
+    return { account, customer: customer || account, label: customer || account }
+  }).filter((x) => x.account)
+}
+
+async function loadPop() {
+  try {
+    const d = await api('/api/pop-auto/settings')
+    pop.value = d
+    const wh = d.warehouse || {}
+    popCfg.service_url = d.service_url || ''
+    popCfg.days = wh.days ?? 7
+    popCfg.day_cutoff_hour = wh.day_cutoff_hour ?? 16
+    popCfg.schedule = (wh.schedule || []).join(',')
+    popCfg.jitter_minutes = wh.jitter_minutes ?? 10
+    popCfg.enabled = !!wh.enabled
+    popCfg.auto_express = wh.auto_express !== false
+    popCfg.auto_reverse = wh.auto_reverse !== false
+    popCfg.skip_imported = wh.skip_imported !== false
+    popAccountsText.value = (wh.accounts || [])
+      .map((a) => `${a.account}=${a.customer || a.label || ''}`)
+      .join('\n')
+    await loadPopHistory()
+  } catch (e) { showToast('加载京麦设置失败：' + e.message) }
+}
+async function loadPopHistory() {
+  try {
+    const d = await api('/api/pop-auto/history')
+    popHistory.value = (d.items || d.history || d.runs || []).slice(0, 10)
+  } catch (e) { popHistory.value = [] }
+}
+function openPopAuto() { autoModule.value = 'pop'; loadPop() }
+
+function popPayload() {
+  const wh = pop.value.warehouse || {}
+  return {
+    service_url: (popCfg.service_url || '').trim(),
+    enabled: !!popCfg.enabled,
+    accounts: parsePopAccounts(popAccountsText.value),
+    price_mode: wh.price_mode || 'supply',
+    // 移动端不逐项勾选状态，保留电脑端已配置的状态（避免误清空）
+    statuses: (wh.statuses || []).map(Number),
+    day_cutoff_hour: num(popCfg.day_cutoff_hour),
+    days: num(popCfg.days) || 7,
+    schedule: String(popCfg.schedule || '').split(',').map((s) => s.trim()).filter(Boolean),
+    jitter_minutes: num(popCfg.jitter_minutes),
+    auto_express: !!popCfg.auto_express,
+    auto_reverse: !!popCfg.auto_reverse,
+    skip_imported: !!popCfg.skip_imported,
+  }
+}
+async function savePop() {
+  popSaving.value = true
+  try {
+    await api('/api/pop-auto/settings', 'POST', popPayload())
+    showToast('京麦设置已保存')
+    await loadPop()
+  } catch (e) { showToast('保存失败：' + e.message) }
+  popSaving.value = false
+}
+async function checkPop() {
+  popChecking.value = true
+  try {
+    const r = await api('/api/pop-auto/check', 'POST', {})
+    showToast(r && r.message ? r.message : '数据源连接正常')
+  } catch (e) { showToast('检查失败：' + e.message) }
+  popChecking.value = false
+}
+async function runPop() {
+  try {
+    await showConfirmDialog({ title: '立即导入', message: '按当前设置执行一次京麦 POP 导入并出库，确认？' })
+  } catch (e) { return }
+  popRunning.value = true
+  try {
+    const r = await api('/api/pop-auto/run', 'POST', {})
+    showToast(r && r.message ? r.message : '已开始导入，稍后刷新查看结果')
+    await loadPop()
+  } catch (e) { showToast('导入失败：' + e.message) }
+  popRunning.value = false
 }
 
 /* ==================== 模块显示（工作台功能宫格显隐） ==================== */

@@ -16,6 +16,7 @@ export const NAV_MODULES = [
   { key: 'deduction', label: '扣点', icon: 'gold-coin-o', to: '/deduction' },
   { key: 'express', label: '快递费', icon: 'send-gift-o', to: '/express' },
   { key: 'settings', label: '设置', icon: 'setting-o', to: '/settings' },
+  { key: 'eva', label: '待办中心', icon: 'bell-o', to: '/eva' },
 ]
 
 /** 被隐藏的模块 key（存坏 / 旧值一律当没有） */
