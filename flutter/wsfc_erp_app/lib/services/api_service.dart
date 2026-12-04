@@ -494,12 +494,15 @@ class ApiService {
     List<Map<String, dynamic>> extraPackLines = const [],
     bool autoExpress = true,
     List<String>? settleCats,
+    String? expressCarrier,
   }) async {
     final data = await post('/api/outbounds/preview', data: {
       'lines': lines,
       'auto_express': autoExpress,
       'extra_pack_lines': extraPackLines,
       'settle_cats': settleCats,
+      // 本单绑定的快递公司（不传 = 商品绑定 / 默认快递）
+      if (expressCarrier != null && expressCarrier.isNotEmpty) 'express_carrier': expressCarrier,
     });
     return Map<String, dynamic>.from(data as Map);
   }
@@ -686,6 +689,47 @@ class ApiService {
 
   static Future<Map<String, dynamic>> deleteShopDeduction(String shop) async {
     final data = await delete('/api/deductions/shops/${Uri.encodeComponent(shop)}');
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  // ---------------- 退货 / 货款回收 / 库存转移（对齐 web 最新口径） ----------------
+
+  /// 采购退货：读可退信息（原单数量 / 已退 / 还能退 / 已生成退货单）
+  static Future<Map<String, dynamic>> inboundReturnable(int id) async {
+    final data = await get('/api/inbounds/$id/returnable');
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  /// 采购退货：退给供应商（生成负数入库单，库存按 FIFO 出库，退款冲减应付）
+  static Future<Map<String, dynamic>> returnInbound(int id, Map<String, dynamic> body) async {
+    final data = await post('/api/inbounds/$id/return', data: body);
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  /// 销售退货：读可退信息（按销售行 remaining）
+  static Future<Map<String, dynamic>> outboundReturnable(int id) async {
+    final data = await get('/api/outbounds/$id/returnable');
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  /// 销售退货：红冲（退回的货按原单结转成本回补库存，收入/成本反向冲减）
+  static Future<Map<String, dynamic>> returnOutbound(int id, Map<String, dynamic> body) async {
+    final data = await post('/api/outbounds/$id/return', data: body);
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  /// 货款回收：同一商品快速入库 + 按销售价出库
+  /// 入参：date/product_id/unit/in_quantity/in_price/in_freight/in_handling/in_adjust/
+  ///      out_quantity/out_price/out_freight/out_handling/out_fee/out_adjust/customer/remark
+  /// 返回：{inbound_code, outbound_code, net_profit, warnings}
+  static Future<Map<String, dynamic>> quickRecovery(Map<String, dynamic> body) async {
+    final data = await post('/api/outbounds/quick-recovery', data: body);
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  /// 连同库存转移到其他仓（原仓清零、按结存成本转到目标仓）
+  static Future<Map<String, dynamic>> transferProductsToWarehouse(Map<String, dynamic> body) async {
+    final data = await post('/api/products/transfer-to-warehouse', data: body);
     return Map<String, dynamic>.from(data as Map);
   }
 

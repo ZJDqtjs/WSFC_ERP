@@ -102,6 +102,7 @@
             <button type="button" class="chip-btn" :class="{ active: dsView === 'unpaid' }" @click="setDsView('unpaid')">待结清</button>
             <button type="button" class="chip-btn" :class="{ active: dsView === 'all' }" @click="setDsView('all')">含已结清</button>
             <HelpTip title="代发应付说明" text="按「商品 + 规格 + 出库日期」分行，按天核对单价 × 单量 = 代发成本；日期区间在服务端过滤。" />
+            <van-button size="small" plain type="primary" icon="balance-list-o" style="margin-left:auto;" @click="openReconcile">对账</van-button>
           </div>
           <van-field v-model="dsKw" placeholder="搜索商品 / 规格 / 操作员…" class="m-input" />
           <div class="row wrap mt8" style="gap:6px;align-items:center;">
@@ -197,6 +198,76 @@
         </div>
       </div>
     </van-popup>
+    <!-- 代发对账：上传代发方的对账单，与系统代发成本逐项比对 -->
+    <van-popup v-model:show="rcShow" position="bottom" round :style="{ height: '92%' }">
+      <div class="sheet-body">
+        <div class="sheet-title">代发对账</div>
+        <div class="muted" style="margin-bottom:8px;line-height:1.5;">
+          上传代发方给的对账单（Excel / CSV / 文本 / 图片），或直接粘贴文本；系统按「商品 + 单位 + 日期」与代发成本逐项比对。
+        </div>
+
+        <div class="row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+          <van-button size="small" plain type="primary" icon="upgrade" @click="rcFile && rcFile.click()">选择文件</van-button>
+          <input ref="rcFile" type="file" accept=".xlsx,.xls,.csv,.txt,image/*" style="display:none" @change="onRcFile" />
+          <span class="muted ellipsis" style="flex:1;min-width:80px;">{{ rcFileName || '未选择文件' }}</span>
+          <van-button v-if="rcFileName" size="small" plain @click="clearRcFile">清除</van-button>
+        </div>
+
+        <van-field
+          v-model="rcText"
+          type="textarea"
+          rows="3"
+          autosize
+          placeholder="或粘贴对账单文本（商品 数量 金额…）"
+          style="background:var(--m-bg-soft);border-radius:6px;"
+        />
+
+        <div class="row wrap" style="gap:6px;margin-top:8px;align-items:center;">
+          <van-field v-model="rcFrom" type="date" style="max-width:132px;background:var(--m-bg-soft);border-radius:6px;padding:6px 10px;" />
+          <van-field v-model="rcTo" type="date" style="max-width:132px;background:var(--m-bg-soft);border-radius:6px;padding:6px 10px;" />
+          <van-checkbox v-model="rcOnlySys" shape="square">仅系统代发项</van-checkbox>
+        </div>
+
+        <van-button block type="primary" style="margin-top:10px;" :loading="rcBusy" @click="runReconcile">开始核对</van-button>
+
+        <template v-if="rcResult">
+          <div class="divider"></div>
+          <div class="pay-sum">
+            <div class="row">
+              <span class="grow">单据 {{ rcResult.summary.doc_rows || 0 }} 行</span>
+              <b>{{ fmtMoney(rcResult.summary.doc_total) }}</b>
+            </div>
+            <div class="muted" style="font-size:12px;margin-top:2px;">
+              系统代发成本 {{ fmtMoney(rcResult.summary.system_total) }}
+              · 匹配单量差异 {{ fmtNum(rcResult.summary.matched_qty_diff) }}
+              · 匹配金额差异 {{ fmtMoney(rcResult.summary.matched_diff) }}
+            </div>
+            <div class="muted" style="font-size:12px;">
+              差异 {{ rcResult.summary.diff_groups || 0 }} · 仅单据 {{ rcResult.summary.only_doc || 0 }}
+              · 仅系统 {{ rcResult.summary.only_system || 0 }} · 一致 {{ rcResult.summary.same || 0 }}
+            </div>
+          </div>
+
+          <div v-for="(r, i) in rcResult.rows || []" :key="i" class="list-item">
+            <div class="row">
+              <van-tag :type="r.status === '一致' ? 'success' : (r.status === '金额差异' ? 'danger' : 'warning')" plain>{{ r.status }}</van-tag>
+              <span class="grow item-title ellipsis" style="margin-left:6px;">{{ (r.doc_names || []).join('、') || '—' }}</span>
+              <span class="muted">{{ r.date }}</span>
+            </div>
+            <div class="item-meta">
+              单据 {{ fmtNum(r.doc_quantity) }}{{ r.doc_unit }} / {{ fmtMoney(r.doc_amount) }}
+              · 系统 {{ r.system_name || '—' }}{{ r.system_spec ? ' · ' + r.system_spec : '' }}
+              {{ fmtNum(r.system_quantity) }}{{ r.system_unit }} / {{ fmtMoney(r.system_amount) }}
+            </div>
+            <div class="item-meta">
+              单量差异 <b :class="Math.abs(num(r.qty_diff)) <= 1e-6 ? 'up' : 'down'">{{ fmtNum(r.qty_diff) }}</b>
+              · 金额差异 <b :class="Math.abs(num(r.amount_diff)) <= 0.02 ? 'up' : 'down'">{{ fmtMoney(r.amount_diff) }}</b>
+            </div>
+          </div>
+          <div v-if="!(rcResult.rows || []).length" class="empty">没有可核对的数据</div>
+        </template>
+      </div>
+    </van-popup>
   </div>
 </template>
 
@@ -204,7 +275,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast, showConfirmDialog } from 'vant'
-import api from '../api'
+import api, { upload } from '../api'
 import { fmtMoney, fmtNum, num, todayStr } from '../utils/format'
 
 const router = useRouter()
@@ -516,6 +587,47 @@ async function dsBatchPay(paid) {
 }
 
 onMounted(load)
+
+/* ---------- 代发对账：上传/粘贴代发方对账单，按「商品 + 单位 + 日期」与代发成本比对 ---------- */
+const rcShow = ref(false)
+const rcBusy = ref(false)
+const rcFile = ref(null)
+const rcFileObj = ref(null)
+const rcFileName = ref('')
+const rcText = ref('')
+const rcFrom = ref('')
+const rcTo = ref('')
+const rcOnlySys = ref(false)
+const rcResult = ref(null)
+
+function openReconcile() { rcShow.value = true }
+function onRcFile(e) {
+  const f = e.target.files && e.target.files[0]
+  e.target.value = ''
+  if (!f) return
+  rcFileObj.value = f
+  rcFileName.value = f.name
+}
+function clearRcFile() {
+  rcFileObj.value = null
+  rcFileName.value = ''
+}
+async function runReconcile() {
+  if (!rcFileObj.value && !(rcText.value || '').trim()) { showToast('请选择对账单文件或粘贴文本'); return }
+  rcBusy.value = true
+  rcResult.value = null
+  try {
+    const d = await upload('/api/reconcile/dropship', rcFileObj.value, {
+      text: (rcText.value || '').trim(),
+      date_from: rcFrom.value,
+      date_to: rcTo.value,
+      include_only_system: rcOnlySys.value ? '1' : '0',
+    })
+    rcResult.value = d
+    if (!((d && d.rows) || []).length) showToast('没有可核对的数据')
+  } catch (e) { showToast('核对失败：' + e.message) }
+  rcBusy.value = false
+}
 </script>
 
 <style scoped>

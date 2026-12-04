@@ -102,8 +102,8 @@ class _DesktopReportScreenState extends State<DesktopReportScreen> {
   bool _excludeOther = true; // 排除其他开支（默认开）
   bool _allWh = false; // 视角：true = 全仓总览（wh=all）
   String _wh = ''; // 单仓总览查看的分仓 key（'' = 当前分仓）
-  String _dateFrom = wsToday(); // 首次进入默认只看今天
-  String _dateTo = wsToday();
+  String _dateFrom = wsYesterday(); // 首次进入默认看昨天（与 web 报表口径一致）
+  String _dateTo = wsYesterday();
   int _panel = 0;
 
   // ---------------- 数据 ----------------

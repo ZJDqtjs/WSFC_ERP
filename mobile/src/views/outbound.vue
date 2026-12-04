@@ -27,6 +27,7 @@ const batchState = {
       <div class="card">
         <div class="card-title">
           <span class="grow">新增出库 / 销售单 <HelpTip title="出库说明" text="卖商品会自动结转关联包装材料、打包人工与快递费。" /></span>
+          <van-button size="mini" plain icon="cash-back-record" @click="openQuickRecovery">货款回收</van-button>
           <van-button size="mini" plain type="primary" icon="down" @click="openBatch('jushuitan')">聚水潭</van-button>
           <van-button size="mini" plain icon="exchange" @click="openBatch('brush')">刷单</van-button>
           <van-button size="mini" plain icon="down" @click="openBatch('outbound')">批量</van-button>
@@ -96,6 +97,25 @@ const batchState = {
             <div class="grow"></div>
             <van-field v-model="pl.quantity" type="number" label="数量" />
             <div class="io-amount">{{ fmtMoney(packLineCost(pl)) }}</div>
+          </div>
+          <!-- 自动快递费行：可按单换快递公司、可手改本单实际快递费 -->
+          <div v-if="isAutoExpressRow(pl)" class="row mt8" style="gap:8px;align-items:center;flex-wrap:wrap;">
+            <select
+              class="pick"
+              :value="pl._carrier || expressCarrier || expressDefault"
+              @change="onCarrierChange(i, $event.target.value)"
+            >
+              <option v-for="c in expressList" :key="c.id" :value="c.id">{{ c.name }}</option>
+            </select>
+            <div class="grow"></div>
+            <van-field
+              :model-value="pl._fee != null ? String(pl._fee) : String(packLineUnitPrice(pl))"
+              type="number"
+              label="快递费/单"
+              style="max-width:180px;"
+              @update:model-value="(v) => onExpressFeeInput(pl, v)"
+            />
+            <van-button v-if="pl._fee != null" size="mini" plain @click="resetExpressFee">恢复自动</van-button>
           </div>
           <div class="muted">{{ fmtMoney(packLineUnitPrice(pl)) }}/{{ pl.unit }} · 成本小计 {{ fmtMoney(packLineCost(pl)) }}</div>
         </div>
@@ -313,6 +333,62 @@ const batchState = {
         </div>
       </div>
     </van-popup>
+
+    <!-- 货款回收：同一商品快速入库 + 按销售价出库，实时算这一笔的净利 -->
+    <van-popup v-model:show="qrShow" position="bottom" round :style="{ height: '92%' }">
+      <div class="sheet-body">
+        <div class="sheet-title">货款回收</div>
+        <div class="muted" style="margin-bottom:8px;line-height:1.5;">
+          同一商品先入库（采购）再按销售价出库，实时算这一笔的净利；入库数量填 0 = 本次不采购，只卖现有库存（成本按库存 FIFO 算）。
+        </div>
+
+        <van-cell-group inset>
+          <van-field v-model="qr.date" label="日期" type="date" />
+          <van-field :model-value="qrProductName" readonly label="商品" placeholder="点击选择" @click="openQrPicker" />
+          <van-field :model-value="qr.unit" readonly label="单位" placeholder="点击选择" @click="openQrUnit" />
+          <van-field v-model="qr.customer" label="客户" placeholder="可不填" />
+        </van-cell-group>
+
+        <div class="divider"></div>
+        <div class="bold">入库（采购）</div>
+        <van-cell-group inset>
+          <van-field v-model="qr.inQty" type="number" label="数量" @update:model-value="qrCalc" />
+          <van-field v-model="qr.inPrice" type="number" label="单价" placeholder="0.00" @update:model-value="qrCalc" />
+          <van-field v-model="qr.inFreight" type="number" label="运费" placeholder="0" @update:model-value="qrCalc" />
+          <van-field v-model="qr.inHandling" type="number" label="装卸费" placeholder="0" @update:model-value="qrCalc" />
+          <van-field v-model="qr.inAdjust" type="number" label="调整" placeholder="正=多付，负=少付" @update:model-value="qrCalc" />
+        </van-cell-group>
+
+        <div class="divider"></div>
+        <div class="bold">出库（销售）</div>
+        <van-cell-group inset>
+          <van-field v-model="qr.outQty" type="number" label="数量" @update:model-value="qrCalc" />
+          <van-field v-model="qr.outPrice" type="number" label="单价" placeholder="0.00" @update:model-value="qrCalc" />
+          <van-field v-model="qr.outFreight" type="number" label="运费" placeholder="0" @update:model-value="qrCalc" />
+          <van-field v-model="qr.outHandling" type="number" label="装卸费" placeholder="0" @update:model-value="qrCalc" />
+          <van-field v-model="qr.outFee" type="number" label="手续费" placeholder="0" @update:model-value="qrCalc" />
+          <van-field v-model="qr.outAdjust" type="number" label="调整" placeholder="正=加收，负=抹零" @update:model-value="qrCalc" />
+        </van-cell-group>
+
+        <AttachmentField v-model="qr.remark" />
+
+        <div class="alert ok" style="margin-top:10px;">{{ qrProfitText }}</div>
+
+        <div class="row" style="gap:8px;margin-top:12px;">
+          <van-button block plain @click="qrShow = false">取消</van-button>
+          <van-button block type="success" :loading="qrSaving" @click="qrSubmit">确认回收</van-button>
+        </div>
+      </div>
+    </van-popup>
+
+    <van-action-sheet v-model:show="qrUnitShow" :actions="qrUnitActions" cancel-text="取消" @select="onQrUnitSelect" />
+    <ProductPicker
+      v-model:show="qrPickerShow"
+      title="选择商品"
+      :products="allPickableProducts"
+      :note-stock="false"
+      @pick="onQrPick"
+    />
 
     <!-- 销售退货（红冲）：退回的货按原单结转成本回补库存，收入/成本反向冲减 -->
     <van-popup v-model:show="returnShow" position="bottom" round :style="{ height: '88%' }">
@@ -607,6 +683,55 @@ const autoExpress = ref(true)
 // 固定费用合计是否被手动改过（改过就别让「预览结算」覆盖掉用户的数）
 const feeManual = ref(false)
 
+/* ---------- 多快递公司：本单可选快递公司 / 手改快递费（在「快递费」页维护各司规则） ---------- */
+const expressList = ref([])       // [{id,name,mode,first_kg_fee,per_extra_kg,rate_per_kg,round_up}]
+const expressDefault = ref('')    // 默认快递公司 id
+const expressCarrier = ref('')    // 本单显式选择（空 = 按商品绑定 / 默认快递）
+const expressManual = ref(null)   // 手填的快递费（null = 按毛重规则自动算）
+
+async function loadExpressCarriers() {
+  try {
+    const r = await api('/api/express/rule')
+    expressList.value = r.carriers || []
+    expressDefault.value = r.default_carrier || (expressList.value[0] || {}).id || ''
+  } catch (e) { expressList.value = []; expressDefault.value = '' }
+}
+/** 本单选用的快递公司：显式选过 → 自动快递费行上的选择 → 空（后端按商品绑定 / 默认快递） */
+function outCarrierId() {
+  if (expressCarrier.value) return expressCarrier.value
+  const row = (preview.value?.pack_lines || []).find((p) => p.express_weight != null)
+  return (row && row._carrier) || null
+}
+/** 与后端 compute_express_fee 口径一致（换公司时本地即时重算） */
+function exprFee(cfg, w) {
+  if (!cfg) return 0
+  if (cfg.mode === 'flat') return Math.round(num(w) * num(cfg.rate_per_kg) * 100) / 100
+  let over = Math.max(0, num(w) - 1)
+  if (cfg.round_up && over > 0) over = Math.ceil(over)
+  return Math.round((num(cfg.first_kg_fee) + over * num(cfg.per_extra_kg)) * 100) / 100
+}
+/** 是否「按整单毛重自动算出的快递费行」（只有这种行能切快递公司 / 手改费用） */
+function isAutoExpressRow(pl) { return !!(pl && pl.express_weight != null) }
+function onCarrierChange(i, id) {
+  const pl = preview.value.pack_lines[i]
+  if (pl) pl._carrier = id
+  expressCarrier.value = id
+  expressManual.value = null     // 换了公司：手填金额作废，改按新公司规则算
+  doPreview()
+}
+function onExpressFeeInput(pl, v) {
+  const raw = String(v == null ? '' : v).trim()
+  pl._fee = raw === '' ? null : num(raw)
+  expressManual.value = pl._fee
+}
+function resetExpressFee() {
+  expressManual.value = null
+  const row = (preview.value?.pack_lines || []).find((p) => p.express_weight != null)
+  if (row) row._fee = null
+  doPreview()
+}
+
+
 /* ---------- 实收金额口径：客户承担的关联结算（包材 / 人工 / 快递费 / 固定成本） ----------
    客户付款里含包材/工时/运费时勾上（默认全勾），勾选后计入「实收金额」与报表收入；
    成本侧的包材/快递照旧结转。选择记在浏览器里，下一单沿用（与桌面端同一口径）。 */
@@ -671,7 +796,14 @@ const saleAmount = computed(() => rows.value.reduce((s, r) => s + rowAmount(r), 
 const rowAmount = (r) => (r.product_id ? num(r.qty) * num(r.price) : 0)
 
 function addRow() { rows.value.push(newRow()) }
-function clearRows() { rows.value = [newRow()]; preview.value = null; form.adjust = ''; feeManual.value = false }
+function clearRows() {
+  rows.value = [newRow()]
+  preview.value = null
+  form.adjust = ''
+  feeManual.value = false
+  expressManual.value = null
+  expressCarrier.value = ''
+}
 function removeRow(i) { rows.value.splice(i, 1) }
 
 /** 实收金额（= 销售收入 + 抹零/凑整调整） */
@@ -688,12 +820,15 @@ async function doPreview() {
   if (!lines.length) { showToast('请至少添加一行销售商品'); return }
   previewing.value = true
   try {
+    if (!expressList.value.length) await loadExpressCarriers()   // 快递费行要能选公司
     const r = await api('/api/outbounds/preview', 'POST', {
       lines,
       auto_express: autoExpress.value,
       // 手动挑选的关联物品带上：后端追加在自动带出的结算项后面，一起按 FIFO 算成本
       extra_pack_lines: manualPackLines(),
-      settle_cats: settleCats.value,   // 实收含哪些关联结算（后端据此回 settle_income）
+      settle_cats: settleCats.value,      // 实收含哪些关联结算（后端据此回 settle_income）
+      express_fee: expressManual.value,   // 手动改过快递费：预览也按这个金额算，与提交一致
+      express_carrier: outCarrierId(),    // 本单绑定的快递公司（不选 = 商品绑定 / 默认快递）
     })
     applyPreview(r)
   } catch (e) { showToast('预览失败：' + e.message) }
@@ -703,6 +838,12 @@ async function doPreview() {
 /** 接管服务端预览结果：记下每行「原展示单位」，换单位后 FIFO 单价不再适用 */
 function applyPreview(r) {
   ;(r.pack_lines || []).forEach((pl) => { pl._orig_unit = pl.unit })
+  // 快递费：手改金额 / 选中的公司要沿用，别被这次预览重置
+  const exp = (r.pack_lines || []).find((p) => p.express_weight != null)
+  if (exp) {
+    exp._fee = expressManual.value
+    if (expressCarrier.value) exp._carrier = expressCarrier.value
+  }
   preview.value = r
   // 固定费用：手动改过就保留用户的数（服务端建议值不覆盖）
   if (!feeManual.value) packFeeTotal.value = String(r.total_fee != null ? r.total_fee : 0)
@@ -732,6 +873,8 @@ function packLineBaseCost(pl) {
   return p ? (num(p.avg_cost) || num(p.unit_cost)) : 0
 }
 function packLineUnitPrice(pl) {
+  // 快递费行：手填金额优先（与提交时 express_fee 一致）
+  if (isAutoExpressRow(pl) && pl._fee != null) return num(pl._fee)
   // 单位被改过：后端的 FIFO 单价是按原单位给的，不再适用 → 用库存均价估算兜底
   const sameUnit = pl._orig_unit == null || pl._orig_unit === pl.unit
   const up = sameUnit ? num(pl.unit_price) : 0
@@ -815,6 +958,8 @@ async function submit() {
       pay_status: form.pay_status,
       adjust_amount: adjust,
       settle_cats: settleCats.value,     // 实收含哪些关联结算（客户随货款付回来的包材/人工/运费）
+      express_fee: expressManual.value,  // 手改过快递费：按手填金额落库（空=后端按毛重自动算）
+      express_carrier: outCarrierId(),   // 本单绑定的快递公司（不选=商品绑定/默认快递）
     })
     const warns = (r.warnings || []).length ? '\n⚠ ' + r.warnings.join('；') : ''
     const settleTip = settleIn ? `（实收含${settleCatsLabel()} ${fmtMoney(settleIn)}）` : ''
@@ -837,6 +982,131 @@ async function submit() {
 }
 
 /* ---------- 商品 / 单位 ---------- */
+/* ---------- 货款回收：同一商品快速入库 + 按销售价出库，算这一笔的净利 ---------- */
+const qrShow = ref(false)
+const qrSaving = ref(false)
+const qrPickerShow = ref(false)
+const qrUnitShow = ref(false)
+const qrUnitActions = ref([])
+const qrProduct = ref(null)
+const qr = reactive({
+  date: todayStr(), customer: '', unit: '',
+  inQty: '1', inPrice: '', inFreight: '', inHandling: '', inAdjust: '',
+  outQty: '1', outPrice: '', outFreight: '', outHandling: '', outFee: '', outAdjust: '',
+  remark: '',
+})
+const qrFifoCost = ref(null)
+const qrFifoWarn = ref('')
+let qrTimer = null
+let qrSeq = 0
+
+const qrProductName = computed(() => (qrProduct.value ? qrProduct.value.name : ''))
+const qrOutFees = computed(() => num(qr.outFreight) + num(qr.outHandling) + num(qr.outFee))
+const qrProfitText = computed(() => {
+  const inQty = num(qr.inQty)
+  const revenue = num(qr.outQty) * num(qr.outPrice)
+  const outAdjust = num(qr.outAdjust)
+  if (inQty > 0) {
+    // 有本次采购：成本按本批到岸价算
+    const purchase = inQty * num(qr.inPrice) + num(qr.inFreight) + num(qr.inHandling)
+    const landed = purchase / inQty
+    const net = revenue + outAdjust - num(qr.outQty) * landed - qrOutFees.value - num(qr.inAdjust)
+    return `净利 ${fmtMoney(net)} · 出库收入净额 ${fmtMoney(revenue + outAdjust)} − 入库成本净额 ${fmtMoney(num(qr.outQty) * landed + num(qr.inAdjust))} − 出库费用 ${fmtMoney(qrOutFees.value)}`
+  }
+  if (qrFifoCost.value == null) {
+    return `净利 计算中…（入库填 0：按库存 FIFO 成本计算）${qrFifoWarn.value ? ' · ' + qrFifoWarn.value : ''}`
+  }
+  const net = revenue + outAdjust - qrFifoCost.value - qrOutFees.value
+  return `净利 ${fmtMoney(net)} · 出库收入净额 ${fmtMoney(revenue + outAdjust)} − 出库成本(FIFO) ${fmtMoney(qrFifoCost.value)} − 出库费用 ${fmtMoney(qrOutFees.value)}`
+})
+
+function openQuickRecovery() {
+  ensureProducts().then(() => { qrShow.value = true })
+}
+function openQrPicker() { ensureProducts().then(() => { qrPickerShow.value = true }) }
+function onQrPick(p) {
+  qrProduct.value = p
+  qr.unit = defaultUnit(p)
+  fillQrPrice()
+  qrCalc()
+}
+/** 入库单价自动带出：最近入库价 → 参考成本（按所选单位换算），可手改 */
+function fillQrPrice() {
+  const p = qrProduct.value
+  if (!p) return
+  const f = unitFactor(p, qr.unit)
+  const lastBase = num(p.last_in_price)
+  const refBase = num(p.unit_cost)
+  const base = lastBase > 0 ? lastBase : refBase
+  qr.inPrice = base > 0 ? String(+(base * f).toFixed(6)) : ''
+}
+function openQrUnit() {
+  const p = qrProduct.value
+  if (!p) { showToast('先选商品'); return }
+  const keys = Object.keys(p.conversions || {})
+  qrUnitActions.value = (keys.length ? keys : [qr.unit]).map((u) => ({ name: u, value: u }))
+  qrUnitShow.value = true
+}
+function onQrUnitSelect(a) {
+  qr.unit = a.value
+  fillQrPrice()
+  qrUnitShow.value = false
+  qrCalc()
+}
+/** 入库为 0 时成本要按库存 FIFO 实算：借用出库预览接口取真实成本（防抖） */
+function qrCalc() {
+  if (num(qr.inQty) > 0) { qrFifoCost.value = null; qrFifoWarn.value = ''; return }
+  const p = qrProduct.value
+  const qty = num(qr.outQty)
+  if (!p || !qr.unit || !(qty > 0)) return
+  clearTimeout(qrTimer)
+  qrTimer = setTimeout(async () => {
+    const seq = ++qrSeq
+    try {
+      const r = await api('/api/outbounds/preview', 'POST', {
+        lines: [{ product_id: p.id, unit: qr.unit, quantity: qty, price: num(qr.outPrice) }],
+        auto_express: false, extra_pack_lines: [], settle_cats: [],
+      })
+      if (seq !== qrSeq) return
+      qrFifoCost.value = Math.round(num(r.total_cogs) * 100) / 100
+      qrFifoWarn.value = (r.warnings || []).join('；')
+    } catch (e) {
+      if (seq !== qrSeq) return
+      qrFifoCost.value = null
+      qrFifoWarn.value = '成本预览失败：' + e.message
+    }
+  }, 300)
+}
+async function qrSubmit() {
+  const p = qrProduct.value
+  if (!p) { showToast('请选择商品'); return }
+  const inQty = num(qr.inQty), outQty = num(qr.outQty)
+  if (!qr.unit) { showToast('请选择单位'); return }
+  if (inQty < 0 || !(outQty > 0)) { showToast('出库数量要大于 0；入库数量可填 0'); return }
+  if (inQty > 0 && outQty > inQty + 1e-9) { showToast('出库数量不能大于本次入库数量'); return }
+  qrSaving.value = true
+  try {
+    const r = await api('/api/outbounds/quick-recovery', 'POST', {
+      date: qr.date || todayStr(),
+      product_id: p.id,
+      unit: qr.unit,
+      in_quantity: inQty, in_price: num(qr.inPrice),
+      in_freight: num(qr.inFreight), in_handling: num(qr.inHandling), in_adjust: num(qr.inAdjust),
+      out_quantity: outQty, out_price: num(qr.outPrice),
+      out_freight: num(qr.outFreight), out_handling: num(qr.outHandling), out_fee: num(qr.outFee),
+      out_adjust: num(qr.outAdjust),
+      customer: (qr.customer || '').trim(),
+      remark: qr.remark || '',
+    })
+    qrShow.value = false
+    const warns = (r.warnings || []).length ? `\n⚠ ${r.warnings.join('；')}` : ''
+    const inTip = r.inbound_code ? `入库 ${r.inbound_code} / ` : '（只出库）'
+    showToast(`货款回收已入账：${inTip}出库 ${r.outbound_code}，净利 ${fmtMoney(r.net_profit)}${warns}`)
+    loadList()
+  } catch (e) { showToast('货款回收失败：' + e.message) }
+  qrSaving.value = false
+}
+
 const PRODUCTS = ref([])
 const pickerShow = ref(false)
 let pickIndex = 0
@@ -1416,6 +1686,7 @@ async function confirmBatch() {
 
 onMounted(async () => {
   ensureProducts()
+  loadExpressCarriers()   // 快递费行要能选公司
   form.operator = await ensureUserName()   // 操作员固定为当前登录账号
   loadList()
 })
@@ -1458,4 +1729,8 @@ onActivated(() => { if (tab.value === 'list') loadList() })
 .detail-line { padding: 5px 0; border-bottom: 1px solid #ececec; font-size: 13px; }
 .detail-line:last-child { border-bottom: none; }
 .batch-line { display: flex; align-items: center; gap: 6px; padding: 6px 0 0 22px; }
+.pick {
+  font-size: 13px; padding: 3px 6px; border: 1px solid #dcdee0;
+  border-radius: 6px; background: var(--m-card); color: var(--m-text); max-width: 46%;
+}
 </style>

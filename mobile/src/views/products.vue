@@ -152,6 +152,14 @@
 
         <van-cell-group inset style="margin-top:10px;">
           <van-field v-model="form.pack_fee" type="number" label="固定费用/单" placeholder="如人工打包费，元" />
+          <van-field label="快递公司">
+            <template #input>
+              <select class="pick" v-model="form.express_carrier">
+                <option value="">跟随默认快递</option>
+                <option v-for="c in expressCarriers" :key="c.id" :value="c.id">{{ c.name }}</option>
+              </select>
+            </template>
+          </van-field>
           <van-field v-if="form.id" label="启用该商品">
             <template #input><van-switch v-model="form.is_active" size="20" /></template>
           </van-field>
@@ -217,16 +225,33 @@
           <van-cell title="同时复制关联商品（包材 / 人工 / 库存大类）" title-class="copy-cell-title">
             <template #right-icon><van-switch v-model="copyDeps" size="20" /></template>
           </van-cell>
+          <van-field label="库存处理">
+            <template #input>
+              <van-radio-group v-model="copyStockMode" direction="vertical" @change="onCopyStockMode">
+                <van-radio name="copy">只复制资料（库存留在原仓）</van-radio>
+                <van-radio name="transfer" style="margin-top:6px;">连同当前库存一起转过去</van-radio>
+              </van-radio-group>
+            </template>
+          </van-field>
           <van-cell title="复制后在当前仓停用选中的商品" title-class="copy-cell-title">
             <template #right-icon><van-switch v-model="copyDisable" size="20" /></template>
           </van-cell>
         </van-cell-group>
+        <div v-if="copyStockMode === 'transfer'" class="muted" style="padding:8px 4px;">
+          按原仓库存结存成本一起转到目标仓，原仓清零（两仓合计数量与货值不变）；负库存不转移，只在原仓盘盈归零。
+          <div v-for="p in transferPreview" :key="p.id" style="margin-top:4px;">
+            · {{ p.name }}：{{ p.stock_display || fmtNum(p.stock) }}，结转价值 {{ fmtMoney(p.stock_value) }}
+          </div>
+          <div v-if="!transferPreview.length" style="margin-top:4px;">当前仓这些商品没有库存（0），这次只复制资料。</div>
+        </div>
         <div class="muted" style="padding:8px 4px;">
           不勾选「同时复制关联商品」时，目标仓缺少的关联商品会被丢弃，订单商品的关联结算 / 扣减库存可能不完整。
         </div>
         <div class="sheet-foot">
           <van-button block plain @click="copyShow = false">取消</van-button>
-          <van-button block type="primary" :loading="copySaving" @click="submitCopy">开始复制</van-button>
+          <van-button block type="primary" :loading="copySaving" @click="submitCopy">
+            {{ copyStockMode === 'transfer' ? '开始转移' : '开始复制' }}
+          </van-button>
         </div>
       </div>
     </van-popup>
@@ -396,8 +421,18 @@ const form = reactive({
   id: 0, code: '', name: '', category: '', product_type: 'stock', unit: '斤',
   sale_price: 0, unit_cost: 0, weight_kg: 0, spec: '', pack_items: [], pack_fee: 0,
   stock_links: [], is_active: true, base_unit: '克', conversions: {},
-  warehouse_party: '',
+  warehouse_party: '', express_carrier: '',
 })
+
+/* 快递公司（商品可绑定默认快递，出库按它计费；空=跟随默认快递） */
+const expressCarriers = ref([])
+async function loadExpressCarriers() {
+  if (expressCarriers.value.length) return
+  try {
+    const r = await api('/api/express/rule')
+    expressCarriers.value = r.carriers || []
+  } catch (e) { expressCarriers.value = [] }
+}
 
 const stockUnitOptions = ['克', '斤', '公斤', '千克', '个', '袋', '包', '盒', '箱', '件', '份', '单']
 function deriveUnitPayload(pt, unit) {
@@ -424,11 +459,12 @@ function refreshFormUnit() {
 }
 
 function openProduct(p, prefillName = '') {
+  loadExpressCarriers()
   if (!p) {
     Object.assign(form, {
       id: 0, code: '', name: prefillName || '', category: pcat.value || '', product_type: 'stock', unit: '斤',
       sale_price: 0, unit_cost: 0, weight_kg: 0, spec: '', pack_items: [], pack_fee: 0,
-      stock_links: [], is_active: true, conversions: {}, warehouse_party: '',
+      stock_links: [], is_active: true, conversions: {}, warehouse_party: '', express_carrier: '',
     })
     refreshFormUnit()
   } else {
@@ -444,6 +480,7 @@ function openProduct(p, prefillName = '') {
       pack_items: (p.pack_items || []).map((it) => ({ product_id: it.product_id, quantity: it.quantity, unit: it.unit })),
       conversions: p.conversions || {},
       warehouse_party: p.warehouse_party || '',
+      express_carrier: p.express_carrier || '',
     })
     refreshFormUnit()
     // 存库的是基础单位价，界面按当前默认单位显示
@@ -500,6 +537,7 @@ async function save() {
     conversions: payload.conversions,
     pack_items: form.pack_items.map((it) => ({ product_id: +it.product_id, quantity: num(it.quantity), unit: it.unit })),
     pack_fee: num(form.pack_fee),
+    express_carrier: (form.express_carrier || '').trim(),   // 空 = 跟随默认快递
     // 多扣减关联；stock_product_id/multiplier 保留首项，兼容旧逻辑（扣点分类等）
     stock_links: form.product_type === 'order'
       ? form.stock_links.map((l) => ({ product_id: +l.product_id, multiplier: num(l.multiplier) || 1 }))
@@ -683,6 +721,26 @@ const copyTargetName = computed(() => {
   const w = copyWhs.value.find((x) => x.key === copyTarget.value)
   return w ? `${w.name}（${w.key}）` : ''
 })
+/* 库存处理：copy=只复制资料 / transfer=连同当前库存一起转（走 transfer-to-warehouse） */
+const copyStockMode = ref('copy')
+function onCopyStockMode() {
+  // 库存搬空后不该再在原仓被出库扣一次 → 默认勾上「停用」
+  if (copyStockMode.value === 'transfer') copyDisable.value = true
+}
+/** 转移预览：库存商品取它自己，订单商品取它扣减的库存大类（负库存不转移） */
+const transferPreview = computed(() => {
+  if (copyStockMode.value !== 'transfer') return []
+  const picks = PRODUCTS.value.filter((p) => selected.value.includes(p.id))
+  const ids = new Set()
+  picks.forEach((p) => {
+    if (p.product_type === 'stock') { ids.add(p.id); return }
+    const links = p.stock_links && p.stock_links.length
+      ? p.stock_links
+      : (p.stock_product_id ? [{ product_id: p.stock_product_id }] : [])
+    links.forEach((l) => l && l.product_id && ids.add(l.product_id))
+  })
+  return PRODUCTS.value.filter((p) => ids.has(p.id) && num(p.stock) > 1e-6)
+})
 
 async function openCopy() {
   if (!selected.value.length) { showToast('请先勾选要复制的商品'); return }
@@ -698,17 +756,53 @@ function pickCopyWh(a) { copyTarget.value = a.value; copyWhShow.value = false }
 
 async function submitCopy() {
   if (!copyTarget.value) { showToast('请选择目标分仓'); return }
+  const transfer = copyStockMode.value === 'transfer'
+  if (transfer) {
+    try {
+      await showConfirmDialog({
+        title: '确认转移库存',
+        message: '把选中的商品连同库存转到目标仓？原仓库存会清零，转移后不会自动回退。',
+      })
+    } catch (e) { return }
+  }
   copySaving.value = true
   try {
-    const r = await api('/api/products/copy-to-warehouse', 'POST', {
+    const body = {
       target_wh: copyTarget.value,
       ids: selected.value,
       include_dependencies: copyDeps.value,
       disable_source: copyDisable.value,
-    })
+    }
+    if (transfer) body.transfer_stock = true
+    const r = await api(
+      transfer ? '/api/products/transfer-to-warehouse' : '/api/products/copy-to-warehouse',
+      'POST', body
+    )
     copyShow.value = false
     selected.value = []
     await load()
+
+    if (transfer) {
+      const moved = r.stock_moved || []
+      const zeroed = r.stock_zeroed || []
+      const warnings = r.warnings || []
+      const lines = []
+      if ((r.created || []).length) lines.push(`在「${(r.target && r.target.name) || copyTargetName.value}」新建 ${r.created.length} 个商品`)
+      if ((r.mapped || []).length) lines.push(`复用目标仓已有同名商品 ${r.mapped.length} 个`)
+      if ((r.disabled || []).length) lines.push(`已在原仓停用 ${r.disabled.length} 个选中商品`)
+      if ((r.stock_disabled || []).length) lines.push(`库存已搬走，另停用 ${r.stock_disabled.length} 个关联库存大类`)
+      moved.forEach((x) => lines.push(`转移 ${x.name}：${fmtNum(x.quantity)}${x.unit}，结转价值 ${fmtMoney(x.value)}`))
+      if (!moved.length) lines.push('这次没有转移库存：原仓库存为 0（订单商品看它扣减的库存大类）')
+      zeroed.forEach((x) => lines.push(`负库存未转移（原仓已归零）：${x.name} 原 ${fmtNum(x.quantity)}${x.unit}`))
+      showDialog({
+        title: '转移完成',
+        message: `从「${(r.source && r.source.name) || '当前仓'}」转到「${(r.target && r.target.name) || copyTargetName.value}」`
+          + `（库存流水日期 ${r.date || ''}）\n` + lines.join('\n')
+          + (warnings.length ? `\n⚠ ${warnings.slice(0, 4).join('\n')}` : ''),
+      })
+      return
+    }
+
     const created = r.created || []
     const mapped = r.mapped || []
     const mainCreated = created.filter((x) => x.is_main).length
@@ -730,7 +824,7 @@ async function submitCopy() {
         + (lines.join('\n') || '没有需要新建的商品')
         + (warnings.length ? `\n⚠ ${warnings.slice(0, 4).join('\n')}` : ''),
     })
-  } catch (e) { showToast('复制失败：' + e.message) }
+  } catch (e) { showToast((transfer ? '转移失败：' : '复制失败：') + e.message) }
   copySaving.value = false
 }
 
@@ -783,4 +877,8 @@ onMounted(async () => {
 .pack-edit-row { padding: 8px 0; border-bottom: 1px dashed #f0f0f0; }
 .pack-name { font-weight: 600; font-size: 13px; color: #1989fa; }
 .blocked-item { font-size: 13px; line-height: 1.7; color: var(--m-text); }
+.pick {
+  font-size: 13px; padding: 3px 6px; border: 1px solid #dcdee0;
+  border-radius: 6px; background: var(--m-card); color: var(--m-text); max-width: 60%;
+}
 </style>

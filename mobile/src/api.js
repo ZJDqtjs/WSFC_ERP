@@ -72,12 +72,11 @@ export async function login(username, privateKey) {
 /** multipart/form-data 上传，返回 JSON。file 为 File 对象，fields 为附加表单字段。 */
 export async function upload(path, file, fields = {}, method = 'POST') {
   const fd = new FormData()
-  if (file) {
-    fd.append('file', file)
-    Object.entries(fields || {}).forEach(([k, v]) => {
-      if (v !== undefined && v !== null) fd.append(k, v)
-    })
-  }
+  if (file) fd.append('file', file)
+  // 没有文件时也要带上 fields（如代发对账可直接粘贴文本核对）
+  Object.entries(fields || {}).forEach(([k, v]) => {
+    if (v !== undefined && v !== null) fd.append(k, v)
+  })
   const res = await fetch(apiPath(path), { method, body: fd })
   if (res.status === 401) { onUnauthorized(); throw new Error('未登录') }
   if (!res.ok) throw new Error(await readError(res))

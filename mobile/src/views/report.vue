@@ -401,7 +401,7 @@
             <van-tag :type="isWarehouseIn(p) ? 'success' : (p.is_dropship ? 'warning' : 'primary')" plain style="margin-left:4px;">
               {{ wayOf(p) }}
             </van-tag>
-            <span class="bold" style="margin-left:6px;">{{ fmtMoney(p.amount) }}</span>
+            <span class="bold" style="margin-left:6px;">{{ fmtMoney(revenueOf(p)) }}</span>
           </div>
           <div class="item-meta">
             <template v-if="p.spec">规格 {{ p.spec }} · </template>销量 {{ fmtNum(p.qty) }}{{ p.unit || '' }} · 重量 {{ fmtKg(p.weight_kg) }}
@@ -411,6 +411,9 @@
             <b :class="grossProfitOf(p) >= 0 ? 'up' : 'down'">{{ fmtMoney(grossProfitOf(p)) }}</b>
             · 毛利率
             <b :class="grossProfitOf(p) >= 0 ? 'up' : 'down'">{{ gpRateText(p) }}</b>
+          </div>
+          <div class="item-meta">
+            商品成本 {{ fmtMoney(goodsCogsOf(p)) }} · 货款占比 {{ goodsRateText(p) }} · 每件 {{ perPieceText(p) }}
           </div>
           <div v-if="costSplitText(p)" class="item-meta cost-split">{{ costSplitText(p) }}</div>
         </div>
@@ -598,6 +601,21 @@ const pctOf = (v) => (rep.value.cogs ? (v / rep.value.cogs) * 100 : 0)
 // 旧版后端不返回该字段，回退到 cogs（此时等于商品本身成本），避免整列显示成 ¥0.00
 const totalCogsOf = (p) => num(p.total_cogs != null ? p.total_cogs : p.cogs)
 const grossProfitOf = (p) => num(p.amount) - totalCogsOf(p)
+
+/* 收入口径：货款 + 客户代收的关联结算（包材/人工/快递费）——与 web 报表同口径 */
+const revenueOf = (p) => num(p.amount) + num(p.settle_income)
+/* 商品成本（纯货款，不含快递/人工/包材） */
+const goodsCogsOf = (p) => num(p.goods_cogs != null ? p.goods_cogs : p.cogs)
+/* 货款占比 = 商品成本 ÷ 收入（含代收） */
+function goodsRateText(p) {
+  const rev = revenueOf(p)
+  return rev ? ((goodsCogsOf(p) / rev) * 100).toFixed(1) + '%' : '—'
+}
+/** 每件均值 = 收入 ÷ 销量 */
+function perPieceText(p) {
+  const q = num(p.qty)
+  return q ? fmtMoney(revenueOf(p) / q) + '/件' : '—'
+}
 
 // 重量（kg）：后端 by_product.weight_kg 是净重（口径同出库结算快递费），0 显示「—」
 const fmtKg = (v) => { const n = num(v); return n ? n.toFixed(2) : '—' }

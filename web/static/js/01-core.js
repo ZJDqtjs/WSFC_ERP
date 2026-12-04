@@ -80,6 +80,10 @@ function clearBatch(kind) {
 /* 中文输入法（IME）友好：拼音组合输入（还没选字）期间一律不重画列表——部分浏览器/输入法会在
    每次 DOM 重画时打断组合，表现就是「怎么打字都进不去字」。等 compositionend 再筛选。
    列表改用事件委托（原来每敲一个键都重画并把每个选项重新挂一遍事件，200+ 选项时又慢又抖）。 */
+/** 收起所有可搜索下拉的浮层：浮层挂在 body 上（见 bindSearchable），关弹窗时要手动收 */
+function hideScomboLists() {
+  document.querySelectorAll("body > .scombo-list").forEach((l) => { l.style.display = "none"; });
+}
 function bindSearchable(root = document) {
   root.querySelectorAll("select.searchable").forEach((sel) => {
     if (sel.dataset.scombo) return;
@@ -92,7 +96,9 @@ function bindSearchable(root = document) {
     input.autocomplete = "off";
     const list = document.createElement("div");
     list.className = "scombo-list";
-    wrap.append(input, list);
+    list.style.position = "fixed";     // 浮层挂 body + fixed：不被表格/弹窗的 overflow 裁掉
+    list.style.zIndex = "1250";        // 压过弹窗（120）/ 抽屉（500），但低于确认框（1300）与 toast（1500）
+    wrap.append(input);
     sel.style.display = "none";
     sel.parentNode.insertBefore(wrap, sel.nextSibling);
 
@@ -112,10 +118,48 @@ function bindSearchable(root = document) {
     // options 被整体替换时（如单位下拉先建空 select 再填充、切换商品类型重填单位），
     // 同一个 select 不会重新绑定，这里跟着同步一次显示文本。
     const mo = new MutationObserver(() => {
-      if (!sel.isConnected) { mo.disconnect(); return; }
+      if (!sel.isConnected) {
+        mo.disconnect();
+        document.removeEventListener("scroll", onViewportChange, true);
+        window.removeEventListener("resize", onViewportChange);
+        list.remove();
+        return;
+      }
       syncInput();
     });
     mo.observe(sel, { childList: true });
+
+    /* 下拉浮层挂在 body 上并用 fixed 定位，跟着输入框走。表格 .table-wrap 和弹窗 .modal-box
+       都是 overflow:auto，列表留在原地会被裁掉 —— 待办中心「关联到系统商品」就只能看到
+       一条缝、点不到选项。 */
+    function ensureList() {
+      if (!list.isConnected) document.body.appendChild(list);
+    }
+    function placeList() {
+      const r = input.getBoundingClientRect();
+      if (!r.width || r.bottom < 0 || r.top > window.innerHeight) { list.style.display = "none"; return; }
+      const gap = 4, vw = window.innerWidth, vh = window.innerHeight;
+      const below = vh - r.bottom - gap - 6, above = r.top - gap - 6;
+      const useAbove = below < 160 && above > below;   // 下方空间不够就翻到输入框上方
+      const w = Math.max(180, Math.round(r.width));
+      list.style.width = w + "px";
+      list.style.left = Math.round(Math.max(6, Math.min(r.left, vw - w - 6))) + "px";
+      list.style.right = "auto";
+      list.style.maxHeight = Math.max(90, Math.min(260, useAbove ? above : below)) + "px";
+      if (useAbove) {
+        list.style.top = "auto";
+        list.style.bottom = Math.round(vh - r.top + gap) + "px";
+      } else {
+        list.style.bottom = "auto";
+        list.style.top = Math.round(r.bottom + gap) + "px";
+      }
+    }
+    // 页面 / 表格滚动、窗口缩放时浮层跟着输入框走；输入框滚出视口就收起
+    function onViewportChange() {
+      if (list.style.display === "block") placeList();
+    }
+    document.addEventListener("scroll", onViewportChange, true);
+    window.addEventListener("resize", onViewportChange);
 
     /* 命中档位：0 名称开头 / 1 词边界（空格、括号、横线等之后）/ 2 中间命中。
        以前只按 option 原顺序列，输入「7」时「油性铜版纸胶带100g (5-7cm)」会排在「7号纸箱」前面。
@@ -150,8 +194,10 @@ function bindSearchable(root = document) {
       list.scrollTop = 0;
     }
     function openList(filter) {
+      ensureList();
       list.style.display = "block";
       renderList(filter);
+      placeList();
     }
     /** 选中某一项：写回 select、触发 change（让页面的渲染/查询跟上来） */
     function pick(it) {
@@ -174,6 +220,8 @@ function bindSearchable(root = document) {
       openList("");
     });
     input.addEventListener("blur", () => { syncInput(); });
+    // 已经聚焦时再点输入框不会再触发 focus（选完一项 / 按 Esc 关掉后想换一项就会点不开），这里补一次
+    input.addEventListener("click", () => { if (list.style.display !== "block") openList(input.value); });
     input.addEventListener("compositionstart", () => { composing = true; });
     input.addEventListener("compositionend", () => { composing = false; openList(input.value); });
     input.addEventListener("input", (e) => {
@@ -194,7 +242,14 @@ function bindSearchable(root = document) {
       pick(first);
     });
     document.addEventListener("click", (e) => {
-      if (wrap.contains(e.target)) return;
+      if (!sel.isConnected) {   // 所属弹窗/表格已移除：顺手清掉浮层与监听，避免越积越多
+        list.style.display = "none";
+        list.remove();
+        document.removeEventListener("scroll", onViewportChange, true);
+        window.removeEventListener("resize", onViewportChange);
+        return;
+      }
+      if (wrap.contains(e.target) || list.contains(e.target)) return;
       list.style.display = "none";
       if (!composing) syncInput();   // 输入法组合中不要改 value（程序化改 value 会取消组合）
     });
@@ -1150,6 +1205,7 @@ function closeModal() {
   } catch (e) { /* 暂存失败不影响关闭 */ }
   $("modalMask").classList.remove("show");
   $("modalBox").classList.remove("wide");
+  hideScomboLists();         // 浮层挂在 body 上，弹窗关了得手动收，否则会留在页面上
   AI_QUEUE_CURRENT = null;   // 关掉确认框就不再认为"正在提交某条待办"
 }
 $("modalMask").addEventListener("click", (e) => { if (e.target.id === "modalMask") closeModal(); });

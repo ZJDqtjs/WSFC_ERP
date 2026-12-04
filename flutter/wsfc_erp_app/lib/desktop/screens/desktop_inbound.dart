@@ -1390,6 +1390,148 @@ class _DesktopInboundState extends State<DesktopInboundScreen> {
     }
   }
 
+  /// 采购退货：退给供应商（生成负数入库单，库存按 FIFO 出库，退款冲减这张单的应付）
+  Future<void> _returnInbound(Map<String, dynamic> r) async {
+    final id = wsI(r['id']);
+    Map<String, dynamic> info;
+    try {
+      info = await ApiService.inboundReturnable(id);
+    } on ApiException catch (e) {
+      wsToast(context, '读取可退信息失败：${e.message}', error: true);
+      return;
+    }
+    if (!mounted) return;
+    final remaining = wsD(info['remaining']);
+    if (!(remaining > 0)) {
+      wsToast(context, '这张入库单已经退完了', error: true);
+      return;
+    }
+    final unit = wsS(info['unit']);
+    final qtyCtl = TextEditingController(text: wsTrim(remaining, digits: 4));
+    final priceCtl =
+        TextEditingController(text: wsTrim(wsD(info['unit_price']), digits: 4));
+    final dateCtl = TextEditingController(text: wsToday());
+    final remarkCtl = TextEditingController();
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setDlg) {
+          final q = wsD(double.tryParse(qtyCtl.text.trim()));
+          final price = wsD(double.tryParse(priceCtl.text.trim()));
+          final refund = (q * price * 100).roundToDouble() / 100;
+          final base = (q * wsD(info['unit_price']) * 100).roundToDouble() / 100;
+          final diff = (refund - base * 100).roundToDouble() / 100;
+          return AlertDialog(
+            title: const Text('采购退货 · 退给供应商'),
+            content: SizedBox(
+              width: 540,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '原单 ${wsS(info['code'])} · ${wsS(info['product_name'])} · '
+                    '供应商 ${wsS(info['supplier'], fallback: '—')}',
+                    style: const TextStyle(fontSize: 12.5, color: WsTokens.mutedLight),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '还能退 ${wsTrim(remaining, digits: 4)}$unit'
+                    '（原入库 ${wsTrim(wsD(info['quantity']), digits: 4)}，'
+                    '已退 ${wsTrim(wsD(info['returned']), digits: 4)}）',
+                    style: const TextStyle(fontSize: 12, color: WsTokens.mutedLight),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: DesktopTextField(
+                          controller: qtyCtl,
+                          hintText: '退货数量（$unit）',
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          inputFormatters: DesktopTextField.decimalOnly,
+                          onChanged: (_) => setDlg(() {}),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: DesktopTextField(
+                          controller: priceCtl,
+                          hintText: '退货单价（元/$unit）',
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          inputFormatters: DesktopTextField.decimalOnly,
+                          onChanged: (_) => setDlg(() {}),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  DesktopTextField(
+                    controller: dateCtl,
+                    hintText: '退货日期（YYYY-MM-DD）',
+                    width: 220,
+                    onChanged: (_) => setDlg(() {}),
+                  ),
+                  const SizedBox(height: 8),
+                  DesktopTextField(
+                    controller: remarkCtl,
+                    hintText: '备注 / 原因（次货 / 破损 / 规格不符）',
+                    onChanged: (_) => setDlg(() {}),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    '退款 ${wsMoney(refund)}'
+                    '${diff.abs() > 0.005 ? '（比按原进价退少收 ${wsMoney(diff.abs())}，次货折价）' : ''}'
+                    '；库存按 FIFO 出库，报表「采购 / 支出」自动按净额。',
+                    style: const TextStyle(fontSize: 12, color: WsTokens.mutedLight, height: 1.5),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('取消')),
+              TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('确认退货')),
+            ],
+          );
+        },
+      ),
+    );
+
+    final qty = wsD(double.tryParse(qtyCtl.text.trim()));
+    final price = wsD(double.tryParse(priceCtl.text.trim()));
+    final date = dateCtl.text.trim().isEmpty ? wsToday() : dateCtl.text.trim();
+    final remark = remarkCtl.text.trim();
+    qtyCtl.dispose();
+    priceCtl.dispose();
+    dateCtl.dispose();
+    remarkCtl.dispose();
+    if (ok != true) return;
+    if (!(qty > 0)) {
+      wsToast(context, '请填写退货数量', error: true);
+      return;
+    }
+    if (price < 0) {
+      wsToast(context, '退货单价不能为负数', error: true);
+      return;
+    }
+    try {
+      final res = await ApiService.returnInbound(id, {
+        'quantity': qty,
+        'unit_price': price,
+        'date': date,
+        'remark': remark,
+      });
+      if (!mounted) return;
+      wsToast(context,
+          '已退货，生成 ${wsS(res['code'])}：退款 ${wsMoney(-wsD(res['total_amount']))}（库存已按 FIFO 出库）');
+      await _loadRecords();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      wsToast(context, '退货失败：${e.message}', error: true);
+    }
+  }
+
   Future<void> _deleteOne(Map<String, dynamic> r) async {
     final ok = await wsConfirm(
       context,
@@ -1980,6 +2122,8 @@ class _DesktopInboundState extends State<DesktopInboundScreen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             DesktopLink('改', onPressed: () => _openEdit(r)),
+            if (r['is_return'] != true)
+              DesktopLink('退货', onPressed: () => _returnInbound(r)),
             DesktopLink(
               paid ? '标记待付' : '标记已付',
               color: WsTokens.mutedLight,
