@@ -462,6 +462,7 @@ def summary(
     date_to: str = "",
     wh: str = "",   # 可选：指定查看哪个分仓（单仓总览手动切换用），缺省=本登录会话的分仓；wh=all = 全仓合计
     exclude_other: int = 1,   # 1 = 排除「其他收支」（与前端默认开关、/adprofit 一致）
+    exclude_brush: int = 1,   # 1 = 商品销售明细里排除「刷单单」（刷单不出货、商品成本恒 0，会把成本占比拉低）
     db: Session = Depends(get_db_wh),
     user: User = Depends(get_current_user),
 ):
@@ -472,12 +473,14 @@ def summary(
         date_from,
         date_to,
         int(exclude_other),
+        int(exclude_brush),
     )
 
     def _compute():
         if wh == ALL_WH:
-            return _summary_all(date_from, date_to, bool(exclude_other))
-        return _summary_of(db, date_from, date_to, resolve_key(wh), bool(exclude_other))
+            return _summary_all(date_from, date_to, bool(exclude_other), bool(exclude_brush))
+        return _summary_of(db, date_from, date_to, resolve_key(wh), bool(exclude_other),
+                           exclude_brush=bool(exclude_brush))
 
     return _heavy_cached(key, _compute)
 
@@ -1207,7 +1210,7 @@ def _inbound_unpaid(i) -> float:
 
 
 def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_other: bool = False,
-                split_shop: set[int] | None = None) -> dict:
+                split_shop: set[int] | None = None, exclude_brush: bool = False) -> dict:
     """单个分仓的经营汇总（「单仓总览」各分区的数据源）。
 
     exclude_other=True 时不计入「其他收支」（other_expenses 表）：期间费用只剩手工记账支出，
@@ -1396,6 +1399,10 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     )
 
     # ① 销售行：按「单 × 商品 × 规格 × 是否代发」聚合
+    # exclude_brush=True 时把「刷单单」整体排除在商品维度之外：刷单不出货、商品成本恒为 0，
+    # 混进来会把该商品的销量做大、商品成本/成本占比拉低（如「七彩花生1.5斤装」100/125 件是刷单，
+    # 商品成本占比看起来只有 2%）。被排除的部分单独汇总在 brush_excluded 里给前端提示。
+    brush_conds = [] if not exclude_brush else [brush_adjust_sql(Outbound) == 0]
     sale_rows = db.execute(
         select(
             OutboundLine.outbound_id.label("oid"),
@@ -1418,10 +1425,45 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         .select_from(OutboundLine)
         .join(Outbound, Outbound.id == OutboundLine.outbound_id)
         .join(Product, Product.id == OutboundLine.product_id, isouter=True)
-        .where(OutboundLine.line_type == "sale", *line_conds, paid_out)
+        .where(OutboundLine.line_type == "sale", *line_conds, paid_out, *brush_conds)
         .group_by(OutboundLine.outbound_id, OutboundLine.product_id, spec_expr, dr_expr,
                   func.trim(func.coalesce(Outbound.customer, "")))
     ).all()
+
+    # ①补 被排除的刷单单据：按单去重汇总（件数/收入/商品成本/刷单成本），供前端单独提示
+    brush_excluded = {"orders": 0, "qty": 0.0, "amount": 0.0, "cogs": 0.0, "brush_cost": 0.0}
+    if exclude_brush:
+        _sub = (
+            select(
+                Outbound.id.label("oid"),
+                func.max(brush_adjust_sql(Outbound)).label("adj"),
+                func.coalesce(func.sum(OutboundLine.quantity_base), 0).label("qb"),
+                func.coalesce(func.sum(OutboundLine.amount), 0).label("amt"),
+                func.coalesce(func.sum(OutboundLine.cogs), 0).label("cogs"),
+            )
+            .select_from(OutboundLine)
+            .join(Outbound, Outbound.id == OutboundLine.outbound_id)
+            .where(OutboundLine.line_type == "sale", *line_conds, paid_out,
+                   brush_adjust_sql(Outbound) != 0)
+            .group_by(Outbound.id)
+            .subquery()
+        )
+        _be = db.execute(
+            select(
+                func.count(),
+                func.coalesce(func.sum(_sub.c.qb), 0),
+                func.coalesce(func.sum(_sub.c.amt), 0),
+                func.coalesce(func.sum(_sub.c.cogs), 0),
+                func.coalesce(func.sum(_sub.c.adj), 0),
+            )
+        ).one()
+        brush_excluded = {
+            "orders": int(_be[0] or 0),
+            "qty": round(float(_be[1] or 0), 2),
+            "amount": round(float(_be[2] or 0), 2),
+            "cogs": round(float(_be[3] or 0), 2),
+            "brush_cost": round(float(_be[4] or 0), 2),
+        }
 
     # ② 有关联对象的结算行：归到「本单该销售商品所在的桶」
     #    同单同商品只会有一个规格（实测），所以用 MIN(id) 定位那一行即可，不会重复计数。
@@ -2065,6 +2107,9 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             1 for i in inbounds if float(getattr(i, "quantity_base", 0.0) or 0.0) > 0
         ),   # 零数量开支单不算进货笔数
         "by_product": product_rows,
+        # 商品维度是否已排除「刷单单」；被排除的部分单独汇总（件数/收入/商品成本/刷单成本）
+        "exclude_brush": bool(exclude_brush),
+        "brush_excluded": brush_excluded,
         # 出库自动结算的关联成本明细（包材/人工/快递），已包含在 cogs 中
         "pack_costs": pack_costs,
         "pack_cost_total": pack_total,
@@ -2111,9 +2156,11 @@ def _each_warehouse(fn):
     return parts, failed
 
 
-def _summary_all(date_from: str, date_to: str, exclude_other: bool = False) -> dict:
+def _summary_all(date_from: str, date_to: str, exclude_other: bool = False,
+                 exclude_brush: bool = False) -> dict:
     parts, failed = _each_warehouse(
-        lambda db, key, name: _summary_of(db, date_from, date_to, key, exclude_other)
+        lambda db, key, name: _summary_of(db, date_from, date_to, key, exclude_other,
+                                          exclude_brush=exclude_brush)
     )
     return _merge_summaries(parts, date_from, date_to, failed)
 
@@ -2275,6 +2322,15 @@ def _merge_summaries(parts: list[dict], date_from: str, date_to: str, failed: li
         "order_count": i("order_count"),
         "inbound_count": i("inbound_count"),
         "by_product": product_rows,
+        # 商品维度是否排除刷单单 + 被排除部分的合计（各分仓相加）
+        "exclude_brush": any(bool(p.get("exclude_brush")) for p in parts),
+        "brush_excluded": {
+            "orders": int(sum(int((p.get("brush_excluded") or {}).get("orders") or 0) for p in parts)),
+            "qty": round(sum(float((p.get("brush_excluded") or {}).get("qty") or 0) for p in parts), 2),
+            "amount": round(sum(float((p.get("brush_excluded") or {}).get("amount") or 0) for p in parts), 2),
+            "cogs": round(sum(float((p.get("brush_excluded") or {}).get("cogs") or 0) for p in parts), 2),
+            "brush_cost": round(sum(float((p.get("brush_excluded") or {}).get("brush_cost") or 0) for p in parts), 2),
+        },
         "pack_costs": pack_costs,
         "pack_cost_total": round(sum(pack_costs.values()), 2),
         "manual_fees": manual_fees,

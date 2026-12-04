@@ -407,6 +407,7 @@ async function _loadReportInner() {
 
   // 商品销售明细：先缓存原始行，再由 renderReportGoods() 按「商品名称筛选」渲染（输入即过滤）
   REP_PROD_ROWS = rep.by_product || [];
+  REP_BRUSH_EXCLUDED = rep.brush_excluded || null;   // 被排除的刷单单汇总（商品明细口径提示）
   renderReportGoods();
   renderSalesBySpec(from, to, whQs);   // 出库明细：每天 × 每种规格卖了多少单（含代发数量/代发成本）
 
@@ -760,6 +761,7 @@ function renderRevenueBreakdown(rep) {
 /* 商品销售明细表：带「商品名称筛选」（与移动端财务报表同一套口径——名称 / 规格任一包含关键词即命中）。
    输入即过滤、点表头排序都只重渲染这张表，不再请求后端；筛选词在重新查询后保留。 */
 let REP_PROD_ROWS = null;   // 最近一次报表的商品明细原始行（未筛选、未排序）
+let REP_BRUSH_EXCLUDED = null;   // 商品明细里被排除的刷单单汇总 {orders,qty,amount,cogs,brush_cost}
 
 /* 出库方式：入仓（入仓品卖到京东）/ 代发（别人发货，不扣本仓库存）/ 库存出库。
    来源（后端 by_product.source）：手动出库 / 聚水潭出库 / 导入出库 / 入仓
@@ -783,7 +785,15 @@ function renderReportGoods() {
     searchHit(`${p.name || ""} ${p.spec || ""} ${wayTextOf(p)} ${p.source || ""}`, kws)) : all;
   const prodRows = applyTableSort(pt, hit);
   const hint = $("repGoodsHint");
-  if (hint) hint.textContent = all.length ? (kws.length ? `匹配 ${prodRows.length} / ${all.length} 个商品` : `共 ${all.length} 个商品`) : "";
+  if (hint) {
+    const base = all.length ? (kws.length ? `匹配 ${prodRows.length} / ${all.length} 个商品` : `共 ${all.length} 个商品`) : "";
+    // 刷单单不出货、商品成本恒为 0，混进来会把销量做大、成本占比拉低 → 已从商品维度排除，这里说明被排除的量
+    const be = REP_BRUSH_EXCLUDED;
+    const extra = (be && be.orders)
+      ? `　· 已排除刷单 ${be.orders} 单 / ${fmtNum(be.qty)} 件、收入 ${fmtMoney(be.amount)}（刷单成本 ${fmtMoney(be.brush_cost)} 单独核算）`
+      : "";
+    hint.textContent = base + extra;
+  }
   // 成本为「总成本」= 商品成本 + 打包人工/耗材 + 快递费（后端 by_product 已按销售商品归属；
   // 无归属的快递费等按该单销售金额占比分摊）。收入含客户代收的关联结算 settle_income，
   // 毛利率分母用 扣点前销售金额 + 代收（与后端 gp_rate 同口径）。
