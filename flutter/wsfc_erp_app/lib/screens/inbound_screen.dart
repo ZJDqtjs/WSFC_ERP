@@ -24,6 +24,10 @@ class _InboundScreenState extends State<InboundScreen> {
   final _formKey = GlobalKey<FormState>();
   String _date = DateFormat('yyyy-MM-dd').format(DateTime.now());
   String _supplier = '';
+  String _payStatus = 'paid';
+  String _freight = '';
+  String _handling = '';
+  String _fee = '';
   final List<_InboundRow> _rows = [_InboundRow()];
   bool _isLoading = false;
 
@@ -130,6 +134,57 @@ class _InboundScreenState extends State<InboundScreen> {
                             ),
                           ),
                         ],
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: FormCell(
+                              label: '运费（整单）',
+                              child: CellInput(
+                                hint: '选填',
+                                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                onChanged: (v) => _freight = v,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: FormCell(
+                              label: '装卸费（整单）',
+                              child: CellInput(
+                                hint: '选填',
+                                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                onChanged: (v) => _handling = v,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: FormCell(
+                              label: '手续费',
+                              child: CellInput(
+                                hint: '选填',
+                                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                onChanged: (v) => _fee = v,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      FormCell(
+                        label: '付款状态',
+                        child: GlassSegmentedControl(
+                          height: 34,
+                          selectedIndex: _payStatus == 'unpaid' ? 1 : 0,
+                          onSegmentSelected: (i) => setState(
+                              () => _payStatus = i == 1 ? 'unpaid' : 'paid'),
+                          segments: const [
+                            GlassSegment(label: '已付款'),
+                            GlassSegment(label: '待付款'),
+                          ],
+                        ),
                       ),
                       const SizedBox(height: 14),
                       ..._rows.asMap().entries.map((entry) {
@@ -340,17 +395,24 @@ class _InboundScreenState extends State<InboundScreen> {
     setState(() => _isLoading = true);
 
     try {
-      for (final row in _rows.where((r) => r.product != null)) {
-        await ApiService.post('/api/inbounds', data: {
-          'product_id': row.product!.id,
-          'unit': row.unit ?? '个',
-          'quantity': double.tryParse(row.quantity ?? '0') ?? 0,
-          'unit_price': double.tryParse(row.price ?? '0') ?? 0,
-          'supplier': _supplier,
-          'date': _date,
-          'remark': '',
-        });
-      }
+    final submitRows = _rows.where((r) => r.product != null).toList();
+    for (var i = 0; i < submitRows.length; i++) {
+      final row = submitRows[i];
+      await ApiService.post('/api/inbounds', data: {
+        'product_id': row.product!.id,
+        'unit': row.unit ?? '个',
+        'quantity': double.tryParse(row.quantity ?? '0') ?? 0,
+        'unit_price': double.tryParse(row.price ?? '0') ?? 0,
+        'supplier': _supplier,
+        'date': _date,
+        'remark': '',
+        // 整单共用的运费 / 装卸 / 手续费：记在第一张单上，避免多行重复计
+        'freight': i == 0 ? (double.tryParse(_freight) ?? 0) : 0,
+        'handling': i == 0 ? (double.tryParse(_handling) ?? 0) : 0,
+        'fee': i == 0 ? (double.tryParse(_fee) ?? 0) : 0,
+        'pay_status': _payStatus,
+      });
+    }
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(

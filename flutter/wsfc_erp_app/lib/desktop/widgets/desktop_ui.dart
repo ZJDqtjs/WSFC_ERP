@@ -54,6 +54,12 @@ String wsToday() {
   return '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
 }
 
+/// 昨天：工作台 / 报表默认口径（京东账单 19:00 才出，看昨天更准，与 web 一致）
+String wsYesterday() {
+  final d = DateTime.now().subtract(const Duration(days: 1));
+  return '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+}
+
 String wsMonthStart() {
   final now = DateTime.now();
   return '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-01';

@@ -147,6 +147,7 @@
             <div class="item-meta">
               {{ r.supplier || '无供应商' }}{{ r.operator ? ' · ' + r.operator : '' }}
               <span style="float:right;">
+                <van-button v-if="!r.is_return" size="mini" plain type="danger" @click="openReturn(r)">退货</van-button>
                 <van-button size="mini" plain type="primary" @click="openEdit(r)">改</van-button>
                 <van-button size="mini" plain type="danger" @click="del(r)">删除</van-button>
               </span>
@@ -259,6 +260,48 @@
         <div class="row" style="gap:8px;">
           <van-button block plain @click="editShow = false">取消</van-button>
           <van-button block type="success" :loading="editSaving" @click="saveEdit">保存</van-button>
+        </div>
+      </div>
+    </van-popup>
+
+    <!-- 采购退货（退给供应商）：生成负数入库单，库存按 FIFO 出库 -->
+    <van-popup v-model:show="rtShow" position="bottom" round :style="{ maxHeight: '86%' }">
+      <div class="sheet-body">
+        <div class="sheet-title">采购退货 · 退给供应商</div>
+        <div class="muted" style="margin-bottom:8px;line-height:1.5;">
+          原单 {{ rtInfo.code }} · {{ rtInfo.product_name }} · 供应商 {{ rtInfo.supplier || '—' }} · {{ rtInfo.date }}<br />
+          退回的货按 FIFO 出库（不影响其它成本口径）；退款金额 = 退货数量 × 退货单价，并直接冲减这张入库单的应付。
+        </div>
+        <div v-if="(rtInfo.returns || []).length" class="muted" style="margin-bottom:8px;">
+          已生成退货单：{{ (rtInfo.returns || []).map((x) => `${x.code}（${x.date}，${fmtNum(Math.abs(num(x.quantity)))}${rtInfo.unit || ''}，${fmtMoney(x.total_amount)}）`).join('、') }}
+        </div>
+
+        <van-cell-group inset>
+          <van-field
+            v-model="rtForm.quantity"
+            type="number"
+            :label="`退货数量（${rtInfo.unit || ''}）`"
+            @update:model-value="rtCalc"
+          />
+          <div class="muted io-note" style="padding:0 16px 8px;">
+            还能退 {{ fmtNum(rtInfo.remaining) }}{{ rtInfo.unit || '' }}（原入库 {{ fmtNum(rtInfo.quantity) }}，已退 {{ fmtNum(rtInfo.returned) }}）
+          </div>
+          <van-field
+            v-model="rtForm.unit_price"
+            type="number"
+            :label="`退货单价（元/${rtInfo.unit || ''}）`"
+            @update:model-value="rtCalc"
+          />
+          <div class="muted io-note" style="padding:0 16px 8px;">默认原进价；次货按约定折价退时改这里</div>
+          <van-field v-model="rtForm.date" label="退货日期" type="date" />
+          <van-field v-model="rtForm.remark" label="备注" placeholder="如：次货 / 破损 / 规格不符" />
+        </van-cell-group>
+
+        <div class="alert ok" style="margin-top:10px;">{{ rtHint }}</div>
+
+        <div class="row" style="gap:8px;margin-top:12px;">
+          <van-button block plain @click="rtShow = false">取消</van-button>
+          <van-button block type="success" :loading="rtSaving" @click="rtSubmit">确认退货</van-button>
         </div>
       </div>
     </van-popup>
@@ -515,6 +558,61 @@ const list = ref([])
 const kw = ref('')
 const filter = reactive({ from: '', to: '' })
 const selected = ref([])
+
+/* ---------- 采购退货（退给供应商）：生成负数入库单，库存按 FIFO 出库 ---------- */
+const rtShow = ref(false)
+const rtSaving = ref(false)
+const rtId = ref(0)
+const rtInfo = ref({})
+const rtForm = reactive({ quantity: '', unit_price: '', date: todayStr(), remark: '' })
+const rtHint = computed(() => {
+  const q = num(rtForm.quantity)
+  const price = num(rtForm.unit_price)
+  const refund = Math.round(q * price * 100) / 100
+  const base = Math.round(q * num(rtInfo.value.unit_price) * 100) / 100
+  const diff = Math.round((refund - base) * 100) / 100
+  return `退款 ${fmtMoney(refund)}（= ${fmtNum(q)}${rtInfo.value.unit || ''} × ${fmtMoney(price)}）`
+    + (Math.abs(diff) > 0.005 ? `，比按原进价退少收 ${fmtMoney(Math.abs(diff))}（次货折价）` : '')
+    + '。库存按 FIFO 出库，报表「采购 / 支出」自动按净额。'
+})
+
+async function openReturn(r) {
+  try {
+    const info = await api(`/api/inbounds/${r.id}/returnable`)
+    if (!(num(info.remaining) > 0)) { showToast('这张入库单已经退完了'); return }
+    rtId.value = r.id
+    rtInfo.value = info || {}
+    Object.assign(rtForm, {
+      quantity: String(info.remaining),
+      unit_price: info.unit_price != null ? String(info.unit_price) : '',
+      date: todayStr(),
+      remark: '',
+    })
+    rtShow.value = true
+  } catch (e) { showToast('读取可退信息失败：' + e.message) }
+}
+/** 退货数量 / 单价变化：数量不能超过还能退的 */
+function rtCalc() {
+  const remain = num(rtInfo.value.remaining)
+  if (num(rtForm.quantity) > remain) rtForm.quantity = String(remain)
+}
+async function rtSubmit() {
+  const qty = num(rtForm.quantity)
+  const price = num(rtForm.unit_price)
+  if (!(qty > 0)) { showToast('请填写退货数量'); return }
+  if (price < 0) { showToast('退货单价不能为负数'); return }
+  if (!rtForm.date) { showToast('请选择退货日期'); return }
+  rtSaving.value = true
+  try {
+    const r = await api(`/api/inbounds/${rtId.value}/return`, 'POST', {
+      quantity: qty, unit_price: price, date: rtForm.date, remark: (rtForm.remark || '').trim(),
+    })
+    rtShow.value = false
+    showToast(`已退货，生成 ${r.code}：退款 ${fmtMoney(-num(r.total_amount))}（库存已按 FIFO 出库）`)
+    loadList()
+  } catch (e) { showToast('退货失败：' + e.message) }
+  rtSaving.value = false
+}
 
 const filteredList = computed(() => {
   const s = (kw.value || '').trim().toLowerCase()

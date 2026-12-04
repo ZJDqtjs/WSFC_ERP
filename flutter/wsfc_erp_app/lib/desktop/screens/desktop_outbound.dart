@@ -71,7 +71,9 @@ class _DesktopOutboundState extends State<DesktopOutboundScreen> {
   String _remark = '';
   String _payStatus = 'paid';
   bool _autoExpress = true;
-  List<String> _settleCats = const ['material', 'labor', 'express'];
+  /// 本单选用的快递公司（'' = 跟随商品绑定 / 默认快递）
+  String _expressCarrier = '';
+  List<String> _settleCats = const ['material', 'labor', 'express', 'fee'];
   final TextEditingController _adjustCtl = TextEditingController();
   final TextEditingController _feeCtl = TextEditingController();
   bool _feeManual = false;
@@ -310,6 +312,7 @@ class _DesktopOutboundState extends State<DesktopOutboundScreen> {
         extraPackLines: _extraPackLines(),
         autoExpress: _autoExpress,
         settleCats: _settleCats.isEmpty ? null : _settleCats,
+        expressCarrier: _expressCarrier.isEmpty ? null : _expressCarrier,
       );
       if (!mounted) return;
       _applyPreview(data);
@@ -491,6 +494,7 @@ class _DesktopOutboundState extends State<DesktopOutboundScreen> {
         'pack_lines': _submitPackLines(),
         'pack_fee_total': t.fee,
         'auto_express': _autoExpress,
+        'express_carrier': _expressCarrier.isEmpty ? null : _expressCarrier,
         'pay_status': _payStatus,
         'adjust_amount': t.adjust,
         'settle_cats': _settleCats,
@@ -557,6 +561,7 @@ class _DesktopOutboundState extends State<DesktopOutboundScreen> {
       _remark = '';
       _payStatus = 'paid';
       _autoExpress = true;
+      _expressCarrier = '';
       _feeManual = false;
       _feeCtl.text = '';
       _adjustCtl.text = '';
@@ -655,6 +660,442 @@ class _DesktopOutboundState extends State<DesktopOutboundScreen> {
         _expanded.add(key);
       }
     });
+  }
+
+  /// 销售退货（红冲）：退回的货按原单结转成本回补库存，收入/成本反向冲减
+  Future<void> _returnOutbound(int id) async {
+    Map<String, dynamic> info;
+    try {
+      info = await ApiService.outboundReturnable(id);
+    } on ApiException catch (e) {
+      wsToast(context, '读取可退信息失败：${e.message}', error: true);
+      return;
+    }
+    if (!mounted) return;
+    final rawLines = (info['lines'] as List? ?? const [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+    if (rawLines.isEmpty) {
+      wsToast(context, '这张单没有可退货的销售行', error: true);
+      return;
+    }
+    final controllers = <int, TextEditingController>{
+      for (final l in rawLines)
+        wsI(l['line_id']): TextEditingController(),
+    };
+    final dateCtl = TextEditingController(text: wsToday());
+    final remarkCtl = TextEditingController();
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setDlg) {
+          var amount = 0.0;
+          var cogs = 0.0;
+          for (final l in rawLines) {
+            final q = wsD(double.tryParse((controllers[wsI(l['line_id'])]?.text ?? '').trim()));
+            final totalQty = wsD(l['quantity']);
+            final ratio = totalQty > 0 ? q / totalQty : 0.0;
+            amount += wsD(l['amount']) * ratio;
+            cogs += wsD(l['cogs']) * ratio;
+          }
+          return AlertDialog(
+            title: const Text('销售退货 · 红冲'),
+            content: SizedBox(
+              width: 720,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '原单 ${wsS(info['code'])} · 客户 ${wsS(info['customer'], fallback: '—')} · ${wsS(info['date'])}',
+                      style: const TextStyle(fontSize: 12.5, color: WsTokens.mutedLight),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '退回的货按原单结转成本重新入库；收入与成本按数量比例反向冲减，财务报表自动净额。',
+                      style: const TextStyle(fontSize: 12, color: WsTokens.mutedLight, height: 1.5),
+                    ),
+                    const SizedBox(height: 10),
+                    for (final l in rawLines) ...[
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '${wsS(l['product_name'])}'
+                              '${wsS(l['spec']).isEmpty ? '' : ' · ${wsS(l['spec'])}'}'
+                              '（原 ${wsTrim(wsD(l['quantity']), digits: 4)}${wsS(l['unit'])}'
+                              ' × ${wsMoney(wsD(l['unit_price']))}，还能退 ${wsTrim(wsD(l['remaining']), digits: 4)}）',
+                              style: const TextStyle(fontSize: 12.5),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          SizedBox(
+                            width: 150,
+                            child: DesktopTextField(
+                              controller: controllers[wsI(l['line_id'])],
+                              hintText: '本次退货数量',
+                              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                              inputFormatters: DesktopTextField.decimalOnly,
+                              onChanged: (_) => setDlg(() {}),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                    ],
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        DesktopTextField(
+                          controller: dateCtl,
+                          hintText: '退货日期（YYYY-MM-DD）',
+                          width: 220,
+                          onChanged: (_) => setDlg(() {}),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: DesktopTextField(
+                            controller: remarkCtl,
+                            hintText: '备注 / 原因（如：客户用剩退回 / 质量问题）',
+                            onChanged: (_) => setDlg(() {}),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      '合计：退货金额 ${wsMoney(amount)}，冲减成本 ${wsMoney(cogs)}'
+                      '（按原单结转成本），毛利反向 ${wsMoney(amount - cogs)}',
+                      style: const TextStyle(fontSize: 12, color: WsTokens.mutedLight, height: 1.5),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('取消')),
+              TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('确认退货')),
+            ],
+          );
+        },
+      ),
+    );
+
+    final items = <Map<String, dynamic>>[];
+    for (final l in rawLines) {
+      final q = wsD(double.tryParse((controllers[wsI(l['line_id'])]?.text ?? '').trim()));
+      if (q > 0) items.add({'line_id': wsI(l['line_id']), 'quantity': q});
+    }
+    final date = dateCtl.text.trim().isEmpty ? wsToday() : dateCtl.text.trim();
+    final remark = remarkCtl.text.trim();
+    for (final ctl in controllers.values) {
+      ctl.dispose();
+    }
+    dateCtl.dispose();
+    remarkCtl.dispose();
+    if (ok != true) return;
+    if (items.isEmpty) {
+      wsToast(context, '请填写要退货的数量', error: true);
+      return;
+    }
+    try {
+      final res = await ApiService.returnOutbound(id, {
+        'items': items,
+        'date': date,
+        'remark': remark,
+      });
+      if (!mounted) return;
+      wsToast(
+          context,
+          '已退货，生成红冲单 ${wsS(res['code'])}：收入 ${wsMoney(wsD(res['total_amount']))}，'
+          '成本 ${wsMoney(wsD(res['total_cogs']))}（库存已按原成本回补）');
+      await _loadRecords();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      wsToast(context, '退货失败：${e.message}', error: true);
+    }
+  }
+
+  /// 货款回收：同一商品先入库（采购）再按销售价出库，实时算这一笔的净利。
+  /// 入库数量填 0 = 本次不采购，只卖现有库存（成本按 FIFO，由后端结算）。
+  Future<void> _openQuickRecovery() async {
+    if (_saleOptions.isEmpty) {
+      wsToast(context, '还没有可出库的商品，请先到「商品」新增', error: true);
+      return;
+    }
+    String pid = _saleOptions.first.value;
+    final dateCtl = TextEditingController(text: _date);
+    final customerCtl = TextEditingController();
+    final inQtyCtl = TextEditingController(text: '1');
+    final inPriceCtl = TextEditingController();
+    final inFreightCtl = TextEditingController();
+    final inHandlingCtl = TextEditingController();
+    final inAdjustCtl = TextEditingController();
+    final outQtyCtl = TextEditingController(text: '1');
+    final outPriceCtl = TextEditingController();
+    final outFreightCtl = TextEditingController();
+    final outHandlingCtl = TextEditingController();
+    final outFeeCtl = TextEditingController();
+    final outAdjustCtl = TextEditingController();
+    final remarkCtl = TextEditingController();
+
+    double n(TextEditingController c) => wsD(double.tryParse(c.text.trim()));
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setDlg) {
+          final inQty = n(inQtyCtl);
+          final outQty = n(outQtyCtl);
+          final revenue = outQty * n(outPriceCtl);
+          final outFees = n(outFreightCtl) + n(outHandlingCtl) + n(outFeeCtl);
+          String profitText;
+          if (inQty > 0) {
+            final purchase = inQty * n(inPriceCtl) + n(inFreightCtl) + n(inHandlingCtl);
+            final landed = purchase / inQty;
+            final net = revenue + n(outAdjustCtl) - outQty * landed - outFees - n(inAdjustCtl);
+            profitText = '净利 ${wsMoney(net)}'
+                '（出库收入净额 ${wsMoney(revenue + n(outAdjustCtl))}'
+                ' − 入库成本净额 ${wsMoney(outQty * landed + n(inAdjustCtl))}'
+                ' − 出库费用 ${wsMoney(outFees)}）';
+          } else {
+            profitText = '入库填 0：只卖现有库存，成本按 FIFO 由后端结算（提交后见净利）。';
+          }
+          return AlertDialog(
+            title: const Text('货款回收'),
+            content: SizedBox(
+              width: 680,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('同一商品快速入库 + 按销售价出库，算这一笔的净利。',
+                        style: TextStyle(fontSize: 12.5, color: WsTokens.mutedLight)),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        DesktopLabeled(
+                          label: '日期',
+                          child: DesktopTextField(controller: dateCtl, width: 150),
+                        ),
+                        DesktopLabeled(
+                          label: '商品',
+                          child: DesktopSelect<String>(
+                            width: 300,
+                            value: pid,
+                            options: _saleOptions,
+                            onChanged: (v) => setDlg(() => pid = v ?? pid),
+                          ),
+                        ),
+                        DesktopLabeled(
+                          label: '客户',
+                          child: DesktopTextField(
+                              controller: customerCtl, width: 180, hintText: '可不填'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    const Text('入库（采购）', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: [
+                        DesktopLabeled(
+                          label: '数量（0=不采购）',
+                          child: DesktopTextField(
+                            controller: inQtyCtl,
+                            width: 140,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            inputFormatters: DesktopTextField.decimalOnly,
+                            onChanged: (_) => setDlg(() {}),
+                          ),
+                        ),
+                        DesktopLabeled(
+                          label: '单价',
+                          child: DesktopTextField(
+                            controller: inPriceCtl,
+                            width: 120,
+                            hintText: '元',
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            inputFormatters: DesktopTextField.decimalOnly,
+                            onChanged: (_) => setDlg(() {}),
+                          ),
+                        ),
+                        DesktopLabeled(
+                          label: '运费',
+                          child: DesktopTextField(
+                            controller: inFreightCtl,
+                            width: 100,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            inputFormatters: DesktopTextField.decimalOnly,
+                            onChanged: (_) => setDlg(() {}),
+                          ),
+                        ),
+                        DesktopLabeled(
+                          label: '装卸费',
+                          child: DesktopTextField(
+                            controller: inHandlingCtl,
+                            width: 100,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            inputFormatters: DesktopTextField.decimalOnly,
+                            onChanged: (_) => setDlg(() {}),
+                          ),
+                        ),
+                        DesktopLabeled(
+                          label: '调整（正=多付）',
+                          child: DesktopTextField(
+                            controller: inAdjustCtl,
+                            width: 110,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            inputFormatters: DesktopTextField.decimalOnly,
+                            onChanged: (_) => setDlg(() {}),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    const Text('出库（销售）', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: [
+                        DesktopLabeled(
+                          label: '数量',
+                          child: DesktopTextField(
+                            controller: outQtyCtl,
+                            width: 120,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            inputFormatters: DesktopTextField.decimalOnly,
+                            onChanged: (_) => setDlg(() {}),
+                          ),
+                        ),
+                        DesktopLabeled(
+                          label: '单价',
+                          child: DesktopTextField(
+                            controller: outPriceCtl,
+                            width: 120,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            inputFormatters: DesktopTextField.decimalOnly,
+                            onChanged: (_) => setDlg(() {}),
+                          ),
+                        ),
+                        DesktopLabeled(
+                          label: '运费',
+                          child: DesktopTextField(
+                            controller: outFreightCtl,
+                            width: 100,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            inputFormatters: DesktopTextField.decimalOnly,
+                            onChanged: (_) => setDlg(() {}),
+                          ),
+                        ),
+                        DesktopLabeled(
+                          label: '装卸费',
+                          child: DesktopTextField(
+                            controller: outHandlingCtl,
+                            width: 100,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            inputFormatters: DesktopTextField.decimalOnly,
+                            onChanged: (_) => setDlg(() {}),
+                          ),
+                        ),
+                        DesktopLabeled(
+                          label: '手续费',
+                          child: DesktopTextField(
+                            controller: outFeeCtl,
+                            width: 100,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            inputFormatters: DesktopTextField.decimalOnly,
+                            onChanged: (_) => setDlg(() {}),
+                          ),
+                        ),
+                        DesktopLabeled(
+                          label: '调整（正=加收）',
+                          child: DesktopTextField(
+                            controller: outAdjustCtl,
+                            width: 110,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            inputFormatters: DesktopTextField.decimalOnly,
+                            onChanged: (_) => setDlg(() {}),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    DesktopTextField(controller: remarkCtl, hintText: '备注（可选）'),
+                    const SizedBox(height: 12),
+                    Text(profitText,
+                        style: const TextStyle(fontSize: 12.5, color: WsTokens.mutedLight, height: 1.5)),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('取消')),
+              TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('确认回收')),
+            ],
+          );
+        },
+      ),
+    );
+
+    final body = <String, dynamic>{
+      'date': dateCtl.text.trim().isEmpty ? _date : dateCtl.text.trim(),
+      'product_id': wsI(pid),
+      'unit': _productById[wsI(pid)]?.unit ?? '个',
+      'in_quantity': n(inQtyCtl),
+      'in_price': n(inPriceCtl),
+      'in_freight': n(inFreightCtl),
+      'in_handling': n(inHandlingCtl),
+      'in_adjust': n(inAdjustCtl),
+      'out_quantity': n(outQtyCtl),
+      'out_price': n(outPriceCtl),
+      'out_freight': n(outFreightCtl),
+      'out_handling': n(outHandlingCtl),
+      'out_fee': n(outFeeCtl),
+      'out_adjust': n(outAdjustCtl),
+      'customer': customerCtl.text.trim(),
+      'remark': remarkCtl.text.trim(),
+    };
+    dateCtl.dispose();
+    customerCtl.dispose();
+    inQtyCtl.dispose();
+    inPriceCtl.dispose();
+    inFreightCtl.dispose();
+    inHandlingCtl.dispose();
+    inAdjustCtl.dispose();
+    outQtyCtl.dispose();
+    outPriceCtl.dispose();
+    outFreightCtl.dispose();
+    outHandlingCtl.dispose();
+    outFeeCtl.dispose();
+    outAdjustCtl.dispose();
+    remarkCtl.dispose();
+    if (ok != true) return;
+    if (wsD(body['out_quantity']) <= 0) {
+      wsToast(context, '出库数量要大于 0', error: true);
+      return;
+    }
+    try {
+      final res = await ApiService.quickRecovery(body);
+      if (!mounted) return;
+      final inTip = wsS(res['inbound_code']).isEmpty ? '（只出库）' : '入库 ${wsS(res['inbound_code'])} / ';
+      wsToast(context, '货款回收已入账：$inTip出库 ${wsS(res['outbound_code'])}，净利 ${wsMoney(wsD(res['net_profit']))}');
+      await _loadRecords();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      wsToast(context, '货款回收失败：${e.message}', error: true);
+    }
   }
 
   Future<void> _deleteEntry(_OutEntry e) async {
@@ -1539,6 +1980,11 @@ class _DesktopOutboundState extends State<DesktopOutboundScreen> {
                   children: [
                     DesktopButton(label: '＋ 添加商品行', icon: SolarIconsOutline.plus, onPressed: _addRow),
                     DesktopButton(
+                      label: '货款回收',
+                      icon: SolarIconsOutline.refreshCircle,
+                      onPressed: _openQuickRecovery,
+                    ),
+                    DesktopButton(
                       label: _previewing ? '结算中…' : '🔍 预览结算',
                       icon: SolarIconsOutline.calculator,
                       kind: DesktopButtonKind.primary,
@@ -1554,6 +2000,20 @@ class _DesktopOutboundState extends State<DesktopOutboundScreen> {
                             });
                           }
                         })),
+                    if (_autoExpress && _carriers.isNotEmpty)
+                      DesktopLabeled(
+                        label: '本单快递公司',
+                        child: DesktopSelect<String>(
+                          width: 190,
+                          value: _expressCarrier,
+                          options: [
+                            const DesktopOption<String>('', '跟随默认 / 商品绑定'),
+                            for (final c in _carriers)
+                              DesktopOption<String>(wsS(c['id']), wsS(c['name'])),
+                          ],
+                          onChanged: (v) => setState(() => _expressCarrier = v ?? ''),
+                        ),
+                      ),
                     const SizedBox(
                       width: 460,
                       child: Text(
@@ -1784,13 +2244,39 @@ class _DesktopOutboundState extends State<DesktopOutboundScreen> {
 
   String _settleCatsLabel(List<String> cats) => cats.map((k) => _settleLabels[k] ?? k).join('、');
 
-  String _expressRuleText() {
-    if (wsS(_expressRule['mode'], fallback: 'tiered') == 'flat') {
-      return '按每 kg 单价 ${wsMoney(wsD(_expressRule['rate_per_kg']))}';
+  /// 已保存的快递公司列表（多快递公司；旧版单条规则时为空）
+  List<Map<String, dynamic>> get _carriers {
+    final raw = _expressRule['carriers'];
+    if (raw is List) {
+      return [
+        for (final e in raw)
+          if (e is Map) Map<String, dynamic>.from(e),
+      ];
     }
-    return '首重 1kg ${wsMoney(wsD(_expressRule['first_kg_fee']))}，'
-        '每超 1kg 加收 ${wsMoney(wsD(_expressRule['per_extra_kg']))}'
-        '${_expressRule['round_up'] == true ? '（按整 kg 向上取整）' : ''}';
+    return const [];
+  }
+
+  String _expressRuleText() {
+    final list = _carriers;
+    if (list.isEmpty) {
+      // 旧版单条规则兜底
+      if (wsS(_expressRule['mode'], fallback: 'tiered') == 'flat') {
+        return '按每 kg 单价 ${wsMoney(wsD(_expressRule['rate_per_kg']))}';
+      }
+      return '首重 1kg ${wsMoney(wsD(_expressRule['first_kg_fee']))}，'
+          '每超 1kg 加收 ${wsMoney(wsD(_expressRule['per_extra_kg']))}'
+          '${_expressRule['round_up'] == true ? '（按整 kg 向上取整）' : ''}';
+    }
+    final defId = wsS(_expressRule['default_carrier']);
+    final id = _expressCarrier.isNotEmpty ? _expressCarrier : defId;
+    final c = list.firstWhere((x) => wsS(x['id']) == id, orElse: () => list.first);
+    final name = wsS(c['name']);
+    if (wsS(c['mode']) == 'flat') {
+      return '$name：按每 kg 单价 ${wsMoney(wsD(c['rate_per_kg']))}';
+    }
+    return '$name：首重 1kg ${wsMoney(wsD(c['first_kg_fee']))}，'
+        '每超 1kg 加收 ${wsMoney(wsD(c['per_extra_kg']))}'
+        '${c['round_up'] == true ? '（按整 kg 向上取整）' : ''}';
   }
 
   Widget _check(String label, bool value, ValueChanged<bool> onChanged) {
@@ -2147,6 +2633,8 @@ class _DesktopOutboundState extends State<DesktopOutboundScreen> {
           children: [
             DesktopLink('改', onPressed: () => _openEdit(e)),
             DesktopLink(e.isGroup ? '汇总' : '明细', onPressed: () => _openDetail(e)),
+            if (!e.isGroup && first['is_return'] != true)
+              DesktopLink('退货', color: WsTokens.red, onPressed: () => _returnOutbound(wsI(first['id']))),
             DesktopLink(paid ? '转待付' : '标记已付', onPressed: () => _markPaid(e)),
             DesktopLink('删', color: WsTokens.red, onPressed: () => _deleteEntry(e)),
           ],
