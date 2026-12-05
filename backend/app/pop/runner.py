@@ -2,14 +2,15 @@
 
 流程（每轮、每个启用分仓）：
     1. 按窗口（默认最近 7 天，jdfenxi 每晚重抓覆盖）拉 /api/pop/orders（只读缓存）
-    2. 只导「已出库(16) / 已完成(19)」；待出库/锁定/未付款/已取消 不导
-    3. SKU（京东 skuId）→ ERP 商品：code → 多端 codes[] → code_mappings(jdpop) → 名称唯一匹配
-       解析不了的订单整单跳过，进「未匹配 SKU」待办（不建半张单，避免库存/收入对不上）
+    2. 默认导「已出库(16) / 已完成(19) / 待出库(8)」，已取消(29) 只用于红冲；状态可配
+    3. SKU（京东 skuId）→ ERP 商品：code → 多端 codes[] → code_mappings(jdpop)，
+       在所有分仓里找「仓储方含店铺标识」的商品：商品在哪个仓就从哪个仓出库；
+       一单跨多个仓 → 按仓拆成多张出库单；一个 SKU 都没建档/没填仓储方 → 整单进待办
     4. 金额：price_mode=supply 用京东供货价（supplyPrice），=pay 用买家实付（amount）；
        再按 deduction_config.json 的店铺扣点（如 沛沛佳pop 0.6%）折算净收入，
        gross_sales 保留扣点前金额 —— 与聚水潭导入完全同一口径
     5. create_outbound 落库（import_group=pop…，代发/扣库存、包材、快递费、成本全沿用现有逻辑）
-       outbounds.external_no 写平台订单号 → 重跑幂等
+       outbounds.external_no 写平台订单号 → 重跑幂等（跨仓拆单时按「仓 + 单号」各判一次）
     6. 已建单的订单后来变「已取消」→ 自动红冲（create_sales_return，代发只冲收入成本、不回补库存）
 """
 
@@ -305,7 +306,29 @@ def run_once(
 _LOCK_HINTS = ("database is locked", "database table is locked", "database schema is locked")
 
 
-def _run_with_retry(key: str, *, attempts: int = 3, **kwargs) -> dict[str, Any]:
+def _wait_jst_idle(max_wait: int = 1800) -> None:
+    """聚水潭自动出库正在写库时先等它跑完（它一次写几千行，会长时间占着写锁）。"""
+    try:
+        from ..jst import runner as jst_runner
+    except Exception:  # noqa: BLE001
+        return
+    deadline = time.time() + max_wait
+    warned = False
+    while time.time() < deadline:
+        try:
+            if not jst_runner.status().get("running"):
+                return
+        except Exception:  # noqa: BLE001
+            return
+        if not warned:
+            print("[京麦POP] 聚水潭自动出库正在写库，先等它结束再导（避免 database is locked）", flush=True)
+            warned = True
+        time.sleep(20)
+
+
+def _run_with_retry(key: str, *, attempts: int = 4, **kwargs) -> dict[str, Any]:
+    if not kwargs.get("dry_run"):
+        _wait_jst_idle()
     last: dict[str, Any] = {}
     for i in range(attempts):
         last = _run_warehouse(key, **kwargs)
@@ -315,8 +338,9 @@ def _run_with_retry(key: str, *, attempts: int = 3, **kwargs) -> dict[str, Any]:
         if not any(h in err for h in _LOCK_HINTS):
             return last
         if i < attempts - 1:
-            print(f"[京麦POP] {key} 写库被占用，{15 * (i + 1)} 秒后重试（{i + 1}/{attempts - 1}）", flush=True)
-            time.sleep(15 * (i + 1))
+            wait = 20 * (2 ** i)
+            print(f"[京麦POP] {key} 写库被占用，{wait} 秒后重试（{i + 1}/{attempts - 1}）", flush=True)
+            time.sleep(wait)
     return last
 
 
@@ -375,9 +399,13 @@ def _index_products(dbs: dict[str, Any], skus: list[str], marker: str) -> dict[s
 
 
 def _route_order(order: dict, index: dict[str, dict[str, Product]],
-                 marker: str) -> tuple[str | None, dict[str, Product], list[dict]]:
-    """订单 → (目标分仓, 已解析商品, 未匹配明细)。"""
-    hits: dict[str, dict[str, Product]] = {}
+                 marker: str) -> tuple[dict[str, dict[str, Product]], list[dict]]:
+    """订单 → ({目标分仓: {sku: 商品}}, 未匹配明细)。
+
+    一个京东订单里的商品可能分别建在不同仓（如 玉米 在奥斯迪仓、蔬菜 在昆明仓），
+    这种跨仓单按仓拆成多张出库单（金额按各自商品分摊），不再整单拦下。
+    """
+    groups: dict[str, dict[str, Product]] = {}
     bad: list[dict] = []
     for it in order.get("items") or []:
         if not isinstance(it, dict):
@@ -396,26 +424,26 @@ def _route_order(order: dict, index: dict[str, dict[str, Product]],
                         "reason": "多个仓都有这个商品（" + "、".join(sorted(cands)) + "），请只保留一个仓的标识"})
             continue
         key = next(iter(cands))
-        hits.setdefault(key, {})[sku] = cands[key]
+        groups.setdefault(key, {})[sku] = cands[key]
     if bad:
-        return None, {}, bad
-    if len(hits) > 1:
-        return None, {}, [{"sku": "", "name": "",
-                           "reason": "一单里多个商品落在不同仓（" + "、".join(sorted(hits)) + "）"}]
-    if not hits:
-        return None, {}, []
-    key = next(iter(hits))
-    return key, hits[key], []
+        return {}, bad
+    return groups, []
 
 
 def _reverse_canceled_any(dbs: dict[str, Any], order: dict, operator: str,
-                          day: str) -> tuple[bool, str]:
-    """在任意分仓找原单并红冲（订单当初落在哪个仓就从哪个仓冲）。"""
+                          day: str) -> tuple[int, str]:
+    """在所有分仓找原单并红冲（跨仓拆单时会有多张），返回 (红冲张数, 说明)。"""
+    done = 0
+    msgs: list[str] = []
     for _key, db in dbs.items():
         ok, msg = _reverse_canceled(db, order, operator, day=day)
-        if ok or msg:
-            return ok, msg
-    return False, ""
+        if ok:
+            done += 1
+        elif msg:
+            msgs.append(msg)
+    if done:
+        return done, f"已红冲 {done} 张"
+    return 0, (msgs[0] if msgs else "")
 
 
 def _run_warehouse(key: str, *, start=None, end=None, dry_run=False,
@@ -500,15 +528,25 @@ def _run_warehouse(key: str, *, start=None, end=None, dry_run=False,
             if not rows:
                 continue
 
-            # 跨仓商品索引 + 已建单平台单号（所有分仓一起查，避免换仓后重复建单）
+            # 跨仓商品索引 + 各仓已建单平台单号（跨仓拆单时同一单号会分别在 2 个仓出现）
             index = _index_products(dbs, _collect_skus(rows), marker)
             ids = [str(r.get("orderId") or "").strip() for r in rows if r.get("orderId")]
-            existing: set[str] = set()
-            for _k, s in dbs.items():
+            existing_by_wh: dict[str, set[str]] = {k: set() for k in dbs}
+            for k, s in dbs.items():
                 for part in _chunks(sorted(set(ids))):
-                    existing |= set(s.execute(
+                    existing_by_wh[k] |= set(s.execute(
                         select(Outbound.external_no).where(Outbound.external_no.in_(part))
                     ).scalars())
+
+            def _mark_flapped(oid: str) -> None:
+                """之前红冲过、现在又变成可导入状态（取消→又出库）：不自动重建单。"""
+                for s in dbs.values():
+                    orig = s.scalar(select(Outbound).where(
+                        Outbound.external_no == oid, Outbound.is_return.is_(False)))
+                    if orig and s.scalar(select(Outbound.id).where(
+                            Outbound.return_of_id == orig.id)):
+                        flapped.append(oid)
+                        return
 
             for order in rows:
                 ext = str(order.get("orderId") or "").strip()
@@ -524,18 +562,7 @@ def _run_warehouse(key: str, *, start=None, end=None, dry_run=False,
                 if code in statuses:
                     if not ext:
                         continue
-                    if ext in existing:
-                        stats["duplicate_skipped"] += 1
-                        # 之前红冲过、现在又变成可导入状态（取消→又出库）：不自动重建单，交给人工判断
-                        for s in dbs.values():
-                            orig = s.scalar(select(Outbound).where(
-                                Outbound.external_no == ext, Outbound.is_return.is_(False)))
-                            if orig and s.scalar(select(Outbound.id).where(
-                                    Outbound.return_of_id == orig.id)):
-                                flapped.append(ext)
-                                break
-                        continue
-                    target, resolved, bad = _route_order(order, index, marker)
+                    groups, bad = _route_order(order, index, marker)
                     if bad:
                         for b in bad:
                             d = unmapped.setdefault(b["sku"] or f"_o{ext}", {
@@ -548,45 +575,58 @@ def _run_warehouse(key: str, *, start=None, end=None, dry_run=False,
                                 d["orders"].append(ext)
                         stats["unmapped"] += 1
                         continue
-                    if not target:
+                    if not groups:
                         stats["status_skipped"] += 1
                         continue
-                    tdb = dbs[target]
-                    t_op = _op_of(target)
-                    payload, bad2 = _build_payload(tdb, order, cfg, customer, t_op,
-                                                   day=biz, resolved=resolved)
-                    if bad2:
-                        for b in bad2:
-                            d = unmapped.setdefault(b["sku"] or b["name"], {
-                                "sku": b["sku"], "name": b["name"], "count": 0, "orders": []})
-                            d["count"] += 1
-                            if ext and ext not in d["orders"]:
-                                d["orders"].append(ext)
-                        stats["unmapped"] += 1
+                    # 跨仓单按仓拆：只补还没建过的那部分
+                    todo = [k for k in groups if ext not in existing_by_wh.get(k, set())]
+                    if not todo:
+                        stats["duplicate_skipped"] += 1
+                        _mark_flapped(ext)
                         continue
-                    if not payload:
-                        stats["status_skipped"] += 1
-                        continue
-                    if dry_run:
-                        stats["dry_run"] += 1
-                        continue
-                    rec, warns = create_outbound(
-                        tdb, payload, operator=t_op, import_group=group,
-                        defer_recompute=True, affected_out=affected[target],
-                    )
-                    tdb.flush()
-                    stats["created"] += 1
-                    stats["by_warehouse"][target] = stats["by_warehouse"].get(target, 0) + 1
-                    existing.add(ext)
-                    for w in warns:
-                        warnings.append(f"{rec.code}: {w}")
+                    for wh in todo:
+                        resolved = groups[wh]
+                        sub_items = [
+                            it for it in (order.get("items") or [])
+                            if isinstance(it, dict)
+                            and str(it.get("skuId") or "").strip() in resolved
+                        ]
+                        sub = {**order, "items": sub_items}
+                        tdb = dbs[wh]
+                        t_op = _op_of(wh)
+                        payload, bad2 = _build_payload(tdb, sub, cfg, customer, t_op,
+                                                       day=biz, resolved=resolved)
+                        if bad2:
+                            for b in bad2:
+                                d = unmapped.setdefault(b["sku"] or b["name"], {
+                                    "sku": b["sku"], "name": b["name"], "count": 0, "orders": []})
+                                d["count"] += 1
+                                if ext and ext not in d["orders"]:
+                                    d["orders"].append(ext)
+                            stats["unmapped"] += 1
+                            continue
+                        if not payload:
+                            continue
+                        if dry_run:
+                            stats["dry_run"] += 1
+                            continue
+                        rec, warns = create_outbound(
+                            tdb, payload, operator=t_op, import_group=group,
+                            defer_recompute=True, affected_out=affected[wh],
+                        )
+                        tdb.flush()
+                        stats["created"] += 1
+                        stats["by_warehouse"][wh] = stats["by_warehouse"].get(wh, 0) + 1
+                        existing_by_wh[wh].add(ext)
+                        for w in warns:
+                            warnings.append(f"{rec.code}: {w}")
                 elif code == 29 and auto_reverse:
                     stats["status_skipped"] += 1
                     if dry_run:
                         continue
-                    ok, msg = _reverse_canceled_any(dbs, order, _op_of(key), _iso(end_d))
-                    if ok:
-                        stats["reversed"] += 1
+                    cnt, msg = _reverse_canceled_any(dbs, order, _op_of(key), _iso(end_d))
+                    if cnt:
+                        stats["reversed"] += cnt
                     elif msg and "已红冲过" not in msg:
                         warnings.append(f"单{ext} 取消：{msg}")
                 else:
@@ -609,6 +649,11 @@ def _run_warehouse(key: str, *, start=None, end=None, dry_run=False,
                             f"建档时把商品「仓储方」填成店铺名，系统就会从那个仓出库"),
                 "items": sorted(unmapped.values(), key=lambda x: -x["count"]),
             })
+        else:
+            # 本轮已经全部匹配上：把之前那条「未匹配」待办自动收掉，别一直挂着吓人
+            for t in st.pending_open(key):
+                if t.get("type") == "pop_unmapped":
+                    st.close_pending(key, t.get("id"), status="done", note="本轮已全部匹配")
         if flapped:
             st.upsert_pending(key, {
                 "type": "pop_flap",
