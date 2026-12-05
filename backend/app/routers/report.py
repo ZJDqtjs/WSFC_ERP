@@ -30,7 +30,10 @@ from ..models import (
     WarehouseProduct,
 )
 from .warehouse_in import net_weight_kg
-from ..services import AD_PREPAID_CATEGORY, INBOUND_FEE_REF, _fifo_replay, is_ad_prepay
+from ..services import (
+    AD_PREPAID_CATEGORY, INBOUND_FEE_PENDING_REF, INBOUND_FEE_REF,
+    _fifo_replay, inbound_fee_total, is_ad_prepay,
+)
 
 router = APIRouter(prefix="/api", tags=["report"])
 
@@ -135,10 +138,10 @@ def _reportable_other_expenses(others: list) -> tuple[list, float]:
     """从「其他收支」行里拆出 (计入期间费用的行, 被剔出的广告费充值合计)。
 
     剔掉两类，都不是「本期费用」：
-    - 入库运费/装卸镜像行（ref_type=inbound_fee）：已计入批次到岸成本，再扣就是重复；
+    - 入库运费/装卸镜像行（ref_type=inbound_fee / inbound_fee_pending）：已计入或在等批次成本，再扣就是重复；
     - 广告费充值：是充进京准通账户的预付款，广告费在「广告利润」页按实际消耗扣。
     """
-    fee_rows = [e for e in others if e.ref_type != INBOUND_FEE_REF]
+    fee_rows = [e for e in others if e.ref_type not in (INBOUND_FEE_REF, INBOUND_FEE_PENDING_REF)]
     ad_rows = [e for e in fee_rows if is_ad_prepay(e.category)]
     return [e for e in fee_rows if not is_ad_prepay(e.category)], round(sum(e.amount or 0.0 for e in ad_rows), 2)
 
@@ -335,8 +338,8 @@ def dashboard(db: Session = Depends(get_db), user: User = Depends(get_current_us
             select(func.coalesce(func.sum(OtherExpense.amount), 0))
             .where(OtherExpense.date >= f, OtherExpense.date <= t,
                    func.coalesce(OtherExpense.pay_status, PAID) != "unpaid",
-                   # 运费/装卸镜像行已计入批次成本，期间费用不重复扣（「其他收支」页仍可查）
-                   func.coalesce(OtherExpense.ref_type, "") != INBOUND_FEE_REF,
+                   # 运费/装卸镜像行（含待摊）已计入或等待计入批次成本，期间费用不重复扣
+                   func.coalesce(OtherExpense.ref_type, "").notin_([INBOUND_FEE_REF, INBOUND_FEE_PENDING_REF]),
                    _not_ad_prepay())   # 广告费充值是预付，广告利润页按实际消耗扣
         ).scalar() or 0.0), 2)
 
@@ -1307,13 +1310,19 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     other_total = 0.0 if exclude_other else other_raw
     expense = round(manual_expense + other_total, 2)
     purchase = sum(f.amount for f in finances if f.type == "expense" and f.category == "采购支出")
-    # 本期进货 = 货款 + 入库运费/装卸费（与「支出」分区的采购桶、支出合计口径一致）
-    # 数量为 0 的入库单只是「先记运费」的开支，不进库存/不算进货（它的运费走其他收支期间费用，避免重复）
+    # 本期进货 = 货款 + 入库运费/装卸费（与「支出」分区的采购桶、支出合计口径一致）。
+    # 数量为 0 的运费单：已并入指定批次成本的（fee_for_id），也按「采购运卸费」计一笔现金流出；
+    # 历史未挂批次的（inbound_fee_exp）仍走其他收支期间费用，不在这里重复。
     purchase_db = sum(
         _inbound_landed(i) for i in inbounds
         if abs(float(getattr(i, "quantity_base", 0.0) or 0.0)) > 1e-9
-        # 采购退货（负数入库单）也计入 → 本期进货按净额；零数量开支单仍排除
+        # 采购退货（负数入库单）也计入 → 本期进货按净额；零数量运费单单独加在下面
+    ) + sum(
+        _inbound_landed(i) for i in inbounds
+        if abs(float(getattr(i, "quantity_base", 0.0) or 0.0)) <= 1e-9
+        and getattr(i, "fee_in_cost", False)
     )
+    purchase_db = round(purchase_db, 2)
     net = round(gross - expense, 2)
     # 库存总值直接让 SQL 求和：不必把全部商品实例化成 ORM 对象再在 Python 里加
     stock_value = round(float(db.execute(
@@ -1363,6 +1372,9 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             "gross_sales": 0.0,
             "cogs": 0.0,  # 兼容旧字段：仅商品本身的结算成本
             "goods_cogs": 0.0,  # 商品本身的先进先出结转成本
+            # 本期该商品入库单上的运费/装卸费/手续费（含并入的零数量运费单）：
+            # 已计入批次成本、随销量在 goods_cogs 里结转，这里只作展示 memo，不重复扣毛利
+            "freight_fee": 0.0,
             "pack_cogs": 0.0,  # 打包人工费 + 包材耗材（= 人工 + 耗材 + 其他，兼容旧字段）
             "labor_cogs": 0.0,  # 打包人工费
             "material_cogs": 0.0,  # 包材 / 耗材
@@ -1877,6 +1889,8 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             "gross_sales": gross_sales,
             "cogs": total_cogs,
             "goods_cogs": goods,
+            # 入仓运费单独在 express_cogs / warehouse_in_freight 里，不属于自采入库运卸费 memo
+            "freight_fee": 0.0,
             # 入仓的包材/运费复用 material/express 字段（成本构成小字按 is_warehouse_in 换标签）
             "pack_cogs": pack,
             "labor_cogs": 0.0,
@@ -1896,6 +1910,39 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         })
     # 出库行原本已按收入倒序，这里把入仓行并进来后统一重排，保证整表按收入从大到小
     product_rows.sort(key=lambda r: -r["amount"])
+
+    # ---- 商品运卸费 memo：本期该商品入库单上的运费/装卸费/手续费 ----
+    # 口径：本单费用 + 挂靠到本单的「数量 0 运费单」费用（不含历史未挂靠的期间费用）。
+    # 这些钱已经进了批次到岸成本，卖货时在 goods_cogs 里结转；这里只是让页面能直接看到，
+    # 不能再从毛利里扣一次。
+    fee_by_pid: dict[int, float] = {}
+    for i in inbounds:
+        if getattr(i, "is_return", False):
+            continue
+        if float(getattr(i, "quantity_base", 0.0) or 0.0) > 0 or (
+            getattr(i, "fee_for_id", None) and getattr(i, "fee_in_cost", False)
+        ):
+            fee_by_pid[i.product_id] = round(
+                fee_by_pid.get(i.product_id, 0.0) + inbound_fee_total(i), 2
+            )
+    rows_by_pid: dict[int, list[dict]] = {}
+    for r in product_rows:
+        if r.get("is_warehouse_in"):
+            continue
+        r["freight_fee"] = 0.0
+        rows_by_pid.setdefault(r["product_id"], []).append(r)
+    for pid, total in fee_by_pid.items():
+        rs = rows_by_pid.get(pid)
+        if not rs or total <= 0:
+            continue
+        base = sum(max(float(x.get("amount") or 0.0), 0.0) for x in rs)
+        if base <= 0:
+            rs[0]["freight_fee"] = round(total, 2)
+            continue
+        alloc = [round(total * max(float(x.get("amount") or 0.0), 0.0) / base, 2) for x in rs]
+        alloc[0] = round(alloc[0] + total - sum(alloc), 2)   # 尾差给第一行，合计对得上
+        for x, v in zip(rs, alloc):
+            x["freight_fee"] = v
 
     # 关联结算成本拆分（包材/人工/快递）——已含在 cogs 内，单独列出供分析。
     # 按「商品分类 + 名称」分组聚合即可（与 _pack_cost_category_of 同口径），不必逐行累加。
@@ -1942,7 +1989,12 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
 
     for i in inbounds:  # 采购/进货（与顶部「本期进货」同源；含运费/装卸）
         if float(getattr(i, "quantity_base", 0.0) or 0.0) <= 0:
-            continue   # 零数量 = 只记运费的开支单，运费在「其他收支」里作为期间费用计
+            # 零数量运费单：待摊/已并入批次的按「采购运卸费」计现金流出；历史仅开支/被跳过的走其他收支或不计
+            if getattr(i, "fee_in_cost", False):
+                amt = _inbound_landed(i)
+                _add_expense(exp_day, i.date, "purchase", amt)
+                _add_expense(exp_month, (i.date or "")[:7], "purchase", amt)
+            continue
         _add_expense(exp_day, i.date, "purchase", _inbound_landed(i))
         _add_expense(exp_month, (i.date or "")[:7], "purchase", _inbound_landed(i))
     for e in others_in:
@@ -1994,9 +2046,30 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         return f"{prefix}{name} × {_fmt_qty(i.quantity)}{i.unit or ''}"
 
     expense_items: list[dict] = []
+    code_of_in = {i.id: (i.code or "") for i in inbounds}
+    _fee_target_ids = {i.fee_for_id for i in inbounds if getattr(i, "fee_for_id", None)}
+    if _fee_target_ids:
+        code_of_in.update(dict(db.execute(
+            select(Inbound.id, Inbound.code).where(Inbound.id.in_(_fee_target_ids))
+        ).all()))
     for i in inbounds:
         if abs(float(getattr(i, "quantity_base", 0.0) or 0.0)) <= 1e-9:
-            continue   # 零数量 = 只记运费的开支单，从「其他收支」行列出，避免重复
+            # 零数量运费单：待摊 / 已并入批次的按「采购运卸费」列一笔（费用会进那批货成本）；
+            # 历史仅开支、重复被跳过的由其他收支行列出或不计，避免重复。
+            if getattr(i, "fee_in_cost", False):
+                nm = i.product.name if i.product else "商品"
+                tgt = code_of_in.get(i.fee_for_id, "") if getattr(i, "fee_for_id", None) else ""
+                expense_items.append({
+                    "date": i.date, "source": "采购", "category": "运卸费",
+                    "item": f"{nm} · 运费/装卸费",
+                    "amount": _inbound_landed(i),
+                    "operator": i.operator or "",
+                    "remark": (f"并入 {tgt} 批次成本（随销量进商品毛利）" if tgt
+                               else "待摊：等下次同商品入库自动并入")
+                              + (f" · {i.supplier}" if i.supplier else ""),
+                    "ref": i.code or "", "auto": False,
+                })
+            continue
         fee = round((getattr(i, "freight", 0.0) or 0.0) + (getattr(i, "handling", 0.0) or 0.0)
                     + (getattr(i, "fee", 0.0) or 0.0), 2)
         note = i.supplier or i.remark or ""
@@ -2191,7 +2264,7 @@ def _merge_summaries(parts: list[dict], date_from: str, date_to: str, failed: li
     # 入仓品要单独成行，不能和同名同规格的出库商品合并（否则「出库方式」就没法区分了）
     num_fields = ("qty", "weight_kg", "amount", "gross_sales", "goods_cogs", "pack_cogs",
                   "labor_cogs", "material_cogs", "other_cogs", "express_cogs", "brush_cogs",
-                  "brush_fee_cogs", "brush_cost_cogs", "fixed_cogs", "settle_income")
+                  "brush_fee_cogs", "brush_cost_cogs", "fixed_cogs", "settle_income", "freight_fee")
     buckets: dict[tuple, dict] = {}
     for p in parts:
         for r in p.get("by_product") or []:
@@ -2630,8 +2703,8 @@ def _overview_of(db: Session, key: str, name: str, date_from: str, date_to: str,
     other_raw = round(float(db.execute(
         select(func.coalesce(func.sum(OtherExpense.amount), 0))
         .where(*_date_conds(OtherExpense), paid(OtherExpense),
-               # 运费/装卸镜像行已计入批次成本，期间费用不重复扣（「其他收支」页仍可查）
-               func.coalesce(OtherExpense.ref_type, "") != INBOUND_FEE_REF,
+               # 运费/装卸镜像行（含待摊）已计入或等待计入批次成本，期间费用不重复扣
+               func.coalesce(OtherExpense.ref_type, "").notin_([INBOUND_FEE_REF, INBOUND_FEE_PENDING_REF]),
                _not_ad_prepay())   # 广告费充值是预付，广告利润页按实际消耗扣
     ).scalar() or 0.0), 2)
     # 部分付款：已付部分算本期进货，未付余额算待付款（与 /report/summary 同口径）

@@ -12,11 +12,12 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from ..auth import get_current_user
 from ..database import get_db
-from ..models import OtherExpense, User
+from ..models import Inbound, OtherExpense, User
+from ..services import INBOUND_FEE_EXPENSE_REF, INBOUND_FEE_PENDING_REF, INBOUND_FEE_REF
 
 router = APIRouter(prefix="/api", tags=["other-expense"])
 
@@ -119,7 +120,38 @@ def list_other_expenses(
         q = q.where(OtherExpense.amount < 0)
     elif kind == "expense":
         q = q.where(OtherExpense.amount >= 0)
-    return [_to_dict(e) for e in db.execute(q).scalars()]
+    rows = list(db.execute(q).scalars())
+    out = [_to_dict(e) for e in rows]
+    # 运费/装卸费镜像行补商品与归属批次：前端「商品运卸费」页要直接显示「哪批货、并到哪里」
+    fee_rows = [
+        e for e in rows
+        if e.ref_type in (INBOUND_FEE_REF, INBOUND_FEE_PENDING_REF, INBOUND_FEE_EXPENSE_REF)
+    ]
+    if fee_rows:
+        src_ids = {e.ref_id for e in fee_rows if e.ref_id}
+        srcs = {
+            i.id: i for i in db.execute(
+                select(Inbound).options(selectinload(Inbound.product)).where(Inbound.id.in_(src_ids))
+            ).scalars()
+        }
+        target_ids = {i.fee_for_id for i in srcs.values() if i.fee_for_id}
+        targets = {
+            i.id: i for i in db.execute(
+                select(Inbound).where(Inbound.id.in_(target_ids))
+            ).scalars()
+        } if target_ids else {}
+        for d, e in zip(out, rows):
+            if e.ref_type not in (INBOUND_FEE_REF, INBOUND_FEE_PENDING_REF, INBOUND_FEE_EXPENSE_REF):
+                continue
+            src = srcs.get(e.ref_id)
+            d["ref_code"] = src.code if src else ""
+            d["product_name"] = src.product.name if (src and src.product) else ""
+            d["fee_for_id"] = getattr(src, "fee_for_id", None) if src else None
+            d["fee_for_code"] = (
+                targets[src.fee_for_id].code
+                if (src and src.fee_for_id and src.fee_for_id in targets) else ""
+            )
+    return out
 
 
 def _span_days(date_from: str, date_to: str, rows: list[OtherExpense]) -> int:
@@ -166,8 +198,19 @@ def other_expense_stats(
     else:
         sign = 1.0
 
+    # 商品运卸费（ref_type=inbound_fee）：已并入批次成本、随销量在毛利里扣减，不再算「其他支出」；
+    # 待摊（inbound_fee_pending）：还没并入批次，也不进其他支出，单列等下次入库；
+    # 历史未挂批次的 inbound_fee_exp 仍按期间费用保留，避免老账凭空少钱。
+    fee_rows = [r for r in rows if r.ref_type == INBOUND_FEE_REF]
+    pending_rows = [r for r in rows if r.ref_type == INBOUND_FEE_PENDING_REF]
+    legacy_fee_rows = [r for r in rows if r.ref_type == INBOUND_FEE_EXPENSE_REF]
+    rows = [r for r in rows if r.ref_type not in (INBOUND_FEE_REF, INBOUND_FEE_PENDING_REF)]
+
     def _sum(items: list[OtherExpense]) -> float:
         return round(sum(sign * (x.amount or 0.0) for x in items), 2)
+
+    def _fee_sum(items: list[OtherExpense]) -> float:
+        return round(sum(abs(x.amount or 0.0) for x in items), 2)
 
     today_rows = [r for r in rows if r.date == today]
     month_rows = [r for r in rows if (r.date or "").startswith(month)]
@@ -189,6 +232,26 @@ def other_expense_stats(
 
     span = _span_days(date_from, date_to, range_rows)
     range_total = _sum(range_rows)
+    fee_range_rows = [
+        r for r in fee_rows
+        if (not date_from or (r.date or "") >= date_from) and (not date_to or (r.date or "") <= date_to)
+    ]
+    pending_range_rows = [
+        r for r in pending_rows
+        if (not date_from or (r.date or "") >= date_from) and (not date_to or (r.date or "") <= date_to)
+    ]
+    legacy_range_rows = [
+        r for r in legacy_fee_rows
+        if (not date_from or (r.date or "") >= date_from) and (not date_to or (r.date or "") <= date_to)
+    ]
+    fee_by_category: dict[str, float] = {}
+    for r in fee_range_rows:
+        fee_by_category[r.category] = round(fee_by_category.get(r.category, 0.0) + abs(r.amount or 0.0), 2)
+    pending_by_category: dict[str, float] = {}
+    for r in pending_range_rows:
+        pending_by_category[r.category] = round(
+            pending_by_category.get(r.category, 0.0) + abs(r.amount or 0.0), 2
+        )
     used = {r.category for r in rows}
     base_presets = INCOME_PRESET_CATEGORIES if kind == "income" else PRESET_CATEGORIES
     return {
@@ -203,6 +266,23 @@ def other_expense_stats(
         "range_count": len(range_rows),
         "range_days": span,
         "range_daily_avg": round(range_total / span, 2) if span else 0.0,
+        # 商品运卸费（已计入商品成本，不计入上面的「其他支出」合计）
+        "product_fee_total": _fee_sum(fee_range_rows),
+        "product_fee_count": len(fee_range_rows),
+        "product_fee_by_category": [
+            {"category": k, "amount": round(v, 2)}
+            for k, v in sorted(fee_by_category.items(), key=lambda kv: -kv[1])
+        ],
+        # 待摊：还没并入任何批次，等下次同商品入库自动并入（不计入其他支出）
+        "pending_fee_total": _fee_sum(pending_range_rows),
+        "pending_fee_count": len(pending_range_rows),
+        "pending_fee_by_category": [
+            {"category": k, "amount": round(v, 2)}
+            for k, v in sorted(pending_by_category.items(), key=lambda kv: -kv[1])
+        ],
+        # 历史「数量 0 且没挂批次」的运费：仍按期间费用计（已含在 range_total 里），单独提示
+        "legacy_fee_total": _fee_sum(legacy_range_rows),
+        "legacy_fee_count": len(legacy_range_rows),
         "by_category": [
             {"category": k, "amount": round(v, 2), "count": sum(1 for r in range_rows if r.category == k)}
             for k, v in sorted(by_category.items(), key=lambda kv: -kv[1])

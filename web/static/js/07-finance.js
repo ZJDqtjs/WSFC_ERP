@@ -828,8 +828,9 @@ function renderReportGoods() {
     a.settle += settleOf(p);
     a.cogs += Number(p.total_cogs != null ? p.total_cogs : p.cogs) || 0;
     a.goods += Number(p.goods_cogs) || 0;
+    a.fee += Number(p.freight_fee) || 0;
     return a;
-  }, { qty: 0, weight: 0, amount: 0, settle: 0, cogs: 0, goods: 0 });
+  }, { qty: 0, weight: 0, amount: 0, settle: 0, cogs: 0, goods: 0, fee: 0 });
   const sumGp = sum.amount + sum.settle - sum.cogs;
   const sumColor = sumGp >= 0 ? "var(--green)" : "var(--red)";
   const sumRevenue = sum.amount + sum.settle;
@@ -873,7 +874,7 @@ function renderReportGoods() {
       <td class="num mono">${fmtKg(p.weight_kg)}</td>
       <td class="num mono">${fmtMoney((Number(p.amount) || 0) + settle)}${settle ? `<div class="muted" style="font-size:11px;" title="客户随货款一起付的包材/人工/快递费（成本里已含，收入侧也计一笔）">含代收 ${fmtMoney(settle)}</div>` : ""}${perPiece(rowRevenue, p.qty)}</td>
       <td class="num mono">${fmtMoney(total)}${perPiece(total, p.qty)}</td>
-      <td class="num mono">${fmtMoney(goods)}${perPiece(goods, p.qty)}</td>
+      <td class="num mono">${fmtMoney(goods)}${perPiece(goods, p.qty)}${(Number(p.freight_fee) || 0) ? `<div class="muted" style="font-size:11px;" title="本期该商品自己的入库单上的运费/装卸费/手续费：已计入批次成本、随销量结转，不重复扣毛利；原料被加工成其它商品时，费用随原料成本进成品毛利，不显示在成品行">本商品运卸费 ${fmtMoney(p.freight_fee)}</div>` : ""}</td>
       <td class="num muted">${goodsRate == null ? "—" : goodsRate.toFixed(1) + "%"}</td>
       <td class="num mono" style="color:${color}">${fmtMoney(gp)}${perPiece(gp, p.qty)}</td>
       <td class="num mono" style="color:${color}">${gpRateOf(p)}</td></tr>`;
@@ -885,7 +886,7 @@ function renderReportGoods() {
       <td class="num mono"><b>${fmtKg(sum.weight)}</b></td>
       <td class="num mono"><b>${fmtMoney(sum.amount + sum.settle)}</b>${sum.settle ? `<div class="muted" style="font-size:11px;">含代收 ${fmtMoney(sum.settle)}</div>` : ""}${perPiece(sum.amount + sum.settle, sum.qty)}</td>
       <td class="num mono"><b>${fmtMoney(sum.cogs)}</b>${perPiece(sum.cogs, sum.qty)}</td>
-      <td class="num mono"><b>${fmtMoney(sum.goods)}</b>${perPiece(sum.goods, sum.qty)}</td>
+      <td class="num mono"><b>${fmtMoney(sum.goods)}</b>${perPiece(sum.goods, sum.qty)}${sum.fee ? `<div class="muted" style="font-size:11px;">本商品运卸费 ${fmtMoney(sum.fee)}</div>` : ""}</td>
       <td class="num mono"><b>${sumGoodsRate == null ? "—" : sumGoodsRate.toFixed(1) + "%"}</b></td>
       <td class="num mono" style="color:${sumColor}"><b>${fmtMoney(sumGp)}</b>${perPiece(sumGp, sum.qty)}</td>
       <td class="num mono" style="color:${sumColor}"><b>${sum.amount + sum.settle ? ((sumGp / (sum.amount + sum.settle)) * 100).toFixed(1) + "%" : "—"}</b></td>
@@ -1361,13 +1362,13 @@ async function deleteFinance(id) {
 let OE_ROWS = [];       // 当前区间的收支明细
 let OE_STATS = null;    // 当前区间的统计（今日/本月/区间/按日/按月/按类型，净额）
 let OE_EDIT_ID = null;  // 正在修改的记录 id；null = 新增
-let OE_SCOPE = "expense";  // 当前页签：expense 其他支出 / income 其他收入（登记与列表都跟随它）
+let OE_SCOPE = "expense";  // 当前页签：expense 其他支出 / income 其他收入 / product_fee 商品运卸费
 let oeInited = false;
 
-/** 切「其他支出 / 其他收入」页签（页面顶部）：登记表单、统计、明细整页跟随 */
+/** 切「其他支出 / 其他收入 / 商品运卸费」页签：登记表单、统计、明细整页跟随 */
 function oeScope(btn) {
   $("oeScopeSeg").querySelectorAll(".seg-item").forEach((x) => x.classList.toggle("active", x === btn));
-  const next = btn.dataset.scope === "income" ? "income" : "expense";
+  const next = ["income", "product_fee"].includes(btn.dataset.scope) ? btn.dataset.scope : "expense";
   if (next === OE_SCOPE) return;
   OE_SCOPE = next;
   if (OE_EDIT_ID) oeResetForm();   // 换页签时若正在编辑，先收起（避免支出表单改成收入记录）
@@ -1375,9 +1376,16 @@ function oeScope(btn) {
   loadOtherExpensePage();          // 后端按支出/收入分别返回，统计与明细整页跟随
 }
 
+/** 跳到「商品运卸费」页签（其他支出统计卡上的「看明细」） */
+function oeShowProductFee() {
+  const btn = $("oeScopeSeg")?.querySelector('[data-scope="product_fee"]');
+  if (btn) oeScope(btn);
+}
+
 /** 登记表单跟随页签：标题 / 保存按钮文案 / 付款状态（收入立即到账，不进待付款账单） */
 function oeApplyScope() {
   const income = OE_SCOPE === "income";
+  const feeTab = OE_SCOPE === "product_fee";
   const title = $("oeFormTitle");
   if (title) title.textContent = income ? "登记其他收入" : "登记其他支出";
   const btn = $("oeSaveBtn");
@@ -1389,11 +1397,32 @@ function oeApplyScope() {
   if (feeField) feeField.style.display = income ? "none" : "";
   const cat = $("oeCategory");
   if (cat) cat.placeholder = income ? "如：供应商补偿 / 返利 / 赔偿" : "如：网线费";
+  // 商品运卸费是入库单自动带出的只读明细，不提供手工登记
+  const addBtn = $("oeAddBtn");
+  if (addBtn) addBtn.style.display = feeTab ? "none" : "";
+  // 运卸费页签没有趋势统计，固定看明细
+  const viewSeg = $("oeViewSeg");
+  if (viewSeg) viewSeg.style.display = feeTab ? "none" : "";
+  const pList = $("oe-panel-list");
+  const pStats = $("oe-panel-stats");
+  const activeView = viewSeg?.querySelector(".seg-item.active")?.dataset.panel || "oe-panel-list";
+  if (pList) pList.style.display = activeView === "oe-panel-list" ? "" : "none";
+  if (pStats) pStats.style.display = (!feeTab && activeView === "oe-panel-stats") ? "" : "none";
   const hint = $("oeScopeHint");
-  if (hint) hint.textContent = income
-    ? "当前：其他收入 —— 下方登记 / 统计 / 明细都只看收入（含入库单带出的供应商补偿）"
-    : "当前：其他支出 —— 下方登记 / 统计 / 明细都只看支出";
+  if (hint) {
+    hint.style.display = feeTab ? "" : "none";
+    hint.textContent = feeTab
+      ? "入库单上的运费/装卸费/手续费：已并入批次的进商品成本；不选批次的先「待摊」，等下次同商品入库自动并入；都不计入「其他支出」"
+      : "";
+  }
+  const listTitle = $("oeListTitle");
+  if (listTitle) listTitle.textContent = feeTab ? "商品运卸费明细" : "收支明细";
+  const catFilter = $("oeFilterCat");
+  if (catFilter) catFilter.style.display = feeTab ? "none" : "";
+  const search = $("oeSearch");
+  if (search) search.placeholder = feeTab ? "搜索商品 / 入库单号 / 备注…" : "搜索类型 / 备注 / 操作员…";
 }
+
 
 function lastMonthRange() {
   const n = new Date();
@@ -1414,7 +1443,8 @@ async function loadOtherExpensePage() {
   }
   if ($("oeOperator")) $("oeOperator").value = operatorName();
   const from = $("oeDateFrom").value, to = $("oeDateTo").value;
-  const kindQ = `&kind=${OE_SCOPE}`;   // expense/income：后端按口径过滤并计算，整页只看一边
+  // expense/income：后端按口径过滤并计算，整页只看一边；商品运卸费页签用支出口径的数据再筛 ref_type
+  const kindQ = `&kind=${OE_SCOPE === "income" ? "income" : "expense"}`;
   try {
     const [rows, stats] = await Promise.all([
       api(`/api/other-expenses?date_from=${from || ""}&date_to=${to || ""}${kindQ}`),
@@ -1425,7 +1455,8 @@ async function loadOtherExpensePage() {
     renderOeStats(stats);
     renderOeTables(stats);
     oeFillCategories(stats);
-    renderOtherExpenseList();
+    if (OE_SCOPE === "product_fee") renderProductFeeList();
+    else renderOtherExpenseList();
   } catch (e) { toast("加载其他收支失败：" + e.message); }
 }
 
@@ -1446,18 +1477,42 @@ function oeSwitchSeg(btn) {
 }
 
 function renderOeStats(s) {
+  if (OE_SCOPE === "product_fee") {
+    const feeTotal = Number(s.product_fee_total) || 0;
+    const pending = Number(s.pending_fee_total) || 0;
+    const legacy = Number(s.legacy_fee_total) || 0;
+    const byCat = {};
+    (s.product_fee_by_category || []).forEach((c) => { byCat[c.category] = Number(c.amount) || 0; });
+    $("oeStats").innerHTML = `
+      <div class="stat amber"><div class="label">区间商品运卸费</div><div class="value">${fmtMoney(feeTotal)}</div><div class="sub">${s.product_fee_count || 0} 条费用记录 · 已并入入库批次成本</div></div>
+      <div class="stat"><div class="label">其中运费 / 装卸费</div><div class="value">${fmtMoney(byCat["运费"] || 0)}</div><div class="sub">装卸费 ${fmtMoney(byCat["装卸费"] || 0)} · 手续费 ${fmtMoney(byCat["转账手续费"] || 0)}</div></div>
+      <div class="stat green"><div class="label">已计入商品成本</div><div class="value">${fmtMoney(feeTotal)}</div><div class="sub">卖货时随 FIFO 结转，体现在商品毛利</div></div>
+      <div class="stat"><div class="label">待摊（等下次入库）</div><div class="value">${fmtMoney(pending)}</div><div class="sub">${s.pending_fee_count || 0} 条 · 下次同商品入库自动并入</div></div>
+      <div class="stat"><div class="label">历史仅开支（未入成本）</div><div class="value">${fmtMoney(legacy)}</div><div class="sub">${s.legacy_fee_count || 0} 条 · 仍按其他支出计</div></div>`;
+    const scope = `统计区间 ${s.date_from || "最早"} ~ ${s.date_to || "至今"}`;
+    $("oeStatsHint").textContent = `${scope} · 只看入库单带出的运费/装卸费/手续费（已计入成本的进商品毛利；待摊等下次入库并入；都不计入其他支出）`;
+    $("oeListHint").textContent = `${scope} · 已入成本 ${fmtMoney(feeTotal)}`
+      + (pending ? ` · 待摊 ${fmtMoney(pending)}` : "") + (legacy ? ` · 历史仅开支 ${fmtMoney(legacy)}` : "");
+    return;
+  }
   const income = OE_SCOPE === "income";
   const label = income ? "收入" : "支出";
   const top = (s.by_category || [])[0];
+  const feeTotal = Number(s.product_fee_total) || 0;
+  const feePending = Number(s.pending_fee_total) || 0;
+  const feeCard = (!income && (feeTotal > 0 || feePending > 0))
+    ? `<div class="stat"><div class="label">商品运卸费</div><div class="value">${fmtMoney(feeTotal)}</div><div class="sub">${feeTotal ? "已计入商品成本" : ""}${feeTotal && feePending ? " · " : ""}${feePending ? `另有待摊 ${fmtMoney(feePending)}` : ""} · 不计入左侧合计 · <a href="javascript:oeShowProductFee()">看明细</a></div></div>`
+    : "";
   $("oeStats").innerHTML = `
     <div class="stat ${income ? "green" : "red"}"><div class="label">今日${label}</div><div class="value">${fmtMoney(s.today_total)}</div><div class="sub">${esc(s.today)}</div></div>
     <div class="stat ${income ? "green" : "red"}"><div class="label">本月${label}</div><div class="value">${fmtMoney(s.month_total)}</div><div class="sub">${esc(s.month)} 月合计</div></div>
     <div class="stat amber"><div class="label">区间${label}合计</div><div class="value">${fmtMoney(s.range_total)}</div><div class="sub">${s.range_count} 笔 · 日均 ${fmtMoney(s.range_daily_avg)}</div></div>
-    <div class="stat"><div class="label">区间天数</div><div class="value">${s.range_days || 0}</div><div class="sub">最大类型：${top ? esc(top.category) + " " + fmtMoney(top.amount) : "—"}</div></div>`;
+    <div class="stat"><div class="label">区间天数</div><div class="value">${s.range_days || 0}</div><div class="sub">最大类型：${top ? esc(top.category) + " " + fmtMoney(top.amount) : "—"}</div></div>
+    ${feeCard}`;
   const scope = `统计区间 ${s.date_from || "最早"} ~ ${s.date_to || "至今"}`;
   $("oeStatsHint").textContent = income
     ? `${scope} · 仅统计其他收入（含入库单带出的供应商补偿；支出请切到顶部「其他支出」）`
-    : `${scope} · 仅统计其他支出（其他收入请切到顶部「其他收入」）`;
+    : `${scope} · 仅统计其他支出（入库运卸费已计入商品成本，不计入此合计）`;
   $("oeListHint").textContent = `${scope} · ${label}合计 ${fmtMoney(s.range_total)}`;
 }
 
@@ -1535,7 +1590,9 @@ function renderOtherExpenseList() {
   const cat = $("oeFilterCat").value;
   const kws = splitSearchKeywords($("oeSearch").value);
   // 支出页签看正数（开支），收入页签看负数（供应商补偿 / 手工登记的其他收入，显示为正数金额）
-  let rows = OE_ROWS.filter((r) => (income ? (Number(r.amount) || 0) < 0 : (Number(r.amount) || 0) >= 0));
+  // 商品运卸费（inbound_fee）已计入商品成本，不混在「其他支出」列表里，统一到「商品运卸费」页签看
+  let rows = OE_ROWS.filter((r) => (income ? (Number(r.amount) || 0) < 0 : (Number(r.amount) || 0) >= 0)
+    && r.ref_type !== "inbound_fee" && r.ref_type !== "inbound_fee_pending");
   if (cat) rows = rows.filter((r) => r.category === cat);
   if (kws.length) rows = rows.filter((r) => searchHit([r.category, r.remark, r.operator, r.date].join(" "), kws));
   const t = $("oeTable");
@@ -1547,9 +1604,23 @@ function renderOtherExpenseList() {
         const amt = neg ? -Number(r.amount) : Number(r.amount);
         const fee = Math.abs(Number(r.fee) || 0);   // 其中转账手续费（已含在 amt 里）
         const badge = neg ? "income" : "expense";
+        // 来源标签：入库运卸费 / 历史仅开支 / 供应商补偿 / 金额调整
+        const src = r.ref_type === "inbound_fee"
+          ? { cls: " pack", text: "入库单·已入成本", tip: "入库单带出的运费/装卸费/手续费：已计入该批次成本（随销量在毛利中扣减），这里留档备查，报表期间费用不再重复扣" }
+          : r.ref_type === "inbound_fee_pending"
+            ? { cls: "", text: "入库单·待摊", tip: "还没指定批次，等该商品下次有数量入库时自动并入；不计入其他支出" }
+            : r.ref_type === "inbound_fee_exp"
+            ? { cls: "", text: "入库单·仅开支（历史）", tip: "历史数量为 0 且未指定归属批次：未进商品成本，仍按其他支出计；以后请把它并入对应入库单" }
+            : r.ref_type === "inbound_comp"
+              ? { cls: "", text: "入库单·补偿", tip: "入库单带出的供应商补偿：冲减期间费用、计入财务报表净利" }
+              : r.ref_type === "inbound"
+                ? { cls: "", text: "入库单", tip: "入库单金额调整：只影响开支、不改商品成本" }
+                : r.ref_type === "outbound"
+                  ? { cls: "", text: "出库单", tip: "出库单金额调整：只影响开支、不改商品成本" }
+                  : null;
         return `<tr>
         <td class="mono">${esc(r.date)}</td>
-        <td><span class="badge ${badge}">${esc(r.category)}</span>${payTag(r.pay_status)}${r.ref_type ? ` <span class="badge${r.ref_type === "inbound_fee" ? " pack" : ""}" title="${r.ref_type === "inbound_fee" ? "入库单带出的运费/装卸费/手续费：已计入该批次成本（随销量在毛利中扣减），这里留档备查，报表期间费用不再重复扣" : r.ref_type === "inbound_comp" ? "入库单带出的供应商补偿：冲减期间费用、计入财务报表净利" : "单据自动带出的金额调整，只影响开支、不改成本"}">来自${r.ref_type === "inbound_fee" ? "入库单·成本" : r.ref_type === "inbound_comp" ? "入库单·补偿" : r.ref_type === "inbound" ? "入库单" : "出库单"}</span>` : ""}</td>
+        <td><span class="badge ${badge}">${esc(r.category)}</span>${payTag(r.pay_status)}${src ? ` <span class="badge${src.cls}" title="${src.tip}">来自${src.text}</span>` : ""}</td>
         <td class="num mono" style="color:${neg ? "var(--green)" : "var(--red)"}">${neg ? "+" : ""}${fmtMoney(amt)}${fee ? `<div class="muted" style="font-size:11px;font-weight:400;">含手续费 ${fmtMoney(fee)}</div>` : ""}</td>
         <td>${esc(r.operator) || "—"}</td>
         <td class="muted" style="max-width:260px;">${renderRemarkHtml(r.remark)}</td>
@@ -1563,8 +1634,75 @@ function renderOtherExpenseList() {
   $("oeListSum").textContent = `共 ${rows.length} 笔 · ${income ? "收入" : "支出"}合计 ${fmtMoney(sum)}`;
 }
 
-function oeAlertMsg(msg) {
-  const el = $("oeAlert");
+/** 当前页签对应的明细渲染（搜索框 / 类型筛选统一走这里） */
+function oeRenderList() {
+  if (OE_SCOPE === "product_fee") renderProductFeeList();
+  else renderOtherExpenseList();
+}
+
+/** 商品运卸费明细：按「入库单」聚合运费/装卸费/手续费，标出归属批次与是否已计入成本 */
+function renderProductFeeList() {
+  const kws = splitSearchKeywords($("oeSearch")?.value);
+  let rows = OE_ROWS.filter((r) =>
+    r.ref_type === "inbound_fee" || r.ref_type === "inbound_fee_pending" || r.ref_type === "inbound_fee_exp");
+  if (kws.length) {
+    rows = rows.filter((r) => searchHit(
+      [r.product_name, r.ref_code, r.fee_for_code, r.remark, r.operator, r.date].join(" "), kws));
+  }
+  const groups = new Map();
+  rows.forEach((r) => {
+    const key = r.ref_id || r.id;
+    let g = groups.get(key);
+    if (!g) {
+      g = {
+        date: r.date || "", product: r.product_name || "", refCode: r.ref_code || "",
+        feeForCode: r.fee_for_code || "",
+        pending: r.ref_type === "inbound_fee_pending",
+        legacy: r.ref_type === "inbound_fee_exp",
+        freight: 0, handling: 0, fee: 0, remark: r.remark || "", operator: r.operator || "",
+      };
+      groups.set(key, g);
+    }
+    const amt = Math.abs(Number(r.amount) || 0);
+    if (r.category === "运费") g.freight = round2(g.freight + amt);
+    else if (r.category === "装卸费") g.handling = round2(g.handling + amt);
+    else g.fee = round2(g.fee + amt);   // 转账手续费（以及自定义类型兜底）
+  });
+  const list = [...groups.values()]
+    .map((g) => ({ ...g, total: round2(g.freight + g.handling + g.fee) }))
+    .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+  const t = $("oeTable");
+  t.innerHTML = `<thead><tr>
+    <th>日期</th><th>商品</th><th class="num">运费</th><th class="num">装卸费</th><th class="num">手续费</th>
+    <th class="num">合计</th><th>归属入库单</th><th>状态</th><th>备注</th></tr></thead><tbody>` +
+    (list.length
+      ? list.map((g) => `<tr>
+        <td class="mono">${esc(g.date)}</td>
+        <td><b>${esc(g.product) || "—"}</b>${g.refCode ? `<div class="muted" style="font-size:11px;">${esc(g.refCode)}</div>` : ""}</td>
+        <td class="num mono">${g.freight ? fmtMoney(g.freight) : "—"}</td>
+        <td class="num mono">${g.handling ? fmtMoney(g.handling) : "—"}</td>
+        <td class="num mono">${g.fee ? fmtMoney(g.fee) : "—"}</td>
+        <td class="num mono"><b>${fmtMoney(g.total)}</b></td>
+        <td class="mono">${g.pending ? "待下次入库" : (g.feeForCode ? esc(g.feeForCode) : (g.legacy ? "—" : "本单批次"))}</td>
+        <td>${g.pending
+          ? `<span class="badge" title="待摊：还没指定批次，等该商品下一次有数量入库时自动并入；如果下次也填了相同金额，会提醒是否跳过">待摊·等下次入库</span>`
+          : (g.legacy
+            ? `<span class="badge" title="历史数量 0 且未指定归属批次：未进商品成本，仍按其他支出计；建议改到对应入库单">历史·仅开支</span>`
+            : `<span class="badge pack" title="已并入该批次到岸成本，卖货时随 FIFO 在商品毛利中结转">已计入成本</span>`)}</td>
+        <td class="muted" style="max-width:260px;">${renderRemarkHtml(g.remark)}</td>
+      </tr>`).join("")
+      : `<tr><td colspan="9" class="empty">该区间暂无商品运卸费（入库单上的运费/装卸费/手续费会自动出现在这里）</td></tr>`) +
+    `</tbody>`;
+  const sum = round2(list.reduce((a, g) => a + g.total, 0));
+  const pendingSum = round2(list.filter((g) => g.pending).reduce((a, g) => a + g.total, 0));
+  const legacy = round2(list.filter((g) => g.legacy).reduce((a, g) => a + g.total, 0));
+  const inCost = round2(sum - pendingSum - legacy);
+  $("oeListSum").textContent = `共 ${list.length} 张单 · 已入成本 ${fmtMoney(inCost)}`
+    + (pendingSum ? ` · 待摊 ${fmtMoney(pendingSum)}` : "")
+    + (legacy ? ` · 历史仅开支 ${fmtMoney(legacy)}` : "");
+}
+
+function oeAlertMsg(msg) {  const el = $("oeAlert");
   if (!el) return;
   el.textContent = msg || "";
   el.style.display = msg ? "block" : "none";

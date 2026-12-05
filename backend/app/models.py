@@ -115,6 +115,11 @@ class Inbound(Base):
     freight: Mapped[float] = mapped_column(Float, default=0.0)
     handling: Mapped[float] = mapped_column(Float, default=0.0)
     fee: Mapped[float] = mapped_column(Float, default=0.0)  # 付款给供应商产生的转账手续费（同运费口径）
+    # 数量为 0 的「只记运费/装卸费」单：费用并入哪一张有数量的入库单（该批次到岸成本）。
+    # 空 = 待摊：等该商品下一次有数量入库时自动并入；并入后写回目标批次 id。
+    # fee_in_cost：这笔费用是否计入批次成本（True=计入；False=历史仅开支 / 与本次运费重复被跳过）。
+    fee_for_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fee_in_cost: Mapped[bool] = mapped_column(Boolean, default=False)
     supplier: Mapped[str] = mapped_column(String(64), default="")
     operator: Mapped[str] = mapped_column(String(32), default="")
     date: Mapped[str] = mapped_column(String(10), index=True)  # YYYY-MM-DD

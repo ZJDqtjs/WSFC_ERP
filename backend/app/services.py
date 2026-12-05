@@ -599,7 +599,7 @@ def inbound_unit_factor(product: Product, rec: "Inbound") -> float:
 def inbound_edit_impact(db: Session, rec: "Inbound", quantity: float | None = None,
                         unit_price: float | None = None, date: str | None = None,
                         freight: float | None = None, handling: float | None = None,
-                        fee: float | None = None) -> dict:
+                        fee: float | None = None, fee_for_id=None) -> dict:
     """评估「修改入库单数量 / 单价 / 运费等费用（/日期）」的影响范围，**不落库**。
 
     做法：把这张入库单对应的库存流水按新数量、新到岸金额替换掉，对同一商品再做一次
@@ -607,6 +607,9 @@ def inbound_edit_impact(db: Session, rec: "Inbound", quantity: float | None = No
       - 没有出库成本变化 → 可快速修改（该批次还没被出库/包装消耗用到，或价格没变）；
       - 有变化 → 返回受影响的出库单（单号 / 日期 / 客户 / 成本前后与差额），
         保存时 recompute_product 会按 FIFO 重算并把新成本回写到这些订单。
+
+    数量 0 的运费单没有自己的库存流水，它的费用挂在 fee_for_id 指向的批次上；这里按
+    「从旧批次扣旧费用、给新批次加新费用」模拟，再比较出库成本变化。
 
     返回结构供前端弹窗展示；异常（数量/单价/费用非法）抛 ValueError。
     """
@@ -626,15 +629,18 @@ def inbound_edit_impact(db: Session, rec: "Inbound", quantity: float | None = No
         raise ValueError("单价不能为负数")
     old_fee_sum = round(float(rec.freight or 0.0) + float(rec.handling or 0.0) + float(rec.fee or 0.0), 2)
     fee_sum = round(new_freight + new_handling + new_fee, 2)
-    if new_qty <= 0 and float(rec.quantity_base or 0.0) > 0:
+    is_fee_only = float(rec.quantity_base or 0.0) <= 0
+    if new_qty <= 0 and not is_fee_only:
         raise ValueError("已有库存的入库单数量必须大于 0；要撤销这笔入库请直接删除该单")
     if new_qty <= 0 and fee_sum <= 0:
         raise ValueError("数量为 0 时请至少填运费/装卸费/手续费")
     new_base = new_qty * inbound_unit_factor(product, rec)
     new_total = round(new_qty * new_price, 2)
     old_total = round(float(rec.total_amount or 0.0), 2)
-    old_landed = round(old_total + old_fee_sum, 2)
-    new_landed = round(new_total + fee_sum, 2)
+    # 目标批次上还挂着多少「数量 0 运费单」（只有有数量的入库单才有）
+    linked_fee = 0.0 if is_fee_only else linked_fee_total(db, rec.id)
+    old_landed = round(old_fee_sum if is_fee_only else old_total + old_fee_sum + linked_fee, 2)
+    new_landed = round(fee_sum if (is_fee_only and new_base <= 0) else new_total + fee_sum + linked_fee, 2)
 
     mv = db.scalar(
         select(StockMovement).where(
@@ -643,21 +649,66 @@ def inbound_edit_impact(db: Session, rec: "Inbound", quantity: float | None = No
         ).order_by(StockMovement.id)
     )
 
+    # 数量 0 运费单：旧/新归属批次（旧批次被挪走或改成有数量时要把旧费用扣回来）
+    # fee_for_id=None（请求没传）保持原归属；0 / "" 表示明确改成「不指定（待摊）」
+    old_target = db.get(Inbound, rec.fee_for_id) if (is_fee_only and rec.fee_for_id) else None
+    new_target = old_target
+    if is_fee_only and fee_for_id is not None:
+        if fee_for_id in ("", 0, "0"):
+            new_target = None
+        else:
+            new_target = validate_fee_target(db, product.id, fee_for_id)
+
+    def _target_mv(target):
+        if not target:
+            return None
+        return db.scalar(
+            select(StockMovement).where(
+                StockMovement.ref_type == "inbound", StockMovement.ref_id == target.id,
+                StockMovement.move_type == "in",
+            ).order_by(StockMovement.id)
+        )
+
     moves = _movement_rows(db, rec.product_id)
     before = _fifo_replay(moves, fallback=product.unit_cost or 0.0)
     new_date = (date or "").strip() or rec.date
     if mv is None:
-        # 纯开支单（入库数量为 0）：本来没有库存流水；数量改成 >0 时按「新增一条入库流水」模拟
-        sim = list(moves)
+        # 纯运费单：没有自己的库存流水；模拟「旧批次扣旧费用 + 新批次加新费用」
+        sim = [
+            SimpleNamespace(
+                id=m.id, move_type=m.move_type, quantity_base=m.quantity_base, amount=m.amount,
+                ref_type=m.ref_type, ref_id=m.ref_id,
+                cost_locked=getattr(m, "cost_locked", False), date=m.date,
+            )
+            for m in moves
+        ]
+        old_tmv = _target_mv(old_target)
+        new_tmv = _target_mv(new_target)
+        if old_tmv:
+            for s in sim:
+                if s.id == old_tmv.id:
+                    s.amount = round(s.amount - old_fee_sum, 2)
         if new_base > 0:
+            # 数量从 0 改成 >0：运费单自己成为一批货，旧批次不再挂靠
             next_id = max([m.id for m in moves] or [0]) + 1
             sim.append(SimpleNamespace(
                 id=next_id, move_type="in", quantity_base=new_base, amount=new_landed,
                 ref_type="inbound", ref_id=rec.id, cost_locked=False, date=new_date,
             ))
-            sim.sort(key=lambda m: (m.date or "", m.id))
+        elif new_tmv:
+            for s in sim:
+                if s.id == new_tmv.id:
+                    s.amount = round(s.amount + fee_sum, 2)
+        sim.sort(key=lambda m: (m.date or "", m.id))
         after = _fifo_replay(sim, fallback=product.unit_cost or 0.0)
-        used = False   # 这张单本来就没进过库存，谈不上「被出库用到」
+        # 旧批次是否已经被出库/包装消耗用到
+        used = False
+        if old_tmv:
+            without = _fifo_replay([m for m in moves if m.id != old_tmv.id], fallback=product.unit_cost or 0.0)
+            used = any(
+                abs(without[4].get(mid, 0.0) - before[4].get(mid, 0.0)) > 1e-9
+                for mid in set(without[4]) | set(before[4])
+            )
     else:
         sim = [
             SimpleNamespace(
@@ -834,15 +885,38 @@ def purge_inbounds(db: Session, ids: list[int]) -> tuple[int, int, set[int]]:
                 )
             ).scalars()
         )
+    sel = set(existing)
+    # 运费单挂靠保护：目标批次被删时，挂靠它的运费单必须一起删，否则那笔费用会随批次消失
+    blocked = [
+        (sid, fid) for sid, fid in db.execute(
+            select(Inbound.id, Inbound.fee_for_id).where(Inbound.fee_for_id.in_(existing))
+        ).all()
+        if fid not in sel
+    ]
+    if blocked:
+        codes = db.execute(select(Inbound.code).where(Inbound.id.in_([fid for _, fid in blocked]))).scalars().all()
+        raise ValueError("以下入库单已被运费单并入成本，请把对应的运费单一并删除：" + "、".join(codes[:5]))
+    # 选中的运费单删除后，目标批次的到岸成本要扣回这笔费用 → 重算这些目标单
+    resync_targets = {
+        fid for fid in db.execute(
+            select(Inbound.fee_for_id).where(Inbound.id.in_(existing), Inbound.fee_for_id.isnot(None))
+        ).scalars()
+        if fid and fid not in sel
+    }
     for part in _chunks(existing):
         _bulk_delete_ref(db, StockMovement, "inbound", part)
         _bulk_delete_ref(db, FinanceRecord, "inbound", part)
         _bulk_delete_ref(db, OtherExpense, "inbound", part)  # 金额调整带出的其他收支一并删除
         _bulk_delete_ref(db, OtherExpense, INBOUND_FEE_REF, part)  # 运费/装卸费镜像行一并删除
-        _bulk_delete_ref(db, OtherExpense, INBOUND_FEE_EXPENSE_REF, part)  # 零数量入库的运费开支行
+        _bulk_delete_ref(db, OtherExpense, INBOUND_FEE_PENDING_REF, part)  # 待摊运费镜像行
+        _bulk_delete_ref(db, OtherExpense, INBOUND_FEE_EXPENSE_REF, part)  # 历史零数量运费开支行
         _bulk_delete_ref(db, OtherExpense, INBOUND_COMP_REF, part)  # 供应商补偿镜像行一并删除
         db.execute(delete(Inbound).where(Inbound.id.in_(part)).execution_options(synchronize_session=False))
     db.flush()
+    for tid in resync_targets:
+        target = db.get(Inbound, tid)
+        if target:
+            sync_inbound_batch_movement(db, target)
     for pid in affected:
         if pid is not None:
             recompute_product(db, pid)
@@ -1049,10 +1123,113 @@ def sync_adjust_expense(db: Session, kind: str, ref_id: int, code: str, date: st
 
 # 入库「运费 / 装卸费 / 转账手续费」带出的其他收支镜像行的 ref_type（与金额调整的 "inbound" 区分，互不误伤）
 INBOUND_FEE_REF = "inbound_fee"
-# 数量为 0 的入库单（货还没到，先记运费/装卸费等开支）：没有批次成本可摊，
-# 镜像行用这个 ref_type 让报表期间费用照常扣，而不是被「已计入批次成本」的排除规则剔掉。
+# 待摊：数量 0 的运费单还没指定批次（也不选），等该商品下一次有数量入库时自动并入
+INBOUND_FEE_PENDING_REF = "inbound_fee_pending"
+# 历史遗留：数量为 0 且没有指定归属批次、也未进入待摊的运费单（旧账，仍按其他支出期间费用）。
 INBOUND_FEE_EXPENSE_REF = "inbound_fee_exp"
 INBOUND_FEE_CATEGORIES = (("freight", "运费"), ("handling", "装卸费"), ("fee", "转账手续费"))
+
+
+def inbound_fee_total(rec) -> float:
+    """一张入库单上填的运费 + 装卸费 + 手续费（不含挂靠到它名下的其他运费单）。"""
+    return round(
+        float(getattr(rec, "freight", 0.0) or 0.0)
+        + float(getattr(rec, "handling", 0.0) or 0.0)
+        + float(getattr(rec, "fee", 0.0) or 0.0),
+        2,
+    )
+
+
+def linked_fee_total(db: Session, inbound_id: int) -> float:
+    """挂在某张入库单名下、且计入成本的「数量 0 运费」单合计（已并入该批次到岸成本）。"""
+    total = db.execute(
+        select(func.coalesce(func.sum(
+            func.coalesce(Inbound.freight, 0.0)
+            + func.coalesce(Inbound.handling, 0.0)
+            + func.coalesce(Inbound.fee, 0.0)
+        ), 0.0)).where(
+            Inbound.fee_for_id == inbound_id,
+            Inbound.fee_in_cost.is_(True),
+            Inbound.is_return.is_(False),
+        )
+    ).scalar() or 0.0
+    return round(float(total), 2)
+
+
+def pending_fee_inbounds(db: Session, product_id: int, date: str = "") -> list:
+    """同商品还没并入任何批次的待摊运费单（数量 0、fee_for_id 为空、fee_in_cost=1）。
+
+    date 非空时只取「单据日期 <= date」的：这些才是这次入库之前就挂着、等着本次并入的。
+    """
+    q = select(Inbound).where(
+        Inbound.product_id == product_id,
+        Inbound.quantity_base <= 0,
+        Inbound.is_return.is_(False),
+        Inbound.fee_for_id.is_(None),
+        Inbound.fee_in_cost.is_(True),
+    )
+    if date:
+        q = q.where(Inbound.date <= date)
+    return list(db.execute(q.order_by(Inbound.date, Inbound.id)).scalars())
+
+
+def pending_fee_total(db: Session, product_id: int, date: str = "") -> float:
+    return round(sum(inbound_fee_total(p) for p in pending_fee_inbounds(db, product_id, date)), 2)
+
+
+def validate_fee_target(db: Session, product_id: int, fee_for_id) -> "Inbound":
+    """校验「数量 0 运费单」归属的入库单：必须是同商品、有数量、非退货。"""
+    try:
+        fid = int(fee_for_id)
+    except (TypeError, ValueError):
+        raise ValueError("数量为 0 时请选择这笔运费/装卸费计入哪张入库单")
+    target = db.get(Inbound, fid)
+    if not target:
+        raise ValueError("选择的入库单不存在，请刷新后重选")
+    if getattr(target, "is_return", False):
+        raise ValueError("退货单不能作为运费的归属批次")
+    if target.product_id != product_id:
+        raise ValueError("运费只能并入同一商品的入库单")
+    if float(target.quantity_base or 0.0) <= 0:
+        raise ValueError("只能并入有数量的入库单（这批货的成本）")
+    return target
+
+
+def sync_inbound_batch_movement(db: Session, rec: "Inbound") -> None:
+    """重写某张有数量入库单的库存流水金额，并重算该商品 FIFO。
+
+    金额 = 本单货款 + 本单运费/装卸费/手续费 + 挂靠在本单名下的「数量 0 运费单」合计。
+    这样运卸费无论填在本单还是单独记一张运费单，都会进入同一批货的到岸成本，
+    卖货结转时体现在该商品毛利里；重建/改单时也不会把挂靠的运费抹掉。
+    """
+    if float(rec.quantity_base or 0.0) <= 0:
+        return
+    own_fee = inbound_fee_total(rec)
+    linked_fee = linked_fee_total(db, rec.id)
+    total_fee = round(own_fee + linked_fee, 2)
+    landed = round(float(rec.total_amount or 0.0) + total_fee, 2)
+    remark = f"入库 {rec.code}" + (f"（含运费/装卸/手续费 ¥{total_fee}）" if total_fee else "")
+    mv = db.scalar(
+        select(StockMovement).where(
+            StockMovement.ref_type == "inbound",
+            StockMovement.ref_id == rec.id,
+            StockMovement.move_type == "in",
+        ).order_by(StockMovement.id)
+    )
+    if mv is None:
+        db.add(StockMovement(
+            product_id=rec.product_id, move_type="in", quantity_base=rec.quantity_base,
+            amount=landed, ref_type="inbound", ref_id=rec.id, date=rec.date,
+            operator=rec.operator or "", remark=remark,
+        ))
+    else:
+        mv.quantity_base = rec.quantity_base
+        mv.amount = landed
+        mv.date = rec.date
+        mv.remark = remark
+    db.flush()
+    recompute_product(db, rec.product_id)
+
 
 # 「广告费充值」类其他收支的前缀：钱是充进京准通账户的预付款，不是本期费用。
 # 广告费在「广告利润」页按 CPS + 京准通**实际消耗**扣一次，再进期间费用就是同一笔钱扣两遍
@@ -1069,20 +1246,54 @@ def sync_inbound_fee_expenses(db: Session, rec: "Inbound", product_name: str, pa
     """维护入库单「运费 / 装卸费 / 转账手续费」对应的其他收支镜像行：每项 >0 各生成一行，清零则删除。
 
     这几项费用已计入批次到岸成本（FIFO 结转随销量扣减，体现在该品毛利上）；这里的镜像行
-    只供「其他收支」页按类型/日期查询，报表的期间费用聚合一律排除 ref_type="inbound_fee"
-    （见 routers/report.py），避免「成本 + 期间费用」重复扣减。
+    只供「其他收支 → 商品运卸费」页按类型/日期查询，报表的期间费用聚合一律排除
+    ref_type="inbound_fee"（见 routers/report.py），避免「成本 + 期间费用」重复扣减。
 
-    例外：数量为 0 的入库单（货还没到、先记运费）没有批次成本可摊，镜像行改用
-    ref_type="inbound_fee_exp"，报表期间费用照常扣，钱不会凭空消失；之后把数量改成 >0
-    时这里会把 ref_type 一并切回 "inbound_fee"。日期/付款状态随单据同步维护。
+    数量为 0 的运费单：
+    - 选了归属批次且计入成本 → ref_type="inbound_fee"（并入该批次）；
+    - 没选批次（待摊）→ ref_type="inbound_fee_pending"，等该商品下次有数量入库时自动并入；
+    - 与下次入库运费重复、用户选择跳过 → 不生成镜像行（既不算成本，也不算其他支出）；
+    - 历史未挂靠的单子继续用 ref_type="inbound_fee_exp" 当期间费用，钱不会凭空消失。
     """
-    # 数量为 0 → 这笔运费是本期费用；有货 → 摊进批次成本，不重复进期间费用
-    ref_type = INBOUND_FEE_REF if float(rec.quantity_base or 0.0) > 0 else INBOUND_FEE_EXPENSE_REF
+    qty = float(rec.quantity_base or 0.0)
+    linked = bool(getattr(rec, "fee_for_id", None))
+    in_cost = bool(getattr(rec, "fee_in_cost", False))
+    target = db.get(Inbound, rec.fee_for_id) if linked and qty <= 0 else None
+    if qty > 0:
+        ref_type = INBOUND_FEE_REF
+        suffix = "（已计入批次成本）"
+    elif linked and target:
+        if not in_cost:
+            # 重复录入被跳过：不留镜像行，避免又算成本又算开支
+            for e in db.execute(
+                select(OtherExpense).where(
+                    OtherExpense.ref_type.in_([
+                        INBOUND_FEE_REF, INBOUND_FEE_PENDING_REF, INBOUND_FEE_EXPENSE_REF,
+                    ]),
+                    OtherExpense.ref_id == rec.id,
+                )
+            ).scalars():
+                db.delete(e)
+            return
+        ref_type = INBOUND_FEE_REF
+        suffix = f"（并入 {target.code} 批次成本）"
+    elif linked and not target:
+        # 归属批次被删/丢失：计入成本的按待摊处理，历史仅开支的保持不变
+        ref_type = INBOUND_FEE_PENDING_REF if in_cost else INBOUND_FEE_EXPENSE_REF
+        suffix = "（待摊：原归属批次已不存在，等下次入库）" if in_cost else "（仅记开支，不入库存成本）"
+    elif in_cost:
+        ref_type = INBOUND_FEE_PENDING_REF
+        suffix = "（待摊：下次同商品入库自动并入）"
+    else:
+        ref_type = INBOUND_FEE_EXPENSE_REF
+        suffix = "（仅记开支，不入库存成本）"
     for attr, label in INBOUND_FEE_CATEGORIES:
         amount = round(float(getattr(rec, attr, 0.0) or 0.0), 2)
         existing = list(db.execute(
             select(OtherExpense).where(
-                OtherExpense.ref_type.in_([INBOUND_FEE_REF, INBOUND_FEE_EXPENSE_REF]),
+                OtherExpense.ref_type.in_([
+                    INBOUND_FEE_REF, INBOUND_FEE_PENDING_REF, INBOUND_FEE_EXPENSE_REF,
+                ]),
                 OtherExpense.ref_id == rec.id,
                 OtherExpense.category == label,
             )
@@ -1093,20 +1304,55 @@ def sync_inbound_fee_expenses(db: Session, rec: "Inbound", product_name: str, pa
             for e in existing[:1]:
                 db.delete(e)
             continue
-        remark = f"入库 {rec.code} {label} · {product_name}" + (
-            "（仅记开支，不入库存成本）" if ref_type == INBOUND_FEE_EXPENSE_REF else "（已计入批次成本）"
-        )
+        remark = f"入库 {rec.code} {label} · {product_name}{suffix}"
         if existing:
             e = existing[0]
             e.amount, e.date, e.remark, e.operator = amount, rec.date, remark, rec.operator
             e.pay_status, e.paid_at = pay["pay_status"], pay["paid_at"]
-            e.ref_type = ref_type   # 数量在 0 / >0 之间切换时一并改口径
+            e.ref_type = ref_type   # 数量在 0 / >0 之间切换、或补挂批次时一并改口径
         else:
             db.add(OtherExpense(
                 category=label, amount=amount, date=rec.date, remark=remark,
                 operator=rec.operator, ref_type=ref_type, ref_id=rec.id,
                 pay_status=pay["pay_status"], paid_at=pay["paid_at"],
             ))
+
+
+def absorb_pending_fees(db: Session, rec: "Inbound", mode: str = "") -> dict:
+    """新入库单吸收同商品「待摊运费」：金额相同可跳过（默认），不同则两笔相加。
+
+    只在有数量的入库单创建时调用。返回本次处理摘要，供接口回给前端提示。
+    mode: "skip" = 跳过待摊那笔（视为与本次运费重复）；"add" = 两笔都计入。
+          未传时：金额相同默认 skip（避免重复扣两次），金额不同固定 add。
+    """
+    if float(rec.quantity_base or 0.0) <= 0:
+        return {}
+    pending = pending_fee_inbounds(db, rec.product_id, rec.date)
+    if not pending:
+        return {}
+    pending_total = round(sum(inbound_fee_total(p) for p in pending), 2)
+    own_fee = inbound_fee_total(rec)
+    same = bool(pending_total > 0 and own_fee > 0 and abs(pending_total - own_fee) <= 0.005)
+    if same:
+        mode = mode if mode in ("skip", "add") else "skip"
+    else:
+        mode = "add"
+    for p in pending:
+        p.fee_for_id = rec.id
+        p.fee_in_cost = (mode == "add")
+        db.flush()
+        sync_inbound_fee_expenses(
+            db, p, p.product.name if p.product else "",
+            {"pay_status": p.pay_status or "paid", "paid_at": p.paid_at or ""},
+        )
+    db.flush()
+    return {
+        "count": len(pending),
+        "pending_total": pending_total,
+        "own_fee": round(own_fee, 2),
+        "same": same,
+        "mode": mode,
+    }
 
 
 # 入库「供应商补偿」镜像行的 ref_type（与金额调整 "inbound"、运费装卸 "inbound_fee" 区分）
@@ -1244,7 +1490,7 @@ def sync_doc_edit(db: Session, kind: str, ref_id: int, date: str, operator: str,
         f.pay_status, f.paid_at = pay["pay_status"], pay["paid_at"]
     # 其他收支带出行：金额调整(ref_type=kind) + 入库的运费/装卸费镜像行(ref_type=inbound_fee / inbound_fee_exp)
     fee_types = [kind] + (
-        [INBOUND_FEE_REF, INBOUND_FEE_EXPENSE_REF] if kind == "inbound" else []
+        [INBOUND_FEE_REF, INBOUND_FEE_PENDING_REF, INBOUND_FEE_EXPENSE_REF] if kind == "inbound" else []
     )
     for e in db.execute(
         select(OtherExpense).where(OtherExpense.ref_type.in_(fee_types), OtherExpense.ref_id == ref_id)
@@ -1267,8 +1513,10 @@ def sync_doc_edit(db: Session, kind: str, ref_id: int, date: str, operator: str,
 def create_inbound(db: Session, payload: dict, operator: str = "") -> Inbound:
     """创建入库单（含库存流水 + 财务记录 + 成本重算）。
 
-    数量允许为 0：此时不产生库存/采购支出，只把运费/装卸费/手续费记成「其他收支」开支
-    （货还没到、先把运费付了的情形）。数量为 0 时必须至少填一项费用。
+    数量允许为 0：此时不产生库存/采购支出，只记运费/装卸费/手续费。
+    - 选了 fee_for_id：并入那张同商品、有数量的入库单成本；
+    - 不选：挂「待摊」，等该商品下一次有数量入库时自动并入（金额相同会提示是否跳过重复那笔）。
+    数量为 0 时必须至少填一项费用。
     """
     product = db.get(Product, payload["product_id"])
     if not product:
@@ -1286,11 +1534,20 @@ def create_inbound(db: Session, payload: dict, operator: str = "") -> Inbound:
         raise ValueError("运费 / 装卸费 / 手续费不能为负数")
     if quantity < 0:
         raise ValueError("数量不能为负数")
-    if quantity <= 0 and round(freight + handling + fee, 2) <= 0:
-        raise ValueError("数量必须大于 0；若只想先记录运费/装卸费等开支，请填运费（数量可填 0）")
+    fee_sum = round(freight + handling + fee, 2)
+    if quantity <= 0 and fee_sum <= 0:
+        raise ValueError("数量必须大于 0；若只想先记录运费/装卸费等费用，请填运费（可不选归属批次，等下次入库自动并入）")
     qty_base = unit_to_base(product, unit, quantity) if quantity > 0 else 0.0
-    landed = round(amount + freight + handling + fee, 2)  # 批次到岸成本 = 货款 + 运费 + 装卸费 + 手续费（金额调整不计入）
     op = (payload.get("operator") or "").strip() or operator
+
+    # 数量 0 的运费单：选批次则直接并入；不选则挂待摊（等下次同商品入库自动并入）
+    target = None
+    fee_for_id = payload.get("fee_for_id")
+    if quantity <= 0:
+        if fee_for_id not in (None, "", 0, "0"):
+            target = validate_fee_target(db, product.id, fee_for_id)
+    elif fee_for_id not in (None, "", 0, "0"):
+        raise ValueError("只有数量为 0 的运费单才需要选择归属入库单")
 
     # 应付合计（表单上的「实付」）= 货款 + 金额调整 + 运费 + 装卸 + 手续费：部分付款的已付金额按它收口
     pay = inbound_pay_fields(payload, pay_due(amount, adjust, freight, handling, fee), date)
@@ -1309,6 +1566,8 @@ def create_inbound(db: Session, payload: dict, operator: str = "") -> Inbound:
         freight=freight,
         handling=handling,
         fee=fee,
+        fee_for_id=(target.id if target else None),
+        fee_in_cost=(quantity <= 0),   # 数量 0 的运费单：待摊/并入都计入成本；历史仅开支由迁移单独处理
         supplier=(payload.get("supplier") or "").strip(),
         operator=op,
         date=date,
@@ -1318,20 +1577,6 @@ def create_inbound(db: Session, payload: dict, operator: str = "") -> Inbound:
     )
     db.add(rec)
     db.flush()
-    if qty_base > 0:
-        mv = StockMovement(
-            product_id=product.id,
-            move_type="in",
-            quantity_base=qty_base,
-            amount=landed,
-            ref_type="inbound",
-            ref_id=rec.id,
-            date=date,
-            operator=op,
-            remark=f"入库 {rec.code}" + (f"（含运费/装卸/手续费 ¥{round(freight + handling + fee, 2)}）" if freight or handling or fee else ""),
-        )
-        db.add(mv)
-        db.flush()
     if amount > 0:   # 数量为 0 的运费开支单没有采购支出，货款为 0 也不留空流水
         db.add(
             FinanceRecord(
@@ -1350,8 +1595,19 @@ def create_inbound(db: Session, payload: dict, operator: str = "") -> Inbound:
     sync_adjust_expense(db, "inbound", rec.id, rec.code, date, op, adjust, pay_link)
     sync_inbound_fee_expenses(db, rec, product.name, pay_link)
     sync_compensation_expense(db, rec)
+    pending_info: dict = {}
     if qty_base > 0:
-        recompute_product(db, product.id)
+        # 新批次吸收同商品「待摊运费」：金额相同默认跳过（可传 pending_fee_mode=add 两笔都算），
+        # 金额不同则自动两笔相加。处理完再重算批次金额，挂在它名下的费用就都进去了。
+        pending_info = absorb_pending_fees(
+            db, rec, (payload.get("pending_fee_mode") or "").strip()
+        )
+        # 库存流水金额 = 货款 + 本单运卸费 + 挂靠在本单名下的运费单（重建/改单时也不会丢）
+        sync_inbound_batch_movement(db, rec)
+    elif target:
+        # 数量 0：费用加到目标批次，重算该商品 FIFO（已卖出的会按新成本回溯）
+        sync_inbound_batch_movement(db, target)
+    rec._pending_fee_info = pending_info
     db.flush()
     return rec
 

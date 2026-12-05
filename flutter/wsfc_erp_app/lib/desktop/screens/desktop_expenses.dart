@@ -245,10 +245,14 @@ class _DesktopExpensesScreenState extends State<DesktopExpensesScreen> {
       '统计区间 ${_dateFrom.isEmpty ? '最早' : _dateFrom} ~ ${_dateTo.isEmpty ? '至今' : _dateTo}（日均按区间天数计算）';
 
   /// 前端关键字过滤：类型 / 备注 / 操作员 / 日期
+  /// 入库运卸费（ref_type=inbound_fee）已计入商品成本，不计入其他支出合计，也不混在明细里
   List<dynamic> get _filteredRows {
+    final base = _items
+        .where((r) => wsS(r['ref_type']) != 'inbound_fee' && wsS(r['ref_type']) != 'inbound_fee_pending')
+        .toList();
     final kw = _keyword.trim().toLowerCase();
-    if (kw.isEmpty) return _items;
-    return _items
+    if (kw.isEmpty) return base;
+    return base
         .where((r) => <String>[wsS(r['category']), wsS(r['remark']), wsS(r['operator']), wsS(r['date'])]
             .join(' ')
             .toLowerCase()
@@ -1023,7 +1027,19 @@ class _DesktopExpensesScreenState extends State<DesktopExpensesScreen> {
         return (
           '来自入库单·成本',
           WsTokens.primary,
-          '入库运费/装卸费，报表期间费用里已剔除，只在待付款账单出现'
+          '入库运费/装卸费已计入该批次商品成本，随销量在毛利中结转；不计入其他支出合计'
+        );
+      case 'inbound_fee_pending':
+        return (
+          '来自入库单·待摊',
+          WsTokens.primary,
+          '还没指定批次，等该商品下次有数量入库时自动并入；不计入其他支出'
+        );
+      case 'inbound_fee_exp':
+        return (
+          '来自入库单·仅开支（历史）',
+          WsTokens.amber,
+          '历史数量为 0 且未指定归属批次：未进商品成本，仍按其他支出计'
         );
       case 'inbound':
         return ('来自入库单', WsTokens.amber, '单据自动带出的金额调整，只影响开支、不改成本');

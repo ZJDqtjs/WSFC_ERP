@@ -48,6 +48,11 @@ function inboundBlockHtml(idx) {
         <div class="field"><label>运费</label><input class="in-freight" type="number" min="0" step="any" placeholder="0.00" oninput="calcInboundBlock(this)" /><div class="field-hint in-freight-hint"></div></div>
         <div class="field"><label>装卸费</label><input class="in-handling" type="number" min="0" step="any" placeholder="0.00" oninput="calcInboundBlock(this)" /></div>
         <div class="field"><label>转账手续费</label><input class="in-fee" type="number" min="0" step="any" placeholder="0.00" oninput="calcInboundBlock(this)" /></div>
+        <div class="field in-fee-link-field" style="display:none;grid-column:1/-1;">
+          <label>这笔费用计入哪张入库单（可选）</label>
+          <select class="in-fee-link" onchange="calcInboundBlock(this)"></select>
+          <div class="field-hint">不选则先「待摊」，等该商品下次有数量入库时自动并入；下次也填了相同金额会提醒是否跳过重复那笔。选了就立即并入该批次成本，随 FIFO 进商品毛利。</div>
+        </div>
       </div>
       <div class="field" style="margin-top:8px;">
         <label>备注与附件</label>
@@ -179,7 +184,51 @@ function inBlockUnitChanged(sel) {
   calcInboundBlock(b);
 }
 
-/** 逐行算金额与提示（就是原来单张入库单的口径：金额 / 调整 / 运费装卸批次成本 / 单位换算 / 本单小计） */
+/* 数量 0 的运费单：可并入的入库批次（同商品、有数量），按商品缓存，提交后失效 */
+let IN_FEE_TARGET_CACHE = {};
+async function fetchInboundFeeTargets(pid) {
+  if (!pid) return [];
+  if (IN_FEE_TARGET_CACHE[pid]) return IN_FEE_TARGET_CACHE[pid];
+  const p = api(`/api/inbounds/fee-targets?product_id=${pid}`)
+    .catch(() => { delete IN_FEE_TARGET_CACHE[pid]; return []; });
+  IN_FEE_TARGET_CACHE[pid] = p;
+  return p;
+}
+
+/** 数量填 0 且有运费时，显示「这笔费用计入哪张入库单」并带出最近批次 */
+function refreshInboundFeeLink(b) {
+  const box = b.querySelector(".in-fee-link-field");
+  const sel = b.querySelector(".in-fee-link");
+  if (!box || !sel) return;
+  const pid = +(b.dataset.pid || 0);
+  const qty = parseFloat((b.querySelector(".in-qty") || {}).value) || 0;
+  const fee = round2(
+    (parseFloat((b.querySelector(".in-freight") || {}).value) || 0)
+    + (parseFloat((b.querySelector(".in-handling") || {}).value) || 0)
+    + (parseFloat((b.querySelector(".in-fee") || {}).value) || 0));
+  if (!(qty <= 0) || fee <= 0) {
+    box.style.display = "none";
+    sel.dataset.pid = "";
+    return;
+  }
+  box.style.display = "";
+  if (!pid) {
+    sel.innerHTML = `<option value="">请先选择商品</option>`;
+    return;
+  }
+  const cur = sel.value;
+  sel.dataset.pid = String(pid);
+  fetchInboundFeeTargets(pid).then((list) => {
+    if (sel.dataset.pid !== String(pid) || box.style.display === "none") return;
+    sel.innerHTML = `<option value="">不指定（等下次同商品入库自动并入）</option>` + list.map((t) => {
+      const f = round2((t.freight || 0) + (t.handling || 0) + (t.fee || 0));
+      return `<option value="${t.id}">${esc(t.code)} · ${esc(t.date)} · ${fmtNum(t.quantity)}${esc(t.unit)}`
+        + `${f ? ` · 已含费用 ${fmtMoney(f)}` : ""}</option>`;
+    }).join("");
+    if (cur && list.some((t) => String(t.id) === cur)) sel.value = cur;
+  });
+}
+
 function calcInboundBlock(el) {
   const b = inBlockOf(el);
   if (!b) return;
@@ -200,11 +249,12 @@ function calcInboundBlock(el) {
     : "正=多付，负=少付；差额自动记「金额调整」其他收支，商品成本不变");
   setHint(".in-freight-hint", fee > 0
     ? (qty > 0
-      ? `批次成本 ¥${(base + fee).toFixed(2)}（商品 ${base.toFixed(2)} + 运费/装卸/手续费 ${fee.toFixed(2)}）· 毛利随销量扣减，并同步记入「其他收支」`
-      : "数量为 0：只把运费/装卸/手续费记入「其他收支」开支，不入库存、不进批次成本")
-    : "计入该批次成本 → 体现在这个品的毛利；并自动记入「其他收支」备查");
+      ? `批次成本 ¥${(base + fee).toFixed(2)}（商品 ${base.toFixed(2)} + 运费/装卸/手续费 ${fee.toFixed(2)}）· 毛利随销量扣减，归档到「其他收支 → 商品运卸费」`
+      : "数量为 0：这笔费用会加到所选入库批次的成本，进商品毛利，不再记「其他收支」开支")
+    : "计入该批次成本 → 体现在这个品的毛利；并归档到「其他收支 → 商品运卸费」备查");
   const factor = p && unit ? (p.conversions || {})[unit] : null;
   setHint(".in-unit-hint", factor ? `1${esc(unit)} = ${fmtNum(factor)} ${esc(p.base_unit)}` : "");
+  refreshInboundFeeLink(b);   // 数量 0 且有费用 → 选择并入哪张入库单
   syncPartialPay(b);   // 应付合计变了：部分付款的比例 / 未付跟着重算（要先算，下面小计才读得到已付）
   renderInboundSum(b); // 本单小计：已付款=实付；部分付款=应付/已付/未付
   updateInboundTotal();
@@ -369,9 +419,10 @@ async function submitInbound() {
     if (!unit) { bad.push(`第 ${no} 行没选单位`); return; }
     const q = isNaN(qty) ? 0 : qty;
     if (q < 0) { bad.push(`第 ${no} 行数量不能为负数`); return; }
-    // 数量 0 = 只记运费/装卸费等开支（不入库存），此时至少要填一项费用
-    if (q <= 0 && feeSum <= 0) { bad.push(`第 ${no} 行数量为 0 时请填运费/装卸费/手续费（只记开支）`); return; }
+    // 数量 0 = 只记运费/装卸费等费用（不入库存），此时要填费用并选择并入哪张入库单
+    if (q <= 0 && feeSum <= 0) { bad.push(`第 ${no} 行数量为 0 时请填运费/装卸费/手续费`); return; }
     if (q > 0 && isNaN(price)) { bad.push(`第 ${no} 行没填单价`); return; }
+    const feeTarget = +((b.querySelector(".in-fee-link") || {}).value || 0) || 0;
     if (!date) { bad.push(`第 ${no} 行没选日期`); return; }
     if (freight < 0 || handling < 0 || fee < 0) { bad.push(`第 ${no} 行运费/装卸费/手续费不能为负`); return; }
     const idx = b.dataset.idx || no;
@@ -391,11 +442,36 @@ async function submitInbound() {
       date, remark: remarkValue("inRemark_" + idx),
       pay_status: payStatus, paid_amount: paidAmount,
       adjust_amount: adjust, freight, handling, fee,
+      fee_for_id: q <= 0 ? feeTarget : null,
     });
     picked.push({ block: b, idx, pay_name: "inPay_" + idx });
   });
   if (bad.length) { toast(bad[0] + (bad.length > 1 ? ` 等 ${bad.length} 处要改` : "")); return; }
   if (!items.length) { toast("请先选商品并填数量（只记运费时数量填 0 并填运费）"); return; }
+
+  // 有数量、且本次也填了费用：查同商品「待摊运费」。
+  // 金额相同 → 弹窗让用户选「跳过待摊那笔」或「两笔都算」；金额不同 → 后端自动两笔相加。
+  const conflicts = [];
+  await Promise.all(items.map(async (it) => {
+    const ownFee = round2((it.freight || 0) + (it.handling || 0) + (it.fee || 0));
+    if (!(it.quantity > 0) || ownFee <= 0) return;
+    try {
+      const d = await api(`/api/inbounds/pending-fees?product_id=${it.product_id}`
+        + `&date=${encodeURIComponent(it.date || "")}&own_fee=${ownFee}`);
+      if (d && d.same) conflicts.push({ it, d });
+    } catch (e) { /* 查不到就按后端默认（相同→跳过）处理 */ }
+  }));
+  if (conflicts.length) {
+    const lines = conflicts.map(({ it, d }) => {
+      const p = PRODUCTS.find((x) => x.id === it.product_id);
+      return `· ${p ? p.name : "商品" + it.product_id}：待摊 ¥${fmtMoney(d.total)}（${(d.codes || []).join("、")}），本次也填了 ¥${fmtMoney(d.own_fee)}`;
+    }).join("\n");
+    const skip = await uiConfirm(
+      `以下商品有相同金额的待摊运费：\n${lines}\n\n`
+      + `点「确定」= 跳过待摊那笔（只算本次这一笔）\n点「取消」= 两笔都计入成本`
+    );
+    conflicts.forEach(({ it }) => { it.pending_fee_mode = skip ? "skip" : "add"; });
+  }
 
   const goods = items.reduce((a, it) => a + it.quantity * it.unit_price, 0);
   const fee = items.reduce((a, it) => a + it.freight + it.handling + it.fee, 0);
@@ -408,6 +484,11 @@ async function submitInbound() {
     const r = await api("/api/inbounds/batch", "POST", { items });
     const tips = [];
     if (r.created) tips.push(`已入库 ${r.created} 张单（货款 ¥${goods.toFixed(2)}${fee ? ` + 运费/装卸/手续费 ¥${fee.toFixed(2)}` : ""}${adj ? ` ${adj > 0 ? "+" : "-"} 调整 ¥${Math.abs(adj).toFixed(2)}` : ""}）`);
+    const pf = r.pending_fees || [];
+    const pfSkip = pf.filter((x) => x.mode === "skip").length;
+    const pfAdd = pf.filter((x) => x.mode === "add");
+    if (pfSkip) tips.push(`已跳过 ${pfSkip} 笔重复的待摊运费`);
+    if (pfAdd.length) tips.push(`已自动并入待摊运费 ${fmtMoney(pfAdd.reduce((a, x) => a + (Number(x.pending_total) || 0), 0))}`);
     if (r.failed_count) tips.push(`${r.failed_count} 行失败`);
     if (items.some((it) => it.pay_status === "unpaid")) tips.push("待付款已进「待付款账单」");
     if (items.some((it) => it.pay_status === "partial")) tips.push("部分付款的未付余额已进「待付款账单」");
@@ -431,6 +512,9 @@ async function submitInbound() {
           const el = b.querySelector("." + cls);
           if (el) el.value = "";
         });
+        const link = b.querySelector(".in-fee-link");
+        if (link) { link.value = ""; link.closest(".in-fee-link-field").style.display = "none"; }
+        IN_FEE_TARGET_CACHE = {};   // 刚建了新单，下次可并入的批次列表要重新取
         clearRemarkField("inRemark_" + p.idx);
         setPay(p.pay_name, "paid");   // 回到默认「已付款」
         const part = b.querySelector(".pay-part");   // 部分付款那组输入也收起来、清空
@@ -504,6 +588,7 @@ function renderInSum(rows, allCount, active, from, to) {
 }
 
 async function loadInbounds() {
+  IN_FEE_TARGET_CACHE = {};   // 列表刷新后「可并入批次」可能有变，下次打开重新取
   const from = $("inDateFrom").value, to = $("inDateTo").value;
   const all = await api(`/api/inbounds?date_from=${from || ""}&date_to=${to || ""}`);
   const kws = splitSearchKeywords($("inSearch")?.value);
@@ -532,9 +617,15 @@ async function loadInbounds() {
       <td class="cb-col"><input type="checkbox" value="${r.id}" ${inSel.has(r.id) ? "checked" : ""} onchange="toggleSel('in',${r.id},this.checked)" /></td>
       <td class="mono">${r.code}${r.is_return ? ' <span class="badge out">退货</span>' : ""}${r.return_of_code ? `<div class="muted" style="font-size:11px;">原单 ${esc(r.return_of_code)}</div>` : ""}${!r.is_return && r.returned_qty > 0 ? ` <span class="badge" title="已退 ${fmtNum(r.returned_qty)}${esc(r.unit)}，还能退 ${fmtNum(r.quantity - r.returned_qty)}${esc(r.unit)}">已退 ${fmtNum(r.returned_qty)}</span>` : ""}${r.is_return ? "" : payTag(r.pay_status)}</td>
       <td><b>${esc(r.product_name)}</b></td>
-      <td>${fmtNum(r.quantity)} ${r.unit}${!(Number(r.quantity) > 0) ? ` <span class="badge" title="数量为 0：只记录运费/装卸费等开支，不入库存">仅开支</span>` : ""}</td>
+      <td>${fmtNum(r.quantity)} ${r.unit}${!(Number(r.quantity) > 0) ? (r.fee_pending
+        ? ` <span class="badge" title="待摊：还没指定批次，等该商品下一次有数量入库时自动并入；下次也填相同金额会提醒是否跳过">待摊·等下次入库</span>`
+        : (r.fee_skipped
+          ? ` <span class="badge" title="与本次入库的运费金额相同，已按你的选择跳过这笔待摊费用（不算成本，也不算其他支出）">已跳过（重复）</span>`
+          : (r.fee_for_code
+            ? ` <span class="badge pack" title="数量为 0：运费/装卸费已并入 ${esc(r.fee_for_code)} 的批次成本，进商品毛利，不再记其他开支">并入 ${esc(r.fee_for_code)}</span>`
+            : ` <span class="badge" title="历史数量为 0 且未指定归属批次：运费仍按其他开支计，未进商品成本">仅开支（历史）</span>`))) : ""}</td>
       <td class="num mono">${fmtMoney(r.unit_price)}/${r.unit}</td>
-      <td class="num mono">${fmtMoney(r.final_amount != null ? r.final_amount : r.total_amount)}${r.adjust_amount ? `<div class="muted" style="font-size:11px;">调整 ${r.adjust_amount > 0 ? "+" : "-"}${fmtMoney(Math.abs(r.adjust_amount))}</div>` : ""}${(r.freight || r.handling || r.fee) ? `<div class="muted" style="font-size:11px;" title="${Number(r.quantity) > 0 ? "已计入批次成本（体现在该品毛利），并同步「其他收支」备查" : "数量为 0：仅记入「其他收支」开支，不入库存成本"}">${[r.freight ? "运费 " + fmtMoney(r.freight) : "", r.handling ? "装卸 " + fmtMoney(r.handling) : "", r.fee ? "手续费 " + fmtMoney(r.fee) : ""].filter(Boolean).join(" · ")}</div>` : ""}${r.pay_status === "partial" ? `<div class="muted" style="font-size:11px;" title="应付合计 ${fmtMoney(r.due_amount)}">已付 ${fmtMoney(r.paid_amount)} · 未付 ${fmtMoney(r.unpaid_amount)}</div>` : ""}${r.compensation ? `<div class="muted" style="font-size:11px;" title="供应商补偿：已记「其他收支 → 供应商补偿」负数行，冲减期间费用、计入财务报表净利">补偿 -${fmtMoney(r.compensation)}</div>` : ""}</td>
+      <td class="num mono">${fmtMoney(r.final_amount != null ? r.final_amount : r.total_amount)}${r.adjust_amount ? `<div class="muted" style="font-size:11px;">调整 ${r.adjust_amount > 0 ? "+" : "-"}${fmtMoney(Math.abs(r.adjust_amount))}</div>` : ""}${(r.freight || r.handling || r.fee) ? `<div class="muted" style="font-size:11px;" title="${Number(r.quantity) > 0 ? "已计入批次成本（体现在该品毛利），并归档到「其他收支 → 商品运卸费」" : (r.fee_pending ? "待摊：等该商品下次有数量入库时自动并入批次成本" : (r.fee_skipped ? "已跳过：与本批入库运费重复，不算成本也不算其他支出" : (r.fee_for_code ? `已并入 ${esc(r.fee_for_code)} 批次成本，进商品毛利` : "历史：未指定归属批次，仅记入其他支出")))}">${[r.freight ? "运费 " + fmtMoney(r.freight) : "", r.handling ? "装卸 " + fmtMoney(r.handling) : "", r.fee ? "手续费 " + fmtMoney(r.fee) : ""].filter(Boolean).join(" · ")}</div>` : ""}${r.pay_status === "partial" ? `<div class="muted" style="font-size:11px;" title="应付合计 ${fmtMoney(r.due_amount)}">已付 ${fmtMoney(r.paid_amount)} · 未付 ${fmtMoney(r.unpaid_amount)}</div>` : ""}${r.compensation ? `<div class="muted" style="font-size:11px;" title="供应商补偿：已记「其他收支 → 供应商补偿」负数行，冲减期间费用、计入财务报表净利">补偿 -${fmtMoney(r.compensation)}</div>` : ""}</td>
       <td>${esc(r.supplier) || "—"}</td>
       <td>${esc(r.operator) || "—"}</td>
       <td>${r.date}</td>
@@ -648,9 +739,11 @@ function editInbound(id) {
   if (!r) { toast("未找到该入库单，请刷新列表"); return; }
   ED_IN_ADJUST = Number(r.adjust_amount) || 0;
   ED_IN = {
-    id, quantity: Number(r.quantity) || 0, unit_price: Number(r.unit_price) || 0,
+    id, product_id: Number(r.product_id) || 0,
+    quantity: Number(r.quantity) || 0, unit_price: Number(r.unit_price) || 0,
     date: r.date || "", total_amount: Number(r.total_amount) || 0,
     freight: Number(r.freight) || 0, handling: Number(r.handling) || 0, fee: Number(r.fee) || 0,
+    fee_for_id: r.fee_for_id || null, fee_for_code: r.fee_for_code || "",
   };
   ED_IN_IMPACT = null;
   ED_IN_IMPACT_KEY = "";
@@ -689,6 +782,12 @@ function editInbound(id) {
         <input id="edInFee" type="number" min="0" step="any" value="${r.fee || ""}" placeholder="0.00" oninput="edInChanged()" />
         <div class="field-hint">选填；付款给供应商产生的转账手续费，同运费计入成本</div>
       </div>
+      <div class="field" id="edInFeeLinkField" style="grid-column:1/-1;${(Number(r.quantity) > 0) ? "display:none;" : ""}">
+        <label>这笔费用计入哪张入库单（可选）</label>
+        <select id="edInFeeLink"></select>
+        <div class="field-hint">不选则先「待摊」，等该商品下次有数量入库时自动并入；下次也填相同金额会提醒是否跳过重复那笔。选了就立即并入该批次成本。</div>
+        <div class="field-hint" id="edInFeeStatus" style="color:var(--amber);"></div>
+      </div>
       <div class="field">
         <label>供应商补偿</label>
         <input id="edInComp" type="number" min="0" step="any" value="${r.compensation || ""}" placeholder="0.00" oninput="edInCompHint()" />
@@ -709,7 +808,48 @@ function editInbound(id) {
     </div>`);
   edInCalc();
   edInCompHint();
+  edInLoadFeeTargets();
+  const feeStatus = $("edInFeeStatus");
+  if (feeStatus) {
+    feeStatus.textContent = r.fee_skipped
+      ? "当前：与同批入库运费重复，已跳过（不计成本、也不计其他支出）。改金额或换批次后会重新计入。"
+      : (r.fee_pending
+        ? "当前：待摊（等该商品下次有数量入库时自动并入）。"
+        : (!r.fee_in_cost && Number(r.quantity) <= 0
+          ? "当前：历史仅开支（未进成本）；保存后会转为待摊，等下次同商品入库自动并入。"
+          : ""));
+  }
   previewInboundEdit(true);   // 打开就先算一遍：是「可快速更改」还是「会影响哪些单」
+}
+
+/** 改单弹窗：数量 0 时加载可并入的入库批次（含当前归属批次） */
+async function edInLoadFeeTargets() {
+  const sel = $("edInFeeLink");
+  if (!sel || !ED_IN) return;
+  if (ED_IN.quantity > 0) { sel.innerHTML = ""; return; }
+  const list = await fetchInboundFeeTargets(ED_IN.product_id);
+  const cur = ED_IN.fee_for_id ? String(ED_IN.fee_for_id) : "";
+  let html = `<option value="">不指定（等下次同商品入库自动并入）</option>`;
+  if (cur && !list.some((t) => String(t.id) === cur) && ED_IN.fee_for_code) {
+    html += `<option value="${cur}">${esc(ED_IN.fee_for_code)} · 当前归属批次</option>`;
+  }
+  html += list.map((t) => {
+    const f = round2((t.freight || 0) + (t.handling || 0) + (t.fee || 0));
+    return `<option value="${t.id}">${esc(t.code)} · ${esc(t.date)} · ${fmtNum(t.quantity)}${esc(t.unit)}`
+      + `${f ? ` · 已含费用 ${fmtMoney(f)}` : ""}</option>`;
+  }).join("");
+  sel.innerHTML = html;
+  sel.value = cur;   // 没挂批次 = 待摊，保持「不指定」
+}
+
+/** 改单弹窗：数量>0 时隐藏「并入哪张入库单」 */
+function edInRefreshFeeLink() {
+  const box = $("edInFeeLinkField");
+  if (!box || !ED_IN) return;
+  const { qty } = edInQtyPrice();
+  const fee = (parseFloat($("edInFreight")?.value) || 0)
+    + (parseFloat($("edInHandling")?.value) || 0) + (parseFloat($("edInFee")?.value) || 0);
+  box.style.display = (qty <= 0 && fee > 0) ? "" : "none";
 }
 
 /** 弹窗里的数量 / 单价（按单据单位） */
@@ -725,6 +865,7 @@ function edInTotal() {
 }
 /** 数量/单价/日期改动：刷新成本提示，并防抖核算影响范围 */
 function edInChanged() {
+  edInRefreshFeeLink();
   edInCalc();
   clearTimeout(ED_IN_TIMER);
   ED_IN_TIMER = setTimeout(() => previewInboundEdit(true), 400);
@@ -739,7 +880,8 @@ async function previewInboundEdit(silent) {
   const handling = parseFloat($("edInHandling")?.value) || 0;
   const fee = parseFloat($("edInFee")?.value) || 0;
   const feeSum = round2(freight + handling + fee);
-  const feeOnly = !(ED_IN.quantity > 0);   // 原单就是零数量的「只记开支」单
+  const feeLink = +(($("edInFeeLink") || {}).value || 0) || 0;
+  const feeOnly = !(ED_IN.quantity > 0);   // 原单就是零数量的「只记运费」单
   let err = "";
   if (!(qty >= 0)) err = "数量不能为负数";
   else if (price < 0) err = "单价不能为负数";
@@ -752,12 +894,13 @@ async function previewInboundEdit(silent) {
     return null;
   }
   const date = $("edInDate")?.value || "";
-  const key = `${qty}|${price}|${date}|${freight}|${handling}|${fee}`;
+  const key = `${qty}|${price}|${date}|${freight}|${handling}|${fee}|${feeLink}`;
   if (key === ED_IN_IMPACT_KEY && ED_IN_IMPACT) return ED_IN_IMPACT;
   box.innerHTML = `<div class="muted" style="font-size:12px;padding:6px 0;">正在核算影响范围…</div>`;
   try {
     const r = await api(`/api/inbounds/${ED_IN.id}/impact?quantity=${qty}&unit_price=${price}`
-      + `&date=${encodeURIComponent(date)}&freight=${freight}&handling=${handling}&fee=${fee}`);
+      + `&date=${encodeURIComponent(date)}&freight=${freight}&handling=${handling}&fee=${fee}`
+      + `&fee_for_id=${qty <= 0 ? feeLink : 0}`);
     ED_IN_IMPACT = r;
     ED_IN_IMPACT_KEY = key;
     renderInboundImpact(r);
@@ -834,9 +977,9 @@ function edInCalc() {
     + (parseFloat($("edInFee")?.value) || 0);
   el.innerHTML = fee > 0
     ? (total > 0
-      ? `批次成本 = 货款 ${fmtMoney(total)} + 运费/装卸/手续费 ${fmtMoney(fee)} = <b>${fmtMoney(total + fee)}</b>（按 FIFO 随销量扣减，同步更新该品毛利与「其他收支」）`
-      : `数量为 0：运费/装卸/手续费 <b>${fmtMoney(fee)}</b> 只记「其他收支」开支，不入库存、不进批次成本`)
-    : "不填=没有运费/装卸/手续费（对应「其他收支」里的运费、装卸费、转账手续费记录会一并清掉）";
+      ? `批次成本 = 货款 ${fmtMoney(total)} + 运费/装卸/手续费 ${fmtMoney(fee)} = <b>${fmtMoney(total + fee)}</b>（按 FIFO 随销量扣减，更新该品毛利并归档到「商品运卸费」）`
+      : `数量为 0：运费/装卸/手续费 <b>${fmtMoney(fee)}</b> 会加到所选入库批次的成本，进商品毛利，不再记「其他收支」`)
+    : "不填=没有运费/装卸/手续费（对应「其他收支 → 商品运卸费」里的记录会一并清掉）";
   // 运费/装卸费/手续费改了，部分付款的应付合计跟着变（已付金额不动，未付/比例重算）
   const box = document.querySelector("#modalBox .pay-part");
   if (box) {
@@ -854,7 +997,8 @@ async function saveInboundEdit(id) {
   const handling = parseFloat($("edInHandling").value) || 0;
   const fee = parseFloat($("edInFee")?.value) || 0;
   if (freight < 0 || handling < 0 || fee < 0) { toast("运费 / 装卸费 / 手续费不能为负数"); return; }
-  // 数量 0 = 只记开支：只允许原本就是零数量的单，且必须留一项费用
+  const feeLink = +($("edInFeeLink")?.value || 0) || 0;
+  // 数量 0 = 只记运费：只允许原本就是零数量的单，且必须留一项费用 + 选择并入哪张入库单
   const feeOnly = !!ED_IN && !(ED_IN.quantity > 0);
   if (qty === 0) {
     if (!feeOnly) { toast("已有库存的入库单数量必须大于 0；要撤销这笔入库请删除该单"); return; }
@@ -867,9 +1011,10 @@ async function saveInboundEdit(id) {
     && (Math.abs(freight - ED_IN.freight) > 1e-9
       || Math.abs(handling - ED_IN.handling) > 1e-9
       || Math.abs(fee - ED_IN.fee) > 1e-9);
-  // 改数量/单价/日期/费用：保存前再核算一次影响范围，有受影响的订单就先让用户确认
+  const feeLinkChanged = !!ED_IN && feeOnly && String(feeLink) !== String(ED_IN.fee_for_id || "");
+  // 改数量/单价/日期/费用/归属批次：保存前再核算一次影响范围，有受影响的订单就先让用户确认
   let impact = null;
-  if (qtyChanged || dateChanged || feeChanged) {
+  if (qtyChanged || dateChanged || feeChanged || feeLinkChanged) {
     impact = await previewInboundEdit(false);
     if (!impact) { toast("影响核算失败，请重试"); return; }
     const warnTxt = (impact.warnings || []).join("；");
@@ -899,6 +1044,7 @@ async function saveInboundEdit(id) {
     const payload = {
       supplier: $("edInSupplier").value, date, pay_status: payStatus, paid_amount: paidAmount,
       freight, handling, fee, compensation,
+      fee_for_id: qty <= 0 ? feeLink : 0,
     };
     if (qtyChanged) { payload.quantity = qty; payload.unit_price = price; }
     await api(`/api/inbounds/${id}`, "PUT", payload);

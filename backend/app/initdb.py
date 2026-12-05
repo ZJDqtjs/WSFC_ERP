@@ -3,6 +3,7 @@
 从 main.py 抽出的公共逻辑，供启动（奥斯迪仓 + 当前仓）与新建分仓复用。
 """
 import re
+from datetime import datetime
 
 from sqlalchemy import or_, select, text
 from sqlalchemy.engine import Engine
@@ -10,8 +11,14 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .auth import ensure_seed_users
 from .database import Base, DATA_DIR, get_engine, get_sessionmaker
-from .models import Deduction, FinanceRecord, Outbound, OutboundLine, PackRule, Product, User, WarehouseIn, WarehouseProduct
-from .services import recompute_product, seed_units
+from .models import (
+    Deduction, FinanceRecord, Inbound, Outbound, OutboundLine,
+    PackRule, Product, User, WarehouseIn, WarehouseProduct,
+)
+from .services import (
+    recompute_product, seed_units,
+    sync_inbound_batch_movement, sync_inbound_fee_expenses,
+)
 
 
 def migrate(engine: Engine, maker: sessionmaker, key: str = "") -> None:
@@ -462,6 +469,8 @@ def ensure_schema(key: str) -> None:
     eng = get_engine(key)
     Base.metadata.create_all(bind=eng)
     ensure_columns(eng)
+    # 历史「数量 0 运费单」并入批次：每个分仓都跑一次（幂等，有标记文件）
+    _link_fee_only_inbounds_once(get_sessionmaker(key), key)
 
 
 # 付款状态相关新增列：所有分仓都要补（见 ensure_schema / migrate）
@@ -484,6 +493,10 @@ _EXTRA_COLUMNS = {
         ("compensation", "FLOAT DEFAULT 0"),
         # 转账手续费：付款给供应商产生的手续费，同运费/装卸费（计入到岸成本 + 镜像记其他收支备查）
         ("fee", "FLOAT DEFAULT 0"),
+        # 数量为 0 的运费单：费用并入哪张有数量的入库单（目标批次的到岸成本，随 FIFO 进商品毛利）
+        ("fee_for_id", "INTEGER"),
+        # 这笔运费是否计入批次成本：1=计入（已并入/待摊）；0=历史仅开支或重复被跳过
+        ("fee_in_cost", "BOOLEAN DEFAULT 0"),
         # 采购退货（退给供应商）：数量/金额记负数、库存按 FIFO 出库，见 services.create_purchase_return
         ("is_return", "BOOLEAN DEFAULT 0"),
         ("return_of_id", "INTEGER"),
@@ -628,3 +641,112 @@ def init_warehouse(key: str, copy_users_from: str | None = None, seed_catalog: b
         db.close()
     _fifo_recompute_once(maker, key)
     _migrate_warehouse_bag_weight(maker, key)
+    _link_fee_only_inbounds_once(maker, key)
+
+
+# 历史「数量 0 只记运费」入库单 → 并入同商品最近一张有数量入库单一事，只跑一次。
+# 新版录入时可以不选批次（挂待摊，等下次同商品入库自动并入）；这个回填只处理历史遗留数据。
+_FEE_LINK_VERSION = "v2"
+
+
+def _link_fee_only_inbounds_once(maker: sessionmaker, key: str) -> None:
+    """把历史数量 0 的运费单自动挂到同商品最近的有数量入库单上（幂等，按分仓一次）。
+
+    v2：同时补 fee_in_cost 标记（历史已挂靠的记为 1，没找到批次的保持 0=仍按其他支出口径）。
+    新版创建的「待摊」单（fee_in_cost=1、fee_for_id 为空）不会被这里提前挂走。
+    """
+    marker = DATA_DIR / f".link_fee_only_{_FEE_LINK_VERSION}_{key or 'default'}"
+    if marker.exists():
+        return
+    db = maker()
+    try:
+        rows = list(db.execute(
+            select(Inbound).where(
+                Inbound.quantity_base <= 0,
+                Inbound.is_return.is_(False),
+            )
+        ).scalars())
+        targets: dict[int, list] = {}
+        target_ids: set[int] = set()
+
+        def _day(s: str):
+            try:
+                return datetime.strptime(s or "", "%Y-%m-%d").date()
+            except Exception:
+                return datetime.min.date()
+
+        # 第一遍：历史已经挂靠过的，补 fee_in_cost=1（v1 升级上来的数据）
+        for rec in rows:
+            if rec.fee_for_id:
+                rec.fee_in_cost = True
+                target_ids.add(rec.fee_for_id)
+                db.flush()
+                sync_inbound_fee_expenses(
+                    db, rec, rec.product.name if rec.product else "",
+                    {"pay_status": rec.pay_status or "paid", "paid_at": rec.paid_at or ""},
+                )
+        db.flush()
+        db.commit()   # 先把「历史已挂靠」标记落库：后面即使失败，下次启动也不会把已挂费用弄丢
+
+        # 第二遍：历史「仅开支」单（fee_in_cost=0、没挂批次）自动找最近的有数量批次。
+        # fee_in_cost=1 且没挂批次 = 新版待摊单，留给下一次入库处理，不在这里提前挂。
+        for rec in rows:
+            if rec.fee_for_id or bool(rec.fee_in_cost):
+                continue
+            fee = round(
+                float(rec.freight or 0.0) + float(rec.handling or 0.0) + float(rec.fee or 0.0), 2
+            )
+            if fee <= 0:
+                continue
+            if rec.product_id not in targets:
+                targets[rec.product_id] = list(db.execute(
+                    select(Inbound).where(
+                        Inbound.product_id == rec.product_id,
+                        Inbound.quantity_base > 0,
+                        Inbound.is_return.is_(False),
+                    )
+                ).scalars())
+            cands = targets[rec.product_id]
+            if not cands:
+                # 找不到批次：保持历史「仅开支」口径，钱仍按其他支出计
+                rec.fee_in_cost = False
+                sync_inbound_fee_expenses(
+                    db, rec, rec.product.name if rec.product else "",
+                    {"pay_status": rec.pay_status or "paid", "paid_at": rec.paid_at or ""},
+                )
+                continue
+            rec_day = _day(rec.date)
+            best = min(
+                cands,
+                key=lambda t: (
+                    abs((_day(t.date) - rec_day).days),
+                    0 if (t.date or "") >= (rec.date or "") else 1,
+                    t.id,
+                ),
+            )
+            rec.fee_for_id = best.id
+            rec.fee_in_cost = True
+            db.flush()
+            sync_inbound_fee_expenses(
+                db, rec, rec.product.name if rec.product else "",
+                {"pay_status": rec.pay_status or "paid", "paid_at": rec.paid_at or ""},
+            )
+            target_ids.add(best.id)
+
+        # 统一重算受影响的批次（金额由 linked_fee_total 重算，重复调用不会叠加）
+        db.flush()
+        db.commit()   # 先把挂靠关系落库，再重算批次；重算失败下次启动还能补
+        for tid in target_ids:
+            target = db.get(Inbound, tid)
+            if target and float(target.quantity_base or 0.0) > 0:
+                sync_inbound_batch_movement(db, target)
+        db.commit()
+        try:
+            marker.write_text("done\n", encoding="utf-8")
+        except OSError:
+            pass
+    except Exception as e:  # 回填失败不影响启动；下次启动重试（已挂靠的行会跳过）
+        print("[迁移] 历史仅开支运费并入批次失败:", e)
+        db.rollback()
+    finally:
+        db.close()
