@@ -201,19 +201,160 @@ let reportInited = false;
    现在排序/筛选仍作用于完整数组，只是分批渲染，且筛选只重渲染、不再打接口。 */
 const FIN_PAGE = 300;
 // rows = 已从后端加载的流水；limit = 本地渲染窗口；total = 后端总条数（分页拉取）
-const FIN = { rows: [], wh: false, limit: FIN_PAGE, total: 0, qs: "" };
+const FIN = { rows: [], wh: false, limit: FIN_PAGE, total: 0, qs: "", view: "group", type: "all" };
+
+function finSetView(v) {
+  FIN.view = v || "group";
+  const seg = $("finViewSeg");
+  if (seg) seg.querySelectorAll(".seg-item").forEach((b) => b.classList.toggle("active", b.dataset.view === FIN.view));
+  FIN.limit = FIN_PAGE;
+  renderFinanceTable();
+}
+
+function finSetType(t) {
+  FIN.type = t || "all";
+  const seg = $("finTypeSeg");
+  if (seg) seg.querySelectorAll(".seg-item").forEach((b) => b.classList.toggle("active", b.dataset.type === FIN.type));
+  FIN.limit = FIN_PAGE;
+  renderFinanceTable();
+}
+
+function finDrill(kw, type) {
+  if ($("repSearch")) $("repSearch").value = kw || "";
+  if (type) finSetType(type);
+  finSetView("detail");
+}
 
 function renderFinanceTable() {
   const ft = $("financeTable");
   if (!ft) return;
   const kws = splitSearchKeywords($("repSearch")?.value);
   let rows = FIN.rows;
-  if (kws.length) rows = rows.filter((f) => searchHit([f.category, f.product_name, f.remark, f.operator, f.type, f.warehouse].join(" "), kws));
+  if (FIN.type === "income") rows = rows.filter((f) => f.type === "income");
+  else if (FIN.type === "expense") rows = rows.filter((f) => f.type !== "income");
+  else if (FIN.type === "manual") rows = rows.filter((f) => f.ref_type === "manual");
+  if (kws.length) rows = rows.filter((f) => searchHit([f.category, f.product_name, f.remark, f.operator, f.type, f.warehouse, f.date].join(" "), kws));
+
+  // 顶部收支摘要条
+  let incSum = 0, incCnt = 0, expSum = 0, expCnt = 0;
+  rows.forEach((f) => {
+    const a = Number(f.amount) || 0;
+    if (f.type === "income") { incSum += a; incCnt++; }
+    else { expSum += a; expCnt++; }
+  });
+  const netSum = incSum - expSum;
+  const moreRemote = Math.max(0, FIN.total - FIN.rows.length);
+  const sumBar = $("finSumBar");
+  if (sumBar) {
+    if (FIN.rows.length || FIN.total) {
+      sumBar.style.display = "";
+      sumBar.innerHTML =
+        `<span>收入 <b style="color:var(--green)">+${fmtMoney(incSum)}</b> <span class="muted">(${fmtNum(incCnt)} 笔)</span></span>`
+        + `<span>支出 <b style="color:var(--red)">-${fmtMoney(expSum)}</b> <span class="muted">(${fmtNum(expCnt)} 笔)</span></span>`
+        + `<span class="pay-sum-total">净流入 <b style="color:${netSum >= 0 ? "var(--green)" : "var(--red)"}">${netSum >= 0 ? "+" : "-"}${fmtMoney(Math.abs(netSum))}</b></span>`
+        + `<span class="grow"></span>`
+        + (moreRemote > 0
+          ? `<span class="muted">当前基于已加载 ${fmtNum(FIN.rows.length)} / 共 ${fmtNum(FIN.total)} 条</span> <button class="btn sm secondary" onclick="finAll()">加载全部精准汇总</button>`
+          : `<span class="muted">共 ${fmtNum(rows.length)} 条</span>`);
+    } else {
+      sumBar.style.display = "none";
+    }
+  }
+
+  // ---- 视图 1：分类/商品汇总（默认，消除相同单价流水刷屏） ----
+  if (FIN.view === "group") {
+    const map = new Map();
+    rows.forEach((f) => {
+      const k = `${FIN.wh ? (f.warehouse || "") + "|" : ""}${f.type}|${f.category || ""}|${f.product_name || ""}`;
+      if (!map.has(k)) {
+        map.set(k, {
+          warehouse: f.warehouse || "", type: f.type, category: f.category || "—",
+          product_name: f.product_name || "—", count: 0, amount: 0,
+        });
+      }
+      const g = map.get(k);
+      g.count += 1;
+      g.amount += Number(f.amount) || 0;
+    });
+    const groups = [...map.values()].sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount));
+    const cols = FIN.wh ? 8 : 7;
+    ft.innerHTML = `<thead><tr>
+      ${FIN.wh ? "<th>分仓</th>" : ""}
+      <th style="width:72px;">类型</th>
+      <th>分类</th>
+      <th>商品 / 项目</th>
+      <th class="num" style="width:84px;">笔数</th>
+      <th class="num">单均金额</th>
+      <th class="num">合计金额</th>
+      <th style="width:120px;">占比</th>
+    </tr></thead><tbody>` +
+      groups.map((g) => {
+        const isInc = g.type === "income";
+        const base = isInc ? (incSum || 1) : (expSum || 1);
+        const pct = Math.min(100, Math.abs(g.amount) / Math.abs(base) * 100);
+        const avg = g.count ? g.amount / g.count : 0;
+        const drillKw = g.product_name !== "—" ? g.product_name : g.category;
+        return `<tr class="grp-row" onclick="finDrill('${esc(drillKw)}','${isInc ? "income" : "expense"}')" title="点击查看该项逐笔明细">
+          ${FIN.wh ? `<td>${esc(g.warehouse) || "—"}</td>` : ""}
+          <td>${isInc ? '<span class="badge income">收入</span>' : '<span class="badge expense">支出</span>'}</td>
+          <td>${esc(g.category)}</td>
+          <td><b>${esc(g.product_name)}</b></td>
+          <td class="num mono">${fmtNum(g.count)} 笔</td>
+          <td class="num mono muted">${fmtMoney(avg)}</td>
+          <td class="num mono" style="font-weight:600;color:${isInc ? "var(--green)" : "var(--red)"}">${isInc ? "+" : "-"}${fmtMoney(Math.abs(g.amount))}</td>
+          <td class="mono"><span class="grp-pct-bar"><i style="width:${Math.max(2, pct).toFixed(1)}%;background:${isInc ? "var(--green)" : "var(--red)"}"></i></span>${pct.toFixed(1)}%</td>
+        </tr>`;
+      }).join("") + `</tbody>`;
+    if (!groups.length) ft.innerHTML = `<tr><td colspan="${cols}" class="empty">本期无财务流水</td></tr>`;
+    ft._rows = groups;
+    ft._render = renderFinanceTable;
+    return;
+  }
+
+  // ---- 视图 2：按日汇总 ----
+  if (FIN.view === "day") {
+    const map = new Map();
+    rows.forEach((f) => {
+      const d = f.date || "—";
+      if (!map.has(d)) map.set(d, { date: d, inc: 0, incN: 0, exp: 0, expN: 0 });
+      const g = map.get(d);
+      const a = Number(f.amount) || 0;
+      if (f.type === "income") { g.inc += a; g.incN++; }
+      else { g.exp += a; g.expN++; }
+    });
+    const days = [...map.values()].sort((a, b) => (a.date < b.date ? 1 : -1));
+    ft.innerHTML = `<thead><tr>
+      <th>日期</th>
+      <th class="num">收入笔数</th>
+      <th class="num">当日收入</th>
+      <th class="num">支出笔数</th>
+      <th class="num">当日支出</th>
+      <th class="num">当日净流入</th>
+      <th style="width:90px;"></th>
+    </tr></thead><tbody>` +
+      days.map((d) => {
+        const net = d.inc - d.exp;
+        return `<tr class="grp-row" onclick="finDrill('${esc(d.date)}','all')">
+          <td class="mono"><b>${esc(d.date)}</b></td>
+          <td class="num mono muted">${fmtNum(d.incN)}</td>
+          <td class="num mono" style="color:var(--green)">+${fmtMoney(d.inc)}</td>
+          <td class="num mono muted">${fmtNum(d.expN)}</td>
+          <td class="num mono" style="color:var(--red)">-${fmtMoney(d.exp)}</td>
+          <td class="num mono" style="font-weight:600;color:${net >= 0 ? "var(--green)" : "var(--red)"}">${net >= 0 ? "+" : "-"}${fmtMoney(Math.abs(net))}</td>
+          <td class="right"><button type="button" class="detail-toggle">明细 →</button></td>
+        </tr>`;
+      }).join("") + `</tbody>`;
+    if (!days.length) ft.innerHTML = `<tr><td colspan="7" class="empty">本期无财务流水</td></tr>`;
+    ft._rows = days;
+    ft._render = renderFinanceTable;
+    return;
+  }
+
+  // ---- 视图 3：逐笔明细（保留原窗口化渲染） ----
   rows = applyTableSort(ft, rows);
   const cols = FIN.wh ? 9 : 8;
   const shown = rows.slice(0, FIN.limit);
-  const moreLocal = Math.max(0, rows.length - shown.length);          // 本地已加载但还没渲染出来的
-  const moreRemote = Math.max(0, FIN.total - FIN.rows.length);       // 后端还有、本地没拉的
+  const moreLocal = Math.max(0, rows.length - shown.length);
   ft.innerHTML = `<thead><tr>
     ${FIN.wh ? "<th>分仓</th>" : ""}
     <th>类型</th>
@@ -240,8 +381,6 @@ function renderFinanceTable() {
       : "") + `</tbody>`;
   if (!rows.length) ft.innerHTML = `<tr><td colspan="${cols}" class="empty">本期无财务流水</td></tr>`;
   ft._rows = rows;
-  // 点表头排序：首屏只拉了 300 条，只排这一屏会像「排序没生效」，所以先把剩下的补全再排；
-  // 后端整月结果已在 60 秒缓存里，续拉只是传输。
   ft._render = async () => {
     FIN.limit = FIN_PAGE;
     if (FIN.total > FIN.rows.length) {
@@ -254,8 +393,6 @@ function renderFinanceTable() {
     }
     renderFinanceTable();
   };
-  const hint = $("repFinHint");
-  if (hint) hint.textContent = rows.length ? (kws.length ? `匹配 ${rows.length} / ${FIN.rows.length} 条` : `共 ${rows.length} 条`) : "";
 }
 
 /** 再显示一批：本地还有就直接渲染；本地没有了就向后端按 offset 续拉一批。 */

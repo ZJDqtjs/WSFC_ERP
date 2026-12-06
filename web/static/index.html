@@ -353,12 +353,29 @@
                 <select id="mvProduct" onchange="mvResetPage(); loadMovements()"><option value="0">全部商品</option></select>
                 <input id="mvDateFrom" type="date" /><span class="muted">至</span><input id="mvDateTo" type="date" />
                 <input id="mvSearch" placeholder="筛选流水…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="onMvSearch()" />
-                <label class="check-inline" title="把同一商品、同一扣减量的出库行合并显示">
-                  <input type="checkbox" id="mvMergeOut" checked onchange="mvResetPage(); loadMovements()" /> 合并出库
-                </label>
                 <button class="btn" onclick="mvResetPage(); loadMovements()">查询</button>
+                <div class="grow"></div>
+                <div class="seg" id="mvViewSeg" style="margin-bottom:0;">
+                  <button class="seg-item active" data-view="summary" onclick="mvSetView('summary')">汇总视图</button>
+                  <button class="seg-item" data-view="detail" onclick="mvSetView('detail')">逐笔明细</button>
+                </div>
               </div>
               <div id="mvChart"></div>
+              <div class="toolbar" style="margin-top:12px;margin-bottom:10px;">
+                <div class="seg" id="mvTypeSeg" style="margin-bottom:0;">
+                  <button class="seg-item active" data-type="real" onclick="mvSetType('real')">真实库存</button>
+                  <button class="seg-item" data-type="all" onclick="mvSetType('all')">全部</button>
+                  <button class="seg-item" data-type="in" onclick="mvSetType('in')">入库</button>
+                  <button class="seg-item" data-type="out" onclick="mvSetType('out')">出库/消耗</button>
+                  <button class="seg-item" data-type="work" onclick="mvSetType('work')">工作量</button>
+                </div>
+                <label class="check-inline" id="mvMergeWrap" style="display:none;" title="把同一商品、同一扣减量的出库行合并显示">
+                  <input type="checkbox" id="mvMergeOut" checked onchange="mvResetPage(); loadMovements()" /> 合并出库
+                </label>
+                <div class="grow"></div>
+                <span class="muted" id="mvSummaryHint" style="font-size:12.5px;"></span>
+              </div>
+              <div class="pay-sum" id="mvSumBar" style="display:none;"></div>
               <div class="table-wrap"><table id="mvTable"></table></div>
               <div id="mvPager" class="pager"></div>
             </div>
@@ -921,11 +938,23 @@
               <div class="card">
                 <div class="card-head">
                   <h3>财务流水</h3>
-                  <span id="repFinHint" class="muted"></span>
+                  <div class="seg" id="finViewSeg" style="margin-bottom:0;">
+                    <button class="seg-item active" data-view="group" onclick="finSetView('group')">分类商品汇总</button>
+                    <button class="seg-item" data-view="day" onclick="finSetView('day')">按日汇总</button>
+                    <button class="seg-item" data-view="detail" onclick="finSetView('detail')">逐笔明细</button>
+                  </div>
+                  <div class="seg" id="finTypeSeg" style="margin-bottom:0;">
+                    <button class="seg-item active" data-type="all" onclick="finSetType('all')">全部</button>
+                    <button class="seg-item" data-type="income" onclick="finSetType('income')">仅收入</button>
+                    <button class="seg-item" data-type="expense" onclick="finSetType('expense')">仅支出</button>
+                    <button class="seg-item" data-type="manual" onclick="finSetType('manual')">手工记账</button>
+                  </div>
                   <div class="grow"></div>
-                  <input id="repSearch" placeholder="筛选分类 / 商品 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="finSearchInput()" style="width:240px;" />
+                  <input id="repSearch" placeholder="筛选分类 / 商品 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="finSearchInput()" style="width:210px;" />
                   <button class="btn sm" onclick="openFinanceModal()">＋ 手动记账</button>
                 </div>
+                <div class="pay-sum" id="finSumBar" style="display:none;"></div>
+                <span id="repFinHint" class="muted" style="display:none;"></span>
                 <div class="table-wrap"><table id="financeTable"></table></div>
               </div>
             </div>
