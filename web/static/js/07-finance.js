@@ -956,6 +956,7 @@ function renderReportGoods() {
     pt.innerHTML = `<tr><td class="empty" colspan="10">${all.length ? `没有匹配「${esc(kw)}」的商品，换个关键词试试` : "本期无销售"}</td></tr>`;
     pt._rows = [];
     pt._render = renderReportGoods;
+    if (REP_SPEC_DATA) renderSpecView();
     return;
   }
   const sum = prodRows.reduce((a, p) => {
@@ -1030,6 +1031,7 @@ function renderReportGoods() {
     </tr></tfoot>`;
   pt._rows = prodRows;
   pt._render = renderReportGoods;   // 点表头排序 / 再输入关键词都只重渲染这张表
+  if (REP_SPEC_DATA) renderSpecView();
 }
 /** 清空商品名称筛选 */
 function clearRepGoodsKw() {
@@ -1038,46 +1040,295 @@ function clearRepGoodsKw() {
   renderReportGoods();
 }
 
-/** 出库明细：每天 × 每种规格卖了多少单（含代发行的代发数量/代发成本） */
+let REP_SPEC_DATA = null;
+let REP_SPEC_VIEW = "rank";       // "rank" 规格排行 | "day" 按日汇总
+let REP_SPEC_TYPE = "all";        // "all" 全部 | "self" 自发 | "dropship" 代发
+let REP_SPEC_EXPANDED = new Set();
+
+function repSpecSetView(v) {
+  REP_SPEC_VIEW = v || "rank";
+  REP_SPEC_EXPANDED.clear();
+  document.querySelectorAll("#repSpecViewSeg .seg-item").forEach((b) =>
+    b.classList.toggle("active", b.dataset.view === REP_SPEC_VIEW));
+  renderSpecView();
+}
+
+function repSpecSetType(t) {
+  REP_SPEC_TYPE = t || "all";
+  REP_SPEC_EXPANDED.clear();
+  document.querySelectorAll("#repSpecTypeSeg .seg-item").forEach((b) =>
+    b.classList.toggle("active", b.dataset.type === REP_SPEC_TYPE));
+  renderSpecView();
+}
+
+function repSpecToggle(key) {
+  if (REP_SPEC_EXPANDED.has(key)) REP_SPEC_EXPANDED.delete(key);
+  else REP_SPEC_EXPANDED.add(key);
+  renderSpecView();
+}
+
+/** 规格出库排行 & 按日汇总：替代原横向 49 列大矩阵，自动联动上方 #repGoodsKw 筛选 */
 async function renderSalesBySpec(from, to, whQs) {
   const t = $("repSpecTable");
   if (!t) return;
   try {
     const d = await api(`/api/report/sales-by-spec?date_from=${from || ""}&date_to=${to || ""}${whQs || ""}`);
-    const specs = d.specs || [];
-    const rows = d.rows || [];
-    const tot = d.totals || {};
-    const hint = $("repSpecHint");
-    if (hint) {
-      const drop = (tot.dropship_qty || tot.dropship_cogs)
-        ? ` · 其中代发 ${fmtNum(tot.dropship_qty)} / 代发成本 ${fmtMoney(tot.dropship_cogs)}`
-        : "";
-      hint.textContent = `共 ${tot.days || 0} 天 · ${tot.orders || 0} 单 · ${specs.length} 种规格${drop}`
-        + " · 含全部出库单（不区分是否已收款）";
-    }
-    if (!rows.length) {
-      t.innerHTML = `<tr><td class="empty">本期无出库</td></tr>`;
-      return;
-    }
-    const cellTd = (c) => (c
-      ? `<td class="num mono">${c.orders} 单<div class="muted" style="font-size:11px;">${fmtNum(c.qty)}${esc(c.unit)}${c.dropship_qty ? ` · 代发${fmtNum(c.dropship_qty)}` : ""}</div></td>`
-      : `<td class="num mono">—</td>`);
-    t.innerHTML = `<thead><tr><th>日期</th>` +
-      specs.map((s) => `<th class="num">${esc(s.name)}${s.dropship_qty ? ' <span class="badge income">代发</span>' : ""}<div class="muted" style="font-size:11px;font-weight:400;">${s.orders} 单 · ${fmtNum(s.qty)}${esc(s.unit)}${s.dropship_qty ? ` · 代发${fmtNum(s.dropship_qty)}` : ""}</div></th>`).join("") +
-      `<th class="num">当天单数</th><th class="num">当天数量</th><th class="num">当天金额</th><th class="num">代发数量</th><th class="num">代发成本</th></tr></thead><tbody>` +
-      rows.map((r) => `<tr><td class="mono">${esc(r.date)}</td>` +
-        specs.map((s) => cellTd(r.cells[s.name])).join("") +
-        `<td class="num mono"><b>${r.orders}</b></td><td class="num mono">${fmtNum(r.qty)}</td><td class="num mono">${fmtMoney(r.amount)}</td>
-         <td class="num mono" style="color:var(--danger)">${r.dropship_qty ? fmtNum(r.dropship_qty) : "—"}</td>
-         <td class="num mono" style="color:var(--danger)">${r.dropship_cogs ? fmtMoney(r.dropship_cogs) : "—"}</td></tr>`).join("") +
-      `</tbody><tfoot><tr><td><b>合计</b></td>` +
-      specs.map((s) => `<td class="num mono"><b>${s.orders} 单</b><div class="muted" style="font-size:11px;font-weight:400;">${fmtNum(s.qty)}${esc(s.unit)}</div></td>`).join("") +
-      `<td class="num mono"><b>${tot.orders || 0}</b></td><td class="num mono"><b>${fmtNum(tot.qty)}</b></td><td class="num mono"><b>${fmtMoney(tot.amount)}</b></td>
-       <td class="num mono"><b>${tot.dropship_qty ? fmtNum(tot.dropship_qty) : "—"}</b></td>
-       <td class="num mono"><b>${tot.dropship_cogs ? fmtMoney(tot.dropship_cogs) : "—"}</b></td></tr></tfoot>`;
+    REP_SPEC_DATA = d || { specs: [], rows: [], totals: {} };
+    REP_SPEC_EXPANDED.clear();
+    renderSpecView();
   } catch (e) {
+    REP_SPEC_DATA = null;
+    const sb = $("repSpecSumBar");
+    if (sb) sb.style.display = "none";
     t.innerHTML = `<tr><td class="empty">加载失败：${esc(e.message)}</td></tr>`;
   }
+}
+
+function renderSpecView() {
+  const t = $("repSpecTable");
+  const sb = $("repSpecSumBar");
+  if (!t) return;
+  const d = REP_SPEC_DATA;
+  if (!d) return;
+  const allSpecs = d.specs || [];
+  const rows = d.rows || [];
+  const tot = d.totals || {};
+
+  if (!rows.length || !allSpecs.length) {
+    if (sb) sb.style.display = "none";
+    t.innerHTML = `<tr><td class="empty">本期无出库</td></tr>`;
+    return;
+  }
+
+  const kwEl = $("repGoodsKw");
+  const kw = ((kwEl && kwEl.value) || "").trim();
+  const kws = splitSearchKeywords(kw);
+
+  const specMatches = (s) => {
+    const qty = Number(s.qty) || 0;
+    const dropQty = Number(s.dropship_qty) || 0;
+    const selfQty = Math.max(0, qty - dropQty);
+    if (REP_SPEC_TYPE === "self" && selfQty <= 0) return false;
+    if (REP_SPEC_TYPE === "dropship" && dropQty <= 0) return false;
+    if (kws.length) {
+      const wayText = dropQty > 0 ? (selfQty > 0 ? "自发 代发" : "代发") : "自发 库存出库";
+      if (!searchHit(`${s.name || ""} ${wayText}`, kws)) return false;
+    }
+    return true;
+  };
+
+  const specs = allSpecs.filter(specMatches).sort((a, b) => (Number(b.orders) || 0) - (Number(a.orders) || 0));
+  const specSet = new Set(specs.map((s) => s.name));
+  const daysCount = Number(tot.days) || rows.length || 1;
+
+  // 汇总条
+  const totQty = Number(tot.qty) || 0;
+  const totDropQty = Number(tot.dropship_qty) || 0;
+  const totSelfQty = Math.max(0, totQty - totDropQty);
+  const dropRate = totQty ? ((totDropQty / totQty) * 100).toFixed(1) : "0.0";
+  const filtOrders = specs.reduce((a, s) => a + (Number(s.orders) || 0), 0);
+  if (sb) {
+    sb.style.display = "";
+    sb.innerHTML =
+      `<span>统计 <b>${daysCount} 天</b></span>` +
+      `<span>出库 <b>${fmtNum(tot.orders || 0)} 单</b> · ${allSpecs.length} 种规格</span>` +
+      `<span>自发 <b>${fmtNum(totSelfQty)}</b> / 代发 <b style="color:var(--green)">${fmtNum(totDropQty)}</b> (${dropRate}%)</span>` +
+      (Number(tot.dropship_cogs) ? `<span>代发成本 <b style="color:var(--red)">${fmtMoney(tot.dropship_cogs)}</b></span>` : "") +
+      (Number(tot.amount) ? `<span>出库金额 <b>${fmtMoney(tot.amount)}</b></span>` : "") +
+      (kws.length || REP_SPEC_TYPE !== "all"
+        ? `<span>当前筛选 <b>${specs.length}</b> 种规格 / <b>${fmtNum(filtOrders)} 单</b></span>`
+        : "") +
+      `<span class="muted" style="margin-left:auto;font-size:12px;">含全部出库单（不区分是否已收款）</span>`;
+  }
+
+  // ---- 视图 1：规格排行（默认） ----
+  if (REP_SPEC_VIEW === "rank") {
+    const multiDay = daysCount > 1;
+    const cols = multiDay ? 8 : 6;
+    if (!specs.length) {
+      t.innerHTML = `<tr><td colspan="${cols}" class="empty">没有匹配的规格，试试调整筛选条件</td></tr>`;
+      return;
+    }
+    const baseOrders = filtOrders || 1;
+    // 预先按日期正序排列，用于迷你趋势图
+    const rowsAsc = [...rows].sort((a, b) => (a.date > b.date ? 1 : -1));
+    const sumQty = specs.reduce((a, s) => a + (Number(s.qty) || 0), 0);
+    const sumDropQty = specs.reduce((a, s) => a + (Number(s.dropship_qty) || 0), 0);
+
+    let bodyHtml = "";
+    specs.forEach((s, idx) => {
+      const rank = idx + 1;
+      const rankCls = rank <= 3 ? ` rank-${rank}` : "";
+      const orders = Number(s.orders) || 0;
+      const qty = Number(s.qty) || 0;
+      const dropQty = Number(s.dropship_qty) || 0;
+      const selfQty = Math.max(0, qty - dropQty);
+      const pct = (orders / baseOrders) * 100;
+      const wayHtml = dropQty > 0
+        ? (selfQty > 0
+          ? `<span class="badge adjust">自发 ${fmtNum(selfQty)}</span> <span class="badge income">代发 ${fmtNum(dropQty)}</span>`
+          : `<span class="badge income">纯代发</span>`)
+        : `<span class="badge adjust">自发</span>`;
+
+      let sparkHtml = "";
+      if (multiDay) {
+        const series = rowsAsc.map((r) => {
+          const c = r.cells && r.cells[s.name];
+          return { date: r.date, orders: c ? (Number(c.orders) || 0) : 0 };
+        });
+        const maxV = Math.max(1, ...series.map((x) => x.orders));
+        const bars = series.slice(-24).map((x) => {
+          const h = x.orders ? Math.max(3, Math.round((x.orders / maxV) * 18)) : 2;
+          const op = x.orders ? "" : "opacity:0.2;";
+          return `<i style="height:${h}px;${op}" title="${esc(x.date)}：${x.orders} 单"></i>`;
+        }).join("");
+        sparkHtml = `<span class="spec-spark">${bars}</span>`;
+      }
+
+      const expKey = "s:" + s.name;
+      const isExp = REP_SPEC_EXPANDED.has(expKey);
+      const rowClick = multiDay ? `onclick="repSpecToggle('${esc(expKey)}')"` : "";
+      const rowCls = multiDay ? `class="grp-row"` : "";
+      const rowTitle = multiDay ? `title="点击展开该规格按日明细"` : "";
+
+      bodyHtml += `<tr ${rowCls} ${rowClick} ${rowTitle}>
+        <td><span class="rank-num${rankCls}">${rank}</span></td>
+        <td><b>${esc(s.name)}</b></td>
+        <td class="num mono"><b>${fmtNum(orders)}</b> 单</td>
+        <td class="num mono">${fmtNum(qty)}${esc(s.unit || "")}</td>
+        <td class="mono"><span class="grp-pct-bar"><i style="width:${Math.max(2, pct).toFixed(1)}%;background:var(--primary)"></i></span>${pct.toFixed(1)}%</td>
+        <td>${wayHtml}</td>
+        ${multiDay ? `<td class="num mono muted">${(orders / daysCount).toFixed(1)} 单/天</td>` : ""}
+        ${multiDay ? `<td class="right">${sparkHtml} <span class="muted" style="font-size:11.5px;margin-left:6px;">${isExp ? "收起 ▴" : "明细 ▾"}</span></td>` : ""}
+      </tr>`;
+
+      if (multiDay && isExp) {
+        const dayItems = rows
+          .map((r) => ({ date: r.date, cell: r.cells && r.cells[s.name] }))
+          .filter((x) => x.cell && (Number(x.cell.orders) || 0) > 0)
+          .sort((a, b) => (a.date < b.date ? 1 : -1));
+        bodyHtml += `<tr class="grp-sub-row"><td colspan="${cols}">
+          <div class="subtable"><table>
+            <thead><tr><th>日期</th><th class="num">单数</th><th class="num">数量</th><th class="num">其中代发</th></tr></thead>
+            <tbody>${dayItems.map((x) => `<tr>
+              <td class="mono">${esc(x.date)}</td>
+              <td class="num mono"><b>${fmtNum(x.cell.orders)}</b> 单</td>
+              <td class="num mono">${fmtNum(x.cell.qty)}${esc(x.cell.unit || s.unit || "")}</td>
+              <td class="num mono">${x.cell.dropship_qty ? `<span style="color:var(--green)">${fmtNum(x.cell.dropship_qty)}</span>` : "—"}</td>
+            </tr>`).join("")}</tbody>
+          </table></div>
+        </td></tr>`;
+      }
+    });
+
+    t.innerHTML = `<thead><tr>
+      <th style="width:48px;">#</th>
+      <th>规格名称</th>
+      <th class="num">单数</th>
+      <th class="num">数量</th>
+      <th style="width:130px;">单数占比</th>
+      <th>发货方式</th>
+      ${multiDay ? `<th class="num">日均</th><th class="right">趋势 / 按日</th>` : ""}
+    </tr></thead><tbody>${bodyHtml}</tbody>
+    <tfoot><tr>
+      <td></td>
+      <td><b>合计</b> <span class="muted">${specs.length} 种规格</span></td>
+      <td class="num mono"><b>${fmtNum(filtOrders)} 单</b></td>
+      <td class="num mono"><b>${fmtNum(sumQty)}</b></td>
+      <td class="mono"><b>100%</b></td>
+      <td class="muted" style="font-size:12px;">自发 ${fmtNum(Math.max(0, sumQty - sumDropQty))} · 代发 ${fmtNum(sumDropQty)}</td>
+      ${multiDay ? `<td class="num mono"><b>${(filtOrders / daysCount).toFixed(1)} 单/天</b></td><td></td>` : ""}
+    </tr></tfoot>`;
+    return;
+  }
+
+  // ---- 视图 2：按日汇总 ----
+  const rowsDesc = [...rows].sort((a, b) => (a.date < b.date ? 1 : -1));
+  let bodyHtml = "";
+  let sumOrd = 0, sumQty = 0, sumAmt = 0, sumDropQ = 0, sumDropC = 0;
+
+  rowsDesc.forEach((r) => {
+    const cells = r.cells || {};
+    const daySpecs = Object.entries(cells)
+      .filter(([name, c]) => specSet.has(name) && c && (Number(c.orders) || 0) > 0)
+      .map(([name, c]) => ({ name, orders: Number(c.orders) || 0, qty: Number(c.qty) || 0, unit: c.unit || "", dropship_qty: Number(c.dropship_qty) || 0 }))
+      .sort((a, b) => b.orders - a.orders);
+
+    const isFiltered = kws.length > 0 || REP_SPEC_TYPE !== "all";
+    if (isFiltered && !daySpecs.length) return;
+
+    const dOrders = isFiltered ? daySpecs.reduce((a, x) => a + x.orders, 0) : (Number(r.orders) || 0);
+    const dQty = isFiltered ? daySpecs.reduce((a, x) => a + x.qty, 0) : (Number(r.qty) || 0);
+    const dDropQ = isFiltered ? daySpecs.reduce((a, x) => a + x.dropship_qty, 0) : (Number(r.dropship_qty) || 0);
+    const dSelfQ = Math.max(0, dQty - dDropQ);
+    const dAmt = Number(r.amount) || 0;
+    const dDropC = Number(r.dropship_cogs) || 0;
+
+    sumOrd += dOrders; sumQty += dQty; sumAmt += dAmt; sumDropQ += dDropQ; sumDropC += dDropC;
+
+    const topChips = daySpecs.slice(0, 3).map((x) =>
+      `<span class="spec-chip">${esc(x.name)} <b>${fmtNum(x.orders)}单</b></span>`
+    ).join("") + (daySpecs.length > 3 ? `<span class="muted" style="font-size:11.5px;">+${daySpecs.length - 3}种</span>` : "");
+
+    const expKey = "d:" + r.date;
+    const isExp = REP_SPEC_EXPANDED.has(expKey);
+    bodyHtml += `<tr class="grp-row" onclick="repSpecToggle('${esc(expKey)}')" title="点击展开当日全部规格明细">
+      <td class="mono"><b>${esc(r.date)}</b></td>
+      <td class="num mono"><b>${fmtNum(dOrders)}</b> 单</td>
+      <td class="num mono">${fmtNum(dQty)}</td>
+      <td class="mono" style="font-size:12px;">自发 ${fmtNum(dSelfQ)}${dDropQ ? ` · <span style="color:var(--green)">代发 ${fmtNum(dDropQ)}</span>` : ""}</td>
+      <td class="num mono">${isFiltered ? "—" : fmtMoney(dAmt)}</td>
+      <td class="num mono" style="color:var(--red)">${(!isFiltered && dDropC) ? fmtMoney(dDropC) : "—"}</td>
+      <td><div class="spec-top-chips">${topChips || '<span class="muted">—</span>'}</div></td>
+      <td class="right"><span class="muted" style="font-size:12px;">${isExp ? "收起 ▴" : `展开 (${daySpecs.length}) ▾`}</span></td>
+    </tr>`;
+
+    if (isExp) {
+      const dayBase = dOrders || 1;
+      bodyHtml += `<tr class="grp-sub-row"><td colspan="8">
+        <div class="subtable"><table>
+          <thead><tr><th style="width:44px;">#</th><th>规格名称</th><th class="num">单数</th><th class="num">数量</th><th style="width:120px;">当日占比</th><th class="num">其中代发</th></tr></thead>
+          <tbody>${daySpecs.map((x, i) => {
+            const p = (x.orders / dayBase) * 100;
+            return `<tr>
+              <td class="mono muted">${i + 1}</td>
+              <td><b>${esc(x.name)}</b></td>
+              <td class="num mono"><b>${fmtNum(x.orders)}</b> 单</td>
+              <td class="num mono">${fmtNum(x.qty)}${esc(x.unit)}</td>
+              <td class="mono"><span class="grp-pct-bar"><i style="width:${Math.max(2, p).toFixed(1)}%;background:var(--primary)"></i></span>${p.toFixed(1)}%</td>
+              <td class="num mono">${x.dropship_qty ? `<span style="color:var(--green)">${fmtNum(x.dropship_qty)}</span>` : "—"}</td>
+            </tr>`;
+          }).join("")}</tbody>
+        </table></div>
+      </td></tr>`;
+    }
+  });
+
+  if (!bodyHtml) {
+    t.innerHTML = `<tr><td colspan="8" class="empty">没有匹配的按日出库记录</td></tr>`;
+    return;
+  }
+
+  const isFiltered = kws.length > 0 || REP_SPEC_TYPE !== "all";
+  t.innerHTML = `<thead><tr>
+    <th>日期</th>
+    <th class="num">当日单数</th>
+    <th class="num">当日数量</th>
+    <th>自发 / 代发</th>
+    <th class="num">当日金额</th>
+    <th class="num">代发成本</th>
+    <th>当日热门规格 (Top 3)</th>
+    <th class="right" style="width:96px;"></th>
+  </tr></thead><tbody>${bodyHtml}</tbody>
+  <tfoot><tr>
+    <td><b>合计</b></td>
+    <td class="num mono"><b>${fmtNum(sumOrd)} 单</b></td>
+    <td class="num mono"><b>${fmtNum(sumQty)}</b></td>
+    <td class="muted" style="font-size:12px;">自发 ${fmtNum(Math.max(0, sumQty - sumDropQ))} · 代发 ${fmtNum(sumDropQ)}</td>
+    <td class="num mono"><b>${isFiltered ? "—" : fmtMoney(sumAmt)}</b></td>
+    <td class="num mono" style="color:var(--red)"><b>${(!isFiltered && sumDropC) ? fmtMoney(sumDropC) : "—"}</b></td>
+    <td colspan="2"></td>
+  </tr></tfoot>`;
 }
 
 /* 报表分区 tab：利润表 / 现金流量表 / 余额表 / 支出 / 商品 / 流水（日期条件常驻，作用于所有分区） */

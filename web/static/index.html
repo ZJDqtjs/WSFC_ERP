@@ -924,11 +924,21 @@
               </div>
               <div class="card">
                 <div class="card-head">
-                  <h3>每日规格出库统计</h3>
-                  <span class="muted" id="repSpecHint"></span>
+                  <h3>规格出库排行</h3>
+                  <div class="seg" id="repSpecViewSeg" style="margin-bottom:0;">
+                    <button class="seg-item active" data-view="rank" onclick="repSpecSetView('rank')">规格排行</button>
+                    <button class="seg-item" data-view="day" onclick="repSpecSetView('day')">按日汇总</button>
+                  </div>
+                  <div class="seg" id="repSpecTypeSeg" style="margin-bottom:0;">
+                    <button class="seg-item active" data-type="all" onclick="repSpecSetType('all')">全部</button>
+                    <button class="seg-item" data-type="self" onclick="repSpecSetType('self')">自发</button>
+                    <button class="seg-item" data-type="dropship" onclick="repSpecSetType('dropship')">代发</button>
+                  </div>
                   <div class="grow"></div>
+                  <span class="muted" id="repSpecHint" style="display:none;"></span>
                   <button class="btn sm ghost" onclick="goPage('outbound')">出库记录 →</button>
                 </div>
+                <div class="pay-sum" id="repSpecSumBar" style="display:none;"></div>
                 <div class="table-wrap"><table id="repSpecTable"></table></div>
               </div>
             </div>
