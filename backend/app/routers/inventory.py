@@ -49,10 +49,11 @@ MV_SORT_KEYS = ("date", "product_name", "move_type", "quantity_base", "amount", 
 
 
 def _mv_merge_out(rows: list[dict]) -> list[dict]:
-    """出库行按「同一商品 + 同一每单扣减量」合并成一行。
+    """出库行按「同一天 + 同一商品 + 同一每单扣减量」合并成一行。
 
     出库是按单逐笔记账的（一个订单一行），同一商品同一规格一天可能几十行，
-    不合并的话一页 100 条连一天都看不完。合并后把涉及的单号（CK…）收在 remark 里。
+    不合并的话一页 100 条连一天都看不完；按天合并后，与入库/盘点等按日展示口径保持统一。
+    合并后把涉及的单号（CK…）收在 remark 里。
     非出库行（入库 / 盘点 / 工作量 / 包装消耗…）原样保留。
     """
     groups: dict[tuple, dict] = {}
@@ -62,18 +63,18 @@ def _mv_merge_out(rows: list[dict]) -> list[dict]:
             rest.append(m)
             continue
         v = m["quantity_display"] if m["quantity_display"] is not None else m["quantity_base"]
-        key = (m["product_id"], m["product_name"], m["unit"] or "", v)
+        key = (m["date"], m["product_id"], m["product_name"], m["unit"] or "", v)
         g = groups.get(key)
         if g is None:
             g = groups[key] = {
+                "date": m["date"],
                 "product_id": m["product_id"], "product_name": m["product_name"],
                 "unit": m["unit"] or "", "per": v, "count": 0, "total": 0.0,
-                "amount": 0.0, "dates": set(), "operators": set(), "codes": [],
+                "amount": 0.0, "operators": set(), "codes": [],
             }
         g["count"] += 1
         g["total"] += v
         g["amount"] += m["amount"] or 0.0
-        g["dates"].add(m["date"])
         if m["operator"]:
             g["operators"].add(m["operator"])
         hit = re.search(r"(CK\S+)", m["remark"] or "")
@@ -82,11 +83,10 @@ def _mv_merge_out(rows: list[dict]) -> list[dict]:
 
     merged = []
     for g in groups.values():
-        dates = sorted(g["dates"])
         merged.append(
             {
-                "date": f"{dates[0]} ~ {dates[-1]}" if len(dates) > 1 else dates[0],
-                "_date_sort": dates[0],  # 合并行按「最早一天」参与排序
+                "date": g["date"],
+                "_date_sort": g["date"],
                 "product_id": g["product_id"],
                 "product_name": g["product_name"],
                 "move_type": "out",
@@ -98,7 +98,7 @@ def _mv_merge_out(rows: list[dict]) -> list[dict]:
                 "remark": "、".join(g["codes"]),
                 "_merged": {
                     "count": g["count"], "per": g["per"], "total": g["total"],
-                    "unit": g["unit"], "days": len(dates),
+                    "unit": g["unit"], "days": 1,
                     "codes": g["codes"], "more": 0,
                 },
             }

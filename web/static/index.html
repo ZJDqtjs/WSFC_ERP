@@ -350,7 +350,7 @@
           <div id="stock-movements" style="display:none;">
             <div class="card">
               <div class="toolbar">
-                <select id="mvProduct" onchange="mvResetPage(); loadMovements()"><option value="0">全部商品</option></select>
+                <select id="mvProduct" class="searchable" onchange="mvResetPage(); loadMovements()"><option value="0">全部商品</option></select>
                 <input id="mvDateFrom" type="date" /><span class="muted">至</span><input id="mvDateTo" type="date" />
                 <input id="mvSearch" placeholder="筛选流水…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="onMvSearch()" />
                 <button class="btn" onclick="mvResetPage(); loadMovements()">查询</button>
@@ -369,7 +369,7 @@
                   <button class="seg-item" data-type="out" onclick="mvSetType('out')">出库/消耗</button>
                   <button class="seg-item" data-type="work" onclick="mvSetType('work')">工作量</button>
                 </div>
-                <label class="check-inline" id="mvMergeWrap" style="display:none;" title="把同一商品、同一扣减量的出库行合并显示">
+                <label class="check-inline" id="mvMergeWrap" style="display:none;" title="把同一天、同一商品、同一扣减量的出库行合并显示">
                   <input type="checkbox" id="mvMergeOut" checked onchange="mvResetPage(); loadMovements()" /> 合并出库
                 </label>
                 <div class="grow"></div>
