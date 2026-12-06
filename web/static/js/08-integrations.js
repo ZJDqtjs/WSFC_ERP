@@ -365,7 +365,7 @@ function fillPopAuto(d) {
   POP_AUTO = d;
   const wh = d.warehouse || {};
   if ($("jstWhName")) $("jstWhName").textContent = d.warehouse_name || d.warehouse_key || "—";
-  if ($("popWhName")) $("popWhName").textContent = d.warehouse_name || d.warehouse_key || "—";
+  if ($("popWhName")) $("popWhName").textContent = d.current_warehouse_name || d.warehouse_name || d.warehouse_key || "—";
   if ($("popServiceUrl")) $("popServiceUrl").value = d.service_url || "";
   if ($("popServiceHint")) {
     $("popServiceHint").textContent = "默认：" + (d.service_url_default || "127.0.0.1:18011")
@@ -418,8 +418,9 @@ function renderPopMeta(d) {
       ? "扣点规则（deduction_config.json）：" + rows.join("")
       : "还没有配置 POP 店铺账号 —— 填「账号=店铺名」，店铺名要和扣点设置里的店铺名一致。";
     const owner = d && d.owner;
-    if (owner && owner.key && owner.key !== (d.warehouse_key || "")) {
-      html = `<div style="color:var(--amberink,#b45309);">⚠ 本分仓没有配置 POP 账号：定时导入只按「${esc(owner.name || owner.key)}」的配置跑，改设置请先切到那个分仓。</div>` + html;
+    const curKey = (d && d.current_warehouse_key) || (d && d.warehouse_key) || "";
+    if (owner && owner.key && owner.key !== curKey) {
+      html = `<div style="color:var(--amberink,#b45309);">ℹ 本分仓（${esc(d.current_warehouse_name || curKey)}）没有配 POP 账号，这里显示/保存的是「${esc(owner.name || owner.key)}」的 POP 配置（定时任务也按它跑）。</div>` + html;
     }
     dh.innerHTML = html;
   }

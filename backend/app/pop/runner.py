@@ -803,7 +803,13 @@ def _tick(now: datetime) -> None:
 
     day = f"{now:%Y-%m-%d}"
     d = st.load()
+    # 全店只有一份「生效配置」：第一个配了 POP 账号的分仓。其余分仓即使残留账号/定时也不跑，
+    # 避免同一个店被两个分仓各导一遍（页面在任意分仓编辑，存的也是这份配置）。
+    owner = next((k for k, v in (d.get("warehouses") or {}).items()
+                  if isinstance(v, dict) and (v.get("accounts") or [])), "")
     for key in list((d.get("warehouses") or {}).keys()):
+        if owner and key != owner:
+            continue
         wh = st.wh_of(d, key)
         if not wh.get("enabled") or not wh.get("accounts"):
             continue
