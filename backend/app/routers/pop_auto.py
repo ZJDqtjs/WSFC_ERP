@@ -149,7 +149,18 @@ def get_settings(user: User = Depends(get_current_user)):
         "last_run": wh.get("last_run") or {},
         "pending": pending,
         "pending_count": len(pending),
+        # 配置归属：POP 账号配在哪个分仓，定时任务就按那个分仓的配置跑；其余分仓只做查看
+        "owner": _owner_of(d),
     }
+
+
+def _owner_of(d: dict) -> dict:
+    """第一个配置了 POP 账号的分仓（定时导入按它的设置跑）。"""
+    key = next((k for k, v in (d.get("warehouses") or {}).items()
+                if isinstance(v, dict) and (v.get("accounts") or [])), "")
+    name = next((w.get("name") or w.get("key") for w in get_warehouses()
+                 if w.get("key") == key), key)
+    return {"key": key, "name": name}
 
 
 @router.post("/settings")

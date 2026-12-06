@@ -398,26 +398,48 @@ function fillPopAuto(d) {
     }).join("");
   }
 
-  const dh = $("popDeductionHint");
-  if (dh) {
-    const rows = (wh.accounts || []).map((a) => {
-      const dd = a.deduction || {};
-      const mark = dd.matched ? "✅" : "⚠";
-      return `<div>${mark} ${esc(a.customer || a.account)}：${esc(dd.note || "")}</div>`;
-    });
-    dh.innerHTML = rows.length
-      ? "扣点规则（deduction_config.json）：" + rows.join("")
-      : "还没有配置 POP 店铺账号 —— 填「账号=店铺名」后保存，店铺名要和扣点设置里的店铺名一致。";
-  }
-  const nr = $("popNextRuns");
-  if (nr) nr.textContent = (d.next_runs || []).length ? "接下来：" + d.next_runs.join("、") : "未设定时";
+  bindPopAutosave();
+  renderPopMeta(d);
   renderPopStatus(d.status || {});
   loadPopPending(d);
   loadPopHistory();
 }
 
-async function savePopAuto() {
-  const payload = {
+/* 扣点提示 / 下次执行 / 配置归属：填表与自动保存后都要刷新这几块 */
+function renderPopMeta(d) {
+  const wh = (d && d.warehouse) || {};
+  const dh = $("popDeductionHint");
+  if (dh) {
+    const rows = (wh.accounts || []).map((a) => {
+      const dd = a.deduction || {};
+      return `<div>${dd.matched ? "✅" : "⚠"} ${esc(a.customer || a.account)}：${esc(dd.note || "")}</div>`;
+    });
+    let html = rows.length
+      ? "扣点规则（deduction_config.json）：" + rows.join("")
+      : "还没有配置 POP 店铺账号 —— 填「账号=店铺名」，店铺名要和扣点设置里的店铺名一致。";
+    const owner = d && d.owner;
+    if (owner && owner.key && owner.key !== (d.warehouse_key || "")) {
+      html = `<div style="color:var(--amberink,#b45309);">⚠ 本分仓没有配置 POP 账号：定时导入只按「${esc(owner.name || owner.key)}」的配置跑，改设置请先切到那个分仓。</div>` + html;
+    }
+    dh.innerHTML = html;
+  }
+  const nr = $("popNextRuns");
+  if (nr) {
+    nr.textContent = (d && (d.next_runs || []).length)
+      ? "下次执行：" + d.next_runs.join("、")
+      : (wh.enabled ? "⚠ 已启用定时但没填执行时间，不会自动跑" : "未启用定时（仍可手动导入）");
+  }
+}
+
+function popHint(text, bad) {
+  const el = $("popSaveHint");
+  if (!el) return;
+  el.textContent = text || "";
+  el.style.color = bad ? "var(--redink,#dc2626)" : "";
+}
+
+function popWhPayload() {
+  return {
     service_url: ($("popServiceUrl")?.value || "").trim(),
     enabled: !!$("popEnabled")?.checked,
     accounts: popParseAccounts($("popAccounts")?.value),
@@ -432,8 +454,58 @@ async function savePopAuto() {
     skip_imported: !!$("popSkipImported")?.checked,
     operator: ($("popOperator")?.value || "").trim(),
   };
+}
+
+/* 与隔壁聚水潭一致：改完就自动保存（防抖 600ms），不用再找保存按钮 */
+let POP_SAVE_TIMER = null;
+let POP_SAVE_SEQ = 0;
+let POP_BOUND = false;
+
+function schedulePopSave() {
+  if (POP_SAVE_TIMER) clearTimeout(POP_SAVE_TIMER);
+  popHint("正在保存…");
+  POP_SAVE_TIMER = setTimeout(savePopQuiet, 600);
+}
+
+async function savePopQuiet() {
+  POP_SAVE_TIMER = null;
+  const seq = ++POP_SAVE_SEQ;
+  const payload = popWhPayload();
+  const prevN = ((POP_AUTO && POP_AUTO.warehouse && POP_AUTO.warehouse.accounts) || []).length;
+  if (!payload.accounts.length && prevN) {
+    popHint("店铺账号不能为空（真要清空请点「保存」）", true);
+    return;
+  }
   try {
-    fillPopAuto(await api("/api/pop-auto/settings", "POST", payload));
+    const d = await api("/api/pop-auto/settings", "POST", payload);
+    if (seq !== POP_SAVE_SEQ) return;   // 有更新的保存在后头，别用旧响应覆盖
+    POP_AUTO = d || POP_AUTO;
+    renderPopMeta(d);
+    popHint(`已自动保存 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`, false);
+  } catch (e) {
+    if (seq !== POP_SAVE_SEQ) return;
+    popHint("自动保存失败：" + e.message, true);
+  }
+}
+
+function bindPopAutosave() {
+  if (POP_BOUND) return;
+  POP_BOUND = true;
+  ["popServiceUrl", "popEnabled", "popAccounts", "popPriceMode", "popCutoff", "popDays",
+   "popOperator", "popSchedule", "popJitter", "popAutoExpress", "popAutoReverse",
+   "popSkipImported"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("change", schedulePopSave);
+  });
+  const box = $("popStatusBox");
+  if (box) box.addEventListener("change", (e) => {
+    if (e.target && e.target.classList && e.target.classList.contains("pop-status")) schedulePopSave();
+  });
+}
+
+async function savePopAuto() {
+  try {
+    fillPopAuto(await api("/api/pop-auto/settings", "POST", popWhPayload()));
     toast("已保存京麦设置");
   } catch (e) { toast("保存失败：" + e.message); }
 }
