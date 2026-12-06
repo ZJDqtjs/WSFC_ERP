@@ -35,12 +35,12 @@ import urllib.request
 from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..auth import get_current_user
 from ..database import DATA_DIR, get_db_wh, get_sessionmaker, load_warehouses, resolve_key
-from ..models import Product, User, WarehouseProduct
+from ..models import FinanceRecord, Outbound, Product, User, WarehouseProduct
 from .report import ALL_WH, _heavy_cached, _summary_all, _summary_of
 
 router = APIRouter(prefix="/api", tags=["adprofit"])
@@ -729,7 +729,7 @@ def ad_profit_backfill(
     user: User = Depends(get_current_user),
 ):
     """补齐所选区间缺失的 CPS / 京准通花费缓存（调用 jdfenxi 已有的抓取接口）。"""
-    start, end = _parse_range(date_from, date_to)
+    start, end = _parse_range(date_from, date_to, db=db, wh_key=ALL_WH)
     with _BF_LOCK:
         if _BF_STATE["running"]:
             return {"ok": False, "error": "已有补抓任务在运行，请等它结束"}
@@ -1167,16 +1167,51 @@ def _code_aliases(wh_key: str, db: Session) -> dict[str, list[str]]:
     return out
 
 
-def _parse_range(date_from: str, date_to: str) -> tuple[date, date]:
-    """接口入参的日期区间（默认本月到今天，最长 366 天）。"""
+def _earliest_erp_date(db: Session | None, wh_key: str) -> date | None:
+    """查当前分仓（或全仓）最早一条业务记录日期，供广告利润「全部」区间使用。"""
+    def _min_in(sess: Session) -> str:
+        cands = []
+        for model in (Outbound, FinanceRecord):
+            v = sess.scalar(select(func.min(model.date)).where(model.date != ""))
+            if v:
+                cands.append(str(v))
+        return min(cands) if cands else ""
+
+    found: list[str] = []
+    if wh_key == ALL_WH:
+        for w in (load_warehouses().get("list") or []):
+            k = (w or {}).get("key") or ""
+            if not k:
+                continue
+            try:
+                with get_sessionmaker(k)() as sess:
+                    v = _min_in(sess)
+                    if v:
+                        found.append(v)
+            except Exception:  # noqa: BLE001
+                continue
+    elif db is not None:
+        v = _min_in(db)
+        if v:
+            found.append(v)
+    return _day(min(found)) if found else None
+
+
+def _parse_range(date_from: str, date_to: str, db: Session | None = None, wh_key: str = "") -> tuple[date, date]:
+    """接口入参的日期区间：两边均为空表示「全部」（从最早业务日到今天），否则按指定起止解析。"""
     today = date.today()
-    start = _day(date_from) if date_from else today.replace(day=1)
-    end = _day(date_to) if date_to else today
+    is_all = not (date_from or "").strip() and not (date_to or "").strip()
+    if is_all:
+        start = _earliest_erp_date(db, wh_key) or today.replace(day=1)
+        end = today
+    else:
+        start = _day(date_from) if date_from else today.replace(day=1)
+        end = _day(date_to) if date_to else today
     if not start or not end:
         raise HTTPException(400, "日期格式不对（要 YYYY-MM-DD）")
     if start > end:
         start, end = end, start
-    if (end - start).days > 366:
+    if not is_all and (end - start).days > 366:
         raise HTTPException(400, "区间最长 366 天")
     return start, end
 
@@ -1192,10 +1227,10 @@ def ad_profit_summary(
     user: User = Depends(get_current_user),
 ):
     """含广告费的利润：ERP 财务口径 −（CPS 花费 + 京准通花费）。"""
-    start, end = _parse_range(date_from, date_to)
+    wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
+    start, end = _parse_range(date_from, date_to, db=db, wh_key=wh_key)
 
     s_iso, e_iso = start.isoformat(), end.isoformat()
-    wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
     key = ("summary", wh_key, s_iso, e_iso, 1 if exclude_other else 0)
 
     def _compute():
@@ -1364,9 +1399,9 @@ def ad_profit_skus(
     没填编码的商品按商品名称单列（不参与广告费匹配）；只有广告花费、没有 ERP 销售的 SKU
     也单独列出（收入为 0），方便看出「广告在烧、货没卖」的款。
     """
-    start, end = _parse_range(date_from, date_to)
-    s_iso, e_iso = start.isoformat(), end.isoformat()
     wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
+    start, end = _parse_range(date_from, date_to, db=db, wh_key=wh_key)
+    s_iso, e_iso = start.isoformat(), end.isoformat()
     key = ("summary", wh_key, s_iso, e_iso, 1 if exclude_other else 0)
 
     def _compute():

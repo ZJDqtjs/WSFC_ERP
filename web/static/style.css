@@ -906,6 +906,8 @@ th[data-key] .sort-arrow { color: var(--primary); }
 .badge.out, .badge.expense { background: var(--red-light); color: var(--red); }
 .badge.pack { background: var(--amber-light); color: var(--amber); }
 .badge.adjust { background: var(--primary-light); color: var(--primary); }
+.badge.recovery { background: rgba(124, 58, 237, 0.12); color: #7c3aed; }
+.badge.brush { background: rgba(225, 29, 72, 0.12); color: #e11d48; }
 .badge.off { background: var(--bg-subtle); color: var(--muted); }
 
 .alert { padding: 10px 14px; border-radius: var(--radius); margin: 10px 0; font-size: 13px; border: 1px solid; }

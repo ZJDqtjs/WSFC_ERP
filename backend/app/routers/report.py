@@ -7,7 +7,7 @@ from sqlalchemy import and_, case, exists, func, literal, or_, select
 from sqlalchemy.orm import Session, aliased, selectinload
 
 from ..auth import get_current_user
-from ..brush import brush_adjust, brush_adjust_sql, brush_fee_of
+from ..brush import BRUSH_WAREHOUSES, brush_adjust, brush_adjust_sql, brush_fee_of
 from ..database import (
     current_warehouse_name,
     get_db,
@@ -465,7 +465,7 @@ def summary(
     date_to: str = "",
     wh: str = "",   # 可选：指定查看哪个分仓（单仓总览手动切换用），缺省=本登录会话的分仓；wh=all = 全仓合计
     exclude_other: int = 1,   # 1 = 排除「其他收支」（与前端默认开关、/adprofit 一致）
-    exclude_brush: int = 1,   # 1 = 商品销售明细里排除「刷单单」（刷单不出货、商品成本恒 0，会把成本占比拉低）
+    exclude_brush: int = 0,   # 0 = 商品销售明细单独以「刷单」标签列示（不混入正常库存/代发行）；1 = 排除刷单单
     db: Session = Depends(get_db_wh),
     user: User = Depends(get_current_user),
 ):
@@ -1339,8 +1339,9 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     #      单内只有一条 sale 行时全部归它，与该单口径一致，不会丢账。
     by_product: dict = {}
 
-    def _bucket(pid, spec, dropship, name="", shop=""):
-        """按「商品 + 规格 + 是否代发（+ 多端商品的店铺）」分桶：出库明细里代发与库存商品不混在一起，也按规格区分。
+    def _bucket(pid, spec, dropship, name="", shop="", recovery=False, brush=False):
+        """按「商品 + 规格 + 出库方式（代发/货款回收/刷单）+ 多端商品的店铺」分桶：
+        出库明细里代发、货款回收、刷单与正常库存出库各自成行、互不混算，也按规格区分。
 
         注意：这里**不能**把空规格就地归一成商品名——结算行（owned_rows/_spread）调用时
         拿不到商品名（name 传空），就地归一会让结算行找不到销售行那个桶、关联成本丢失。
@@ -1351,7 +1352,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         """
         key_shop = shop if (split_shop and pid in split_shop) else ""
         spec = _norm_spec(spec)   # 「，合并N件」是订单件数，不算规格差异
-        key = (pid, spec, dropship, key_shop)
+        key = (pid, spec, dropship, key_shop, bool(recovery), bool(brush))
         d = by_product.get(key)
         if d is not None:
             return d
@@ -1361,6 +1362,8 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             "product_id": pid,
             "spec": spec,
             "is_dropship": dropship,
+            "is_recovery": bool(recovery),
+            "is_brush": bool(brush),
             # 店铺（多端商品才非空）：对外成本表据此把销量算到该店铺的 SKU 上
             "shop": key_shop,
             "name": name,
@@ -1402,6 +1405,14 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     paid_out = func.coalesce(Outbound.pay_status, PAID) != "unpaid"
     spec_expr = _spec_norm_expr(OutboundLine.spec)
     dr_expr = func.coalesce(OutboundLine.is_dropship, 0)
+    # 货款回收：出库界面「货款回收」建出的出库单，备注统一以「货款回收」开头
+    rec_expr = case((func.coalesce(Outbound.remark, "").like("货款回收%"), 1), else_=0)
+    # 刷单：出库界面「刷单出库」或被识别为放单仓（如芳谊放单仓）的出库单
+    brush_cond_expr = or_(
+        brush_adjust_sql(Outbound) != 0,
+        *[func.coalesce(Outbound.remark, "").like(f"%{w}%") for w in BRUSH_WAREHOUSES],
+    )
+    br_expr = case((brush_cond_expr, 1), else_=0)
     pk = aliased(Product)
     # 关联结算行的费用类别（人工/包材/快递/其他）→ 成本字段；口径同 _pack_cost_category_of
     field_expr = case(
@@ -1414,13 +1425,15 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     # exclude_brush=True 时把「刷单单」整体排除在商品维度之外：刷单不出货、商品成本恒为 0，
     # 混进来会把该商品的销量做大、商品成本/成本占比拉低（如「七彩花生1.5斤装」100/125 件是刷单，
     # 商品成本占比看起来只有 2%）。被排除的部分单独汇总在 brush_excluded 里给前端提示。
-    brush_conds = [] if not exclude_brush else [brush_adjust_sql(Outbound) == 0]
+    brush_conds = [] if not exclude_brush else [~brush_cond_expr]
     sale_rows = db.execute(
         select(
             OutboundLine.outbound_id.label("oid"),
             OutboundLine.product_id.label("pid"),
             spec_expr.label("spec"),
             dr_expr.label("dr"),
+            rec_expr.label("rec"),
+            br_expr.label("br"),
             func.count().label("n"),
             func.coalesce(func.sum(OutboundLine.quantity_base), 0).label("qb"),
             func.coalesce(func.sum(OutboundLine.amount), 0).label("amt"),
@@ -1428,6 +1441,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             func.coalesce(func.sum(OutboundLine.cogs), 0).label("goods"),
             func.max(Product.name).label("pname"),
             func.max(Product.code).label("pcode"),
+            func.max(func.coalesce(Product.warehouse_party, "")).label("pwp"),
             # 来源：手动建单（无导入分组）/ 聚水潭导入（备注带「聚水潭」）/ 其他批量导入
             func.max(func.coalesce(Outbound.import_group, "")).label("ig"),
             func.max(case((Outbound.remark.like("%聚水潭%"), 1), else_=0)).label("jst"),
@@ -1439,7 +1453,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         .join(Product, Product.id == OutboundLine.product_id, isouter=True)
         .where(OutboundLine.line_type == "sale", *line_conds, paid_out, *brush_conds)
         .group_by(OutboundLine.outbound_id, OutboundLine.product_id, spec_expr, dr_expr,
-                  func.trim(func.coalesce(Outbound.customer, "")))
+                  rec_expr, br_expr, func.trim(func.coalesce(Outbound.customer, "")))
     ).all()
 
     # ①补 被排除的刷单单据：按单去重汇总（件数/收入/商品成本/刷单成本），供前端单独提示
@@ -1502,6 +1516,8 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             owner.product_id.label("pid"),
             _spec_norm_expr(owner.spec).label("spec"),
             func.coalesce(owner.is_dropship, 0).label("dr"),
+            rec_expr.label("rec"),
+            br_expr.label("br"),
             field_expr.label("field"),
             func.coalesce(func.sum(OutboundLine.cogs), 0).label("amt"),
             # 结算成本也要落到「该单店铺」的桶里（多端商品按店铺拆行时才生效）
@@ -1513,9 +1529,9 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
                                first_sale.c.pid == OutboundLine.sale_product_id))
         .join(owner, owner.id == first_sale.c.sid)
         .join(pk, pk.id == OutboundLine.product_id, isouter=True)
-        .where(OutboundLine.line_type == "pack", *line_conds, paid_out)
+        .where(OutboundLine.line_type == "pack", *line_conds, paid_out, *brush_conds)
         .group_by(owner.product_id, _spec_norm_expr(owner.spec),
-                  func.coalesce(owner.is_dropship, 0), field_expr,
+                  func.coalesce(owner.is_dropship, 0), rec_expr, br_expr, field_expr,
                   func.trim(func.coalesce(Outbound.customer, "")))
     ).all()
 
@@ -1554,7 +1570,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             du_of[_p.id] = (_du, _f)
 
     for r in sale_rows:
-        d = _bucket(r.pid, r.spec, bool(r.dr), r.pname or "", r.shop or "")
+        d = _bucket(r.pid, r.spec, bool(r.dr), r.pname or "", r.shop or "", bool(r.rec), bool(r.br))
         if r.pname:  # 名称以销售行自身的商品为准（结算行只累加金额，不参与命名）
             d["name"] = r.pname
         if r.pcode:  # 同理带上商品编码（对外成本表按平台 SKU 对账用）
@@ -1563,15 +1579,19 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         d["qty"] += float(r.qb or 0.0) / (factor or 1.0)
         if du and not d.get("unit"):
             d["unit"] = du
-        # 来源：手动建单没有导入分组；聚水潭导入的备注里带「聚水潭导入 …」
-        d["srcs"].add("手动出库" if not (r.ig or "") else ("聚水潭出库" if r.jst else "导入出库"))
+        # 来源：关联结算（商品资料）里设置了仓储方为「沛沛佳pop」时标「沛沛佳pop」；
+        # 否则手动建单没有导入分组 → 手动出库；聚水潭导入的备注里带「聚水潭导入 …」
+        if "沛沛佳pop" in (r.pwp or "").lower():
+            d["srcs"].add("沛沛佳pop")
+        else:
+            d["srcs"].add("手动出库" if not (r.ig or "") else ("聚水潭出库" if r.jst else "导入出库"))
         d["amount"] += float(r.amt or 0.0)
         d["gross_sales"] += float(r.gross or 0.0)
         d["goods_cogs"] += float(r.goods or 0.0)
         d["cogs"] += float(r.goods or 0.0)
 
     for r in owned_rows:
-        d = _bucket(r.pid, r.spec, bool(r.dr), "", r.shop or "")
+        d = _bucket(r.pid, r.spec, bool(r.dr), "", r.shop or "", bool(r.rec), bool(r.br))
         d[r.field] += float(r.amt or 0.0)
 
     # 分摊无归属的关联成本（按单内销售金额占比；金额为 0 时按销售行数平均）——
@@ -1603,7 +1623,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         tot_amt, tot_n = base[0], base[1]
         for x in rows_o:
             share = (float(x.amt or 0.0) / tot_amt) if tot_amt else ((int(x.n or 0) / tot_n) if tot_n else 0.0)
-            _bucket(x.pid, x.spec, bool(x.dr), "", x.shop or "")[field] += float(amt or 0.0) * share
+            _bucket(x.pid, x.spec, bool(x.dr), "", x.shop or "", bool(x.rec), bool(x.br))[field] += float(amt or 0.0) * share
 
     for r in unowned_rows:
         _spread(r.oid, r.field, float(r.amt or 0.0))
@@ -1661,26 +1681,26 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     kg_by_line: dict[tuple, float] = {}
 
     def _add_kg(rows) -> None:
-        for pid, spec, dr, kg in rows:
-            k = (pid, spec, bool(dr))
+        for pid, spec, dr, rec, br, kg in rows:
+            k = (pid, spec, bool(dr), bool(rec), bool(br))
             kg_by_line[k] = round(kg_by_line.get(k, 0.0) + float(kg or 0.0), 4)
 
     # ①-A 新流水：严格按 line_id 关联出库行（走 idx_stock_movements_line）
     _add_kg(db.execute(
-        select(OutboundLine.product_id, spec_expr, dr_expr,
+        select(OutboundLine.product_id, spec_expr, dr_expr, rec_expr, br_expr,
                func.coalesce(func.sum(-StockMovement.quantity_base * _kg_per_base(sm)), 0.0))
         .select_from(OutboundLine)
         .join(Outbound, Outbound.id == OutboundLine.outbound_id)
         .join(StockMovement, and_(StockMovement.ref_type == "outbound",
                                   StockMovement.line_id == OutboundLine.id))
         .join(sm, sm.id == StockMovement.product_id, isouter=True)
-        .where(OutboundLine.line_type == "sale", *line_conds, paid_out)
-        .group_by(OutboundLine.product_id, spec_expr, dr_expr)
+        .where(OutboundLine.line_type == "sale", *line_conds, paid_out, *brush_conds)
+        .group_by(OutboundLine.product_id, spec_expr, dr_expr, rec_expr, br_expr)
     ).all())
 
     # ①-B 旧流水（line_id 为空）：仅「该单只有一条销售行」时按整单归属（走 ref 索引）
     _add_kg(db.execute(
-        select(OutboundLine.product_id, spec_expr, dr_expr,
+        select(OutboundLine.product_id, spec_expr, dr_expr, rec_expr, br_expr,
                func.coalesce(func.sum(-StockMovement.quantity_base * _kg_per_base(sm)), 0.0))
         .select_from(OutboundLine)
         .join(Outbound, Outbound.id == OutboundLine.outbound_id)
@@ -1688,11 +1708,11 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
                                   StockMovement.line_id.is_(None),
                                   StockMovement.ref_id == Outbound.id))
         .join(sm, sm.id == StockMovement.product_id, isouter=True)
-        .where(OutboundLine.line_type == "sale", *line_conds, paid_out, has_single_line)
-        .group_by(OutboundLine.product_id, spec_expr, dr_expr)
+        .where(OutboundLine.line_type == "sale", *line_conds, paid_out, *brush_conds, has_single_line)
+        .group_by(OutboundLine.product_id, spec_expr, dr_expr, rec_expr, br_expr)
     ).all())
 
-    # ② 完全没有扣减流水的销售行（代发等）：回退用订单商品自身单件净重
+    # ② 完全没有扣减流水的销售行（代发/刷单等）：回退用订单商品自身单件净重
     #    等价于原「LEFT JOIN 流水 WHERE 流水为空」：不存在按 line_id 的流水，且（非单行单 或 不存在按单的旧流水）
     _no_line_mv = ~exists().where(
         StockMovement.ref_type == "outbound",
@@ -1705,13 +1725,13 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     )
     _no_mv = and_(_no_line_mv, or_(no_single_line, _no_ref_mv))
     _add_kg(db.execute(
-        select(OutboundLine.product_id, spec_expr, dr_expr,
+        select(OutboundLine.product_id, spec_expr, dr_expr, rec_expr, br_expr,
                func.coalesce(func.sum(OutboundLine.quantity_base * _kg_per_base(op)), 0.0))
         .select_from(OutboundLine)
         .join(Outbound, Outbound.id == OutboundLine.outbound_id)
         .join(op, op.id == OutboundLine.product_id, isouter=True)
-        .where(OutboundLine.line_type == "sale", *line_conds, paid_out, _no_mv)
-        .group_by(OutboundLine.product_id, spec_expr, dr_expr)
+        .where(OutboundLine.line_type == "sale", *line_conds, paid_out, *brush_conds, _no_mv)
+        .group_by(OutboundLine.product_id, spec_expr, dr_expr, rec_expr, br_expr)
     ).all())
 
     product_rows = []
@@ -1737,6 +1757,8 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
                 # 规格 + 是否代发：前端据此把「代发」单独标出、并按规格区分
                 "spec": d["spec"],
                 "is_dropship": d["is_dropship"],
+                "is_recovery": bool(d.get("is_recovery")),
+                "is_brush": bool(d.get("is_brush")),
                 # 店铺：只有对外成本表（多端商品按店铺拆行）会用，报表页不显示（默认全为空串）
                 "shop": d.get("shop") or "",
                 "name": d["name"],
@@ -1750,7 +1772,8 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
 
                 # 净重（kg）：口径见上面「重量」那一段（与出库结算快递费一致）
                 "weight_kg": round(kg_by_line.get(
-                    (d["product_id"], d["spec"], bool(d["is_dropship"])), 0.0), 4),
+                    (d["product_id"], d["spec"], bool(d["is_dropship"]),
+                     bool(d.get("is_recovery")), bool(d.get("is_brush"))), 0.0), 4),
                 "amount": amount,
                 "gross_sales": gross_sales,
                 # cogs 语义升级为「总成本」，含商品成本 + 打包人工/耗材 + 快递费 + 刷单结算
@@ -1784,8 +1807,9 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     #   多个非空规格（真有规格差异）→ 空规格单独成行，规格标为「未标注规格」，不丢数据。
     _by_pid: dict[tuple, list[dict]] = {}
     for r in product_rows:
-        # 多端商品按店铺拆行时，规格归一只能在同一个店铺内做，否则会把不同店铺的行并回去
-        _by_pid.setdefault((r["product_id"], bool(r["is_dropship"]), r.get("shop") or ""), []).append(r)
+        # 多端商品按店铺拆行时，规格归一只能在同一个店铺与同一种出库方式内做，否则会把不同方式的行并回去
+        _by_pid.setdefault((r["product_id"], bool(r["is_dropship"]), r.get("shop") or "",
+                            bool(r.get("is_recovery")), bool(r.get("is_brush"))), []).append(r)
     _merged: list[dict] = []
     for _rows in _by_pid.values():
         _named = [r for r in _rows if (r["spec"] or "").strip()]
@@ -2269,7 +2293,8 @@ def _merge_summaries(parts: list[dict], date_from: str, date_to: str, failed: li
     for p in parts:
         for r in p.get("by_product") or []:
             k = (r.get("name") or "", r.get("spec") or "", bool(r.get("is_dropship")),
-                 bool(r.get("is_warehouse_in")))
+                 bool(r.get("is_warehouse_in")), bool(r.get("is_recovery")), bool(r.get("is_brush")),
+                 "沛沛佳pop" in str(r.get("source") or "").lower())
             d = buckets.get(k)
             if d is None:
                 d = {**r}

@@ -2873,12 +2873,15 @@ function adpQuick(kind) {
   } else if (kind === "today") {
     $("adpDateFrom").value = today();
     $("adpDateTo").value = today();
+  } else if (kind === "month") {
+    $("adpDateFrom").value = monthStart();
+    $("adpDateTo").value = today();
   } else if (kind === "lastmonth") {
     $("adpDateFrom").value = adpYmd(new Date(d.getFullYear(), d.getMonth() - 1, 1));
     $("adpDateTo").value = adpYmd(new Date(d.getFullYear(), d.getMonth(), 0));
   } else {
-    $("adpDateFrom").value = monthStart();
-    $("adpDateTo").value = today();
+    $("adpDateFrom").value = "";
+    $("adpDateTo").value = "";
   }
   loadAdProfit();
 }

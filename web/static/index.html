@@ -780,8 +780,8 @@
               <input id="repDateFrom" type="date" /><span class="muted">至</span><input id="repDateTo" type="date" />
               <button class="btn sm" onclick="loadReport()">查询</button>
               <button class="btn sm ghost" onclick="quickRange('yesterday')">昨天</button>
-              <button class="btn sm ghost" onclick="quickRange('today')">今天</button>
               <button class="btn sm ghost" onclick="quickRange('month')">本月</button>
+              <button class="btn sm ghost" onclick="quickRange('lastmonth')">上月</button>
               <button class="btn sm ghost" onclick="quickRange('all')">全部</button>
               <span id="repWhBar" class="inline-wh">
                 <select id="repWhSel" onchange="repWhChange()" title="仅切换报表查看分仓，不改变当前工作分仓"></select>
@@ -917,7 +917,7 @@
                   <h3>商品销售明细</h3>
                   <span class="muted" id="repGoodsHint"></span>
                   <div class="grow"></div>
-                  <input id="repGoodsKw" placeholder="筛选商品 / 规格 / 入仓 / 代发…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:220px;" />
+                  <input id="repGoodsKw" placeholder="筛选商品 / 规格 / 货款回收 / 刷单…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:240px;" />
                   <button class="btn sm ghost" onclick="clearRepGoodsKw()">清除</button>
                 </div>
                 <div class="table-wrap"><table id="repProductTable"></table></div>
@@ -1002,9 +1002,9 @@
               <input id="adpDateFrom" type="date" /><span class="muted">至</span><input id="adpDateTo" type="date" />
               <button class="btn sm" onclick="loadAdProfit()">查询</button>
               <button class="btn sm ghost" onclick="adpQuick('yesterday')">昨天</button>
-              <button class="btn sm ghost" onclick="adpQuick('today')">今天</button>
               <button class="btn sm ghost" onclick="adpQuick('month')">本月</button>
               <button class="btn sm ghost" onclick="adpQuick('lastmonth')">上月</button>
+              <button class="btn sm ghost" onclick="adpQuick('all')">全部</button>
               <span id="adpWhBar" class="inline-wh" style="display:none;">
                 <select id="adpWhSel" onchange="adpWhChange()"></select>
               </span>
@@ -1575,6 +1575,7 @@
                       <button class="btn sm green" onclick="runPopAuto(false)">立即导入</button>
                       <button class="btn sm secondary" onclick="runPopAuto(true)">只试算</button>
                       <button class="btn sm ghost" onclick="refreshPopStatus()">刷新状态</button>
+                      <span class="muted" id="popSaveHint" style="font-size:11.5px;">改动会自动保存</span>
                     </div>
                     <div id="popRunStatus" class="muted" style="white-space:pre-wrap;margin-top:8px;"></div>
                   </div>

@@ -190,6 +190,12 @@ function quickRange(kind) {
   if (kind === "yesterday") { $("repDateFrom").value = yesterday(); $("repDateTo").value = yesterday(); }
   else if (kind === "today") { $("repDateFrom").value = today(); $("repDateTo").value = today(); }
   else if (kind === "month") { $("repDateFrom").value = monthStart(); $("repDateTo").value = today(); }
+  else if (kind === "lastmonth") {
+    const d = new Date();
+    const ymd = (x) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
+    $("repDateFrom").value = ymd(new Date(d.getFullYear(), d.getMonth() - 1, 1));
+    $("repDateTo").value = ymd(new Date(d.getFullYear(), d.getMonth(), 0));
+  }
   else { $("repDateFrom").value = ""; $("repDateTo").value = ""; }
   loadReport();
 }
@@ -841,10 +847,13 @@ function renderRevenueBreakdown(rep) {
     { name: "库存出库", color: "#0067c0" },
     { name: "代发", color: "#107c10" },
     { name: "入仓", color: "#ffb900" },
+    { name: "货款回收", color: "#7c3aed" },
+    { name: "刷单", color: "#e11d48" },
   ];
-  const chOf = (p) => (p.is_warehouse_in ? "入仓" : (p.is_dropship ? "代发" : "库存出库"));
-  const chSum = { "库存出库": 0, "代发": 0, "入仓": 0 };
+  const chOf = (p) => (p.is_warehouse_in ? "入仓" : (p.is_brush ? "刷单" : (p.is_recovery ? "货款回收" : (p.is_dropship ? "代发" : "库存出库"))));
+  const chSum = { "库存出库": 0, "代发": 0, "入仓": 0, "货款回收": 0, "刷单": 0 };
   for (const p of rows) chSum[chOf(p)] += revOf(p);
+  const activeCH = CH.filter((c) => chSum[c.name] > 0 || ["库存出库", "代发", "入仓"].includes(c.name));
   // 商品 TOP10：同名多规格合并（报表按「商品+规格」分行，这里看商品整体）
   const byName = new Map();
   for (const p of rows) {
@@ -857,16 +866,16 @@ function renderRevenueBreakdown(rep) {
   const top = [...byName.values()].sort((a, b) => b.rev - a.rev).slice(0, 10);
   const pct = (v) => ((v / total) * 100).toFixed(1) + "%";
   const bar = (v, color) => `<div style="height:6px;background:var(--border-light, #f0f0f0);border-radius:3px;overflow:hidden;"><div style="width:${Math.max(0, Math.min(100, (v / total) * 100))}%;height:100%;background:${color};"></div></div>`;
-  if (hint) hint.textContent = `合计 ${fmtMoney(total)} · ` + CH.map((c) => `${c.name} ${pct(chSum[c.name] || 0)}`).join(" / ");
+  if (hint) hint.textContent = `合计 ${fmtMoney(total)} · ` + activeCH.map((c) => `${c.name} ${pct(chSum[c.name] || 0)}`).join(" / ");
   const topRev = top.reduce((a, p) => a + p.rev, 0);
   const topGp = top.reduce((a, p) => a + (p.rev - p.cogs), 0);
   box.innerHTML = `
     <div class="cost-stack">
-      ${CH.filter((c) => chSum[c.name] > 0).map((c) => `<span title="${c.name} ${fmtMoney(chSum[c.name])}" style="width:${(chSum[c.name] / total) * 100}%;background:${c.color};"></span>`).join("")}
+      ${activeCH.filter((c) => chSum[c.name] > 0).map((c) => `<span title="${c.name} ${fmtMoney(chSum[c.name])}" style="width:${(chSum[c.name] / total) * 100}%;background:${c.color};"></span>`).join("")}
     </div>
     <div class="table-wrap"><table>
       <thead><tr><th>渠道</th><th class="num">收入</th><th class="num">占收入</th><th style="width:22%;">占比</th></tr></thead>
-      <tbody>${CH.map((c) => `<tr>
+      <tbody>${activeCH.map((c) => `<tr>
         <td><span class="cost-dot" style="background:${c.color};"></span>${c.name}</td>
         <td class="num mono">${fmtMoney(chSum[c.name] || 0)}</td>
         <td class="num mono">${pct(chSum[c.name] || 0)}</td>
@@ -900,15 +909,23 @@ function renderRevenueBreakdown(rep) {
 let REP_PROD_ROWS = null;   // 最近一次报表的商品明细原始行（未筛选、未排序）
 let REP_BRUSH_EXCLUDED = null;   // 商品明细里被排除的刷单单汇总 {orders,qty,amount,cogs,brush_cost}
 
-/* 出库方式：入仓（入仓品卖到京东）/ 代发（别人发货，不扣本仓库存）/ 库存出库。
+/* 出库方式：入仓（入仓品卖到京东）/ 刷单（刷单出库与放单仓）/ 货款回收（出库页货款回收）/ 代发 / 库存出库。
    来源（后端 by_product.source）：手动出库 / 聚水潭出库 / 导入出库 / 入仓
    —— 手动建单没有导入分组；聚水潭导入的备注里带「聚水潭导入」。
-   搜索栏输入「入仓」「代发」「库存」「手动」「聚水潭」都能筛出对应行。 */
+   搜索栏输入「入仓」「刷单」「货款回收」「代发」「库存」「手动」「聚水潭」都能筛出对应行。 */
 const isWarehouseIn = (p) => !!p.is_warehouse_in;
-const wayTextOf = (p) => (isWarehouseIn(p) ? "入仓" : (p.is_dropship ? "代发" : "库存出库"));
-const wayBadgeOf = (p) => (isWarehouseIn(p)
-  ? '<span class="badge pack">入仓</span>'
-  : (p.is_dropship ? '<span class="badge income">代发</span>' : '<span class="badge adjust">库存出库</span>'));
+const wayTextOf = (p) => (
+  isWarehouseIn(p) ? "入仓"
+    : p.is_brush ? "刷单"
+      : p.is_recovery ? "货款回收"
+        : (p.is_dropship ? "代发" : "库存出库")
+);
+const wayBadgeOf = (p) => (
+  isWarehouseIn(p) ? '<span class="badge pack">入仓</span>'
+    : p.is_brush ? '<span class="badge brush">刷单</span>'
+      : p.is_recovery ? '<span class="badge recovery">货款回收</span>'
+        : (p.is_dropship ? '<span class="badge income">代发</span>' : '<span class="badge adjust">库存出库</span>')
+);
 
 function renderReportGoods() {
   const pt = $("repProductTable");
@@ -917,9 +934,10 @@ function renderReportGoods() {
   const kwEl = $("repGoodsKw");
   const kw = ((kwEl && kwEl.value) || "").trim();
   const kws = splitSearchKeywords(kw);
-  // 关键词命中：商品名 / 规格 / 出库方式 / 来源（输入「入仓」「代发」「手动」「聚水潭」都能筛）
-  const hit = kws.length ? all.filter((p) =>
-    searchHit(`${p.name || ""} ${p.spec || ""} ${wayTextOf(p)} ${p.source || ""}`, kws)) : all;
+  // 关键词命中：商品名 / 规格 / 出库方式 / 来源（输入「入仓」「刷单」「货款回收」「代发」「手动」「聚水潭」都能筛）
+  const hit = (kws.length ? all.filter((p) =>
+    searchHit(`${p.name || ""} ${p.spec || ""} ${wayTextOf(p)} ${p.source || ""}`, kws)) : all)
+    .map((p) => (p._way === undefined ? { ...p, _way: wayTextOf(p) } : p));
   const prodRows = applyTableSort(pt, hit);
   const hint = $("repGoodsHint");
   if (hint) {
@@ -975,7 +993,7 @@ function renderReportGoods() {
   const sumGoodsRate = sumRevenue ? (sum.goods / sumRevenue) * 100 : null;
   pt.innerHTML = `<thead><tr>
     <th data-key="name">商品${sortArrow("repProductTable", "name")}</th>
-    <th data-key="is_dropship">出库方式${sortArrow("repProductTable", "is_dropship")}</th>
+    <th data-key="_way">出库方式${sortArrow("repProductTable", "_way")}</th>
     <th data-key="qty" class="num">销量${sortArrow("repProductTable", "qty")}</th>
     <th data-key="weight_kg" class="num">重量(kg)${sortArrow("repProductTable", "weight_kg")}</th>
     <th data-key="amount" class="num">收入${sortArrow("repProductTable", "amount")}</th>
