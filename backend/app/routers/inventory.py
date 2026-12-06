@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, selectinload
 from ..auth import get_current_user
 from ..database import get_db
 from ..models import Product, StockMovement, User
-from ..services import fmt_qty, recompute_product, search_hit, split_search_keywords
+from ..services import _fifo_replay, fmt_qty, recompute_product, search_hit, split_search_keywords
 
 router = APIRouter(prefix="/api", tags=["inventory"])
 
@@ -651,19 +651,67 @@ def delete_adjustment(gid: int, db: Session = Depends(get_db), user: User = Depe
 def stock_overview(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     # 人工/快递 无真实库存，不进入库存总览
     NO_STOCK_CATS = ["人工", "快递"]
-    rows = db.execute(
-        select(Product).where(
-            Product.is_active.is_(True),
-            Product.product_type == "stock",
-            Product.category.not_in(NO_STOCK_CATS),
-        )
-        .order_by(Product.category, Product.name)
-    ).scalars()
+    rows = list(
+        db.execute(
+            select(Product).where(
+                Product.is_active.is_(True),
+                Product.product_type == "stock",
+                Product.category.not_in(NO_STOCK_CATS),
+            )
+            .order_by(Product.category, Product.name)
+        ).scalars()
+    )
+    # 一次查出所有在售库存商品的流水，按商品分组重放 FIFO，算出「目前系统正生效采用中的成本」：
+    # - 有剩余批次(正库存)：取 FIFO 队列最前面那批（下一笔出库将最先消耗的批次）到岸单价；
+    # - 无剩余批次(0/负库存)：取最近入库单价(base)，无入库记录则回退参考成本(unit_cost)。
+    moves_by_pid: dict[int, list] = defaultdict(list)
+    pids = [p.id for p in rows]
+    if pids:
+        for i in range(0, len(pids), 500):
+            mv_rows = db.execute(
+                select(
+                    StockMovement.product_id,
+                    StockMovement.id,
+                    StockMovement.move_type,
+                    StockMovement.quantity_base,
+                    StockMovement.amount,
+                    StockMovement.ref_type,
+                    StockMovement.ref_id,
+                    StockMovement.cost_locked,
+                    StockMovement.date,
+                )
+                .where(StockMovement.product_id.in_(pids[i:i + 500]))
+                .order_by(StockMovement.product_id, StockMovement.date, StockMovement.id)
+            ).all()
+            for m in mv_rows:
+                moves_by_pid[m.product_id].append(m)
     result = []
     for p in rows:
         # 用默认展示/出库单位显示库存与成本（如 斤/公斤/个），而非基础单位（克）
         du = p.default_unit or p.base_unit
         f = (p.conversions or {}).get(du, 1) or 1
+        fallback = float(p.unit_cost or 0.0)
+        _, _, layers, base, _ = _fifo_replay(moves_by_pid.get(p.id, ()), fallback=fallback)
+        if layers:
+            current_cost = float(layers[0][1])
+            cost_source = "fifo"
+            fifo_batch_qty = round(float(layers[0][0]), 6)
+            fifo_batch_count = len(layers)
+        elif base > 0:
+            current_cost = float(base)
+            cost_source = "latest"
+            fifo_batch_qty = 0.0
+            fifo_batch_count = 0
+        elif fallback > 0:
+            current_cost = fallback
+            cost_source = "ref"
+            fifo_batch_qty = 0.0
+            fifo_batch_count = 0
+        else:
+            current_cost = 0.0
+            cost_source = "none"
+            fifo_batch_qty = 0.0
+            fifo_batch_count = 0
         result.append(
             {
                 "id": p.id,
@@ -675,6 +723,10 @@ def stock_overview(db: Session = Depends(get_db), user: User = Depends(get_curre
                 "stock": p.stock,
                 "stock_display": f"{fmt_qty(p.stock / f)} {du}",
                 "avg_cost": p.avg_cost,
+                "current_cost": round(current_cost, 6),
+                "current_cost_source": cost_source,
+                "fifo_batch_qty": fifo_batch_qty,
+                "fifo_batch_count": fifo_batch_count,
                 "stock_value": p.stock_value,
             }
         )

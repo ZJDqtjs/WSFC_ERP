@@ -25,16 +25,34 @@ function renderStock(overview) {
   const t = $("stockTable");
   rows = applyTableSort(t, rows);
   if (!rows.length) {
-    t.innerHTML = `<tr><td colspan="6" class="empty">暂无数据，请先到「商品管理」添加商品</td></tr>`;
+    t.innerHTML = `<tr><td colspan="7" class="empty">暂无数据，请先到「商品管理」添加商品</td></tr>`;
     t._rows = rows;
     t._render = () => renderStock(overview);
     return;
   }
+  const curCostCell = (p) => {
+    const du = defaultUnit(p);
+    const f = unitFactor(p, du);
+    const cur = p.current_cost != null ? Number(p.current_cost) : Number(p.avg_cost || 0);
+    const text = `${fmtMoney(cur * f)}/${du}`;
+    const src = p.current_cost_source || "";
+    let tip = "目前系统正生效采用中的成本";
+    if (src === "fifo") {
+      const rem = fmtNum((Number(p.fifo_batch_qty) || 0) / f);
+      tip = `当前正消耗的 FIFO 最早批次到岸价（本批剩余 ${rem} ${du}，共 ${p.fifo_batch_count || 1} 个未售完批次）`;
+    } else if (src === "latest") {
+      tip = "当前无正库存，出库暂按最近一次入库到岸价估算（后续补货将按实际进价回溯重算）";
+    } else if (src === "ref") {
+      tip = "尚无入库批次记录，当前按商品资料中的「参考成本」兜底";
+    }
+    return `<td class="num mono" title="${esc(tip)}">${text}</td>`;
+  };
   t.innerHTML = `<thead><tr>
     <th data-key="name">商品${sortArrow("stockTable", "name")}</th>
     <th data-key="category">分类${sortArrow("stockTable", "category")}</th>
     <th data-key="stock" class="num">当前库存${sortArrow("stockTable", "stock")}</th>
     <th data-key="avg_cost" class="num">平均成本${sortArrow("stockTable", "avg_cost")}</th>
+    <th data-key="current_cost" class="num" title="目前系统正生效采用中的 FIFO 成本（有库存取最早未售完批次到岸价，无/负库存取最近入库暂估价）">最近成本${sortArrow("stockTable", "current_cost")}</th>
     <th data-key="stock_value" class="num">库存价值${sortArrow("stockTable", "stock_value")}</th>
     <th>操作</th></tr></thead><tbody>` +
     rows.map((p) => {
@@ -44,10 +62,12 @@ function renderStock(overview) {
         <td>${esc(p.category) ? `<span class="badge adjust">${esc(p.category)}</span>` : "—"}</td>
         <td class="num mono">${fmtStock(p)}</td>
         <td class="num mono">${fmtCost(p)}</td>
+        ${curCostCell(p)}
         <td class="num mono">${fmtMoney(p.stock_value)}</td>
         <td class="line-actions">
           <button class="btn sm secondary" onclick="viewProductMv(${p.id})">流水</button>
           <button class="btn sm" onclick="openAdjust(${p.id})">调整</button>
+          <button class="btn sm secondary" onclick="openProductModal(${p.id})">编辑</button>
         </td></tr>`;
     }).join("") + `</tbody>`;
   t._rows = rows;

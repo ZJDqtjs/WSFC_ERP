@@ -557,12 +557,14 @@ def recompute_product(db: Session, product_id: int) -> Product:
             if m.ref_type == "outbound" and m.ref_id:
                 affected_outbounds.add(m.ref_id)
     if changed:
-        # 只有值变化的那几条按 ORM 写回（保持与旧实现同一写法；条数通常为 0~几条）
+        # 只有值变化的那几条按 ORM 写回（分批避免深负库存一次回补超千条时触发 SQLite 变量上限）
         amt_by_id = dict(changed)
-        for m in db.execute(
-            select(StockMovement).where(StockMovement.id.in_(list(amt_by_id)))
-        ).scalars():
-            m.amount = amt_by_id[m.id]
+        ids = list(amt_by_id)
+        for i in range(0, len(ids), 500):
+            for m in db.execute(
+                select(StockMovement).where(StockMovement.id.in_(ids[i:i + 500]))
+            ).scalars():
+                m.amount = amt_by_id[m.id]
     for oid in affected_outbounds:
         _sync_outbound_cogs(db, oid)
     # 库存均价 = 剩余批次加权均价；无剩余批次时用兜底成本（保证无库存/负库存商品仍有成本参与利润与报表）
