@@ -137,8 +137,10 @@
       return;
     }
     if (!e.target.closest(".dropdown")) closeAllDropdowns();
+  });
 
-    // 点击抽屉遮罩层关闭
+  // 双击抽屉外部遮罩层才关闭（防止单击误触）
+  document.addEventListener("dblclick", (e) => {
     if (e.target.classList && e.target.classList.contains("drawer-overlay")) {
       window.closeDrawer(e.target.id);
     }
@@ -279,13 +281,16 @@
         confirmMask.classList.remove("show");
         document.removeEventListener("keydown", onKey, true);
         confirmMask.removeEventListener("click", onClick);
+        confirmMask.removeEventListener("dblclick", onDblClick);
         resolve(val);
       }
       function onClick(e) {
-        if (e.target === confirmMask) { done(false); return; }
         const btn = e.target.closest("button[data-act]");
         if (!btn) return;
         done(btn.dataset.act === "ok");
+      }
+      function onDblClick(e) {
+        if (e.target === confirmMask) done(false);
       }
       function onKey(e) {
         if (!confirmMask.classList.contains("show")) return;
@@ -293,6 +298,7 @@
         else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); done(true); }
       }
       confirmMask.addEventListener("click", onClick);
+      confirmMask.addEventListener("dblclick", onDblClick);
       document.addEventListener("keydown", onKey, true);
       setTimeout(() => (isDanger ? cancelBtn : okBtn).focus(), 10);
     });

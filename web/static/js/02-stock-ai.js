@@ -1174,16 +1174,16 @@ function aiInboundRowHtml(ln, i, ctx) {
         <span class="ai-hint" style="display:none;">${esc(ln.hint || "")}</span>
       </div>
     </td>
-    <td style="width:126px;"><input type="date" class="ai-date ai-cell-inp" value="${esc(ln.date || docDate)}" title="单据日期" /></td>
-    <td style="width:78px;"><input type="number" min="0" step="any" class="ai-qty ai-cell-inp num" value="${fmtNum(qty)}" oninput="aiInCalc(${i})" title="数量（仅记费用填0）" /></td>
-    <td style="width:66px;"><input class="ai-unit ai-cell-inp" list="aiUnitList-${i}" value="${esc(ln.unit || (ln.matched ? "" : "个"))}" onchange="aiUnitChanged(${i}); aiInCalc(${i})" /><datalist id="aiUnitList-${i}">${aiUnitSuggest(ln.product_id, ln.unit)}</datalist></td>
-    <td class="ai-price-cell" style="width:84px;"><input type="number" min="0" step="any" class="ai-price ai-cell-inp num" value="${price ? price : ""}" placeholder="可留空" oninput="aiInCalc(${i})" />${ln.price_defaulted ? '<div class="ai-price-badge" style="font-size:10px;color:#8a6d00;">已按最近价</div>' : ""}</td>
-    <td class="num mono" style="width:86px;white-space:nowrap;"><span class="ai-amount-txt">${fmtMoney(goods)}</span></td>
-    <td style="width:76px;"><input type="number" step="any" class="ai-adjust ai-cell-inp num${adjust > 0 ? " has-val" : (adjust < 0 ? " has-neg" : "")}" value="${adjust ? adjust : ""}" placeholder="0" title="金额调整（正加负减/抹零）" oninput="aiInCalc(${i})" /></td>
-    <td style="width:72px;"><input type="number" min="0" step="any" class="ai-freight ai-cell-inp num${freight > 0 ? " has-val" : ""}" value="${freight ? freight : ""}" placeholder="0" title="运费" oninput="aiInCalc(${i})" /></td>
-    <td style="width:72px;"><input type="number" min="0" step="any" class="ai-handling ai-cell-inp num${handling > 0 ? " has-val" : ""}" value="${handling ? handling : ""}" placeholder="0" title="装卸费" oninput="aiInCalc(${i})" /></td>
-    <td style="width:72px;"><input type="number" min="0" step="any" class="ai-fee ai-cell-inp num${fee > 0 ? " has-val" : ""}" value="${fee ? fee : ""}" placeholder="0" title="转账手续费" oninput="aiInCalc(${i})" /></td>
-    <td class="num mono" style="width:92px;white-space:nowrap;"><b class="ai-row-due">${fmtMoney(due)}</b></td>
+    <td style="min-width:130px;width:130px;"><input type="date" class="ai-date ai-cell-inp" value="${esc(ln.date || docDate)}" title="单据日期" /></td>
+    <td style="min-width:82px;width:82px;"><input type="number" min="0" step="any" class="ai-qty ai-cell-inp num" value="${fmtNum(qty)}" oninput="aiInCalc(${i})" title="数量（仅记费用填0）" /></td>
+    <td style="min-width:68px;width:68px;"><input class="ai-unit ai-cell-inp" list="aiUnitList-${i}" value="${esc(ln.unit || (ln.matched ? "" : "个"))}" onchange="aiUnitChanged(${i}); aiInCalc(${i})" /><datalist id="aiUnitList-${i}">${aiUnitSuggest(ln.product_id, ln.unit)}</datalist></td>
+    <td class="ai-price-cell" style="min-width:86px;width:86px;"><input type="number" min="0" step="any" class="ai-price ai-cell-inp num" value="${price ? price : ""}" placeholder="可留空" oninput="aiInCalc(${i})" />${ln.price_defaulted ? '<div class="ai-price-badge" style="font-size:10px;color:#8a6d00;">已按最近价</div>' : ""}</td>
+    <td class="num mono" style="min-width:92px;white-space:nowrap;"><span class="ai-amount-txt">${fmtMoney(goods)}</span></td>
+    <td style="min-width:84px;width:84px;"><input type="number" step="any" class="ai-adjust ai-cell-inp num${adjust > 0 ? " has-val" : (adjust < 0 ? " has-neg" : "")}" value="${adjust ? adjust : ""}" placeholder="0" title="金额调整（正加负减/抹零）" oninput="aiInCalc(${i})" /></td>
+    <td style="min-width:78px;width:78px;"><input type="number" min="0" step="any" class="ai-freight ai-cell-inp num${freight > 0 ? " has-val" : ""}" value="${freight ? freight : ""}" placeholder="0" title="运费" oninput="aiInCalc(${i})" /></td>
+    <td style="min-width:78px;width:78px;"><input type="number" min="0" step="any" class="ai-handling ai-cell-inp num${handling > 0 ? " has-val" : ""}" value="${handling ? handling : ""}" placeholder="0" title="装卸费" oninput="aiInCalc(${i})" /></td>
+    <td style="min-width:78px;width:78px;"><input type="number" min="0" step="any" class="ai-fee ai-cell-inp num${fee > 0 ? " has-val" : ""}" value="${fee ? fee : ""}" placeholder="0" title="转账手续费" oninput="aiInCalc(${i})" /></td>
+    <td class="num mono" style="min-width:96px;white-space:nowrap;"><b class="ai-row-due">${fmtMoney(due)}</b></td>
     <td style="min-width:136px;">
       <select class="ai-pay-sel st-${st}" onchange="aiInPayChanged(${i}, this.value)">
         <option value="paid"${st === "paid" ? " selected" : ""}>已付款</option>
@@ -2843,7 +2843,7 @@ function openAttachmentPreview(url, name) {
   img.addEventListener("error", () => { cap.textContent = "图片加载失败：" + label + "（" + u + "）"; });
   lay.appendChild(img);
   lay.appendChild(cap);
-  lay.addEventListener("click", closeAttachmentPreview);
+  lay.addEventListener("dblclick", (ev) => { if (ev.target === lay) closeAttachmentPreview(); });
   document.body.appendChild(lay);
   document.addEventListener("keydown", __prevKeydown);
   __prevLayer = lay;

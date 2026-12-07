@@ -1208,7 +1208,8 @@ function closeModal() {
   hideScomboLists();         // 浮层挂在 body 上，弹窗关了得手动收，否则会留在页面上
   AI_QUEUE_CURRENT = null;   // 关掉确认框就不再认为"正在提交某条待办"
 }
-$("modalMask").addEventListener("click", (e) => { if (e.target.id === "modalMask") closeModal(); });
+// 双击弹窗外部遮罩才关闭（避免单击误触丢失正在填写的表单）
+$("modalMask").addEventListener("dblclick", (e) => { if (e.target.id === "modalMask") closeModal(); });
 
 /* ---------- 付款状态（已付款 / 待付款，默认已付款）---------- */
 /** 一组单选：用于弹窗表单（入库/入仓/出库/其他收支/手动记账统一用它） */

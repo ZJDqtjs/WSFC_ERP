@@ -1796,6 +1796,13 @@
 
   <div class="toast" id="toast"></div>
 
+  <!-- 连接异常提示：只提示、不遮挡页面，已填写的单据不受影响 -->
+  <div class="net-bar" id="netBar" style="display:none;">
+    <span class="net-dot"></span>
+    <span id="netText">与服务器连接中断，正在自动重试…</span>
+    <button class="net-btn" id="netReload" style="display:none;" onclick="location.reload()">刷新页面</button>
+  </div>
+
   <!-- 系统维护页 -->
   <div class="maintain-mask" id="maintainMask" style="display:none;">
     <div class="maintain-box">

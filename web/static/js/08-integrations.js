@@ -1595,16 +1595,37 @@ function esc(s) {
 /* 状态由私钥管理后台（keyadmin「更新维护」）写入，经 GET /api/maintenance/status 下发：
    - announce    ：顶部滚动提示「还有 X 分钟停机维护」并倒计时，归零自动进维护页
    - maintenance ：整屏维护页，服务恢复（主服务再次启动）后自动返回
-   - 接口 5xx / 不可达（主服务已停）：同样进维护页，恢复后自动返回 */
+   - 接口超时 / 5xx / 断网：只在左下角提示「连接中断」，绝不遮罩页面，也绝不自动刷新，
+     以免把正在录单的人挡在维护页、恢复后刷新丢掉未提交的数据 */
 const MT_STATE = {
   timer: null, tick: null, misses: 0, maskOn: false, recovering: false,
-  remaining: 0, eta: 0, message: "",
+  remaining: 0, eta: 0, message: "", netOn: false, netTimer: null, recoverUntil: 0,
 };
 function mtEls() {
   return {
     bar: document.getElementById("noticeBar"),
     mask: document.getElementById("maintainMask"),
   };
+}
+/* 连接异常/恢复提示条（不遮罩）：接口超时、断网、5xx 时不打断用户录入 */
+function mtShowNetBar(text, opts) {
+  opts = opts || {};
+  const bar = document.getElementById("netBar");
+  const label = document.getElementById("netText");
+  const btn = document.getElementById("netReload");
+  if (!bar) return;
+  clearTimeout(MT_STATE.netTimer);
+  if (label && text) label.textContent = text;
+  bar.classList.toggle("ok", !!opts.ok);
+  if (btn) btn.style.display = opts.reload ? "inline-block" : "none";
+  bar.style.display = "flex";
+  MT_STATE.netOn = true;
+}
+function mtHideNetBar() {
+  clearTimeout(MT_STATE.netTimer);
+  const bar = document.getElementById("netBar");
+  if (bar) bar.style.display = "none";
+  MT_STATE.netOn = false;
 }
 async function mtFetchStatus() {
   const ctl = new AbortController();
@@ -1710,34 +1731,36 @@ function mtEnterMaintenance(opts) {
   opts = opts || {};
   mtStopTick();
   mtHideNotice();
+  mtHideNetBar();
   const { mask } = mtEls();
   if (!mask) return;
   const title = document.getElementById("mtTitle");
   const sub = document.getElementById("mtSub");
   const info = document.getElementById("mtInfo");
   const foot = document.getElementById("mtFoot");
-  if (opts.offline) {
-    title.textContent = "系统暂时不可用";
-    sub.textContent = "系统正在进行维护，请稍后再试。";
-    info.innerHTML = "页面会自动检测服务状态，恢复后自动返回，无需手动刷新。";
-  } else {
-    title.textContent = "系统维护中";
-    sub.textContent = opts.message || "系统正在停机维护，给您带来不便敬请谅解。";
-    info.innerHTML = opts.eta ? `预计维护时长约 <b>${opts.eta} 分钟</b>，请稍后重新访问。` : "请稍后重新访问。";
-  }
+  title.textContent = "系统维护中";
+  sub.textContent = opts.message || "系统正在停机维护，给您带来不便敬请谅解。";
+  info.innerHTML = opts.eta ? `预计维护时长约 <b>${opts.eta} 分钟</b>，请稍后重新访问。` : "请稍后重新访问。";
   if (foot) foot.textContent = "正在检测服务状态，服务恢复后会自动返回…";
   mask.style.display = "flex";
   MT_STATE.maskOn = true;
   MT_STATE.recovering = false;
   mtPollInterval(3000); // 维护中加快检测频率
 }
+/* 服务恢复：直接撤掉遮罩，不刷新页面——刷新会清空正在录入但未提交的单据 */
 function mtRecover() {
   if (MT_STATE.recovering) return;
   MT_STATE.recovering = true;
   mtStopTick();
-  const foot = document.getElementById("mtFoot");
-  if (foot) foot.textContent = "服务已恢复，正在返回系统…";
-  setTimeout(() => location.reload(), 1200);
+  const { mask } = mtEls();
+  if (mask) mask.style.display = "none";
+  MT_STATE.maskOn = false;
+  MT_STATE.misses = 0;
+  mtPollInterval(15000);
+  mtShowNetBar("服务已恢复，可继续操作（已填写的内容都还在）", { ok: true, reload: true });
+  MT_STATE.recoverUntil = Date.now() + 35000; // 期间不要被「已重新连接」覆盖刷新入口
+  MT_STATE.netTimer = setTimeout(mtHideNetBar, 30000);
+  setTimeout(() => { MT_STATE.recovering = false; }, 800);
 }
 function mtStartCountdown(st) {
   MT_STATE.remaining = st.remaining_seconds || 0;
@@ -1759,13 +1782,19 @@ async function mtCheck() {
   const r = await mtFetchStatus();
   if (!r.ok) {
     MT_STATE.misses += 1;
-    // 502/503/504：后端已停（典型停服场景）→ 立刻上维护页；网络抖动则连续 2 次再上
-    if (!MT_STATE.maskOn && (r.status >= 500 || MT_STATE.misses >= 2)) {
-      mtEnterMaintenance({ offline: true });
+    // 只有服务端明确返回「维护中」才上整屏维护页；接口超时 / 5xx / 断网一律不遮罩，
+    // 否则后端一卡就把正在录单的人挡在维护页，恢复后刷新还会丢掉未提交的数据。
+    if (!MT_STATE.maskOn && MT_STATE.misses >= 3) {
+      mtShowNetBar("与服务器连接中断，正在自动重试…已填写的内容不会丢失，请先不要关闭页面");
     }
     return;
   }
+  const wasOffline = MT_STATE.netOn;
   MT_STATE.misses = 0;
+  if (wasOffline && !MT_STATE.maskOn && Date.now() > MT_STATE.recoverUntil) {
+    mtShowNetBar("已重新连接服务器，可继续操作", { ok: true });
+    MT_STATE.netTimer = setTimeout(mtHideNetBar, 3000);
+  }
   const st = r.data || {};
   const mode = st.mode || "off";
   if (mode === "maintenance") {
