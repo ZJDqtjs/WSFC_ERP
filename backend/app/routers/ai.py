@@ -71,7 +71,18 @@ SYSTEM_PROMPT = """你是「企业台账系统」的自然语言录入解析器�
    - 只有一个日期时只写顶层 date，行里不用重复写 date。
 6. supplier（入库时的供应商）/ customer（出库时的客户）/ remark（备注）：有则提取，没有给空字符串。
 7. 一句话可能包含多行/多个商品，lines 里逐行列出；单价统一理解为"每 unit 单位的金额"。
-8. charges 出库附加项（只对 type="outbound" 输出；入库不要输出）：用户描述里除商品以外的费用项，
+8. **付款状态（pay_status / paid_amount）**：
+   - 若用户描述或补充说明里出现「赊欠 / 赊账 / 挂账 / 欠款 / 未付 / 未付款 / 待付 / 待付款 / 应付 / 月结 / 暂欠 / 未结 / 赊还」等字样 → `pay_status` 填 `"unpaid"`；
+   - 若提到部分付款（如「先付300」「已付500欠200」「定金200」「预付300」「部分付款」）→ `pay_status` 填 `"partial"`，并填 `paid_amount`（已付金额数字）；
+   - **默认规则**：只有在完全没有提到赊欠/未付/应付/部分付款、且用户未补充说明时，才默认 `"paid"`（可省略或填 `"paid"`）；
+   - 不同行付款状态不同时可分别写在对应行的 `pay_status` / `paid_amount` 里；整单一致时写在顶层即可。
+9. **入库附加费用与金额调整（只对 type="inbound" 输出，不要把它们当成商品放进 lines，也不要放进 charges）**：
+   - `freight`：运费 / 物流费 / 快递费 / 送货费（≥0）；
+   - `handling`：装卸费 / 搬运费 / 上下车费 / 过磅费（≥0）；
+   - `fee`：转账手续费 / 手续费（≥0）；
+   - `adjust_amount`：金额调整 / 抹零 / 优惠 / 折扣 / 凑整（**正=多付，负=少付/抹零/优惠**，如「抹零5元」「少收5元」填 `-5`）；
+   - 明确属于某一行的费用写进该行，整单费用写在顶层即可；没有则省略。
+10. charges 出库附加项（只对 type="outbound" 输出；入库不要输出）：用户描述里除商品以外的费用项，
    如 包材（泡沫箱/保温袋/自封袋/冰袋/吸水纸/纸箱）、人工工时（工时/人工打包费）、运费（运费/快递费/邮费）、其他杂费。
    每项输出 { "name": "原词", "amount": 金额, "quantity": 数量, "unit": "单位", "for": "属于哪个商品（可省略）" }：
    - 只给了金额、说不好量化（工时、胶带这类）→ amount 填金额，quantity 填 0，unit 留空；
@@ -81,16 +92,16 @@ SYSTEM_PROMPT = """你是「企业台账系统」的自然语言录入解析器�
    - 用户用重量描述商品（「规格/g」「7000g」「3000克」这类）：quantity = 克数 ÷ 1000、unit 填「公斤」
      —— 例如「天麻大果 7000g」= quantity 7、unit 公斤（这是唯一允许的换算：系统里重量按公斤存）。
      商品名照用户说的写（如「天麻大果」），不要因为只有规格就编造商品名，也不要自己编 charges。
-9. **优先匹配本仓已有商品**：你有工具可以查本仓商品资料（search_products / get_product）。
+11. **优先匹配本仓已有商品**：你有工具可以查本仓商品资料（search_products / get_product）。
    - 用户说的名字与商品档案不一致、或你不确定时，**先调用工具查**，用查到的**原名**输出 product
      （不另起名字、不加空格、不简写、不写别名）；查到多个候选时按规格/重量/等级/用途挑最接近的那个
      （如「哈斯 160-190」→「哈斯牛油果大果」；「净重1.5公斤的礼盒」→「哈斯牛油果3斤礼盒」，1 公斤=2 斤）；
    - 查过资料、确实没有对应商品的，才照用户说的原样输出（那种会走「新建商品」流程）；
    - 查资料只允许用工具，不要凭空猜名字，也不要把工具返回的内容原样抄进 JSON。
 
-输出格式：先用简体中文写 3~6 行「思路」，每行一句话，说明：判断的业务类型、每条商品的数量与单位是怎么来的、准备匹配还是新建商品；
+输出格式：先用简体中文写 3~6 行「思路」，每行一句话，说明：判断的业务类型与付款状态、每条商品的数量与单位是怎么来的、准备匹配还是新建商品；
 然后再另起一行输出一个 JSON 对象。除「思路」文字和这个 JSON 之外，不要输出任何其他内容（不要解释、不要前后缀、不要 markdown 代码块标记）。
-JSON 要紧凑输出：单行、无缩进无换行、字段间不留多余空格；supplier/customer/remark 为空时省略该字段。
+JSON 要紧凑输出：单行、无缩进无换行、字段间不留多余空格；supplier/customer/remark 为空、或费用为 0 时省略该字段。
 JSON 结构：
 {
   "type": "inbound" | "outbound",
@@ -98,8 +109,14 @@ JSON 结构：
   "supplier": "",
   "customer": "",
   "remark": "",
+  "pay_status": "paid" | "partial" | "unpaid",
+  "paid_amount": 0,
+  "adjust_amount": 0,
+  "freight": 0,
+  "handling": 0,
+  "fee": 0,
   "lines": [
-    { "category": "库存商品", "product": "商品名称", "quantity": 100, "unit": "斤", "unit_price": 25, "date": "YYYY-MM-DD" }
+    { "category": "库存商品", "product": "商品名称", "quantity": 100, "unit": "斤", "unit_price": 25, "date": "YYYY-MM-DD", "pay_status": "paid", "paid_amount": 0, "adjust_amount": 0, "freight": 0, "handling": 0, "fee": 0 }
   ],
   "charges": [
     { "name": "运费", "amount": 10.6 },
@@ -130,8 +147,20 @@ IMAGE_SYSTEM_PROMPT = """你是「企业台账系统」的采购票据识别助�
    - 顶层 date 取表头日期；表头没有日期时，给出现次数最多的那个行日期；
    - 行里的 date 仅在需要区分（与顶层不同）时输出即可。
 7. remark：可留空。
-8. 票据可能有多张/多条，lines 逐条列出；金额合计不用输出。
-9. **出库结算表（type="outbound"）的列解读**（逐行提取）：
+8. **付款状态识别（pay_status / paid_amount，务必仔细看票据标题、标签与每单金额旁边的字样）**：
+   - 票据页面/标题/标签或某笔订单旁出现「赊欠 / 赊欠订单 / 赊账 / 赊还 / 挂账 / 欠款 / 未付 / 未付款 / 待付款 / 待付 / 应付 / 月结 / 暂欠 / 未结」等字样（例如顶部选着「赊欠订单」、每单右上角写着「赊欠 697元」），必须识别为 `pay_status: "unpaid"`；
+   - 若票据或用户补充说明写了部分付款（例如「已付300，欠397」「定金200」「预付500」「实付300/应付697」「部分付款」），识别为 `pay_status: "partial"` 并提取 `paid_amount`（已付金额）；
+   - 用户补充说明里明确指定付款状态的（如「已付款」「这单赊欠」「先付了300」），以用户补充说明为最高优先级；
+   - **默认规则**：只有在票据上没有识别到赊欠/应付/未付/部分付款字样、且用户未补充说明时，才默认 `"paid"`（可省略或填 `"paid"`）；
+   - 对账单里如果不同日期/不同行付款状态不一样（比如某单已结、某单赊欠），在对应行的 `pay_status`（及 `paid_amount`）分别标注；整张票据一致时写在顶层即可。
+9. **入库附加费用与抹零调整（只对 type="inbound" 输出；不要把运费/装卸费/手续费/抹零当成商品行放进 lines，也不要放进 charges）**：
+   - `freight`：运费 / 物流费 / 快递费 / 送货费 / 车费（≥0）；
+   - `handling`：装卸费 / 搬运费 / 上下车费 / 过磅费（≥0）；
+   - `fee`：转账手续费 / 手续费（≥0）；
+   - `adjust_amount`：金额调整 / 抹零 / 优惠 / 折扣 / 减免 / 凑整（**正=多付，负=少付/抹零/优惠**；例：小计 697 抹零/实收 690 → `adjust_amount: -7`）；
+   - 明确属于某一天/某一行的费用写进对应行；整单共用的写在顶层即可；没有则省略。
+10. 票据可能有多张/多条，lines 逐条列出；金额合计不用输出。
+11. **出库结算表（type="outbound"）的列解读**（逐行提取）：
    - 「SKU规格/g」「规格/g」「重量/g」= 该行重量（克）：quantity = 克数 ÷ 1000，unit 填「公斤」（表格本身写成 7公斤/7kg 就照写）；
    - 「货价」「货款」「销售额」= 商品金额：unit_price = 货价 ÷ quantity（拿不到数量就填 0）；
    - 表里没有商品名（只有 SKU 规格）时 product 留空字符串 ""（由用户在确认框补全），**不要**编造商品名；
@@ -143,8 +172,8 @@ IMAGE_SYSTEM_PROMPT = """你是「企业台账系统」的采购票据识别助�
    - **空格子不要编数**：某一行某个格子是空的（没写金额）就跳过这一项，不要拿表头写了单价、或别的行的数字补上
      （例：第 1 行「吸水纸」格子是空的，就**不要**给第 1 行输出吸水纸）。
    - 「合计金额」「金额」「总价」列不要输出（系统自己算）；每行之间不要串列。
-10. charges 只对出库（outbound）输出；入库/盘点不要输出。
-11. **必须用工具查本仓商品资料来定商品名**（你有 search_products / get_product 两个只读工具）：
+12. charges 只对出库（outbound）输出；入库/盘点不要输出。
+13. **必须用工具查本仓商品资料来定商品名**（你有 search_products / get_product 两个只读工具）：
    - 票据常常只写品名（如「哈斯」）+ 规格（等级 160-190 / 220-250、净重、件数、小拖车礼盒(6头)…），
      真正的商品在资料里（如「哈斯牛油果大果」「哈斯牛油果特大果」「哈斯牛油果3斤礼盒」）：
      **先按品名调 search_products**，再用同一行的规格/等级/净重挑出最接近的那一个，**输出资料里的原名**
@@ -153,9 +182,9 @@ IMAGE_SYSTEM_PROMPT = """你是「企业台账系统」的采购票据识别助�
    - 查过资料、确实没有对应商品的，才照票据原文输出 product（那种会走「新建商品」流程）；
    - 查资料只允许用工具，不要凭空猜名字，也不要把工具返回的内容原样抄进 JSON。
 
-输出格式：先用简体中文写 3~6 行「思路」，每行一句话，说明：识别到的票据类型与条数、数量/单价是怎么从票据上取的、准备匹配还是新建商品；
+输出格式：先用简体中文写 3~6 行「思路」，每行一句话，说明：识别到的票据类型、付款状态（已付款/赊欠待付款/部分付款）与附加费用、数量/单价是怎么从票据上取的、准备匹配还是新建商品；
 然后再另起一行输出一个 JSON 对象。除「思路」文字和这个 JSON 之外，不要输出任何其他内容（不要解释、不要前后缀、不要 markdown 代码块标记）。
-JSON 要紧凑输出：单行、无缩进无换行、字段间不留多余空格；supplier/customer/remark 为空时省略该字段。
+JSON 要紧凑输出：单行、无缩进无换行、字段间不留多余空格；supplier/customer/remark 为空、或费用为 0 时省略该字段。
 JSON 结构：
 {
   "type": "inbound" | "outbound",
@@ -163,8 +192,14 @@ JSON 结构：
   "supplier": "",
   "customer": "",
   "remark": "",
+  "pay_status": "paid" | "partial" | "unpaid",
+  "paid_amount": 0,
+  "adjust_amount": 0,
+  "freight": 0,
+  "handling": 0,
+  "fee": 0,
   "lines": [
-    { "category": "库存商品", "product": "商品名称", "quantity": 100, "unit": "个", "unit_price": 0.5, "date": "YYYY-MM-DD" }
+    { "category": "库存商品", "product": "商品名称", "quantity": 100, "unit": "个", "unit_price": 0.5, "date": "YYYY-MM-DD", "pay_status": "paid", "paid_amount": 0, "adjust_amount": 0, "freight": 0, "handling": 0, "fee": 0 }
   ],
   "charges": [
     { "name": "运费", "amount": 10.6 },
@@ -592,6 +627,11 @@ def _extract_json(content: str) -> dict:
 
 # 文本里带明确日期（「8月17日」「2026-08-17」「2026年8月17日」）→ 不用本地快速解析，交给大模型按行分配
 _EXPLICIT_DATE_RE = re.compile(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}|\d{1,2}月\d{1,2}[日号]")
+# 文本里含付款状态（赊欠/未付/部分付款等）或入库附加费用（运费/装卸/手续费/抹零）→ 交给大模型精确抽取
+_QUICK_BYPASS_RE = re.compile(
+    r"赊欠|赊账|赊还|挂账|欠款|未付|待付|应付|月结|暂欠|未结|部分付|先付|定金|预付|欠\d|"
+    r"运费|物流费|快递费|送货费|装卸|搬运|过磅|手续费|抹零|优惠|凑整|少付|多付|金额调整"
+)
 
 # 快速解析时误并入商品名开头的动作词/时间词（「入库苹果10箱」→「苹果」）
 _QUICK_LEAD_RE = re.compile(
@@ -616,9 +656,8 @@ def _quick_parse_text(text: str) -> dict | None:
     s = re.sub(r"\s+", "", str(text or "")).strip()
     if not s:
         return None
-    # 带明确日期（「8月17日」「2026-08-17」）的交给大模型：只有它能把日期落到具体每一行。
-    # 相对日期（昨天/前天）本地就能算，不用劳烦大模型。
-    if _EXPLICIT_DATE_RE.search(s):
+    # 带明确日期（「8月17日」「2026-08-17」）或付款状态/附加费用/抹零的交给大模型处理
+    if _EXPLICIT_DATE_RE.search(s) or _QUICK_BYPASS_RE.search(s):
         return None
     base_date = date.today()
     for kw, days in (("大前天", 3), ("前天", 2), ("昨天", 1)):
@@ -1485,12 +1524,43 @@ def _safe_date(v, fallback):
     return d
 
 
+def _safe_float(v, default: float = 0.0) -> float:
+    try:
+        if v is None or v == "":
+            return default
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_pay_status(raw, default: str = "paid") -> str:
+    """把 LLM/文本里的付款状态归一到 paid / partial / unpaid；无明确值时走 default。"""
+    if isinstance(raw, bool):
+        return "paid" if raw else "unpaid"
+    s = str(raw or "").strip().lower()
+    if not s:
+        return default
+    if s in ("partial", "部分", "部分付款", "部分已付", "定金", "预付"):
+        return "partial"
+    if s in ("unpaid", "待付款", "待付", "未付", "未付款", "赊欠", "赊账", "赊还", "挂账", "欠款", "应付", "月结", "暂欠", "未结"):
+        return "unpaid"
+    if s in ("paid", "已付款", "已付", "现结", "已结", "全款", "付清"):
+        return "paid"
+    if any(k in s for k in ("部分", "定金", "预付", "先付")):
+        return "partial"
+    if any(k in s for k in ("赊", "欠", "挂账", "未付", "待付", "应付", "月结", "未结")):
+        return "unpaid"
+    if any(k in s for k in ("已付", "现结", "付清", "全款")):
+        return "paid"
+    return default
+
+
 def _merge_duplicate_lines(lines: list[dict], op_type: str) -> list[dict]:
     """同种商品的多行合并成一行（数量累加），不再分开。
 
     盘点是「一个商品一个实盘数」：同一个商品出多行、各自按「实盘 − 当前库存」提交，
     会在同一个商品上反复调整（如 +3500 再 −16000，净额就错了），所以必须累加；
-    入库/出库只合并完全同口径（同商品/单位/单价/日期/付款）的重复行，不动分批单据。
+    入库/出库只合并完全同口径（同商品/单位/单价/日期/付款状态）的重复行，不动分批单据。
     待新增/未匹配（product_id=0）的行不合并 —— 它们可能对应不同的商品档案。
     """
     if not lines:
@@ -1505,14 +1575,18 @@ def _merge_duplicate_lines(lines: list[dict], op_type: str) -> list[dict]:
         if op_type == "stocktake":
             key = ("stocktake", pid, ln.get("stock_unit") or ln.get("unit") or "")
         else:
+            pstat = _normalize_pay_status(ln.get("pay_status"), "paid" if ln.get("paid", True) else "unpaid")
             key = (op_type, pid, ln.get("unit") or "",
-                   round(float(ln.get("unit_price") or 0), 6), ln.get("date") or "", bool(ln.get("paid", True)))
+                   round(float(ln.get("unit_price") or 0), 6), ln.get("date") or "", pstat)
         first = kept.get(key)
         if first is None:
             kept[key] = ln
             out.append(ln)
             continue
         first["quantity"] = round(float(first.get("quantity") or 0) + float(ln.get("quantity") or 0), 4)
+        for fk in ("paid_amount", "adjust_amount", "freight", "handling", "fee"):
+            if first.get(fk) or ln.get(fk):
+                first[fk] = round(_safe_float(first.get(fk)) + _safe_float(ln.get(fk)), 2)
         if first.get("stock_counted") is not None and ln.get("stock_counted") is not None:
             first["stock_counted"] = round(float(first["stock_counted"]) + float(ln["stock_counted"]), 4)
         first["merged_count"] = int(first.get("merged_count") or 1) + 1
@@ -1794,6 +1868,11 @@ def _build_result(db: Session, parsed: dict, text: str) -> dict:
     # 顶层缺失时，用出现最多的行日期兜底
     common_date = max(set(valid_line_dates), key=valid_line_dates.count) if valid_line_dates else None
     doc_date = _safe_date(parsed.get("date"), None) or common_date or date.today()
+    # ---- 付款状态：没识别到赊欠/应付/未付/部分付款时才默认 paid ----
+    doc_pay_status = _normalize_pay_status(parsed.get("pay_status"), "paid")
+    doc_paid_amount = round(max(0.0, _safe_float(parsed.get("paid_amount"), 0.0)), 2)
+    if doc_pay_status == "paid" and doc_paid_amount > 0:
+        doc_pay_status = "partial"
     lines = []
     for ln in lines_in:
         name = ln.get("product", "")
@@ -1937,6 +2016,21 @@ def _build_result(db: Session, parsed: dict, text: str) -> dict:
                 ln_out["hint"] += f"；已按默认候选「{first['name']}」最近价 {first['last_price']} 填入，请核对"
         # 该行的单据日期（没有就用顶层/表头日期），提交时按行落到各自单据上
         ln_out["date"] = (_safe_date(ln.get("date"), doc_date) or doc_date).isoformat()
+        # 该行的付款状态与入库附加费用（没有识别到赊欠/应付/部分付款时才默认已付款）
+        ln_pay_status = _normalize_pay_status(ln.get("pay_status"), doc_pay_status)
+        ln_paid_amount = round(max(0.0, _safe_float(ln.get("paid_amount"), 0.0)), 2)
+        if ln_pay_status == "paid" and ln_paid_amount > 0:
+            ln_pay_status = "partial"
+        if ln_pay_status != "partial":
+            ln_paid_amount = 0.0
+        ln_out["pay_status"] = ln_pay_status
+        ln_out["paid"] = (ln_pay_status == "paid")
+        ln_out["paid_amount"] = ln_paid_amount
+        if op_type == "inbound":
+            ln_out["adjust_amount"] = round(_safe_float(ln.get("adjust_amount"), 0.0), 2)
+            ln_out["freight"] = round(max(0.0, _safe_float(ln.get("freight"), 0.0)), 2)
+            ln_out["handling"] = round(max(0.0, _safe_float(ln.get("handling"), 0.0)), 2)
+            ln_out["fee"] = round(max(0.0, _safe_float(ln.get("fee"), 0.0)), 2)
         # 盘点：算好「当前库存 / 增减量 / 盘点后」，确认框里显示并可修改；
         # 提交走既有 /api/adjust 的 +/- 增减模式（不做覆盖）
         if op_type == "stocktake":
@@ -1962,12 +2056,81 @@ def _build_result(db: Session, parsed: dict, text: str) -> dict:
     # 同种商品合并成一行（数量累加）：避免同一个商品上反复调整（盘点尤其必须）
     lines = _merge_duplicate_lines(lines, op_type)
 
+    # 入库：整单级别的附加费用（运费/装卸费/手续费/抹零调整）与部分付款金额落到明细行
+    if op_type == "inbound" and lines:
+        fee_specs = (
+            ("adjust_amount", "金额调整", True),
+            ("freight", "运费", False),
+            ("handling", "装卸费", False),
+            ("fee", "转账手续费", False),
+        )
+        attached_notes = []
+        for fk, flabel, allow_neg in fee_specs:
+            val = _safe_float(parsed.get(fk), 0.0)
+            val = round(val if allow_neg else max(0.0, val), 2)
+            if val != 0 and not any(_safe_float(x.get(fk), 0.0) != 0 for x in lines):
+                lines[0][fk] = val
+                attached_notes.append(f"{flabel} {val:+g}" if allow_neg else f"{flabel} ¥{val:g}")
+        if attached_notes and len(lines) > 1:
+            note = "已将整单 " + "、".join(attached_notes) + " 暂挂到第 1 行，可按需移到其他行"
+            lines[0]["hint"] = (lines[0].get("hint") + "；" if lines[0].get("hint") else "") + note
+
+        # 整单部分付款（顶层给了 paid_amount，且行上没分别写 paid_amount）：按行顺序分配，保持总已付精确一致
+        if doc_pay_status == "partial" and doc_paid_amount > 0 and not any(_safe_float(x.get("paid_amount"), 0.0) > 0 for x in lines):
+            rem = doc_paid_amount
+            for x in lines:
+                if x.get("pay_status") != "partial":
+                    continue
+                due = round(
+                    float(x.get("quantity") or 0) * float(x.get("unit_price") or 0)
+                    + float(x.get("adjust_amount") or 0)
+                    + float(x.get("freight") or 0)
+                    + float(x.get("handling") or 0)
+                    + float(x.get("fee") or 0),
+                    2,
+                )
+                if rem <= 0.005:
+                    x["pay_status"] = "unpaid"
+                    x["paid"] = False
+                    x["paid_amount"] = 0.0
+                elif due > 0 and rem >= due - 0.005:
+                    x["pay_status"] = "paid"
+                    x["paid"] = True
+                    x["paid_amount"] = 0.0
+                    rem = round(max(0.0, rem - due), 2)
+                else:
+                    x["pay_status"] = "partial"
+                    x["paid"] = False
+                    x["paid_amount"] = round(rem, 2)
+                    rem = 0.0
+
+        # 单行部分付款校验：若已付金额 >= 应付金额（且应付 > 0），归为已付款
+        for x in lines:
+            if x.get("pay_status") == "partial":
+                due = round(
+                    float(x.get("quantity") or 0) * float(x.get("unit_price") or 0)
+                    + float(x.get("adjust_amount") or 0)
+                    + float(x.get("freight") or 0)
+                    + float(x.get("handling") or 0)
+                    + float(x.get("fee") or 0),
+                    2,
+                )
+                pa = round(max(0.0, _safe_float(x.get("paid_amount"), 0.0)), 2)
+                if due > 0 and pa >= due - 0.005:
+                    x["pay_status"] = "paid"
+                    x["paid"] = True
+                    x["paid_amount"] = 0.0
+                else:
+                    x["paid"] = False
+                    x["paid_amount"] = pa
+
     result = {
         "type": op_type,
         "date": doc_date.isoformat(),
         "supplier": str(parsed.get("supplier") or ""),
         "customer": str(parsed.get("customer") or ""),
         "remark": str(parsed.get("remark") or ""),
+        "pay_status": doc_pay_status,
         "lines": lines,
         "raw": text,
     }
