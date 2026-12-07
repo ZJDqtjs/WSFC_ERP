@@ -3156,11 +3156,12 @@ function renderAdProfitSku() {
     const rev = Number(r.revenue) || 0;
     r.gp_rate = rev ? (Number(r.gross_after) || 0) / rev : null;
   }
-  // 名称后展示的标签也参与搜索（如「入仓品」「未匹配ERP」「未填编码」），空格写法与无空格写法都算命中
+  // 名称后展示的标签也参与搜索（如「入仓品」「未匹配ERP」「有资料·无成交」「未填编码」），空格写法与无空格写法都算命中
   const tagTextOf = (r) => {
     if (r.source === "profit") return "入仓品";
     if (r.ad_only) {
-      return "未匹配ERP 未匹配 ERP" + (r.is_warehouse_in ? " 入仓品 入仓品无利润缓存" : "");
+      const base = r.unknown ? "未匹配ERP 未匹配 ERP" : "有资料无成交 有资料 · 无成交";
+      return base + (r.is_warehouse_in ? " 入仓品 入仓品无利润缓存" : "");
     }
     return r.no_code ? "未填编码" : "";
   };
@@ -3181,8 +3182,13 @@ function renderAdProfitSku() {
   const negSum = negRows.reduce((a, r) => a + Number(r.gross_after), 0);
   if (stat) {
     const un = Number(totals.unmatched_ads) || 0;
+    // 旧接口没有 unknown_skus/no_sales_skus 时退回 ad_only_skus，保证页面不炸
+    const unknownN = totals.unknown_skus != null ? Number(totals.unknown_skus) : (Number(totals.ad_only_skus) || 0);
+    const noSaleN = Number(totals.no_sales_skus) || 0;
+    const noSaleAds = Number(totals.no_sales_ads) || 0;
     const pr = (ADP_SKU.profit_ranges || []).slice(-1)[0];
-    stat.innerHTML = `${totals.sku_count || 0} 个 SKU · 匹配广告 ${totals.matched_skus || 0} 个 · 未匹配广告 ${totals.ad_only_skus || 0} 个`
+    stat.innerHTML = `${totals.sku_count || 0} 个 SKU · 匹配广告 ${totals.matched_skus || 0} 个 · 未匹配广告 ${unknownN} 个`
+      + (noSaleN ? ` · 有资料无成交 ${noSaleN} 个${noSaleAds > 0.005 ? `（广告费 ${fmtMoney(noSaleAds)}）` : ""}` : "")
       + (Number(totals.warehouse_sku_count) ? ` · 入仓品 ${totals.warehouse_sku_count} 个（利润缓存 ${esc(pr || "无")}）` : "")
       + (un > 0.005 ? ` · <span style="color:var(--red);">未匹配广告费 ${fmtMoney(un)}</span>` : "")
       + (negRows.length ? ` · <span style="color:var(--red);">${negRows.length} 个 SKU 广告后亏损，合计 ${fmtMoney(negSum)}</span>` : "");
@@ -3194,8 +3200,10 @@ function renderAdProfitSku() {
   const tagOf = (r) => {
     if (r.source === "profit") return ` <span class="badge pack" title="入仓品：成交件数/毛利取自 jdfenxi 月度利润缓存">入仓品</span>`;
     if (r.ad_only) {
-      return ` <span class="badge out" title="有广告花费，但 ERP 商品明细里没有这个编码（京东 skuId）的销售记录">未匹配 ERP</span>`
-        + (r.is_warehouse_in ? ` <span class="badge pack" title="入仓品，但该月没有利润缓存，成交件数/毛利未补全">入仓品无利润缓存</span>` : "");
+      const tag = r.unknown
+        ? ` <span class="badge out" title="有广告花费，但 ERP 商品资料里没有这个编码（京东 skuId）">未匹配 ERP</span>`
+        : ` <span class="badge adjust" title="ERP 商品资料里有这个编码，但所选区间内没有销售记录（收入记 0）">有资料 · 无成交</span>`;
+      return tag + (r.is_warehouse_in ? ` <span class="badge pack" title="入仓品，但该月没有利润缓存，成交件数/毛利未补全">入仓品无利润缓存</span>` : "");
     }
     return r.no_code ? ` <span class="badge pack" title="商品资料没填编码，无法匹配广告花费">未填编码</span>` : "";
   };

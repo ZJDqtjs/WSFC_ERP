@@ -985,8 +985,11 @@ function renderReportGoods() {
     a.cogs += Number(p.total_cogs != null ? p.total_cogs : p.cogs) || 0;
     a.goods += Number(p.goods_cogs) || 0;
     a.fee += Number(p.freight_fee) || 0;
+    a.labor += Number(p.labor_cogs) || 0;
+    a.material += Number(p.material_cogs) || 0;
+    a.express += Number(p.express_cogs) || 0;
     return a;
-  }, { qty: 0, weight: 0, amount: 0, settle: 0, cogs: 0, goods: 0, fee: 0 });
+  }, { qty: 0, weight: 0, amount: 0, settle: 0, cogs: 0, goods: 0, fee: 0, labor: 0, material: 0, express: 0 });
   const sumGp = sum.amount + sum.settle - sum.cogs;
   const sumColor = sumGp >= 0 ? "var(--green)" : "var(--red)";
   const sumRevenue = sum.amount + sum.settle;
@@ -1036,7 +1039,8 @@ function renderReportGoods() {
       <td class="num mono" style="color:${color}">${gpRateOf(p)}</td></tr>`;
     }).join("") + `</tbody>
     <tfoot><tr>
-      <td><b>${kws.length ? "筛选合计" : "本期合计"}</b> <span class="muted">${prodRows.length} 个商品</span></td>
+      <td><b>${kws.length ? "筛选合计" : "本期合计"}</b> <span class="muted">${prodRows.length} 个商品</span>
+        <div class="muted" style="font-size:11px;font-weight:400;margin-top:2px;">打包人工 <span class="mono">${fmtMoney(sum.labor)}</span> ＋ 耗材 <span class="mono">${fmtMoney(sum.material)}</span> ＋ 快递费 <span class="mono">${fmtMoney(sum.express)}</span></div></td>
       <td></td>
       <td class="num mono"><b>${fmtNum(sum.qty)}</b></td>
       <td class="num mono"><b>${fmtKg(sum.weight)}</b></td>

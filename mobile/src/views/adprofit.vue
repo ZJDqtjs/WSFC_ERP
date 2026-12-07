@@ -168,7 +168,8 @@
             <div class="row">
               <span class="grow sku-name">{{ r.name || '—' }}</span>
               <van-tag v-if="r.source === 'profit'" type="warning" plain>入仓品</van-tag>
-              <van-tag v-else-if="r.ad_only" type="danger" plain>未匹配 ERP</van-tag>
+              <van-tag v-else-if="r.ad_only && r.unknown" type="danger" plain>未匹配 ERP</van-tag>
+              <van-tag v-else-if="r.ad_only" type="warning" plain>有资料 · 无成交</van-tag>
               <van-tag v-else-if="r.no_code" plain>未填编码</van-tag>
             </div>
             <div class="item-meta mono">{{ r.sku || '—' }}{{ r.qty ? ` · ${fmtNum(r.qty)}${r.unit || ''}` : '' }}</div>
@@ -339,7 +340,10 @@ const skuStat = computed(() => {
   const t = skuTotals.value
   if (!sku.value) return '按商品编码（京东 skuId）匹配挂载服务的 SKU 花费'
   const pr = (sku.value.profit_ranges || []).slice(-1)[0]
-  return `${t.sku_count || 0} 个 SKU · 匹配广告 ${t.matched_skus || 0} 个 · 未匹配广告 ${t.ad_only_skus || 0} 个`
+  // 旧接口没有 unknown_skus/no_sales_skus 时退回 ad_only_skus
+  const unknownN = t.unknown_skus != null ? num(t.unknown_skus) : num(t.ad_only_skus)
+  return `${t.sku_count || 0} 个 SKU · 匹配广告 ${t.matched_skus || 0} 个 · 未匹配广告 ${unknownN} 个`
+    + (num(t.no_sales_skus) ? ` · 有资料无成交 ${num(t.no_sales_skus)} 个${num(t.no_sales_ads) > 0.005 ? `（广告费 ${fmtMoney(t.no_sales_ads)}）` : ''}` : '')
     + (num(t.warehouse_sku_count) ? ` · 入仓品 ${t.warehouse_sku_count} 个（利润缓存 ${pr || '无'}）` : '')
     + (num(t.unmatched_ads) > 0.005 ? ` · 未匹配广告费 ${fmtMoney(t.unmatched_ads)}` : '')
 })
