@@ -2661,8 +2661,8 @@ function renderDropshipBills() {
       <td class="num mono">${esc(g.date || g.date_from || g.date_to || "")}</td>
       <td><b>${esc(g.product_name || "代发商品")}</b>${specTxt}
         <div class="muted" style="font-size:11px;color:var(--danger);">代发成本 ${fmtMoney(g.amount)}</div></td>
-      <td class="num mono">${DS_NUM4(g.quantity)}${esc(g.unit || "")}</td>
       <td class="num mono">${fmtMoney(g.unit_price)}</td>
+      <td class="num mono">${DS_NUM4(g.quantity)}${esc(g.unit || "")}</td>
       <td class="num mono"><b style="color:var(--danger, #dc2626);">${fmtMoney(g.amount)}</b></td>
       <td class="num">${paid
         ? `<button class="btn sm secondary" title="已付 ${esc(g.paid_at || "")}，点此撤销" onclick="dsMarkPaid(${idx}, false)">已付·撤销</button>`
@@ -2674,8 +2674,8 @@ function renderDropshipBills() {
       <th style="width:34px;"><input type="checkbox" onchange="dsToggleAll(this)" /></th>
       <th class="num" style="width:110px;">日期</th>
       <th>商品 / 规格</th>
-      <th class="num" style="width:110px;">单量</th>
       <th class="num" style="width:100px;">单价</th>
+      <th class="num" style="width:110px;">单量</th>
       <th class="num" style="width:140px;">应付金额</th>
       <th style="width:96px;"></th>
     </tr></thead><tbody>` +
@@ -2697,6 +2697,55 @@ function renderDropshipBills() {
 
 function dsToggleAll(cb) {
   document.querySelectorAll("#dsTable .ds-pick").forEach((x) => { x.checked = cb.checked; });
+}
+
+/** 导出当前筛选视图为 Excel：按日期升序排列，同日日期纵向合并，末列合并显示待结清总计 */
+async function dsExportExcel() {
+  if (!DS_ROWS || !DS_ROWS.length) {
+    toast("当前视图没有可导出的数据");
+    return;
+  }
+  const from = $("dsFrom") ? $("dsFrom").value : "";
+  const to = $("dsTo") ? $("dsTo").value : "";
+  const keyword = $("dsSearch") ? $("dsSearch").value.trim() : "";
+  const rows = DS_ROWS.map((g) => ({
+    date: g.date || g.date_from || g.date_to || "",
+    product_name: g.product_name || "",
+    spec: g.spec || "",
+    unit_price: Number(g.unit_price || 0),
+    quantity: Number(g.quantity || 0),
+    amount: Number(g.amount || 0),
+    pay_status: g.pay_status || "unpaid",
+  }));
+  try {
+    const res = await fetch(routePath("/api/payables/dropship/export"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rows, date_from: from, date_to: to, keyword }),
+    });
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok) {
+      let msg = "导出失败";
+      try { const j = await res.json(); msg = j.detail || msg; } catch (e) {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get("content-disposition") || "";
+    let filename = "代发待付款账单.xlsx";
+    const mStar = cd.match(/filename\*=UTF-8''([^;]+)/i);
+    if (mStar) {
+      try { filename = decodeURIComponent(mStar[1]); } catch (e) {}
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
+    toast(`已导出 ${filename}`);
+  } catch (e) {
+    toast("导出失败：" + e.message);
+  }
 }
 
 /* ---------- 代发账单核对：上传供应商单据（图片/Excel）→ 与代发成本逐日逐商品比对 ---------- */

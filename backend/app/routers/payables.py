@@ -5,11 +5,16 @@
 - 点「已支付」→ 标记该单据已结清（入库/出库会同步它自动生成的财务流水），
   随后按原日期纳入财务报表（收入/支出同时计入，避免只算一头导致毛利失真）。
 """
+import io
 import re
 from datetime import date as _date
 from datetime import timedelta
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from pydantic import BaseModel
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
@@ -82,6 +87,23 @@ class PayBatchIn(BaseModel):
     # 整批只记一笔手续费（不是每单都收），前端只在第一组提交时带上
     fee: float = 0.0
     date: str = ""
+
+
+class DropshipExportRow(BaseModel):
+    date: str = ""
+    product_name: str = ""
+    spec: str = ""
+    unit_price: float = 0.0
+    quantity: float = 0.0
+    amount: float = 0.0
+    pay_status: str = "unpaid"
+
+
+class DropshipExportIn(BaseModel):
+    rows: list[DropshipExportRow]
+    date_from: str = ""
+    date_to: str = ""
+    keyword: str = ""
 
 
 PAY_FEE_CATEGORY = "手续费"     # 其他收支里的费用类型
@@ -584,6 +606,164 @@ def list_dropship_bills(
             "paid_amount": round(sum(x["amount"] for x in out if x["pay_status"] != "unpaid"), 2),
         },
     }
+
+
+def _dropship_item_label(product_name: str, spec: str) -> str:
+    """商品/规格显示文本：规格已包含在商品名中时不重复拼接。"""
+    name = (product_name or "").strip()
+    sp = (spec or "").strip()
+    if sp and sp not in name:
+        return f"{name}{sp}" if name else sp
+    return name or sp or "代发商品"
+
+
+def _clean_num(v: float, nd: int = 4):
+    val = round(float(v or 0.0), nd)
+    if abs(val - round(val)) < 1e-9:
+        return int(round(val))
+    return val
+
+
+def _display_width(s: str) -> int:
+    return sum(2 if ord(ch) > 127 else 1 for ch in str(s or ""))
+
+
+def _build_dropship_workbook(rows: list[DropshipExportRow]) -> Workbook:
+    """按「日期 | 商品/规格 | 单价 | 单量 | 应付金额 | 待结清总计」生成带合并单元格的 Excel。
+
+    - 按日期升序、同日按商品/规格排序；
+    - 相同日期在 A 列纵向合并居中；
+    - F 列纵向合并跨所有数据行，显示待结清总计金额。
+    """
+    sorted_rows = sorted(
+        rows,
+        key=lambda r: (
+            (r.date or "").strip(),
+            _dropship_item_label(r.product_name, r.spec),
+            float(r.unit_price or 0.0),
+        ),
+    )
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "代发待付款账单"
+
+    thin = Side(style="thin", color="000000")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    align_center = Alignment(horizontal="center", vertical="center")
+    font_header = Font(name="宋体", size=11, bold=True)
+    font_data = Font(name="宋体", size=11)
+    font_paid = Font(name="宋体", size=11, color="888888")
+    font_total = Font(name="宋体", size=12, bold=True)
+    fill_header = PatternFill(fill_type="solid", start_color="F3F4F6", end_color="F3F4F6")
+
+    headers = ["日期", "商品/规格", "单价", "单量", "应付金额", "待结清总计"]
+    ws.append(headers)
+    ws.row_dimensions[1].height = 24
+    for col in range(1, 7):
+        c = ws.cell(row=1, column=col)
+        c.font = font_header
+        c.alignment = align_center
+        c.border = border
+        c.fill = fill_header
+
+    pending_total = round(
+        sum(float(r.amount or 0.0) for r in sorted_rows if (r.pay_status or "unpaid") == "unpaid"),
+        2,
+    )
+
+    max_label_w = _display_width("商品/规格")
+    for idx, r in enumerate(sorted_rows, start=2):
+        day_str = (r.date or "").strip()
+        label = _dropship_item_label(r.product_name, r.spec)
+        max_label_w = max(max_label_w, _display_width(label))
+        is_paid = (r.pay_status or "unpaid") != "unpaid"
+        row_font = font_paid if is_paid else font_data
+
+        c_date = ws.cell(row=idx, column=1)
+        if DATE_RE.match(day_str):
+            y, m, d = (int(p) for p in day_str.split("-"))
+            c_date.value = _date(y, m, d)
+            c_date.number_format = "yyyy/m/d"
+        else:
+            c_date.value = day_str
+
+        c_item = ws.cell(row=idx, column=2, value=label)
+        c_price = ws.cell(row=idx, column=3, value=_clean_num(r.unit_price, 4))
+        qty_val = float(r.quantity or 0.0)
+        c_qty = ws.cell(row=idx, column=4, value=None if abs(qty_val) < 1e-9 else _clean_num(qty_val, 4))
+        c_amt = ws.cell(row=idx, column=5, value=_clean_num(r.amount, 2))
+        c_tot = ws.cell(row=idx, column=6)
+
+        ws.row_dimensions[idx].height = 22
+        for cell in (c_date, c_item, c_price, c_qty, c_amt, c_tot):
+            cell.alignment = align_center
+            cell.border = border
+            cell.font = row_font
+        # 日期列和待结清总计列始终保持黑色字（整组跨多行）
+        c_date.font = font_data
+
+    last_row = len(sorted_rows) + 1
+    if sorted_rows:
+        # 相同日期纵向合并 A 列
+        grp_start = 2
+        prev_day = (sorted_rows[0].date or "").strip()
+        for idx in range(3, last_row + 2):
+            cur_day = (sorted_rows[idx - 2].date or "").strip() if idx <= last_row else None
+            if cur_day != prev_day:
+                if idx - 1 > grp_start:
+                    ws.merge_cells(start_row=grp_start, start_column=1, end_row=idx - 1, end_column=1)
+                grp_start = idx
+                prev_day = cur_day
+
+        # F 列纵向合并跨所有数据行，写待结清总计金额
+        tot_cell = ws.cell(row=2, column=6, value=_clean_num(pending_total, 2))
+        tot_cell.font = font_total
+        tot_cell.alignment = align_center
+        if last_row > 2:
+            ws.merge_cells(start_row=2, start_column=6, end_row=last_row, end_column=6)
+
+    ws.column_dimensions["A"].width = 14
+    ws.column_dimensions["B"].width = max(16, min(42, max_label_w + 4))
+    ws.column_dimensions["C"].width = 11
+    ws.column_dimensions["D"].width = 10
+    ws.column_dimensions["E"].width = 13
+    ws.column_dimensions["F"].width = max(14, _display_width(str(_clean_num(pending_total, 2))) + 6)
+    return wb
+
+
+@router.post("/payables/dropship/export")
+def export_dropship_excel(
+    data: DropshipExportIn,
+    user: User = Depends(get_current_user),
+):
+    """导出「待付款账单 → 代发」当前视图为 Excel（日期纵向合并、末列合并待结清总计）。"""
+    if not data.rows:
+        raise HTTPException(400, "当前视图没有可导出的数据")
+
+    wb = _build_dropship_workbook(data.rows)
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+
+    dates = sorted({(r.date or "").strip() for r in data.rows if (r.date or "").strip()})
+    d_from = (data.date_from or "").strip() or (dates[0] if dates else "")
+    d_to = (data.date_to or "").strip() or (dates[-1] if dates else "")
+    parts = ["代发待付款账单"]
+    if d_from and d_to:
+        parts.append(d_from if d_from == d_to else f"{d_from}_{d_to}")
+    elif d_from or d_to:
+        parts.append(d_from or d_to)
+    kw = re.sub(r'[\\/:*?"<>|\s]+', "_", (data.keyword or "").strip()).strip("_")
+    if kw:
+        parts.append(kw[:24])
+    filename = "_".join(parts) + ".xlsx"
+    cd = 'attachment; filename="dropship_payables.xlsx"; filename*=UTF-8\'\'' + quote(filename, safe="")
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": cd},
+    )
 
 
 def _mark_paid(db: Session, kind: str, rid: int, paid: bool) -> tuple[str, str]:

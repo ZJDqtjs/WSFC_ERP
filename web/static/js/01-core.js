@@ -1204,7 +1204,7 @@ function closeModal() {
     if (AI_CONFIRM && $("aiLines")) { aiSaveDraft(true); AI_CONFIRM = null; }
   } catch (e) { /* 暂存失败不影响关闭 */ }
   $("modalMask").classList.remove("show");
-  $("modalBox").classList.remove("wide");
+  $("modalBox").classList.remove("wide", "ai-table-wide");
   hideScomboLists();         // 浮层挂在 body 上，弹窗关了得手动收，否则会留在页面上
   AI_QUEUE_CURRENT = null;   // 关掉确认框就不再认为"正在提交某条待办"
 }
