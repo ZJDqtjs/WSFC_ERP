@@ -35,12 +35,12 @@ import urllib.request
 from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..auth import get_current_user
 from ..database import DATA_DIR, get_db_wh, get_sessionmaker, load_warehouses, resolve_key
-from ..models import Product, User, WarehouseProduct
+from ..models import FinanceRecord, Outbound, Product, User, WarehouseProduct
 from .report import ALL_WH, _heavy_cached, _summary_all, _summary_of
 
 router = APIRouter(prefix="/api", tags=["adprofit"])
@@ -729,7 +729,7 @@ def ad_profit_backfill(
     user: User = Depends(get_current_user),
 ):
     """补齐所选区间缺失的 CPS / 京准通花费缓存（调用 jdfenxi 已有的抓取接口）。"""
-    start, end = _parse_range(date_from, date_to)
+    start, end = _parse_range(date_from, date_to, db=db, wh_key=ALL_WH)
     with _BF_LOCK:
         if _BF_STATE["running"]:
             return {"ok": False, "error": "已有补抓任务在运行，请等它结束"}
@@ -835,9 +835,14 @@ def _sku_rows_of(kind: str, account: str, s: date, e: date, refresh: bool = Fals
     })
     raw, headers = _ad_get_with_headers(
         f"/api/paycomm{'' if kind == 'cps' else '/spend'}/export?" + qs)
-    rng = _xlsx_response_range(headers.get("content-disposition") or "")
+    cd = headers.get("content-disposition") or ""
+    rng = _xlsx_response_range(cd)
     if rng and rng != (s, e):
         raise RuntimeError(f"导出返回的区间是 {_span_text(*rng)}，不是请求的 {_span_text(s, e)}")
+    file_acc = _xlsx_response_account(cd)
+    if file_acc and file_acc != account:
+        # 没有本账号的文件时挂载服务会回落到别的账号；区间一样也绝不能拿来用（会把花费算两遍）
+        raise RuntimeError(f"导出返回的是账号 {file_acc} 的文件，不是请求的 {account}")
     rows = _parse_sku_xlsx(raw, kind)
     _cache_put(_SKU_ROWS_CACHE, key, rows, _SKU_TTL)
     return rows
@@ -907,6 +912,9 @@ def _sku_ads_map(start: date, end: date, refresh: bool) -> tuple[dict[str, dict]
             warnings.append(f"挂载服务的「{label}」缓存读取失败，该部分未计入 SKU 明细")
             continue
 
+        # 0 元账号（noSpend 空表）不用取 SKU 明细：既没有花费，导出接口还容易回落到别的账号
+        entries = [e for e in entries
+                   if e.get("total") is None or abs(float(e.get("total") or 0)) >= 0.005]
         by_acc = _entries_by_account(entries)
 
         for acc, slots in by_acc.items():
@@ -967,6 +975,20 @@ def _xlsx_response_range(disposition: str) -> tuple[date, date] | None:
         return None
     s, e = _day(m2.group(1)), _day(m2.group(2))
     return (s, e) if s and e else None
+
+
+def _xlsx_response_account(disposition: str) -> str:
+    """从导出文件名里取账号（CPS花费_main_2026-11-01_2026-11-30.xlsx → main）。
+
+    挂载服务的导出接口在「没有这个账号/区间的文件」时会回落到最近一次结果（哪怕账号不同），
+    文件名里的账号是唯一能识别这种回落的地方；取不到就返回空串（不校验）。
+    """
+    if not disposition:
+        return ""
+    m = re.search(r"filename\*=UTF-8''([^;]+)", disposition)
+    name = urllib.parse.unquote(m.group(1)) if m else disposition
+    parts = name.rsplit(".", 1)[0].split("_")
+    return parts[-3] if len(parts) >= 3 else ""
 
 
 def _parse_profit_xlsx(data: bytes) -> list[dict]:
@@ -1127,6 +1149,43 @@ def _warehouse_skus(wh_key: str, db: Session) -> dict[str, str]:
     return out
 
 
+def _erp_product_names(wh_key: str, db: Session) -> dict[str, str]:
+    """商品资料里的编码 → 商品名（含多端商品的额外编码；全仓时把各分仓资料并起来）。
+
+    广告利润只按「有销售的 ERP 明细」匹配 SKU，商品资料里建了编码但区间内没卖的款会掉进
+    「未匹配 ERP」；这层映射就是为了把它们认回来（有档案、无成交），别误报成没建档。
+    """
+
+    def _scan(session) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for p in session.execute(select(Product)).scalars():
+            name = p.name or ""
+            main = str(p.code or "").strip()
+            if main:
+                out.setdefault(main, name)
+            if getattr(p, "multi_code", False):
+                for it in (getattr(p, "codes", None) or []):
+                    c = str((it or {}).get("code") or "").strip() if isinstance(it, dict) else ""
+                    if c:
+                        out.setdefault(c, name)
+        return out
+
+    if wh_key != ALL_WH:
+        return _scan(db)
+    out: dict[str, str] = {}
+    for w in load_warehouses().get("list") or []:
+        try:
+            session = get_sessionmaker(str(w.get("key")))()
+        except Exception:  # noqa: BLE001 - 某个仓文件坏了不影响其他仓
+            continue
+        try:
+            for code, name in _scan(session).items():
+                out.setdefault(code, name)
+        finally:
+            session.close()
+    return out
+
+
 def _code_aliases(wh_key: str, db: Session) -> dict[str, list[str]]:
     """主编码 → 该商品的全部编码（多端商品多店铺多编码，如京东多家店的 skuId）。
 
@@ -1167,16 +1226,51 @@ def _code_aliases(wh_key: str, db: Session) -> dict[str, list[str]]:
     return out
 
 
-def _parse_range(date_from: str, date_to: str) -> tuple[date, date]:
-    """接口入参的日期区间（默认本月到今天，最长 366 天）。"""
+def _earliest_erp_date(db: Session | None, wh_key: str) -> date | None:
+    """查当前分仓（或全仓）最早一条业务记录日期，供广告利润「全部」区间使用。"""
+    def _min_in(sess: Session) -> str:
+        cands = []
+        for model in (Outbound, FinanceRecord):
+            v = sess.scalar(select(func.min(model.date)).where(model.date != ""))
+            if v:
+                cands.append(str(v))
+        return min(cands) if cands else ""
+
+    found: list[str] = []
+    if wh_key == ALL_WH:
+        for w in (load_warehouses().get("list") or []):
+            k = (w or {}).get("key") or ""
+            if not k:
+                continue
+            try:
+                with get_sessionmaker(k)() as sess:
+                    v = _min_in(sess)
+                    if v:
+                        found.append(v)
+            except Exception:  # noqa: BLE001
+                continue
+    elif db is not None:
+        v = _min_in(db)
+        if v:
+            found.append(v)
+    return _day(min(found)) if found else None
+
+
+def _parse_range(date_from: str, date_to: str, db: Session | None = None, wh_key: str = "") -> tuple[date, date]:
+    """接口入参的日期区间：两边均为空表示「全部」（从最早业务日到今天），否则按指定起止解析。"""
     today = date.today()
-    start = _day(date_from) if date_from else today.replace(day=1)
-    end = _day(date_to) if date_to else today
+    is_all = not (date_from or "").strip() and not (date_to or "").strip()
+    if is_all:
+        start = _earliest_erp_date(db, wh_key) or today.replace(day=1)
+        end = today
+    else:
+        start = _day(date_from) if date_from else today.replace(day=1)
+        end = _day(date_to) if date_to else today
     if not start or not end:
         raise HTTPException(400, "日期格式不对（要 YYYY-MM-DD）")
     if start > end:
         start, end = end, start
-    if (end - start).days > 366:
+    if not is_all and (end - start).days > 366:
         raise HTTPException(400, "区间最长 366 天")
     return start, end
 
@@ -1192,10 +1286,10 @@ def ad_profit_summary(
     user: User = Depends(get_current_user),
 ):
     """含广告费的利润：ERP 财务口径 −（CPS 花费 + 京准通花费）。"""
-    start, end = _parse_range(date_from, date_to)
+    wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
+    start, end = _parse_range(date_from, date_to, db=db, wh_key=wh_key)
 
     s_iso, e_iso = start.isoformat(), end.isoformat()
-    wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
     key = ("summary", wh_key, s_iso, e_iso, 1 if exclude_other else 0)
 
     def _compute():
@@ -1364,9 +1458,9 @@ def ad_profit_skus(
     没填编码的商品按商品名称单列（不参与广告费匹配）；只有广告花费、没有 ERP 销售的 SKU
     也单独列出（收入为 0），方便看出「广告在烧、货没卖」的款。
     """
-    start, end = _parse_range(date_from, date_to)
-    s_iso, e_iso = start.isoformat(), end.isoformat()
     wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
+    start, end = _parse_range(date_from, date_to, db=db, wh_key=wh_key)
+    s_iso, e_iso = start.isoformat(), end.isoformat()
     key = ("summary", wh_key, s_iso, e_iso, 1 if exclude_other else 0)
 
     def _compute():
@@ -1380,6 +1474,8 @@ def ad_profit_skus(
 
     # 入仓品：ERP 里没有它们的出库销售（只按袋入仓），成交件数/毛利只有 jdfenxi 月度利润有
     wh_skus = _warehouse_skus(wh_key, db)
+    # 商品资料的编码（含多端商品的额外编码）：认回「有档案但区间内没成交」的 SKU，别误报未匹配
+    erp_products = _erp_product_names(wh_key, db)
     profit_rows, profit_warn, profit_ranges = _profit_for_range(start, end, bool(refresh))
     warnings.extend(profit_warn)
 
@@ -1479,6 +1575,8 @@ def ad_profit_skus(
         })
 
     # ---- 只有广告花费、没有 ERP 销售的 SKU（收入 0，单独列出）----
+    # 其中商品资料里建过编码（或多端商品额外编码）的，算「有档案但区间内没成交」，不算未匹配；
+    # 入仓品同理（它们在 wh_skus 里，只差当月利润缓存）。只有两边都查不到的才是真的没建档。
     for sku, a in ads.items():
         if sku in matched:
             continue
@@ -1487,15 +1585,20 @@ def ad_profit_skus(
         ads_total = round(cps + jzt, 2)
         if not ads_total:
             continue
+        is_wh = sku in wh_skus
+        is_erp_product = sku in erp_products
         rows.append({
-            "sku": sku, "name": wh_skus.get(sku) or a.get("ad_name") or "",
+            "sku": sku,
+            "name": wh_skus.get(sku) or erp_products.get(sku) or a.get("ad_name") or "",
             "qty": 0.0, "unit": "",
             "revenue": 0.0, "cogs": 0.0, "gross_before": 0.0,
             "cps": cps, "jzt": jzt, "ads_total": ads_total,
             "gross_after": round(-ads_total, 2),
             "ad_rate": None, "roi": None,
             "has_sales": False, "no_code": False, "ad_only": True,
-            "is_warehouse_in": sku in wh_skus,
+            "is_warehouse_in": is_wh,
+            "is_erp_product": is_erp_product,
+            "unknown": not (is_wh or is_erp_product),   # ERP 里（商品资料 / 入仓品）都查不到
             "source": "ad",
         })
 
@@ -1507,13 +1610,22 @@ def ad_profit_skus(
 
     erp_revenue = round(sum(r["revenue"] for r in rows if r["source"] == "erp"), 2)
     wh_rows = [r for r in rows if r["is_warehouse_in"]]
-    ads_total = round(sum(float(a.get("cps") or 0) + float(a.get("jzt") or 0) for a in ads.values()), 2)
-    matched_ads = round(sum(float(ads[k].get("cps") or 0) + float(ads[k].get("jzt") or 0) for k in matched), 2)
-    unmatched = round(ads_total - matched_ads, 2)
+    # 「未匹配」只算商品资料里真没建档的；有档案但区间内没成交的另一类单列，别混进未匹配广告费
+    ad_only_rows = [r for r in rows if r["ad_only"]]
+    unknown_rows = [r for r in ad_only_rows if r.get("unknown")]
+    no_sales_rows = [r for r in ad_only_rows if not r.get("unknown")]
+    unmatched = round(sum(r["ads_total"] for r in unknown_rows), 2)
+    no_sales_ads = round(sum(r["ads_total"] for r in no_sales_rows), 2)
     if unmatched > 0.005:
         warnings.append(
-            f"有 {fmt_money(unmatched)} 广告花费的 SKU 在 ERP 商品明细里找不到对应编码（京东 skuId），"
-            "这部分已单列为「未匹配 ERP」行；如商品编码没填京东 skuId，请到商品资料补上"
+            f"有 {fmt_money(unmatched)} 广告花费的 SKU 在 ERP 商品资料里找不到编码（京东 skuId），"
+            "这部分已单列为「未匹配 ERP」行；如商品编码没填京东 skuId，请到商品资料补上。"
+            "同一商品在别的店铺还有链接时，在商品里开「多端多编码」把那个 skuId 加上即可"
+        )
+    if no_sales_rows:
+        warnings.append(
+            f"另有 {len(no_sales_rows)} 个 SKU（广告费 {fmt_money(no_sales_ads)}）在商品资料里有编码，"
+            "但所选区间内没有销售记录，已按「有资料 · 无成交」单列（收入记 0），不是建档缺失"
         )
 
     return {
@@ -1540,8 +1652,11 @@ def ad_profit_skus(
             "ads_total": round(sum(r["ads_total"] for r in rows), 2),
             "gross_after": round(sum(r["gross_after"] for r in rows), 2),
             "matched_skus": len(matched),
-            "ad_only_skus": sum(1 for r in rows if r["ad_only"]),
-            "unmatched_ads": unmatched,
+            "ad_only_skus": len(ad_only_rows),
+            "unknown_skus": len(unknown_rows),       # 商品资料里真没建档的广告 SKU
+            "no_sales_skus": len(no_sales_rows),     # 有档案但区间内没成交的广告 SKU
+            "unmatched_ads": unmatched,              # 仅「真没建档」的广告费
+            "no_sales_ads": no_sales_ads,            # 有档案但没成交的广告费
         },
         "warnings": warnings,
     }

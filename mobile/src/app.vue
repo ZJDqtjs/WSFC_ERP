@@ -8,6 +8,12 @@
       </div>
     </div>
 
+    <!-- 连接异常提示：只提示不遮罩，避免打断正在录入的单据 -->
+    <div v-if="mtState.linkDown" class="mt-net">
+      <span class="mt-net-dot"></span>
+      <span>与服务器连接中断，正在自动重试…已填写的内容会保留</span>
+    </div>
+
     <div class="mt-wrap" :class="{ 'has-notice': mtState.noticeOn }">
       <!-- 二级页面：各自带 van-nav-bar，自行管理返回 -->
       <router-view v-if="!isTab" />
@@ -488,6 +494,17 @@ body {
 .mt-wrap.has-notice { padding-top: 34px; }
 .mt-wrap.has-notice .m-header { top: 34px; }
 .mt-wrap.has-notice .van-nav-bar--fixed { top: 34px; }
+
+/* ---------- 连接异常提示（不遮罩，不打断录入） ---------- */
+.mt-net {
+  position: fixed; left: 50%; bottom: calc(64px + env(safe-area-inset-bottom));
+  transform: translateX(-50%); z-index: 4000;
+  display: flex; align-items: center; gap: 7px;
+  max-width: calc(100vw - 32px); padding: 8px 12px; border-radius: 8px;
+  background: rgba(15, 23, 42, .92); color: #f8fafc; font-size: 12px; line-height: 1.45;
+  pointer-events: none; box-shadow: 0 6px 18px rgba(0, 0, 0, .24);
+}
+.mt-net-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; animation: mtPulse 1.4s ease-in-out infinite; }
 
 /* ---------- 系统维护页 ---------- */
 .mt-mask {

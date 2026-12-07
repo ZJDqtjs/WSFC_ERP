@@ -190,6 +190,12 @@ function quickRange(kind) {
   if (kind === "yesterday") { $("repDateFrom").value = yesterday(); $("repDateTo").value = yesterday(); }
   else if (kind === "today") { $("repDateFrom").value = today(); $("repDateTo").value = today(); }
   else if (kind === "month") { $("repDateFrom").value = monthStart(); $("repDateTo").value = today(); }
+  else if (kind === "lastmonth") {
+    const d = new Date();
+    const ymd = (x) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
+    $("repDateFrom").value = ymd(new Date(d.getFullYear(), d.getMonth() - 1, 1));
+    $("repDateTo").value = ymd(new Date(d.getFullYear(), d.getMonth(), 0));
+  }
   else { $("repDateFrom").value = ""; $("repDateTo").value = ""; }
   loadReport();
 }
@@ -201,19 +207,160 @@ let reportInited = false;
    现在排序/筛选仍作用于完整数组，只是分批渲染，且筛选只重渲染、不再打接口。 */
 const FIN_PAGE = 300;
 // rows = 已从后端加载的流水；limit = 本地渲染窗口；total = 后端总条数（分页拉取）
-const FIN = { rows: [], wh: false, limit: FIN_PAGE, total: 0, qs: "" };
+const FIN = { rows: [], wh: false, limit: FIN_PAGE, total: 0, qs: "", view: "group", type: "all" };
+
+function finSetView(v) {
+  FIN.view = v || "group";
+  const seg = $("finViewSeg");
+  if (seg) seg.querySelectorAll(".seg-item").forEach((b) => b.classList.toggle("active", b.dataset.view === FIN.view));
+  FIN.limit = FIN_PAGE;
+  renderFinanceTable();
+}
+
+function finSetType(t) {
+  FIN.type = t || "all";
+  const seg = $("finTypeSeg");
+  if (seg) seg.querySelectorAll(".seg-item").forEach((b) => b.classList.toggle("active", b.dataset.type === FIN.type));
+  FIN.limit = FIN_PAGE;
+  renderFinanceTable();
+}
+
+function finDrill(kw, type) {
+  if ($("repSearch")) $("repSearch").value = kw || "";
+  if (type) finSetType(type);
+  finSetView("detail");
+}
 
 function renderFinanceTable() {
   const ft = $("financeTable");
   if (!ft) return;
   const kws = splitSearchKeywords($("repSearch")?.value);
   let rows = FIN.rows;
-  if (kws.length) rows = rows.filter((f) => searchHit([f.category, f.product_name, f.remark, f.operator, f.type, f.warehouse].join(" "), kws));
+  if (FIN.type === "income") rows = rows.filter((f) => f.type === "income");
+  else if (FIN.type === "expense") rows = rows.filter((f) => f.type !== "income");
+  else if (FIN.type === "manual") rows = rows.filter((f) => f.ref_type === "manual");
+  if (kws.length) rows = rows.filter((f) => searchHit([f.category, f.product_name, f.remark, f.operator, f.type, f.warehouse, f.date].join(" "), kws));
+
+  // 顶部收支摘要条
+  let incSum = 0, incCnt = 0, expSum = 0, expCnt = 0;
+  rows.forEach((f) => {
+    const a = Number(f.amount) || 0;
+    if (f.type === "income") { incSum += a; incCnt++; }
+    else { expSum += a; expCnt++; }
+  });
+  const netSum = incSum - expSum;
+  const moreRemote = Math.max(0, FIN.total - FIN.rows.length);
+  const sumBar = $("finSumBar");
+  if (sumBar) {
+    if (FIN.rows.length || FIN.total) {
+      sumBar.style.display = "";
+      sumBar.innerHTML =
+        `<span>收入 <b style="color:var(--green)">+${fmtMoney(incSum)}</b> <span class="muted">(${fmtNum(incCnt)} 笔)</span></span>`
+        + `<span>支出 <b style="color:var(--red)">-${fmtMoney(expSum)}</b> <span class="muted">(${fmtNum(expCnt)} 笔)</span></span>`
+        + `<span class="pay-sum-total">净流入 <b style="color:${netSum >= 0 ? "var(--green)" : "var(--red)"}">${netSum >= 0 ? "+" : "-"}${fmtMoney(Math.abs(netSum))}</b></span>`
+        + `<span class="grow"></span>`
+        + (moreRemote > 0
+          ? `<span class="muted">当前基于已加载 ${fmtNum(FIN.rows.length)} / 共 ${fmtNum(FIN.total)} 条</span> <button class="btn sm secondary" onclick="finAll()">加载全部精准汇总</button>`
+          : `<span class="muted">共 ${fmtNum(rows.length)} 条</span>`);
+    } else {
+      sumBar.style.display = "none";
+    }
+  }
+
+  // ---- 视图 1：分类/商品汇总（默认，消除相同单价流水刷屏） ----
+  if (FIN.view === "group") {
+    const map = new Map();
+    rows.forEach((f) => {
+      const k = `${FIN.wh ? (f.warehouse || "") + "|" : ""}${f.type}|${f.category || ""}|${f.product_name || ""}`;
+      if (!map.has(k)) {
+        map.set(k, {
+          warehouse: f.warehouse || "", type: f.type, category: f.category || "—",
+          product_name: f.product_name || "—", count: 0, amount: 0,
+        });
+      }
+      const g = map.get(k);
+      g.count += 1;
+      g.amount += Number(f.amount) || 0;
+    });
+    const groups = [...map.values()].sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount));
+    const cols = FIN.wh ? 8 : 7;
+    ft.innerHTML = `<thead><tr>
+      ${FIN.wh ? "<th>分仓</th>" : ""}
+      <th style="width:72px;">类型</th>
+      <th>分类</th>
+      <th>商品 / 项目</th>
+      <th class="num" style="width:84px;">笔数</th>
+      <th class="num">单均金额</th>
+      <th class="num">合计金额</th>
+      <th style="width:120px;">占比</th>
+    </tr></thead><tbody>` +
+      groups.map((g) => {
+        const isInc = g.type === "income";
+        const base = isInc ? (incSum || 1) : (expSum || 1);
+        const pct = Math.min(100, Math.abs(g.amount) / Math.abs(base) * 100);
+        const avg = g.count ? g.amount / g.count : 0;
+        const drillKw = g.product_name !== "—" ? g.product_name : g.category;
+        return `<tr class="grp-row" onclick="finDrill('${esc(drillKw)}','${isInc ? "income" : "expense"}')" title="点击查看该项逐笔明细">
+          ${FIN.wh ? `<td>${esc(g.warehouse) || "—"}</td>` : ""}
+          <td>${isInc ? '<span class="badge income">收入</span>' : '<span class="badge expense">支出</span>'}</td>
+          <td>${esc(g.category)}</td>
+          <td><b>${esc(g.product_name)}</b></td>
+          <td class="num mono">${fmtNum(g.count)} 笔</td>
+          <td class="num mono muted">${fmtMoney(avg)}</td>
+          <td class="num mono" style="font-weight:600;color:${isInc ? "var(--green)" : "var(--red)"}">${isInc ? "+" : "-"}${fmtMoney(Math.abs(g.amount))}</td>
+          <td class="mono"><span class="grp-pct-bar"><i style="width:${Math.max(2, pct).toFixed(1)}%;background:${isInc ? "var(--green)" : "var(--red)"}"></i></span>${pct.toFixed(1)}%</td>
+        </tr>`;
+      }).join("") + `</tbody>`;
+    if (!groups.length) ft.innerHTML = `<tr><td colspan="${cols}" class="empty">本期无财务流水</td></tr>`;
+    ft._rows = groups;
+    ft._render = renderFinanceTable;
+    return;
+  }
+
+  // ---- 视图 2：按日汇总 ----
+  if (FIN.view === "day") {
+    const map = new Map();
+    rows.forEach((f) => {
+      const d = f.date || "—";
+      if (!map.has(d)) map.set(d, { date: d, inc: 0, incN: 0, exp: 0, expN: 0 });
+      const g = map.get(d);
+      const a = Number(f.amount) || 0;
+      if (f.type === "income") { g.inc += a; g.incN++; }
+      else { g.exp += a; g.expN++; }
+    });
+    const days = [...map.values()].sort((a, b) => (a.date < b.date ? 1 : -1));
+    ft.innerHTML = `<thead><tr>
+      <th>日期</th>
+      <th class="num">收入笔数</th>
+      <th class="num">当日收入</th>
+      <th class="num">支出笔数</th>
+      <th class="num">当日支出</th>
+      <th class="num">当日净流入</th>
+      <th style="width:90px;"></th>
+    </tr></thead><tbody>` +
+      days.map((d) => {
+        const net = d.inc - d.exp;
+        return `<tr class="grp-row" onclick="finDrill('${esc(d.date)}','all')">
+          <td class="mono"><b>${esc(d.date)}</b></td>
+          <td class="num mono muted">${fmtNum(d.incN)}</td>
+          <td class="num mono" style="color:var(--green)">+${fmtMoney(d.inc)}</td>
+          <td class="num mono muted">${fmtNum(d.expN)}</td>
+          <td class="num mono" style="color:var(--red)">-${fmtMoney(d.exp)}</td>
+          <td class="num mono" style="font-weight:600;color:${net >= 0 ? "var(--green)" : "var(--red)"}">${net >= 0 ? "+" : "-"}${fmtMoney(Math.abs(net))}</td>
+          <td class="right"><button type="button" class="detail-toggle">明细 →</button></td>
+        </tr>`;
+      }).join("") + `</tbody>`;
+    if (!days.length) ft.innerHTML = `<tr><td colspan="7" class="empty">本期无财务流水</td></tr>`;
+    ft._rows = days;
+    ft._render = renderFinanceTable;
+    return;
+  }
+
+  // ---- 视图 3：逐笔明细（保留原窗口化渲染） ----
   rows = applyTableSort(ft, rows);
   const cols = FIN.wh ? 9 : 8;
   const shown = rows.slice(0, FIN.limit);
-  const moreLocal = Math.max(0, rows.length - shown.length);          // 本地已加载但还没渲染出来的
-  const moreRemote = Math.max(0, FIN.total - FIN.rows.length);       // 后端还有、本地没拉的
+  const moreLocal = Math.max(0, rows.length - shown.length);
   ft.innerHTML = `<thead><tr>
     ${FIN.wh ? "<th>分仓</th>" : ""}
     <th>类型</th>
@@ -240,8 +387,6 @@ function renderFinanceTable() {
       : "") + `</tbody>`;
   if (!rows.length) ft.innerHTML = `<tr><td colspan="${cols}" class="empty">本期无财务流水</td></tr>`;
   ft._rows = rows;
-  // 点表头排序：首屏只拉了 300 条，只排这一屏会像「排序没生效」，所以先把剩下的补全再排；
-  // 后端整月结果已在 60 秒缓存里，续拉只是传输。
   ft._render = async () => {
     FIN.limit = FIN_PAGE;
     if (FIN.total > FIN.rows.length) {
@@ -254,8 +399,6 @@ function renderFinanceTable() {
     }
     renderFinanceTable();
   };
-  const hint = $("repFinHint");
-  if (hint) hint.textContent = rows.length ? (kws.length ? `匹配 ${rows.length} / ${FIN.rows.length} 条` : `共 ${rows.length} 条`) : "";
 }
 
 /** 再显示一批：本地还有就直接渲染；本地没有了就向后端按 offset 续拉一批。 */
@@ -407,6 +550,7 @@ async function _loadReportInner() {
 
   // 商品销售明细：先缓存原始行，再由 renderReportGoods() 按「商品名称筛选」渲染（输入即过滤）
   REP_PROD_ROWS = rep.by_product || [];
+  REP_BRUSH_EXCLUDED = rep.brush_excluded || null;   // 被排除的刷单单汇总（商品明细口径提示）
   renderReportGoods();
   renderSalesBySpec(from, to, whQs);   // 出库明细：每天 × 每种规格卖了多少单（含代发数量/代发成本）
 
@@ -703,10 +847,13 @@ function renderRevenueBreakdown(rep) {
     { name: "库存出库", color: "#0067c0" },
     { name: "代发", color: "#107c10" },
     { name: "入仓", color: "#ffb900" },
+    { name: "货款回收", color: "#7c3aed" },
+    { name: "刷单", color: "#e11d48" },
   ];
-  const chOf = (p) => (p.is_warehouse_in ? "入仓" : (p.is_dropship ? "代发" : "库存出库"));
-  const chSum = { "库存出库": 0, "代发": 0, "入仓": 0 };
+  const chOf = (p) => (p.is_warehouse_in ? "入仓" : (p.is_brush ? "刷单" : (p.is_recovery ? "货款回收" : (p.is_dropship ? "代发" : "库存出库"))));
+  const chSum = { "库存出库": 0, "代发": 0, "入仓": 0, "货款回收": 0, "刷单": 0 };
   for (const p of rows) chSum[chOf(p)] += revOf(p);
+  const activeCH = CH.filter((c) => chSum[c.name] > 0 || ["库存出库", "代发", "入仓"].includes(c.name));
   // 商品 TOP10：同名多规格合并（报表按「商品+规格」分行，这里看商品整体）
   const byName = new Map();
   for (const p of rows) {
@@ -719,16 +866,16 @@ function renderRevenueBreakdown(rep) {
   const top = [...byName.values()].sort((a, b) => b.rev - a.rev).slice(0, 10);
   const pct = (v) => ((v / total) * 100).toFixed(1) + "%";
   const bar = (v, color) => `<div style="height:6px;background:var(--border-light, #f0f0f0);border-radius:3px;overflow:hidden;"><div style="width:${Math.max(0, Math.min(100, (v / total) * 100))}%;height:100%;background:${color};"></div></div>`;
-  if (hint) hint.textContent = `合计 ${fmtMoney(total)} · ` + CH.map((c) => `${c.name} ${pct(chSum[c.name] || 0)}`).join(" / ");
+  if (hint) hint.textContent = `合计 ${fmtMoney(total)} · ` + activeCH.map((c) => `${c.name} ${pct(chSum[c.name] || 0)}`).join(" / ");
   const topRev = top.reduce((a, p) => a + p.rev, 0);
   const topGp = top.reduce((a, p) => a + (p.rev - p.cogs), 0);
   box.innerHTML = `
     <div class="cost-stack">
-      ${CH.filter((c) => chSum[c.name] > 0).map((c) => `<span title="${c.name} ${fmtMoney(chSum[c.name])}" style="width:${(chSum[c.name] / total) * 100}%;background:${c.color};"></span>`).join("")}
+      ${activeCH.filter((c) => chSum[c.name] > 0).map((c) => `<span title="${c.name} ${fmtMoney(chSum[c.name])}" style="width:${(chSum[c.name] / total) * 100}%;background:${c.color};"></span>`).join("")}
     </div>
     <div class="table-wrap"><table>
       <thead><tr><th>渠道</th><th class="num">收入</th><th class="num">占收入</th><th style="width:22%;">占比</th></tr></thead>
-      <tbody>${CH.map((c) => `<tr>
+      <tbody>${activeCH.map((c) => `<tr>
         <td><span class="cost-dot" style="background:${c.color};"></span>${c.name}</td>
         <td class="num mono">${fmtMoney(chSum[c.name] || 0)}</td>
         <td class="num mono">${pct(chSum[c.name] || 0)}</td>
@@ -760,16 +907,25 @@ function renderRevenueBreakdown(rep) {
 /* 商品销售明细表：带「商品名称筛选」（与移动端财务报表同一套口径——名称 / 规格任一包含关键词即命中）。
    输入即过滤、点表头排序都只重渲染这张表，不再请求后端；筛选词在重新查询后保留。 */
 let REP_PROD_ROWS = null;   // 最近一次报表的商品明细原始行（未筛选、未排序）
+let REP_BRUSH_EXCLUDED = null;   // 商品明细里被排除的刷单单汇总 {orders,qty,amount,cogs,brush_cost}
 
-/* 出库方式：入仓（入仓品卖到京东）/ 代发（别人发货，不扣本仓库存）/ 库存出库。
+/* 出库方式：入仓（入仓品卖到京东）/ 刷单（刷单出库与放单仓）/ 货款回收（出库页货款回收）/ 代发 / 库存出库。
    来源（后端 by_product.source）：手动出库 / 聚水潭出库 / 导入出库 / 入仓
    —— 手动建单没有导入分组；聚水潭导入的备注里带「聚水潭导入」。
-   搜索栏输入「入仓」「代发」「库存」「手动」「聚水潭」都能筛出对应行。 */
+   搜索栏输入「入仓」「刷单」「货款回收」「代发」「库存」「手动」「聚水潭」都能筛出对应行。 */
 const isWarehouseIn = (p) => !!p.is_warehouse_in;
-const wayTextOf = (p) => (isWarehouseIn(p) ? "入仓" : (p.is_dropship ? "代发" : "库存出库"));
-const wayBadgeOf = (p) => (isWarehouseIn(p)
-  ? '<span class="badge pack">入仓</span>'
-  : (p.is_dropship ? '<span class="badge income">代发</span>' : '<span class="badge adjust">库存出库</span>'));
+const wayTextOf = (p) => (
+  isWarehouseIn(p) ? "入仓"
+    : p.is_brush ? "刷单"
+      : p.is_recovery ? "货款回收"
+        : (p.is_dropship ? "代发" : "库存出库")
+);
+const wayBadgeOf = (p) => (
+  isWarehouseIn(p) ? '<span class="badge pack">入仓</span>'
+    : p.is_brush ? '<span class="badge brush">刷单</span>'
+      : p.is_recovery ? '<span class="badge recovery">货款回收</span>'
+        : (p.is_dropship ? '<span class="badge income">代发</span>' : '<span class="badge adjust">库存出库</span>')
+);
 
 function renderReportGoods() {
   const pt = $("repProductTable");
@@ -778,12 +934,21 @@ function renderReportGoods() {
   const kwEl = $("repGoodsKw");
   const kw = ((kwEl && kwEl.value) || "").trim();
   const kws = splitSearchKeywords(kw);
-  // 关键词命中：商品名 / 规格 / 出库方式 / 来源（输入「入仓」「代发」「手动」「聚水潭」都能筛）
-  const hit = kws.length ? all.filter((p) =>
-    searchHit(`${p.name || ""} ${p.spec || ""} ${wayTextOf(p)} ${p.source || ""}`, kws)) : all;
+  // 关键词命中：商品名 / 规格 / 出库方式 / 来源（输入「入仓」「刷单」「货款回收」「代发」「手动」「聚水潭」都能筛）
+  const hit = (kws.length ? all.filter((p) =>
+    searchHit(`${p.name || ""} ${p.spec || ""} ${wayTextOf(p)} ${p.source || ""}`, kws)) : all)
+    .map((p) => (p._way === undefined ? { ...p, _way: wayTextOf(p) } : p));
   const prodRows = applyTableSort(pt, hit);
   const hint = $("repGoodsHint");
-  if (hint) hint.textContent = all.length ? (kws.length ? `匹配 ${prodRows.length} / ${all.length} 个商品` : `共 ${all.length} 个商品`) : "";
+  if (hint) {
+    const base = all.length ? (kws.length ? `匹配 ${prodRows.length} / ${all.length} 个商品` : `共 ${all.length} 个商品`) : "";
+    // 刷单单不出货、商品成本恒为 0，混进来会把销量做大、成本占比拉低 → 已从商品维度排除，这里说明被排除的量
+    const be = REP_BRUSH_EXCLUDED;
+    const extra = (be && be.orders)
+      ? `　· 已排除刷单 ${be.orders} 单 / ${fmtNum(be.qty)} 件、收入 ${fmtMoney(be.amount)}（刷单成本 ${fmtMoney(be.brush_cost)} 单独核算）`
+      : "";
+    hint.textContent = base + extra;
+  }
   // 成本为「总成本」= 商品成本 + 打包人工/耗材 + 快递费（后端 by_product 已按销售商品归属；
   // 无归属的快递费等按该单销售金额占比分摊）。收入含客户代收的关联结算 settle_income，
   // 毛利率分母用 扣点前销售金额 + 代收（与后端 gp_rate 同口径）。
@@ -809,6 +974,7 @@ function renderReportGoods() {
     pt.innerHTML = `<tr><td class="empty" colspan="10">${all.length ? `没有匹配「${esc(kw)}」的商品，换个关键词试试` : "本期无销售"}</td></tr>`;
     pt._rows = [];
     pt._render = renderReportGoods;
+    if (REP_SPEC_DATA) renderSpecView();
     return;
   }
   const sum = prodRows.reduce((a, p) => {
@@ -818,15 +984,19 @@ function renderReportGoods() {
     a.settle += settleOf(p);
     a.cogs += Number(p.total_cogs != null ? p.total_cogs : p.cogs) || 0;
     a.goods += Number(p.goods_cogs) || 0;
+    a.fee += Number(p.freight_fee) || 0;
+    a.labor += Number(p.labor_cogs) || 0;
+    a.material += Number(p.material_cogs) || 0;
+    a.express += Number(p.express_cogs) || 0;
     return a;
-  }, { qty: 0, weight: 0, amount: 0, settle: 0, cogs: 0, goods: 0 });
+  }, { qty: 0, weight: 0, amount: 0, settle: 0, cogs: 0, goods: 0, fee: 0, labor: 0, material: 0, express: 0 });
   const sumGp = sum.amount + sum.settle - sum.cogs;
   const sumColor = sumGp >= 0 ? "var(--green)" : "var(--red)";
   const sumRevenue = sum.amount + sum.settle;
   const sumGoodsRate = sumRevenue ? (sum.goods / sumRevenue) * 100 : null;
   pt.innerHTML = `<thead><tr>
     <th data-key="name">商品${sortArrow("repProductTable", "name")}</th>
-    <th data-key="is_dropship">出库方式${sortArrow("repProductTable", "is_dropship")}</th>
+    <th data-key="_way">出库方式${sortArrow("repProductTable", "_way")}</th>
     <th data-key="qty" class="num">销量${sortArrow("repProductTable", "qty")}</th>
     <th data-key="weight_kg" class="num">重量(kg)${sortArrow("repProductTable", "weight_kg")}</th>
     <th data-key="amount" class="num">收入${sortArrow("repProductTable", "amount")}</th>
@@ -863,25 +1033,27 @@ function renderReportGoods() {
       <td class="num mono">${fmtKg(p.weight_kg)}</td>
       <td class="num mono">${fmtMoney((Number(p.amount) || 0) + settle)}${settle ? `<div class="muted" style="font-size:11px;" title="客户随货款一起付的包材/人工/快递费（成本里已含，收入侧也计一笔）">含代收 ${fmtMoney(settle)}</div>` : ""}${perPiece(rowRevenue, p.qty)}</td>
       <td class="num mono">${fmtMoney(total)}${perPiece(total, p.qty)}</td>
-      <td class="num mono">${fmtMoney(goods)}${perPiece(goods, p.qty)}</td>
+      <td class="num mono">${fmtMoney(goods)}${perPiece(goods, p.qty)}${(Number(p.freight_fee) || 0) ? `<div class="muted" style="font-size:11px;" title="本期该商品自己的入库单上的运费/装卸费/手续费：已计入批次成本、随销量结转，不重复扣毛利；原料被加工成其它商品时，费用随原料成本进成品毛利，不显示在成品行">本商品运卸费 ${fmtMoney(p.freight_fee)}</div>` : ""}</td>
       <td class="num muted">${goodsRate == null ? "—" : goodsRate.toFixed(1) + "%"}</td>
       <td class="num mono" style="color:${color}">${fmtMoney(gp)}${perPiece(gp, p.qty)}</td>
       <td class="num mono" style="color:${color}">${gpRateOf(p)}</td></tr>`;
     }).join("") + `</tbody>
     <tfoot><tr>
-      <td><b>${kws.length ? "筛选合计" : "本期合计"}</b> <span class="muted">${prodRows.length} 个商品</span></td>
+      <td><b>${kws.length ? "筛选合计" : "本期合计"}</b> <span class="muted">${prodRows.length} 个商品</span>
+        <div class="muted" style="font-size:11px;font-weight:400;margin-top:2px;">打包人工 <span class="mono">${fmtMoney(sum.labor)}</span> ＋ 耗材 <span class="mono">${fmtMoney(sum.material)}</span> ＋ 快递费 <span class="mono">${fmtMoney(sum.express)}</span></div></td>
       <td></td>
       <td class="num mono"><b>${fmtNum(sum.qty)}</b></td>
       <td class="num mono"><b>${fmtKg(sum.weight)}</b></td>
       <td class="num mono"><b>${fmtMoney(sum.amount + sum.settle)}</b>${sum.settle ? `<div class="muted" style="font-size:11px;">含代收 ${fmtMoney(sum.settle)}</div>` : ""}${perPiece(sum.amount + sum.settle, sum.qty)}</td>
       <td class="num mono"><b>${fmtMoney(sum.cogs)}</b>${perPiece(sum.cogs, sum.qty)}</td>
-      <td class="num mono"><b>${fmtMoney(sum.goods)}</b>${perPiece(sum.goods, sum.qty)}</td>
+      <td class="num mono"><b>${fmtMoney(sum.goods)}</b>${perPiece(sum.goods, sum.qty)}${sum.fee ? `<div class="muted" style="font-size:11px;">本商品运卸费 ${fmtMoney(sum.fee)}</div>` : ""}</td>
       <td class="num mono"><b>${sumGoodsRate == null ? "—" : sumGoodsRate.toFixed(1) + "%"}</b></td>
       <td class="num mono" style="color:${sumColor}"><b>${fmtMoney(sumGp)}</b>${perPiece(sumGp, sum.qty)}</td>
       <td class="num mono" style="color:${sumColor}"><b>${sum.amount + sum.settle ? ((sumGp / (sum.amount + sum.settle)) * 100).toFixed(1) + "%" : "—"}</b></td>
     </tr></tfoot>`;
   pt._rows = prodRows;
   pt._render = renderReportGoods;   // 点表头排序 / 再输入关键词都只重渲染这张表
+  if (REP_SPEC_DATA) renderSpecView();
 }
 /** 清空商品名称筛选 */
 function clearRepGoodsKw() {
@@ -890,46 +1062,295 @@ function clearRepGoodsKw() {
   renderReportGoods();
 }
 
-/** 出库明细：每天 × 每种规格卖了多少单（含代发行的代发数量/代发成本） */
+let REP_SPEC_DATA = null;
+let REP_SPEC_VIEW = "rank";       // "rank" 规格排行 | "day" 按日汇总
+let REP_SPEC_TYPE = "all";        // "all" 全部 | "self" 自发 | "dropship" 代发
+let REP_SPEC_EXPANDED = new Set();
+
+function repSpecSetView(v) {
+  REP_SPEC_VIEW = v || "rank";
+  REP_SPEC_EXPANDED.clear();
+  document.querySelectorAll("#repSpecViewSeg .seg-item").forEach((b) =>
+    b.classList.toggle("active", b.dataset.view === REP_SPEC_VIEW));
+  renderSpecView();
+}
+
+function repSpecSetType(t) {
+  REP_SPEC_TYPE = t || "all";
+  REP_SPEC_EXPANDED.clear();
+  document.querySelectorAll("#repSpecTypeSeg .seg-item").forEach((b) =>
+    b.classList.toggle("active", b.dataset.type === REP_SPEC_TYPE));
+  renderSpecView();
+}
+
+function repSpecToggle(key) {
+  if (REP_SPEC_EXPANDED.has(key)) REP_SPEC_EXPANDED.delete(key);
+  else REP_SPEC_EXPANDED.add(key);
+  renderSpecView();
+}
+
+/** 规格出库排行 & 按日汇总：替代原横向 49 列大矩阵，自动联动上方 #repGoodsKw 筛选 */
 async function renderSalesBySpec(from, to, whQs) {
   const t = $("repSpecTable");
   if (!t) return;
   try {
     const d = await api(`/api/report/sales-by-spec?date_from=${from || ""}&date_to=${to || ""}${whQs || ""}`);
-    const specs = d.specs || [];
-    const rows = d.rows || [];
-    const tot = d.totals || {};
-    const hint = $("repSpecHint");
-    if (hint) {
-      const drop = (tot.dropship_qty || tot.dropship_cogs)
-        ? ` · 其中代发 ${fmtNum(tot.dropship_qty)} / 代发成本 ${fmtMoney(tot.dropship_cogs)}`
-        : "";
-      hint.textContent = `共 ${tot.days || 0} 天 · ${tot.orders || 0} 单 · ${specs.length} 种规格${drop}`
-        + " · 含全部出库单（不区分是否已收款）";
-    }
-    if (!rows.length) {
-      t.innerHTML = `<tr><td class="empty">本期无出库</td></tr>`;
-      return;
-    }
-    const cellTd = (c) => (c
-      ? `<td class="num mono">${c.orders} 单<div class="muted" style="font-size:11px;">${fmtNum(c.qty)}${esc(c.unit)}${c.dropship_qty ? ` · 代发${fmtNum(c.dropship_qty)}` : ""}</div></td>`
-      : `<td class="num mono">—</td>`);
-    t.innerHTML = `<thead><tr><th>日期</th>` +
-      specs.map((s) => `<th class="num">${esc(s.name)}${s.dropship_qty ? ' <span class="badge income">代发</span>' : ""}<div class="muted" style="font-size:11px;font-weight:400;">${s.orders} 单 · ${fmtNum(s.qty)}${esc(s.unit)}${s.dropship_qty ? ` · 代发${fmtNum(s.dropship_qty)}` : ""}</div></th>`).join("") +
-      `<th class="num">当天单数</th><th class="num">当天数量</th><th class="num">当天金额</th><th class="num">代发数量</th><th class="num">代发成本</th></tr></thead><tbody>` +
-      rows.map((r) => `<tr><td class="mono">${esc(r.date)}</td>` +
-        specs.map((s) => cellTd(r.cells[s.name])).join("") +
-        `<td class="num mono"><b>${r.orders}</b></td><td class="num mono">${fmtNum(r.qty)}</td><td class="num mono">${fmtMoney(r.amount)}</td>
-         <td class="num mono" style="color:var(--danger)">${r.dropship_qty ? fmtNum(r.dropship_qty) : "—"}</td>
-         <td class="num mono" style="color:var(--danger)">${r.dropship_cogs ? fmtMoney(r.dropship_cogs) : "—"}</td></tr>`).join("") +
-      `</tbody><tfoot><tr><td><b>合计</b></td>` +
-      specs.map((s) => `<td class="num mono"><b>${s.orders} 单</b><div class="muted" style="font-size:11px;font-weight:400;">${fmtNum(s.qty)}${esc(s.unit)}</div></td>`).join("") +
-      `<td class="num mono"><b>${tot.orders || 0}</b></td><td class="num mono"><b>${fmtNum(tot.qty)}</b></td><td class="num mono"><b>${fmtMoney(tot.amount)}</b></td>
-       <td class="num mono"><b>${tot.dropship_qty ? fmtNum(tot.dropship_qty) : "—"}</b></td>
-       <td class="num mono"><b>${tot.dropship_cogs ? fmtMoney(tot.dropship_cogs) : "—"}</b></td></tr></tfoot>`;
+    REP_SPEC_DATA = d || { specs: [], rows: [], totals: {} };
+    REP_SPEC_EXPANDED.clear();
+    renderSpecView();
   } catch (e) {
+    REP_SPEC_DATA = null;
+    const sb = $("repSpecSumBar");
+    if (sb) sb.style.display = "none";
     t.innerHTML = `<tr><td class="empty">加载失败：${esc(e.message)}</td></tr>`;
   }
+}
+
+function renderSpecView() {
+  const t = $("repSpecTable");
+  const sb = $("repSpecSumBar");
+  if (!t) return;
+  const d = REP_SPEC_DATA;
+  if (!d) return;
+  const allSpecs = d.specs || [];
+  const rows = d.rows || [];
+  const tot = d.totals || {};
+
+  if (!rows.length || !allSpecs.length) {
+    if (sb) sb.style.display = "none";
+    t.innerHTML = `<tr><td class="empty">本期无出库</td></tr>`;
+    return;
+  }
+
+  const kwEl = $("repGoodsKw");
+  const kw = ((kwEl && kwEl.value) || "").trim();
+  const kws = splitSearchKeywords(kw);
+
+  const specMatches = (s) => {
+    const qty = Number(s.qty) || 0;
+    const dropQty = Number(s.dropship_qty) || 0;
+    const selfQty = Math.max(0, qty - dropQty);
+    if (REP_SPEC_TYPE === "self" && selfQty <= 0) return false;
+    if (REP_SPEC_TYPE === "dropship" && dropQty <= 0) return false;
+    if (kws.length) {
+      const wayText = dropQty > 0 ? (selfQty > 0 ? "自发 代发" : "代发") : "自发 库存出库";
+      if (!searchHit(`${s.name || ""} ${wayText}`, kws)) return false;
+    }
+    return true;
+  };
+
+  const specs = allSpecs.filter(specMatches).sort((a, b) => (Number(b.orders) || 0) - (Number(a.orders) || 0));
+  const specSet = new Set(specs.map((s) => s.name));
+  const daysCount = Number(tot.days) || rows.length || 1;
+
+  // 汇总条
+  const totQty = Number(tot.qty) || 0;
+  const totDropQty = Number(tot.dropship_qty) || 0;
+  const totSelfQty = Math.max(0, totQty - totDropQty);
+  const dropRate = totQty ? ((totDropQty / totQty) * 100).toFixed(1) : "0.0";
+  const filtOrders = specs.reduce((a, s) => a + (Number(s.orders) || 0), 0);
+  if (sb) {
+    sb.style.display = "";
+    sb.innerHTML =
+      `<span>统计 <b>${daysCount} 天</b></span>` +
+      `<span>出库 <b>${fmtNum(tot.orders || 0)} 单</b> · ${allSpecs.length} 种规格</span>` +
+      `<span>自发 <b>${fmtNum(totSelfQty)}</b> / 代发 <b style="color:var(--green)">${fmtNum(totDropQty)}</b> (${dropRate}%)</span>` +
+      (Number(tot.dropship_cogs) ? `<span>代发成本 <b style="color:var(--red)">${fmtMoney(tot.dropship_cogs)}</b></span>` : "") +
+      (Number(tot.amount) ? `<span>出库金额 <b>${fmtMoney(tot.amount)}</b></span>` : "") +
+      (kws.length || REP_SPEC_TYPE !== "all"
+        ? `<span>当前筛选 <b>${specs.length}</b> 种规格 / <b>${fmtNum(filtOrders)} 单</b></span>`
+        : "") +
+      `<span class="muted" style="margin-left:auto;font-size:12px;">含全部出库单（不区分是否已收款）</span>`;
+  }
+
+  // ---- 视图 1：规格排行（默认） ----
+  if (REP_SPEC_VIEW === "rank") {
+    const multiDay = daysCount > 1;
+    const cols = multiDay ? 8 : 6;
+    if (!specs.length) {
+      t.innerHTML = `<tr><td colspan="${cols}" class="empty">没有匹配的规格，试试调整筛选条件</td></tr>`;
+      return;
+    }
+    const baseOrders = filtOrders || 1;
+    // 预先按日期正序排列，用于迷你趋势图
+    const rowsAsc = [...rows].sort((a, b) => (a.date > b.date ? 1 : -1));
+    const sumQty = specs.reduce((a, s) => a + (Number(s.qty) || 0), 0);
+    const sumDropQty = specs.reduce((a, s) => a + (Number(s.dropship_qty) || 0), 0);
+
+    let bodyHtml = "";
+    specs.forEach((s, idx) => {
+      const rank = idx + 1;
+      const rankCls = rank <= 3 ? ` rank-${rank}` : "";
+      const orders = Number(s.orders) || 0;
+      const qty = Number(s.qty) || 0;
+      const dropQty = Number(s.dropship_qty) || 0;
+      const selfQty = Math.max(0, qty - dropQty);
+      const pct = (orders / baseOrders) * 100;
+      const wayHtml = dropQty > 0
+        ? (selfQty > 0
+          ? `<span class="badge adjust">自发 ${fmtNum(selfQty)}</span> <span class="badge income">代发 ${fmtNum(dropQty)}</span>`
+          : `<span class="badge income">纯代发</span>`)
+        : `<span class="badge adjust">自发</span>`;
+
+      let sparkHtml = "";
+      if (multiDay) {
+        const series = rowsAsc.map((r) => {
+          const c = r.cells && r.cells[s.name];
+          return { date: r.date, orders: c ? (Number(c.orders) || 0) : 0 };
+        });
+        const maxV = Math.max(1, ...series.map((x) => x.orders));
+        const bars = series.slice(-24).map((x) => {
+          const h = x.orders ? Math.max(3, Math.round((x.orders / maxV) * 18)) : 2;
+          const op = x.orders ? "" : "opacity:0.2;";
+          return `<i style="height:${h}px;${op}" title="${esc(x.date)}：${x.orders} 单"></i>`;
+        }).join("");
+        sparkHtml = `<span class="spec-spark">${bars}</span>`;
+      }
+
+      const expKey = "s:" + s.name;
+      const isExp = REP_SPEC_EXPANDED.has(expKey);
+      const rowClick = multiDay ? `onclick="repSpecToggle('${esc(expKey)}')"` : "";
+      const rowCls = multiDay ? `class="grp-row"` : "";
+      const rowTitle = multiDay ? `title="点击展开该规格按日明细"` : "";
+
+      bodyHtml += `<tr ${rowCls} ${rowClick} ${rowTitle}>
+        <td><span class="rank-num${rankCls}">${rank}</span></td>
+        <td><b>${esc(s.name)}</b></td>
+        <td class="num mono"><b>${fmtNum(orders)}</b> 单</td>
+        <td class="num mono">${fmtNum(qty)}${esc(s.unit || "")}</td>
+        <td class="mono"><span class="grp-pct-bar"><i style="width:${Math.max(2, pct).toFixed(1)}%;background:var(--primary)"></i></span>${pct.toFixed(1)}%</td>
+        <td>${wayHtml}</td>
+        ${multiDay ? `<td class="num mono muted">${(orders / daysCount).toFixed(1)} 单/天</td>` : ""}
+        ${multiDay ? `<td class="right">${sparkHtml} <span class="muted" style="font-size:11.5px;margin-left:6px;">${isExp ? "收起 ▴" : "明细 ▾"}</span></td>` : ""}
+      </tr>`;
+
+      if (multiDay && isExp) {
+        const dayItems = rows
+          .map((r) => ({ date: r.date, cell: r.cells && r.cells[s.name] }))
+          .filter((x) => x.cell && (Number(x.cell.orders) || 0) > 0)
+          .sort((a, b) => (a.date < b.date ? 1 : -1));
+        bodyHtml += `<tr class="grp-sub-row"><td colspan="${cols}">
+          <div class="subtable"><table>
+            <thead><tr><th>日期</th><th class="num">单数</th><th class="num">数量</th><th class="num">其中代发</th></tr></thead>
+            <tbody>${dayItems.map((x) => `<tr>
+              <td class="mono">${esc(x.date)}</td>
+              <td class="num mono"><b>${fmtNum(x.cell.orders)}</b> 单</td>
+              <td class="num mono">${fmtNum(x.cell.qty)}${esc(x.cell.unit || s.unit || "")}</td>
+              <td class="num mono">${x.cell.dropship_qty ? `<span style="color:var(--green)">${fmtNum(x.cell.dropship_qty)}</span>` : "—"}</td>
+            </tr>`).join("")}</tbody>
+          </table></div>
+        </td></tr>`;
+      }
+    });
+
+    t.innerHTML = `<thead><tr>
+      <th style="width:48px;">#</th>
+      <th>规格名称</th>
+      <th class="num">单数</th>
+      <th class="num">数量</th>
+      <th style="width:130px;">单数占比</th>
+      <th>发货方式</th>
+      ${multiDay ? `<th class="num">日均</th><th class="right">趋势 / 按日</th>` : ""}
+    </tr></thead><tbody>${bodyHtml}</tbody>
+    <tfoot><tr>
+      <td></td>
+      <td><b>合计</b> <span class="muted">${specs.length} 种规格</span></td>
+      <td class="num mono"><b>${fmtNum(filtOrders)} 单</b></td>
+      <td class="num mono"><b>${fmtNum(sumQty)}</b></td>
+      <td class="mono"><b>100%</b></td>
+      <td class="muted" style="font-size:12px;">自发 ${fmtNum(Math.max(0, sumQty - sumDropQty))} · 代发 ${fmtNum(sumDropQty)}</td>
+      ${multiDay ? `<td class="num mono"><b>${(filtOrders / daysCount).toFixed(1)} 单/天</b></td><td></td>` : ""}
+    </tr></tfoot>`;
+    return;
+  }
+
+  // ---- 视图 2：按日汇总 ----
+  const rowsDesc = [...rows].sort((a, b) => (a.date < b.date ? 1 : -1));
+  let bodyHtml = "";
+  let sumOrd = 0, sumQty = 0, sumAmt = 0, sumDropQ = 0, sumDropC = 0;
+
+  rowsDesc.forEach((r) => {
+    const cells = r.cells || {};
+    const daySpecs = Object.entries(cells)
+      .filter(([name, c]) => specSet.has(name) && c && (Number(c.orders) || 0) > 0)
+      .map(([name, c]) => ({ name, orders: Number(c.orders) || 0, qty: Number(c.qty) || 0, unit: c.unit || "", dropship_qty: Number(c.dropship_qty) || 0 }))
+      .sort((a, b) => b.orders - a.orders);
+
+    const isFiltered = kws.length > 0 || REP_SPEC_TYPE !== "all";
+    if (isFiltered && !daySpecs.length) return;
+
+    const dOrders = isFiltered ? daySpecs.reduce((a, x) => a + x.orders, 0) : (Number(r.orders) || 0);
+    const dQty = isFiltered ? daySpecs.reduce((a, x) => a + x.qty, 0) : (Number(r.qty) || 0);
+    const dDropQ = isFiltered ? daySpecs.reduce((a, x) => a + x.dropship_qty, 0) : (Number(r.dropship_qty) || 0);
+    const dSelfQ = Math.max(0, dQty - dDropQ);
+    const dAmt = Number(r.amount) || 0;
+    const dDropC = Number(r.dropship_cogs) || 0;
+
+    sumOrd += dOrders; sumQty += dQty; sumAmt += dAmt; sumDropQ += dDropQ; sumDropC += dDropC;
+
+    const topChips = daySpecs.slice(0, 3).map((x) =>
+      `<span class="spec-chip">${esc(x.name)} <b>${fmtNum(x.orders)}单</b></span>`
+    ).join("") + (daySpecs.length > 3 ? `<span class="muted" style="font-size:11.5px;">+${daySpecs.length - 3}种</span>` : "");
+
+    const expKey = "d:" + r.date;
+    const isExp = REP_SPEC_EXPANDED.has(expKey);
+    bodyHtml += `<tr class="grp-row" onclick="repSpecToggle('${esc(expKey)}')" title="点击展开当日全部规格明细">
+      <td class="mono"><b>${esc(r.date)}</b></td>
+      <td class="num mono"><b>${fmtNum(dOrders)}</b> 单</td>
+      <td class="num mono">${fmtNum(dQty)}</td>
+      <td class="mono" style="font-size:12px;">自发 ${fmtNum(dSelfQ)}${dDropQ ? ` · <span style="color:var(--green)">代发 ${fmtNum(dDropQ)}</span>` : ""}</td>
+      <td class="num mono">${isFiltered ? "—" : fmtMoney(dAmt)}</td>
+      <td class="num mono" style="color:var(--red)">${(!isFiltered && dDropC) ? fmtMoney(dDropC) : "—"}</td>
+      <td><div class="spec-top-chips">${topChips || '<span class="muted">—</span>'}</div></td>
+      <td class="right"><span class="muted" style="font-size:12px;">${isExp ? "收起 ▴" : `展开 (${daySpecs.length}) ▾`}</span></td>
+    </tr>`;
+
+    if (isExp) {
+      const dayBase = dOrders || 1;
+      bodyHtml += `<tr class="grp-sub-row"><td colspan="8">
+        <div class="subtable"><table>
+          <thead><tr><th style="width:44px;">#</th><th>规格名称</th><th class="num">单数</th><th class="num">数量</th><th style="width:120px;">当日占比</th><th class="num">其中代发</th></tr></thead>
+          <tbody>${daySpecs.map((x, i) => {
+            const p = (x.orders / dayBase) * 100;
+            return `<tr>
+              <td class="mono muted">${i + 1}</td>
+              <td><b>${esc(x.name)}</b></td>
+              <td class="num mono"><b>${fmtNum(x.orders)}</b> 单</td>
+              <td class="num mono">${fmtNum(x.qty)}${esc(x.unit)}</td>
+              <td class="mono"><span class="grp-pct-bar"><i style="width:${Math.max(2, p).toFixed(1)}%;background:var(--primary)"></i></span>${p.toFixed(1)}%</td>
+              <td class="num mono">${x.dropship_qty ? `<span style="color:var(--green)">${fmtNum(x.dropship_qty)}</span>` : "—"}</td>
+            </tr>`;
+          }).join("")}</tbody>
+        </table></div>
+      </td></tr>`;
+    }
+  });
+
+  if (!bodyHtml) {
+    t.innerHTML = `<tr><td colspan="8" class="empty">没有匹配的按日出库记录</td></tr>`;
+    return;
+  }
+
+  const isFiltered = kws.length > 0 || REP_SPEC_TYPE !== "all";
+  t.innerHTML = `<thead><tr>
+    <th>日期</th>
+    <th class="num">当日单数</th>
+    <th class="num">当日数量</th>
+    <th>自发 / 代发</th>
+    <th class="num">当日金额</th>
+    <th class="num">代发成本</th>
+    <th>当日热门规格 (Top 3)</th>
+    <th class="right" style="width:96px;"></th>
+  </tr></thead><tbody>${bodyHtml}</tbody>
+  <tfoot><tr>
+    <td><b>合计</b></td>
+    <td class="num mono"><b>${fmtNum(sumOrd)} 单</b></td>
+    <td class="num mono"><b>${fmtNum(sumQty)}</b></td>
+    <td class="muted" style="font-size:12px;">自发 ${fmtNum(Math.max(0, sumQty - sumDropQ))} · 代发 ${fmtNum(sumDropQ)}</td>
+    <td class="num mono"><b>${isFiltered ? "—" : fmtMoney(sumAmt)}</b></td>
+    <td class="num mono" style="color:var(--red)"><b>${(!isFiltered && sumDropC) ? fmtMoney(sumDropC) : "—"}</b></td>
+    <td colspan="2"></td>
+  </tr></tfoot>`;
 }
 
 /* 报表分区 tab：利润表 / 现金流量表 / 余额表 / 支出 / 商品 / 流水（日期条件常驻，作用于所有分区） */
@@ -1351,13 +1772,13 @@ async function deleteFinance(id) {
 let OE_ROWS = [];       // 当前区间的收支明细
 let OE_STATS = null;    // 当前区间的统计（今日/本月/区间/按日/按月/按类型，净额）
 let OE_EDIT_ID = null;  // 正在修改的记录 id；null = 新增
-let OE_SCOPE = "expense";  // 当前页签：expense 其他支出 / income 其他收入（登记与列表都跟随它）
+let OE_SCOPE = "expense";  // 当前页签：expense 其他支出 / income 其他收入 / product_fee 商品运卸费
 let oeInited = false;
 
-/** 切「其他支出 / 其他收入」页签（页面顶部）：登记表单、统计、明细整页跟随 */
+/** 切「其他支出 / 其他收入 / 商品运卸费」页签：登记表单、统计、明细整页跟随 */
 function oeScope(btn) {
   $("oeScopeSeg").querySelectorAll(".seg-item").forEach((x) => x.classList.toggle("active", x === btn));
-  const next = btn.dataset.scope === "income" ? "income" : "expense";
+  const next = ["income", "product_fee"].includes(btn.dataset.scope) ? btn.dataset.scope : "expense";
   if (next === OE_SCOPE) return;
   OE_SCOPE = next;
   if (OE_EDIT_ID) oeResetForm();   // 换页签时若正在编辑，先收起（避免支出表单改成收入记录）
@@ -1365,9 +1786,16 @@ function oeScope(btn) {
   loadOtherExpensePage();          // 后端按支出/收入分别返回，统计与明细整页跟随
 }
 
+/** 跳到「商品运卸费」页签（其他支出统计卡上的「看明细」） */
+function oeShowProductFee() {
+  const btn = $("oeScopeSeg")?.querySelector('[data-scope="product_fee"]');
+  if (btn) oeScope(btn);
+}
+
 /** 登记表单跟随页签：标题 / 保存按钮文案 / 付款状态（收入立即到账，不进待付款账单） */
 function oeApplyScope() {
   const income = OE_SCOPE === "income";
+  const feeTab = OE_SCOPE === "product_fee";
   const title = $("oeFormTitle");
   if (title) title.textContent = income ? "登记其他收入" : "登记其他支出";
   const btn = $("oeSaveBtn");
@@ -1379,11 +1807,32 @@ function oeApplyScope() {
   if (feeField) feeField.style.display = income ? "none" : "";
   const cat = $("oeCategory");
   if (cat) cat.placeholder = income ? "如：供应商补偿 / 返利 / 赔偿" : "如：网线费";
+  // 商品运卸费是入库单自动带出的只读明细，不提供手工登记
+  const addBtn = $("oeAddBtn");
+  if (addBtn) addBtn.style.display = feeTab ? "none" : "";
+  // 运卸费页签没有趋势统计，固定看明细
+  const viewSeg = $("oeViewSeg");
+  if (viewSeg) viewSeg.style.display = feeTab ? "none" : "";
+  const pList = $("oe-panel-list");
+  const pStats = $("oe-panel-stats");
+  const activeView = viewSeg?.querySelector(".seg-item.active")?.dataset.panel || "oe-panel-list";
+  if (pList) pList.style.display = activeView === "oe-panel-list" ? "" : "none";
+  if (pStats) pStats.style.display = (!feeTab && activeView === "oe-panel-stats") ? "" : "none";
   const hint = $("oeScopeHint");
-  if (hint) hint.textContent = income
-    ? "当前：其他收入 —— 下方登记 / 统计 / 明细都只看收入（含入库单带出的供应商补偿）"
-    : "当前：其他支出 —— 下方登记 / 统计 / 明细都只看支出";
+  if (hint) {
+    hint.style.display = feeTab ? "" : "none";
+    hint.textContent = feeTab
+      ? "入库单上的运费/装卸费/手续费：已并入批次的进商品成本；不选批次的先「待摊」，等下次同商品入库自动并入；都不计入「其他支出」"
+      : "";
+  }
+  const listTitle = $("oeListTitle");
+  if (listTitle) listTitle.textContent = feeTab ? "商品运卸费明细" : "收支明细";
+  const catFilter = $("oeFilterCat");
+  if (catFilter) catFilter.style.display = feeTab ? "none" : "";
+  const search = $("oeSearch");
+  if (search) search.placeholder = feeTab ? "搜索商品 / 入库单号 / 备注…" : "搜索类型 / 备注 / 操作员…";
 }
+
 
 function lastMonthRange() {
   const n = new Date();
@@ -1404,7 +1853,8 @@ async function loadOtherExpensePage() {
   }
   if ($("oeOperator")) $("oeOperator").value = operatorName();
   const from = $("oeDateFrom").value, to = $("oeDateTo").value;
-  const kindQ = `&kind=${OE_SCOPE}`;   // expense/income：后端按口径过滤并计算，整页只看一边
+  // expense/income：后端按口径过滤并计算，整页只看一边；商品运卸费页签用支出口径的数据再筛 ref_type
+  const kindQ = `&kind=${OE_SCOPE === "income" ? "income" : "expense"}`;
   try {
     const [rows, stats] = await Promise.all([
       api(`/api/other-expenses?date_from=${from || ""}&date_to=${to || ""}${kindQ}`),
@@ -1415,7 +1865,8 @@ async function loadOtherExpensePage() {
     renderOeStats(stats);
     renderOeTables(stats);
     oeFillCategories(stats);
-    renderOtherExpenseList();
+    if (OE_SCOPE === "product_fee") renderProductFeeList();
+    else renderOtherExpenseList();
   } catch (e) { toast("加载其他收支失败：" + e.message); }
 }
 
@@ -1436,18 +1887,42 @@ function oeSwitchSeg(btn) {
 }
 
 function renderOeStats(s) {
+  if (OE_SCOPE === "product_fee") {
+    const feeTotal = Number(s.product_fee_total) || 0;
+    const pending = Number(s.pending_fee_total) || 0;
+    const legacy = Number(s.legacy_fee_total) || 0;
+    const byCat = {};
+    (s.product_fee_by_category || []).forEach((c) => { byCat[c.category] = Number(c.amount) || 0; });
+    $("oeStats").innerHTML = `
+      <div class="stat amber"><div class="label">区间商品运卸费</div><div class="value">${fmtMoney(feeTotal)}</div><div class="sub">${s.product_fee_count || 0} 条费用记录 · 已并入入库批次成本</div></div>
+      <div class="stat"><div class="label">其中运费 / 装卸费</div><div class="value">${fmtMoney(byCat["运费"] || 0)}</div><div class="sub">装卸费 ${fmtMoney(byCat["装卸费"] || 0)} · 手续费 ${fmtMoney(byCat["转账手续费"] || 0)}</div></div>
+      <div class="stat green"><div class="label">已计入商品成本</div><div class="value">${fmtMoney(feeTotal)}</div><div class="sub">卖货时随 FIFO 结转，体现在商品毛利</div></div>
+      <div class="stat"><div class="label">待摊（等下次入库）</div><div class="value">${fmtMoney(pending)}</div><div class="sub">${s.pending_fee_count || 0} 条 · 下次同商品入库自动并入</div></div>
+      <div class="stat"><div class="label">历史仅开支（未入成本）</div><div class="value">${fmtMoney(legacy)}</div><div class="sub">${s.legacy_fee_count || 0} 条 · 仍按其他支出计</div></div>`;
+    const scope = `统计区间 ${s.date_from || "最早"} ~ ${s.date_to || "至今"}`;
+    $("oeStatsHint").textContent = `${scope} · 只看入库单带出的运费/装卸费/手续费（已计入成本的进商品毛利；待摊等下次入库并入；都不计入其他支出）`;
+    $("oeListHint").textContent = `${scope} · 已入成本 ${fmtMoney(feeTotal)}`
+      + (pending ? ` · 待摊 ${fmtMoney(pending)}` : "") + (legacy ? ` · 历史仅开支 ${fmtMoney(legacy)}` : "");
+    return;
+  }
   const income = OE_SCOPE === "income";
   const label = income ? "收入" : "支出";
   const top = (s.by_category || [])[0];
+  const feeTotal = Number(s.product_fee_total) || 0;
+  const feePending = Number(s.pending_fee_total) || 0;
+  const feeCard = (!income && (feeTotal > 0 || feePending > 0))
+    ? `<div class="stat"><div class="label">商品运卸费</div><div class="value">${fmtMoney(feeTotal)}</div><div class="sub">${feeTotal ? "已计入商品成本" : ""}${feeTotal && feePending ? " · " : ""}${feePending ? `另有待摊 ${fmtMoney(feePending)}` : ""} · 不计入左侧合计 · <a href="javascript:oeShowProductFee()">看明细</a></div></div>`
+    : "";
   $("oeStats").innerHTML = `
     <div class="stat ${income ? "green" : "red"}"><div class="label">今日${label}</div><div class="value">${fmtMoney(s.today_total)}</div><div class="sub">${esc(s.today)}</div></div>
     <div class="stat ${income ? "green" : "red"}"><div class="label">本月${label}</div><div class="value">${fmtMoney(s.month_total)}</div><div class="sub">${esc(s.month)} 月合计</div></div>
     <div class="stat amber"><div class="label">区间${label}合计</div><div class="value">${fmtMoney(s.range_total)}</div><div class="sub">${s.range_count} 笔 · 日均 ${fmtMoney(s.range_daily_avg)}</div></div>
-    <div class="stat"><div class="label">区间天数</div><div class="value">${s.range_days || 0}</div><div class="sub">最大类型：${top ? esc(top.category) + " " + fmtMoney(top.amount) : "—"}</div></div>`;
+    <div class="stat"><div class="label">区间天数</div><div class="value">${s.range_days || 0}</div><div class="sub">最大类型：${top ? esc(top.category) + " " + fmtMoney(top.amount) : "—"}</div></div>
+    ${feeCard}`;
   const scope = `统计区间 ${s.date_from || "最早"} ~ ${s.date_to || "至今"}`;
   $("oeStatsHint").textContent = income
     ? `${scope} · 仅统计其他收入（含入库单带出的供应商补偿；支出请切到顶部「其他支出」）`
-    : `${scope} · 仅统计其他支出（其他收入请切到顶部「其他收入」）`;
+    : `${scope} · 仅统计其他支出（入库运卸费已计入商品成本，不计入此合计）`;
   $("oeListHint").textContent = `${scope} · ${label}合计 ${fmtMoney(s.range_total)}`;
 }
 
@@ -1525,7 +2000,9 @@ function renderOtherExpenseList() {
   const cat = $("oeFilterCat").value;
   const kws = splitSearchKeywords($("oeSearch").value);
   // 支出页签看正数（开支），收入页签看负数（供应商补偿 / 手工登记的其他收入，显示为正数金额）
-  let rows = OE_ROWS.filter((r) => (income ? (Number(r.amount) || 0) < 0 : (Number(r.amount) || 0) >= 0));
+  // 商品运卸费（inbound_fee）已计入商品成本，不混在「其他支出」列表里，统一到「商品运卸费」页签看
+  let rows = OE_ROWS.filter((r) => (income ? (Number(r.amount) || 0) < 0 : (Number(r.amount) || 0) >= 0)
+    && r.ref_type !== "inbound_fee" && r.ref_type !== "inbound_fee_pending");
   if (cat) rows = rows.filter((r) => r.category === cat);
   if (kws.length) rows = rows.filter((r) => searchHit([r.category, r.remark, r.operator, r.date].join(" "), kws));
   const t = $("oeTable");
@@ -1537,9 +2014,23 @@ function renderOtherExpenseList() {
         const amt = neg ? -Number(r.amount) : Number(r.amount);
         const fee = Math.abs(Number(r.fee) || 0);   // 其中转账手续费（已含在 amt 里）
         const badge = neg ? "income" : "expense";
+        // 来源标签：入库运卸费 / 历史仅开支 / 供应商补偿 / 金额调整
+        const src = r.ref_type === "inbound_fee"
+          ? { cls: " pack", text: "入库单·已入成本", tip: "入库单带出的运费/装卸费/手续费：已计入该批次成本（随销量在毛利中扣减），这里留档备查，报表期间费用不再重复扣" }
+          : r.ref_type === "inbound_fee_pending"
+            ? { cls: "", text: "入库单·待摊", tip: "还没指定批次，等该商品下次有数量入库时自动并入；不计入其他支出" }
+            : r.ref_type === "inbound_fee_exp"
+            ? { cls: "", text: "入库单·仅开支（历史）", tip: "历史数量为 0 且未指定归属批次：未进商品成本，仍按其他支出计；以后请把它并入对应入库单" }
+            : r.ref_type === "inbound_comp"
+              ? { cls: "", text: "入库单·补偿", tip: "入库单带出的供应商补偿：冲减期间费用、计入财务报表净利" }
+              : r.ref_type === "inbound"
+                ? { cls: "", text: "入库单", tip: "入库单金额调整：只影响开支、不改商品成本" }
+                : r.ref_type === "outbound"
+                  ? { cls: "", text: "出库单", tip: "出库单金额调整：只影响开支、不改商品成本" }
+                  : null;
         return `<tr>
         <td class="mono">${esc(r.date)}</td>
-        <td><span class="badge ${badge}">${esc(r.category)}</span>${payTag(r.pay_status)}${r.ref_type ? ` <span class="badge${r.ref_type === "inbound_fee" ? " pack" : ""}" title="${r.ref_type === "inbound_fee" ? "入库单带出的运费/装卸费/手续费：已计入该批次成本（随销量在毛利中扣减），这里留档备查，报表期间费用不再重复扣" : r.ref_type === "inbound_comp" ? "入库单带出的供应商补偿：冲减期间费用、计入财务报表净利" : "单据自动带出的金额调整，只影响开支、不改成本"}">来自${r.ref_type === "inbound_fee" ? "入库单·成本" : r.ref_type === "inbound_comp" ? "入库单·补偿" : r.ref_type === "inbound" ? "入库单" : "出库单"}</span>` : ""}</td>
+        <td><span class="badge ${badge}">${esc(r.category)}</span>${payTag(r.pay_status)}${src ? ` <span class="badge${src.cls}" title="${src.tip}">来自${src.text}</span>` : ""}</td>
         <td class="num mono" style="color:${neg ? "var(--green)" : "var(--red)"}">${neg ? "+" : ""}${fmtMoney(amt)}${fee ? `<div class="muted" style="font-size:11px;font-weight:400;">含手续费 ${fmtMoney(fee)}</div>` : ""}</td>
         <td>${esc(r.operator) || "—"}</td>
         <td class="muted" style="max-width:260px;">${renderRemarkHtml(r.remark)}</td>
@@ -1553,8 +2044,75 @@ function renderOtherExpenseList() {
   $("oeListSum").textContent = `共 ${rows.length} 笔 · ${income ? "收入" : "支出"}合计 ${fmtMoney(sum)}`;
 }
 
-function oeAlertMsg(msg) {
-  const el = $("oeAlert");
+/** 当前页签对应的明细渲染（搜索框 / 类型筛选统一走这里） */
+function oeRenderList() {
+  if (OE_SCOPE === "product_fee") renderProductFeeList();
+  else renderOtherExpenseList();
+}
+
+/** 商品运卸费明细：按「入库单」聚合运费/装卸费/手续费，标出归属批次与是否已计入成本 */
+function renderProductFeeList() {
+  const kws = splitSearchKeywords($("oeSearch")?.value);
+  let rows = OE_ROWS.filter((r) =>
+    r.ref_type === "inbound_fee" || r.ref_type === "inbound_fee_pending" || r.ref_type === "inbound_fee_exp");
+  if (kws.length) {
+    rows = rows.filter((r) => searchHit(
+      [r.product_name, r.ref_code, r.fee_for_code, r.remark, r.operator, r.date].join(" "), kws));
+  }
+  const groups = new Map();
+  rows.forEach((r) => {
+    const key = r.ref_id || r.id;
+    let g = groups.get(key);
+    if (!g) {
+      g = {
+        date: r.date || "", product: r.product_name || "", refCode: r.ref_code || "",
+        feeForCode: r.fee_for_code || "",
+        pending: r.ref_type === "inbound_fee_pending",
+        legacy: r.ref_type === "inbound_fee_exp",
+        freight: 0, handling: 0, fee: 0, remark: r.remark || "", operator: r.operator || "",
+      };
+      groups.set(key, g);
+    }
+    const amt = Math.abs(Number(r.amount) || 0);
+    if (r.category === "运费") g.freight = round2(g.freight + amt);
+    else if (r.category === "装卸费") g.handling = round2(g.handling + amt);
+    else g.fee = round2(g.fee + amt);   // 转账手续费（以及自定义类型兜底）
+  });
+  const list = [...groups.values()]
+    .map((g) => ({ ...g, total: round2(g.freight + g.handling + g.fee) }))
+    .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+  const t = $("oeTable");
+  t.innerHTML = `<thead><tr>
+    <th>日期</th><th>商品</th><th class="num">运费</th><th class="num">装卸费</th><th class="num">手续费</th>
+    <th class="num">合计</th><th>归属入库单</th><th>状态</th><th>备注</th></tr></thead><tbody>` +
+    (list.length
+      ? list.map((g) => `<tr>
+        <td class="mono">${esc(g.date)}</td>
+        <td><b>${esc(g.product) || "—"}</b>${g.refCode ? `<div class="muted" style="font-size:11px;">${esc(g.refCode)}</div>` : ""}</td>
+        <td class="num mono">${g.freight ? fmtMoney(g.freight) : "—"}</td>
+        <td class="num mono">${g.handling ? fmtMoney(g.handling) : "—"}</td>
+        <td class="num mono">${g.fee ? fmtMoney(g.fee) : "—"}</td>
+        <td class="num mono"><b>${fmtMoney(g.total)}</b></td>
+        <td class="mono">${g.pending ? "待下次入库" : (g.feeForCode ? esc(g.feeForCode) : (g.legacy ? "—" : "本单批次"))}</td>
+        <td>${g.pending
+          ? `<span class="badge" title="待摊：还没指定批次，等该商品下一次有数量入库时自动并入；如果下次也填了相同金额，会提醒是否跳过">待摊·等下次入库</span>`
+          : (g.legacy
+            ? `<span class="badge" title="历史数量 0 且未指定归属批次：未进商品成本，仍按其他支出计；建议改到对应入库单">历史·仅开支</span>`
+            : `<span class="badge pack" title="已并入该批次到岸成本，卖货时随 FIFO 在商品毛利中结转">已计入成本</span>`)}</td>
+        <td class="muted" style="max-width:260px;">${renderRemarkHtml(g.remark)}</td>
+      </tr>`).join("")
+      : `<tr><td colspan="9" class="empty">该区间暂无商品运卸费（入库单上的运费/装卸费/手续费会自动出现在这里）</td></tr>`) +
+    `</tbody>`;
+  const sum = round2(list.reduce((a, g) => a + g.total, 0));
+  const pendingSum = round2(list.filter((g) => g.pending).reduce((a, g) => a + g.total, 0));
+  const legacy = round2(list.filter((g) => g.legacy).reduce((a, g) => a + g.total, 0));
+  const inCost = round2(sum - pendingSum - legacy);
+  $("oeListSum").textContent = `共 ${list.length} 张单 · 已入成本 ${fmtMoney(inCost)}`
+    + (pendingSum ? ` · 待摊 ${fmtMoney(pendingSum)}` : "")
+    + (legacy ? ` · 历史仅开支 ${fmtMoney(legacy)}` : "");
+}
+
+function oeAlertMsg(msg) {  const el = $("oeAlert");
   if (!el) return;
   el.textContent = msg || "";
   el.style.display = msg ? "block" : "none";
@@ -2107,8 +2665,8 @@ function renderDropshipBills() {
       <td class="num mono">${esc(g.date || g.date_from || g.date_to || "")}</td>
       <td><b>${esc(g.product_name || "代发商品")}</b>${specTxt}
         <div class="muted" style="font-size:11px;color:var(--danger);">代发成本 ${fmtMoney(g.amount)}</div></td>
-      <td class="num mono">${DS_NUM4(g.quantity)}${esc(g.unit || "")}</td>
       <td class="num mono">${fmtMoney(g.unit_price)}</td>
+      <td class="num mono">${DS_NUM4(g.quantity)}${esc(g.unit || "")}</td>
       <td class="num mono"><b style="color:var(--danger, #dc2626);">${fmtMoney(g.amount)}</b></td>
       <td class="num">${paid
         ? `<button class="btn sm secondary" title="已付 ${esc(g.paid_at || "")}，点此撤销" onclick="dsMarkPaid(${idx}, false)">已付·撤销</button>`
@@ -2120,8 +2678,8 @@ function renderDropshipBills() {
       <th style="width:34px;"><input type="checkbox" onchange="dsToggleAll(this)" /></th>
       <th class="num" style="width:110px;">日期</th>
       <th>商品 / 规格</th>
-      <th class="num" style="width:110px;">单量</th>
       <th class="num" style="width:100px;">单价</th>
+      <th class="num" style="width:110px;">单量</th>
       <th class="num" style="width:140px;">应付金额</th>
       <th style="width:96px;"></th>
     </tr></thead><tbody>` +
@@ -2143,6 +2701,55 @@ function renderDropshipBills() {
 
 function dsToggleAll(cb) {
   document.querySelectorAll("#dsTable .ds-pick").forEach((x) => { x.checked = cb.checked; });
+}
+
+/** 导出当前筛选视图为 Excel：按日期升序排列，同日日期纵向合并，末列合并显示待结清总计 */
+async function dsExportExcel() {
+  if (!DS_ROWS || !DS_ROWS.length) {
+    toast("当前视图没有可导出的数据");
+    return;
+  }
+  const from = $("dsFrom") ? $("dsFrom").value : "";
+  const to = $("dsTo") ? $("dsTo").value : "";
+  const keyword = $("dsSearch") ? $("dsSearch").value.trim() : "";
+  const rows = DS_ROWS.map((g) => ({
+    date: g.date || g.date_from || g.date_to || "",
+    product_name: g.product_name || "",
+    spec: g.spec || "",
+    unit_price: Number(g.unit_price || 0),
+    quantity: Number(g.quantity || 0),
+    amount: Number(g.amount || 0),
+    pay_status: g.pay_status || "unpaid",
+  }));
+  try {
+    const res = await fetch(routePath("/api/payables/dropship/export"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rows, date_from: from, date_to: to, keyword }),
+    });
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok) {
+      let msg = "导出失败";
+      try { const j = await res.json(); msg = j.detail || msg; } catch (e) {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get("content-disposition") || "";
+    let filename = "代发待付款账单.xlsx";
+    const mStar = cd.match(/filename\*=UTF-8''([^;]+)/i);
+    if (mStar) {
+      try { filename = decodeURIComponent(mStar[1]); } catch (e) {}
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
+    toast(`已导出 ${filename}`);
+  } catch (e) {
+    toast("导出失败：" + e.message);
+  }
 }
 
 /* ---------- 代发账单核对：上传供应商单据（图片/Excel）→ 与代发成本逐日逐商品比对 ---------- */

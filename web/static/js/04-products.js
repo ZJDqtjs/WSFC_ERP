@@ -1052,6 +1052,7 @@ async function saveProduct(pid, opts) {
     closeModal(); toast("商品已保存");
     PRODUCTS = await api("/api/products");
     renderProducts();
+    if ($("page-stock")?.classList.contains("active") && typeof loadStock === "function") loadStock();
   } catch (e) {
     // 编码已被别的商品占用（编码一对一）：不关弹窗、不动已填内容，就地给「替换编码」按钮
     const conflict = e.detail && e.detail.code_conflict;

@@ -350,15 +350,32 @@
           <div id="stock-movements" style="display:none;">
             <div class="card">
               <div class="toolbar">
-                <select id="mvProduct" onchange="mvResetPage(); loadMovements()"><option value="0">全部商品</option></select>
+                <select id="mvProduct" class="searchable" onchange="mvResetPage(); loadMovements()"><option value="0">全部商品</option></select>
                 <input id="mvDateFrom" type="date" /><span class="muted">至</span><input id="mvDateTo" type="date" />
                 <input id="mvSearch" placeholder="筛选流水…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="onMvSearch()" />
-                <label class="check-inline" title="把同一商品、同一扣减量的出库行合并显示">
-                  <input type="checkbox" id="mvMergeOut" checked onchange="mvResetPage(); loadMovements()" /> 合并出库
-                </label>
                 <button class="btn" onclick="mvResetPage(); loadMovements()">查询</button>
+                <div class="grow"></div>
+                <div class="seg" id="mvViewSeg" style="margin-bottom:0;">
+                  <button class="seg-item active" data-view="summary" onclick="mvSetView('summary')">汇总视图</button>
+                  <button class="seg-item" data-view="detail" onclick="mvSetView('detail')">逐笔明细</button>
+                </div>
               </div>
               <div id="mvChart"></div>
+              <div class="toolbar" style="margin-top:12px;margin-bottom:10px;">
+                <div class="seg" id="mvTypeSeg" style="margin-bottom:0;">
+                  <button class="seg-item active" data-type="real" onclick="mvSetType('real')">真实库存</button>
+                  <button class="seg-item" data-type="all" onclick="mvSetType('all')">全部</button>
+                  <button class="seg-item" data-type="in" onclick="mvSetType('in')">入库</button>
+                  <button class="seg-item" data-type="out" onclick="mvSetType('out')">出库/消耗</button>
+                  <button class="seg-item" data-type="work" onclick="mvSetType('work')">工作量</button>
+                </div>
+                <label class="check-inline" id="mvMergeWrap" style="display:none;" title="把同一天、同一商品、同一扣减量的出库行合并显示">
+                  <input type="checkbox" id="mvMergeOut" checked onchange="mvResetPage(); loadMovements()" /> 合并出库
+                </label>
+                <div class="grow"></div>
+                <span class="muted" id="mvSummaryHint" style="font-size:12.5px;"></span>
+              </div>
+              <div class="pay-sum" id="mvSumBar" style="display:none;"></div>
               <div class="table-wrap"><table id="mvTable"></table></div>
               <div id="mvPager" class="pager"></div>
             </div>
@@ -763,8 +780,8 @@
               <input id="repDateFrom" type="date" /><span class="muted">至</span><input id="repDateTo" type="date" />
               <button class="btn sm" onclick="loadReport()">查询</button>
               <button class="btn sm ghost" onclick="quickRange('yesterday')">昨天</button>
-              <button class="btn sm ghost" onclick="quickRange('today')">今天</button>
               <button class="btn sm ghost" onclick="quickRange('month')">本月</button>
+              <button class="btn sm ghost" onclick="quickRange('lastmonth')">上月</button>
               <button class="btn sm ghost" onclick="quickRange('all')">全部</button>
               <span id="repWhBar" class="inline-wh">
                 <select id="repWhSel" onchange="repWhChange()" title="仅切换报表查看分仓，不改变当前工作分仓"></select>
@@ -900,18 +917,28 @@
                   <h3>商品销售明细</h3>
                   <span class="muted" id="repGoodsHint"></span>
                   <div class="grow"></div>
-                  <input id="repGoodsKw" placeholder="筛选商品 / 规格 / 入仓 / 代发…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:220px;" />
+                  <input id="repGoodsKw" placeholder="筛选商品 / 规格 / 货款回收 / 刷单…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:240px;" />
                   <button class="btn sm ghost" onclick="clearRepGoodsKw()">清除</button>
                 </div>
                 <div class="table-wrap"><table id="repProductTable"></table></div>
               </div>
               <div class="card">
                 <div class="card-head">
-                  <h3>每日规格出库统计</h3>
-                  <span class="muted" id="repSpecHint"></span>
+                  <h3>规格出库排行</h3>
+                  <div class="seg" id="repSpecViewSeg" style="margin-bottom:0;">
+                    <button class="seg-item active" data-view="rank" onclick="repSpecSetView('rank')">规格排行</button>
+                    <button class="seg-item" data-view="day" onclick="repSpecSetView('day')">按日汇总</button>
+                  </div>
+                  <div class="seg" id="repSpecTypeSeg" style="margin-bottom:0;">
+                    <button class="seg-item active" data-type="all" onclick="repSpecSetType('all')">全部</button>
+                    <button class="seg-item" data-type="self" onclick="repSpecSetType('self')">自发</button>
+                    <button class="seg-item" data-type="dropship" onclick="repSpecSetType('dropship')">代发</button>
+                  </div>
                   <div class="grow"></div>
+                  <span class="muted" id="repSpecHint" style="display:none;"></span>
                   <button class="btn sm ghost" onclick="goPage('outbound')">出库记录 →</button>
                 </div>
+                <div class="pay-sum" id="repSpecSumBar" style="display:none;"></div>
                 <div class="table-wrap"><table id="repSpecTable"></table></div>
               </div>
             </div>
@@ -921,11 +948,23 @@
               <div class="card">
                 <div class="card-head">
                   <h3>财务流水</h3>
-                  <span id="repFinHint" class="muted"></span>
+                  <div class="seg" id="finViewSeg" style="margin-bottom:0;">
+                    <button class="seg-item active" data-view="group" onclick="finSetView('group')">分类商品汇总</button>
+                    <button class="seg-item" data-view="day" onclick="finSetView('day')">按日汇总</button>
+                    <button class="seg-item" data-view="detail" onclick="finSetView('detail')">逐笔明细</button>
+                  </div>
+                  <div class="seg" id="finTypeSeg" style="margin-bottom:0;">
+                    <button class="seg-item active" data-type="all" onclick="finSetType('all')">全部</button>
+                    <button class="seg-item" data-type="income" onclick="finSetType('income')">仅收入</button>
+                    <button class="seg-item" data-type="expense" onclick="finSetType('expense')">仅支出</button>
+                    <button class="seg-item" data-type="manual" onclick="finSetType('manual')">手工记账</button>
+                  </div>
                   <div class="grow"></div>
-                  <input id="repSearch" placeholder="筛选分类 / 商品 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="finSearchInput()" style="width:240px;" />
+                  <input id="repSearch" placeholder="筛选分类 / 商品 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="finSearchInput()" style="width:210px;" />
                   <button class="btn sm" onclick="openFinanceModal()">＋ 手动记账</button>
                 </div>
+                <div class="pay-sum" id="finSumBar" style="display:none;"></div>
+                <span id="repFinHint" class="muted" style="display:none;"></span>
                 <div class="table-wrap"><table id="financeTable"></table></div>
               </div>
             </div>
@@ -963,9 +1002,9 @@
               <input id="adpDateFrom" type="date" /><span class="muted">至</span><input id="adpDateTo" type="date" />
               <button class="btn sm" onclick="loadAdProfit()">查询</button>
               <button class="btn sm ghost" onclick="adpQuick('yesterday')">昨天</button>
-              <button class="btn sm ghost" onclick="adpQuick('today')">今天</button>
               <button class="btn sm ghost" onclick="adpQuick('month')">本月</button>
               <button class="btn sm ghost" onclick="adpQuick('lastmonth')">上月</button>
+              <button class="btn sm ghost" onclick="adpQuick('all')">全部</button>
               <span id="adpWhBar" class="inline-wh" style="display:none;">
                 <select id="adpWhSel" onchange="adpWhChange()"></select>
               </span>
@@ -1032,7 +1071,7 @@
             <div class="card-head">
               <h3>
                 SKU 明细 · 成交口径
-                <button type="button" class="help-btn" data-help="按商品编码（京东 skuId）匹配广告花费。入仓品成交件数与毛利取 jdfenxi 本地缓存，利润 = 毛利 − 广告费。未匹配上的广告费单列为「未匹配 ERP」。">?</button>
+                <button type="button" class="help-btn" data-help="按商品编码（京东 skuId）匹配广告花费。入仓品成交件数与毛利取 jdfenxi 本地缓存，利润 = 毛利 − 广告费。商品资料里没这个编码的单列为「未匹配 ERP」；建了编码但区间内没成交的单列为「有资料 · 无成交」（收入记 0）。">?</button>
               </h3>
               <span class="muted" id="adpSkuStat"></span>
               <div class="grow"></div>
@@ -1057,6 +1096,7 @@
             <div class="seg" id="oeScopeSeg">
               <button class="seg-item active" data-scope="expense" onclick="oeScope(this)">其他支出</button>
               <button class="seg-item" data-scope="income" onclick="oeScope(this)">其他收入</button>
+              <button class="seg-item" data-scope="product_fee" onclick="oeScope(this)">商品运卸费</button>
             </div>
             <div class="seg" id="oeViewSeg">
               <button class="seg-item active" data-panel="oe-panel-list" onclick="switchOeViewTab(this)">收支明细</button>
@@ -1064,7 +1104,7 @@
             </div>
             <span class="hint" id="oeScopeHint" style="display:none;"></span>
             <div class="grow"></div>
-            <button class="btn" onclick="oeResetForm();openDrawer('oeDrawer')"><svg class="ic"><use href="#i-plus"/></svg> 记一笔</button>
+            <button class="btn" id="oeAddBtn" onclick="oeResetForm();openDrawer('oeDrawer')"><svg class="ic"><use href="#i-plus"/></svg> 记一笔</button>
           </div>
 
           <div class="stat-grid" id="oeStats"></div>
@@ -1086,14 +1126,14 @@
           <div id="oe-panel-list">
             <div class="card">
               <div class="card-head">
-                <h3>收支明细 <span class="hint" id="oeListHint"></span></h3>
+                <h3><span id="oeListTitle">收支明细</span> <span class="hint" id="oeListHint"></span></h3>
                 <div class="grow"></div>
                 <span class="muted" id="oeListSum"></span>
                 <button class="btn sm ghost" onclick="loadOtherExpensePage()" title="刷新"><svg class="ic"><use href="#i-refresh"/></svg></button>
               </div>
               <div class="toolbar">
-                <select id="oeFilterCat" onchange="renderOtherExpenseList()"><option value="">全部类型</option></select>
-                <input id="oeSearch" placeholder="搜索类型 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderOtherExpenseList()" style="min-width:220px;" />
+                <select id="oeFilterCat" onchange="oeRenderList()"><option value="">全部类型</option></select>
+                <input id="oeSearch" placeholder="搜索类型 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="oeRenderList()" style="min-width:220px;" />
               </div>
               <div class="table-wrap"><table id="oeTable"></table></div>
             </div>
@@ -1223,6 +1263,7 @@
                   <span class="date-pick"><input id="dsTo" type="date" onchange="loadDropshipBills()" /><span class="date-ph">结束</span></span>
                 </span>
                 <button class="btn sm ghost" onclick="dsClearFilter()">清空</button>
+                <button class="btn sm secondary" onclick="dsExportExcel()">导出excel</button>
                 <button class="btn sm secondary" onclick="dsReconcileOpen()">单据核对</button>
                 <button class="btn sm green" onclick="dsBatchPay(true)"><svg class="ic"><use href="#i-check"/></svg> 批量已付</button>
                 <button class="btn sm secondary" onclick="dsBatchPay(false)">撤销</button>
@@ -1535,6 +1576,7 @@
                       <button class="btn sm green" onclick="runPopAuto(false)">立即导入</button>
                       <button class="btn sm secondary" onclick="runPopAuto(true)">只试算</button>
                       <button class="btn sm ghost" onclick="refreshPopStatus()">刷新状态</button>
+                      <span class="muted" id="popSaveHint" style="font-size:11.5px;">改动会自动保存</span>
                     </div>
                     <div id="popRunStatus" class="muted" style="white-space:pre-wrap;margin-top:8px;"></div>
                   </div>
@@ -1753,6 +1795,13 @@
   <div class="modal-mask" id="modalMask"><div class="modal" id="modalBox"></div></div>
 
   <div class="toast" id="toast"></div>
+
+  <!-- 连接异常提示：只提示、不遮挡页面，已填写的单据不受影响 -->
+  <div class="net-bar" id="netBar" style="display:none;">
+    <span class="net-dot"></span>
+    <span id="netText">与服务器连接中断，正在自动重试…</span>
+    <button class="net-btn" id="netReload" style="display:none;" onclick="location.reload()">刷新页面</button>
+  </div>
 
   <!-- 系统维护页 -->
   <div class="maintain-mask" id="maintainMask" style="display:none;">

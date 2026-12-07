@@ -224,7 +224,8 @@ const form = reactive({ id: null, category: '', amount: '', date: todayStr(), op
 const scopeWord = computed(() => (scope.value === 'income' ? '收入' : '支出'))
 const scopeHint = computed(() => (scope.value === 'income'
   ? '当前：其他收入 —— 下方登记 / 统计 / 明细都只看收入（含入库单带出的供应商补偿）'
-  : '当前：其他支出 —— 下方登记 / 统计 / 明细都只看支出（网线费 / 安装费 / 样品费…）'))
+  : `当前：其他支出 —— 下方登记 / 统计 / 明细都只看支出（入库运卸费已计入商品成本，不计入此合计`
+    + `${num(stats.value.pending_fee_total) ? `；另有待摊运费 ${fmtMoney(stats.value.pending_fee_total)}，等下次同商品入库自动并入` : ''}）`))
 const presets = computed(() => stats.value.presets || [])
 const topCatText = computed(() => {
   const t = (stats.value.by_category || [])[0]
@@ -232,8 +233,10 @@ const topCatText = computed(() => {
 })
 const filteredRows = computed(() => {
   const s = (kw.value || '').trim().toLowerCase()
-  if (!s) return rows.value
-  return rows.value.filter((r) =>
+  // 入库运卸费已计入商品成本，不计入「其他支出」合计，也不混在明细里（网页端有单独的「商品运卸费」页签）
+  const base = rows.value.filter((r) => r.ref_type !== 'inbound_fee' && r.ref_type !== 'inbound_fee_pending')
+  if (!s) return base
+  return base.filter((r) =>
     [r.category, r.remark, r.operator, r.date].join(' ').toLowerCase().includes(s)
   )
 })
@@ -246,6 +249,8 @@ const pctOf = (v) => (num(stats.value.range_total) ? (num(v) / num(stats.value.r
 const amountText = (r) => (num(r.amount) < 0 ? '+' : (scope.value === 'income' ? '+' : '')) + fmtMoney(Math.abs(num(r.amount)))
 const refLabel = (t) => ({
   inbound_fee: '来自入库单·成本',
+  inbound_fee_pending: '来自入库单·待摊',
+  inbound_fee_exp: '来自入库单·仅开支（历史）',
   inbound_comp: '来自入库单·补偿',
   inbound: '来自入库单',
   outbound: '来自出库单',

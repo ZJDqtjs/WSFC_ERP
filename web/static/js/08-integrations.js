@@ -365,7 +365,7 @@ function fillPopAuto(d) {
   POP_AUTO = d;
   const wh = d.warehouse || {};
   if ($("jstWhName")) $("jstWhName").textContent = d.warehouse_name || d.warehouse_key || "—";
-  if ($("popWhName")) $("popWhName").textContent = d.warehouse_name || d.warehouse_key || "—";
+  if ($("popWhName")) $("popWhName").textContent = d.current_warehouse_name || d.warehouse_name || d.warehouse_key || "—";
   if ($("popServiceUrl")) $("popServiceUrl").value = d.service_url || "";
   if ($("popServiceHint")) {
     $("popServiceHint").textContent = "默认：" + (d.service_url_default || "127.0.0.1:18011")
@@ -398,26 +398,49 @@ function fillPopAuto(d) {
     }).join("");
   }
 
-  const dh = $("popDeductionHint");
-  if (dh) {
-    const rows = (wh.accounts || []).map((a) => {
-      const dd = a.deduction || {};
-      const mark = dd.matched ? "✅" : "⚠";
-      return `<div>${mark} ${esc(a.customer || a.account)}：${esc(dd.note || "")}</div>`;
-    });
-    dh.innerHTML = rows.length
-      ? "扣点规则（deduction_config.json）：" + rows.join("")
-      : "还没有配置 POP 店铺账号 —— 填「账号=店铺名」后保存，店铺名要和扣点设置里的店铺名一致。";
-  }
-  const nr = $("popNextRuns");
-  if (nr) nr.textContent = (d.next_runs || []).length ? "接下来：" + d.next_runs.join("、") : "未设定时";
+  bindPopAutosave();
+  renderPopMeta(d);
   renderPopStatus(d.status || {});
   loadPopPending(d);
   loadPopHistory();
 }
 
-async function savePopAuto() {
-  const payload = {
+/* 扣点提示 / 下次执行 / 配置归属：填表与自动保存后都要刷新这几块 */
+function renderPopMeta(d) {
+  const wh = (d && d.warehouse) || {};
+  const dh = $("popDeductionHint");
+  if (dh) {
+    const rows = (wh.accounts || []).map((a) => {
+      const dd = a.deduction || {};
+      return `<div>${dd.matched ? "✅" : "⚠"} ${esc(a.customer || a.account)}：${esc(dd.note || "")}</div>`;
+    });
+    let html = rows.length
+      ? "扣点规则（deduction_config.json）：" + rows.join("")
+      : "还没有配置 POP 店铺账号 —— 填「账号=店铺名」，店铺名要和扣点设置里的店铺名一致。";
+    const owner = d && d.owner;
+    const curKey = (d && d.current_warehouse_key) || (d && d.warehouse_key) || "";
+    if (owner && owner.key && owner.key !== curKey) {
+      html = `<div style="color:var(--amberink,#b45309);">ℹ 本分仓（${esc(d.current_warehouse_name || curKey)}）没有配 POP 账号，这里显示/保存的是「${esc(owner.name || owner.key)}」的 POP 配置（定时任务也按它跑）。</div>` + html;
+    }
+    dh.innerHTML = html;
+  }
+  const nr = $("popNextRuns");
+  if (nr) {
+    nr.textContent = (d && (d.next_runs || []).length)
+      ? "下次执行：" + d.next_runs.join("、")
+      : (wh.enabled ? "⚠ 已启用定时但没填执行时间，不会自动跑" : "未启用定时（仍可手动导入）");
+  }
+}
+
+function popHint(text, bad) {
+  const el = $("popSaveHint");
+  if (!el) return;
+  el.textContent = text || "";
+  el.style.color = bad ? "var(--redink,#dc2626)" : "";
+}
+
+function popWhPayload() {
+  return {
     service_url: ($("popServiceUrl")?.value || "").trim(),
     enabled: !!$("popEnabled")?.checked,
     accounts: popParseAccounts($("popAccounts")?.value),
@@ -432,8 +455,58 @@ async function savePopAuto() {
     skip_imported: !!$("popSkipImported")?.checked,
     operator: ($("popOperator")?.value || "").trim(),
   };
+}
+
+/* 与隔壁聚水潭一致：改完就自动保存（防抖 600ms），不用再找保存按钮 */
+let POP_SAVE_TIMER = null;
+let POP_SAVE_SEQ = 0;
+let POP_BOUND = false;
+
+function schedulePopSave() {
+  if (POP_SAVE_TIMER) clearTimeout(POP_SAVE_TIMER);
+  popHint("正在保存…");
+  POP_SAVE_TIMER = setTimeout(savePopQuiet, 600);
+}
+
+async function savePopQuiet() {
+  POP_SAVE_TIMER = null;
+  const seq = ++POP_SAVE_SEQ;
+  const payload = popWhPayload();
+  const prevN = ((POP_AUTO && POP_AUTO.warehouse && POP_AUTO.warehouse.accounts) || []).length;
+  if (!payload.accounts.length && prevN) {
+    popHint("店铺账号不能为空（真要清空请点「保存」）", true);
+    return;
+  }
   try {
-    fillPopAuto(await api("/api/pop-auto/settings", "POST", payload));
+    const d = await api("/api/pop-auto/settings", "POST", payload);
+    if (seq !== POP_SAVE_SEQ) return;   // 有更新的保存在后头，别用旧响应覆盖
+    POP_AUTO = d || POP_AUTO;
+    renderPopMeta(d);
+    popHint(`已自动保存 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`, false);
+  } catch (e) {
+    if (seq !== POP_SAVE_SEQ) return;
+    popHint("自动保存失败：" + e.message, true);
+  }
+}
+
+function bindPopAutosave() {
+  if (POP_BOUND) return;
+  POP_BOUND = true;
+  ["popServiceUrl", "popEnabled", "popAccounts", "popPriceMode", "popCutoff", "popDays",
+   "popOperator", "popSchedule", "popJitter", "popAutoExpress", "popAutoReverse",
+   "popSkipImported"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("change", schedulePopSave);
+  });
+  const box = $("popStatusBox");
+  if (box) box.addEventListener("change", (e) => {
+    if (e.target && e.target.classList && e.target.classList.contains("pop-status")) schedulePopSave();
+  });
+}
+
+async function savePopAuto() {
+  try {
+    fillPopAuto(await api("/api/pop-auto/settings", "POST", popWhPayload()));
     toast("已保存京麦设置");
   } catch (e) { toast("保存失败：" + e.message); }
 }
@@ -1083,26 +1156,65 @@ function onMvSearch() {
   mvSearchTimer = setTimeout(() => { mvPage = 0; loadMovements(); }, 300);
 }
 
+let mvView = "summary";      // summary=汇总视图（默认） | detail=逐笔明细
+let mvTypeFilter = "real";   // real=真实库存（入/出/盘/消耗）| all=全部 | in | out | work
+let mvLastRes = null;
+const mvExpanded = new Set();
+
+function mvSetView(v) {
+  mvView = v || "summary";
+  const seg = $("mvViewSeg");
+  if (seg) seg.querySelectorAll(".seg-item").forEach((b) => b.classList.toggle("active", b.dataset.view === mvView));
+  const mw = $("mvMergeWrap");
+  if (mw) mw.style.display = mvView === "detail" ? "" : "none";
+  if (mvLastRes) { renderMvTable(mvLastRes); renderMvPager(mvLastRes); }
+}
+
+function mvSetType(t) {
+  mvTypeFilter = t || "real";
+  const seg = $("mvTypeSeg");
+  if (seg) seg.querySelectorAll(".seg-item").forEach((b) => b.classList.toggle("active", b.dataset.type === mvTypeFilter));
+  mvExpanded.clear();
+  if (mvLastRes) { renderMvTable(mvLastRes); renderMvPager(mvLastRes); }
+}
+
+function mvToggleGroup(key) {
+  if (mvExpanded.has(key)) mvExpanded.delete(key);
+  else mvExpanded.add(key);
+  if (mvLastRes) renderMvTable(mvLastRes);
+}
+
+function mvMatchType(m) {
+  const mt = m.move_type || "";
+  if (mvTypeFilter === "all") return true;
+  if (mvTypeFilter === "real") return ["in", "out", "pack_out", "adjust"].includes(mt);
+  if (mvTypeFilter === "in") return mt === "in";
+  if (mvTypeFilter === "out") return mt === "out" || mt === "pack_out";
+  if (mvTypeFilter === "work") return mt === "work";
+  return true;
+}
+
 async function loadMovements() {
   const pid = $("mvProduct").value || "0";
   const from = $("mvDateFrom").value, to = $("mvDateTo").value;
   const t = $("mvTable");
-  // 表头点击由通用处理器写进 t._sort（dir: 1 升 / -1 降）
   const s = t._sort || { key: "date", dir: -1 };
   const mergeOut = $("mvMergeOut") ? $("mvMergeOut").checked : true;
+  const fetchLimit = mvView === "summary" ? Math.max(mvSize, 500) : mvSize;
   const qs = new URLSearchParams({
     product_id: pid, date_from: from || "", date_to: to || "",
     keyword: (($("mvSearch") && $("mvSearch").value) || "").trim(),
     merge_out: mergeOut ? "true" : "false",
     sort: s.key, dir: s.dir === 1 ? "asc" : "desc",
-    limit: String(mvSize), offset: String(mvPage * mvSize),
+    limit: String(fetchLimit), offset: String(mvPage * fetchLimit),
   });
-  // 明细与图表分开取：图表走聚合接口，口径只含真实库存进出，且不受分页影响
   const [res, chart] = await Promise.all([
     api(`/api/movements?${qs}`),
     api(`/api/movements/chart?product_id=${pid}&date_from=${from || ""}&date_to=${to || ""}`),
   ]);
   mvChartData = chart;
+  mvLastRes = res;
+  mvExpanded.clear();
   renderMvChart(chart);
   renderMvTable(res);
   renderMvPager(res);
@@ -1110,8 +1222,124 @@ async function loadMovements() {
 
 function renderMvTable(res) {
   const t = $("mvTable");
-  const rows = (res && res.rows) || [];
-  const typeBadge = { in: '<span class="badge in">入库</span>', out: '<span class="badge out">出库</span>', pack_out: '<span class="badge pack">包装消耗</span>', work: '<span class="badge income">工作量</span>', adjust: '<span class="badge adjust">盘点</span>', cost: '<span class="badge adjust">均价重估</span>', avg: '<span class="badge adjust">均价重估</span>', ucost: '<span class="badge adjust">成本单价</span>' };
+  const allRows = (res && res.rows) || [];
+  const rows = allRows.filter(mvMatchType);
+  const typeBadge = {
+    in: '<span class="badge in">入库</span>',
+    out: '<span class="badge out">出库</span>',
+    pack_out: '<span class="badge pack">包装消耗</span>',
+    work: '<span class="badge income">工作量</span>',
+    adjust: '<span class="badge adjust">盘点</span>',
+    cost: '<span class="badge adjust">均价重估</span>',
+    avg: '<span class="badge adjust">均价重估</span>',
+    ucost: '<span class="badge adjust">成本单价</span>',
+  };
+
+  // 顶部紧凑汇总条
+  const bar = $("mvSumBar");
+  const hint = $("mvSummaryHint");
+  let inCnt = 0, outCnt = 0, otherCnt = 0, amtSum = 0, rawCnt = 0;
+  rows.forEach((m) => {
+    const c = m._merged ? (m._merged.count || 1) : 1;
+    rawCnt += c;
+    amtSum += Number(m.amount) || 0;
+    if (m.move_type === "in") inCnt += c;
+    else if (m.move_type === "out" || m.move_type === "pack_out") outCnt += c;
+    else otherCnt += c;
+  });
+  if (bar) {
+    if (rows.length) {
+      bar.style.display = "";
+      bar.innerHTML = `<span class="pay-sum-label">当前视图</span> <b>${fmtNum(rawCnt)}</b> 笔`
+        + (inCnt ? `<span>入库 <b style="color:var(--green)">${fmtNum(inCnt)}</b> 笔</span>` : "")
+        + (outCnt ? `<span>出库/消耗 <b style="color:var(--red)">${fmtNum(outCnt)}</b> 笔</span>` : "")
+        + (otherCnt ? `<span>其他 <b>${fmtNum(otherCnt)}</b> 笔</span>` : "")
+        + `<span class="grow"></span><span class="pay-sum-total">涉及金额 <b>${fmtMoney(amtSum)}</b></span>`;
+    } else {
+      bar.style.display = "none";
+    }
+  }
+
+  // ---- 汇总视图：按「日期 + 商品 + 类型」聚合，一键展开单号明细 ----
+  if (mvView === "summary") {
+    const map = new Map();
+    rows.forEach((m) => {
+      const key = `${m.date}|${m.product_name}|${m.move_type}|${m.unit || ""}`;
+      if (!map.has(key)) {
+        map.set(key, {
+          key, date: m.date, product_name: m.product_name, move_type: m.move_type,
+          ref_type: m.ref_type, unit: m.unit || "", qty: 0, amount: 0, count: 0,
+          operators: new Set(), items: [],
+        });
+      }
+      const g = map.get(key);
+      const mg = m._merged;
+      const qtyVal = mg ? -Math.abs(mg.total) : (m.quantity_display != null ? Number(m.quantity_display) : Number(m.quantity_base)) || 0;
+      g.qty += qtyVal;
+      g.amount += Number(m.amount) || 0;
+      g.count += mg ? (mg.count || 1) : 1;
+      if (m.operator) g.operators.add(m.operator);
+      g.items.push(m);
+    });
+    const groups = [...map.values()];
+    if (hint) hint.textContent = groups.length ? `已聚合为 ${groups.length} 组（原 ${allRows.length} 行）` : "";
+
+    t.innerHTML = `<thead><tr>
+      <th style="width:110px;">日期</th>
+      <th>商品</th>
+      <th style="width:96px;">类型</th>
+      <th class="num" style="width:84px;">笔数</th>
+      <th class="num">合计变动</th>
+      <th class="num">合计金额</th>
+      <th style="width:100px;">操作员</th>
+      <th style="width:80px;"></th>
+    </tr></thead><tbody>` +
+      groups.map((g) => {
+        const opened = mvExpanded.has(g.key);
+        const ops = [...g.operators].slice(0, 2).join("、") + (g.operators.size > 2 ? "…" : "");
+        const badge = g.ref_type === "transfer" ? '<span class="badge adjust">转移</span>' : (typeBadge[g.move_type] || esc(g.move_type));
+        const mainRow = `<tr class="grp-row" onclick="mvToggleGroup('${esc(g.key)}')">
+          <td class="mono">${esc(g.date)}</td>
+          <td><b>${esc(g.product_name)}</b></td>
+          <td>${badge}</td>
+          <td class="num mono">${fmtNum(g.count)} 笔</td>
+          <td class="num mono" style="font-weight:600;color:${g.qty >= 0 ? "var(--green)" : "var(--red)"}">${g.qty >= 0 ? "+" : ""}${fmtNum(g.qty)} ${esc(g.unit)}</td>
+          <td class="num mono">${fmtMoney(g.amount)}</td>
+          <td class="muted">${esc(ops) || "—"}</td>
+          <td class="right"><button type="button" class="detail-toggle">${opened ? "收起 ▴" : "明细 ▾"}</button></td>
+        </tr>`;
+        if (!opened) return mainRow;
+        const subRows = g.items.slice(0, 50).map((m) => {
+          const mg = m._merged;
+          const v = mg ? -Math.abs(mg.total) : (m.quantity_display != null ? m.quantity_display : m.quantity_base);
+          const note = mg
+            ? `合并 ${mg.count} 单：${(mg.codes || []).slice(0, 4).join("、")}${(mg.codes || []).length > 4 ? "…" : ""}`
+            : (m.remark || "—");
+          return `<tr>
+            <td class="mono">${esc(m.date)}</td>
+            <td class="num mono" style="color:${v >= 0 ? "var(--green)" : "var(--red)"}">${v >= 0 ? "+" : ""}${fmtNum(v)} ${esc(g.unit)}</td>
+            <td class="num mono">${fmtMoney(m.amount)}</td>
+            <td class="muted">${esc(m.operator) || "—"}</td>
+            <td class="muted">${esc(note)}</td>
+          </tr>`;
+        }).join("");
+        const moreTip = g.items.length > 50 ? `<tr><td colspan="5" class="muted" style="text-align:center;">仅展示前 50 条，更多请切换右上角「逐笔明细」查看</td></tr>` : "";
+        return mainRow + `<tr class="grp-sub-row"><td colspan="8"><div class="subtable"><table>
+          <thead><tr><th>日期</th><th class="num">变动</th><th class="num">金额</th><th>操作员</th><th>备注 / 单号</th></tr></thead>
+          <tbody>${subRows}${moreTip}</tbody></table></div></td></tr>`;
+      }).join("") + `</tbody>`;
+
+    if (!groups.length) {
+      const kw = (($("mvSearch") && $("mvSearch").value) || "").trim();
+      t.innerHTML = `<tr><td colspan="8" class="empty">${kw ? `没有匹配「${esc(kw)}」的流水` : (mvTypeFilter === "real" && allRows.length ? "当前页无真实库存变动，可点上方「全部」或「工作量」查看" : "该条件暂无流水")}</td></tr>`;
+    }
+    t._rows = groups;
+    t._render = loadMovements;
+    return;
+  }
+
+  // ---- 逐笔明细视图 ----
+  if (hint) hint.textContent = rows.length ? `当前页 ${rows.length} 行` : "";
   t.innerHTML = `<thead><tr>
     <th data-key="date">时间${sortArrow("mvTable", "date")}</th>
     <th data-key="product_name">商品${sortArrow("mvTable", "product_name")}</th>
@@ -1121,10 +1349,9 @@ function renderMvTable(res) {
     <th data-key="operator">操作员${sortArrow("mvTable", "operator")}</th>
     <th>备注</th></tr></thead><tbody>` +
     rows.map((m) => {
-      const mg = m._merged;   // 合并行由后端给出（同一商品 + 同一每单扣减量）
+      const mg = m._merged;
       const v = m.quantity_display != null ? m.quantity_display : m.quantity_base;
       const unit = m.unit || "";
-      // 变动列：合并行显示「每单扣减量 × 单数 = 合计」
       const changeCell = mg
         ? `<td class="num mono" style="color:var(--red)">-${fmtNum(Math.abs(mg.per))} ${esc(unit)}/单 × ${mg.count} 单`
           + `<div style="font-weight:600;">合计 -${fmtNum(Math.abs(mg.total))} ${esc(unit)}</div></td>`
@@ -1132,7 +1359,7 @@ function renderMvTable(res) {
       const typeCell = mg
         ? `${typeBadge.out}<div class="muted" style="font-size:11px;">×${mg.count} 单</div>`
         : (m.ref_type === "transfer"
-          ? '<span class="badge adjust">转移</span>'   // 分仓转移：本质是盘点增减，但口径要能一眼分开
+          ? '<span class="badge adjust">转移</span>'
           : (typeBadge[m.move_type] || m.move_type));
       const noteCell = mg
         ? `<span class="muted">已合并 ${mg.count} 笔${mg.days > 1 ? `（跨 ${mg.days} 天）` : ""}</span>`
@@ -1153,7 +1380,7 @@ function renderMvTable(res) {
     t.innerHTML = `<tr><td colspan="7" class="empty">${kw ? `没有匹配「${esc(kw)}」的流水` : "该条件暂无流水"}</td></tr>`;
   }
   t._rows = rows;
-  t._render = loadMovements;   // 点表头排序 → 重新请求（排序在后端做，保证全局有序）
+  t._render = loadMovements;
 }
 
 /* 分页条：总数 / 页码 / 每页条数。顺带写明口径 ——
@@ -1226,24 +1453,67 @@ function fmtQtyShort(v) {
      （aosidi 公斤 峰值 入 8,829 / 出 396，同一刻度时红柱只有 4.5% 高，等于看不见），
      独立刻度才能看清出库走势；代价是两向高度不能直接比。
    - 同一：两向共用峰值刻度，高度可比，但小量级那一向会被压平。 */
+/* 超长区间自动按周聚合（> 42 天），避免柱子挤成细线；短区间固定纤细柱宽，避免拉成大砖块 */
+function mvBucketDays(days) {
+  if (days.length <= 42) {
+    return { buckets: days.map((d) => ({ ...d, label: d.date.slice(5), tipDate: d.date })), weekly: false };
+  }
+  const map = new Map();
+  days.forEach((d) => {
+    const dt = new Date(d.date + "T00:00:00");
+    const diff = (dt.getDay() + 6) % 7; // 周一为一周起始
+    dt.setDate(dt.getDate() - diff);
+    const wk = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+    if (!map.has(wk)) map.set(wk, { date: wk, end: d.date, in: 0, out: 0 });
+    const b = map.get(wk);
+    b.in += Number(d.in) || 0;
+    b.out += Number(d.out) || 0;
+    if (d.date > b.end) b.end = d.date;
+  });
+  const buckets = [...map.values()].map((b) => ({
+    ...b,
+    label: b.date.slice(5),
+    tipDate: b.date === b.end ? b.date : `${b.date} ~ ${b.end}`,
+  }));
+  return { buckets, weekly: true };
+}
+
 function mvColumns(days, unit) {
-  const peakIn = Math.max(1, ...days.map((d) => d.in || 0));
-  const peakOut = Math.max(1, ...days.map((d) => d.out || 0));
+  const { buckets, weekly } = mvBucketDays(days);
+  const n = buckets.length;
+  const peakIn = Math.max(1, ...buckets.map((d) => d.in || 0));
+  const peakOut = Math.max(1, ...buckets.map((d) => d.out || 0));
   const shared = Math.max(1, peakIn, peakOut);
   const maxOf = (side) => (mvSplitScale ? (side === "in" ? peakIn : peakOut) : shared);
-  const h = (v, side) => (v > 0 ? Math.max(2, Math.round((v / maxOf(side)) * 100)) : 0);
-  return days.map((d) => {
+  const h = (v, side) => (v > 0 ? Math.max(3, Math.round((v / maxOf(side)) * 100)) : 0);
+  const showTopVal = n <= 18;
+  const xStep = n <= 14 ? 1 : Math.ceil(n / 12);
+  const modeCls = n <= 12 ? "mv-sparse" : (n > 28 ? "mv-dense" : "");
+
+  const colsHtml = buckets.map((d, idx) => {
     const net = (d.in || 0) - (d.out || 0);
     const cls = net > 0 ? "up" : net < 0 ? "down" : "flat";
-    const label = net ? (net > 0 ? "+" : "-") + fmtQtyShort(Math.abs(net)) : "";
-    const tip = `${d.date}：入库 +${fmtNum(d.in)} ${unit} / 出库 -${fmtNum(d.out)} ${unit}`
-      + ` / 净 ${net >= 0 ? "+" : "-"}${fmtNum(Math.abs(net))} ${unit}`;
+    const label = showTopVal && net ? (net > 0 ? "+" : "-") + fmtQtyShort(Math.abs(net)) : "";
+    const showX = idx === 0 || idx === n - 1 || idx % xStep === 0;
+    const tip = `${d.tipDate}${weekly ? "（按周汇总）" : ""}\n入库：+${fmtNum(d.in)} ${unit}\n出库：-${fmtNum(d.out)} ${unit}\n净变动：${net >= 0 ? "+" : "-"}${fmtNum(Math.abs(net))} ${unit}`;
     return `<div class="mv-col" title="${esc(tip)}">
         <span class="mv-val ${cls}">${label}</span>
         <div class="mv-pos"><div class="mv-bar" style="height:${h(d.in, "in")}%"></div></div>
         <div class="mv-neg"><div class="mv-bar down" style="height:${h(d.out, "out")}%"></div></div>
-        <div class="mv-x">${d.date.slice(5)}</div></div>`;
+        <div class="mv-x">${showX ? d.label : ""}</div></div>`;
   }).join("");
+
+  const yTop = "+" + fmtQtyShort(maxOf("in"));
+  const yBot = "-" + fmtQtyShort(maxOf("out"));
+  return {
+    html: `<div class="mv-chart-area">
+      <div class="mv-yaxis"><span>${yTop}</span><span>0</span><span>${yBot}</span></div>
+      <div class="mv-chart ${modeCls}">${colsHtml}</div>
+    </div>`,
+    weekly,
+    peakIn,
+    peakOut,
+  };
 }
 
 function renderMvChart(chart) {
@@ -1257,24 +1527,28 @@ function renderMvChart(chart) {
   const grand = series.reduce((s, x) => s + x.total_in + x.total_out, 0) || 1;
   let mains = series.filter((s) => mvHasTrend(s, grand));
   let flat = series.filter((s) => !mvHasTrend(s, grand));
-  if (!mains.length) { mains = [series[0]]; flat = series.slice(1); } // 极端情况兜底
+  if (!mains.length) { mains = [series[0]]; flat = series.slice(1); }
 
-  const head = (s) => {
-    const peakIn = Math.max(0, ...s.days.map((d) => d.in || 0));
-    const peakOut = Math.max(0, ...s.days.map((d) => d.out || 0));
-    const scaleTip = mvSplitScale
-      ? `上下独立刻度（入峰值 ${fmtQtyShort(peakIn)}，出峰值 ${fmtQtyShort(peakOut)}）`
-      : `上下同一刻度（满格 ${fmtQtyShort(Math.max(peakIn, peakOut))}）`;
-    return `<div class="mv-chart-title">
-        <span class="mv-unit-chip">${esc(s.unit)}</span>
-        <span class="mv-legend"><i class="up"></i>入库<i class="down"></i>出库</span>
-        <button type="button" class="help-btn" data-help="${esc(scaleTip)}；只统计真实库存进出（不含人工/快递及按「单」流水）。">?</button>
+  box.innerHTML =
+    mains.map((s) => {
+      const rendered = mvColumns(s.days, s.unit);
+      const net = (Number(s.total_in) || 0) - (Number(s.total_out) || 0);
+      const scaleTip = mvSplitScale
+        ? `上下独立刻度（入峰值 ${fmtQtyShort(rendered.peakIn)}，出峰值 ${fmtQtyShort(rendered.peakOut)}）`
+        : `上下同一刻度（满格 ${fmtQtyShort(Math.max(rendered.peakIn, rendered.peakOut))}）`;
+      const head = `<div class="mv-chart-title">
+        <span class="mv-unit-chip">${esc(s.unit)}${rendered.weekly ? " · 按周" : ""}</span>
+        <span class="mv-kpi-inline">
+          <span style="color:var(--green)">入 +${fmtQtyShort(s.total_in)}</span>
+          <span style="color:var(--red)">出 -${fmtQtyShort(s.total_out)}</span>
+          <span style="color:${net >= 0 ? "var(--green)" : "var(--red)"};font-weight:600;">净 ${net >= 0 ? "+" : "-"}${fmtQtyShort(Math.abs(net))}</span>
+        </span>
+        <button type="button" class="help-btn" data-help="${esc(scaleTip)}；只统计真实库存进出（不含人工/快递及按「单」流水），悬停柱体可看精确值。">?</button>
         <div class="grow"></div>
         <button class="btn sm ghost mv-scale-btn" onclick="mvToggleScale()">刻度：${mvSplitScale ? "上下独立" : "上下同一"}</button>
       </div>`;
-  };
-  box.innerHTML =
-    mains.map((s) => `<div class="mv-block">${head(s)}<div class="mv-chart">${mvColumns(s.days, s.unit)}</div></div>`).join("")
+      return `<div class="mv-block">${head}${rendered.html}</div>`;
+    }).join("")
     + (flat.length
       ? `<div class="mv-note">另有零星变动：${flat.map((s) => `${esc(s.unit)}（入 ${fmtNum(s.total_in)} / 出 ${fmtNum(s.total_out)}）`).join("、")}</div>`
       : "");
@@ -1321,16 +1595,37 @@ function esc(s) {
 /* 状态由私钥管理后台（keyadmin「更新维护」）写入，经 GET /api/maintenance/status 下发：
    - announce    ：顶部滚动提示「还有 X 分钟停机维护」并倒计时，归零自动进维护页
    - maintenance ：整屏维护页，服务恢复（主服务再次启动）后自动返回
-   - 接口 5xx / 不可达（主服务已停）：同样进维护页，恢复后自动返回 */
+   - 接口超时 / 5xx / 断网：只在左下角提示「连接中断」，绝不遮罩页面，也绝不自动刷新，
+     以免把正在录单的人挡在维护页、恢复后刷新丢掉未提交的数据 */
 const MT_STATE = {
   timer: null, tick: null, misses: 0, maskOn: false, recovering: false,
-  remaining: 0, eta: 0, message: "",
+  remaining: 0, eta: 0, message: "", netOn: false, netTimer: null, recoverUntil: 0,
 };
 function mtEls() {
   return {
     bar: document.getElementById("noticeBar"),
     mask: document.getElementById("maintainMask"),
   };
+}
+/* 连接异常/恢复提示条（不遮罩）：接口超时、断网、5xx 时不打断用户录入 */
+function mtShowNetBar(text, opts) {
+  opts = opts || {};
+  const bar = document.getElementById("netBar");
+  const label = document.getElementById("netText");
+  const btn = document.getElementById("netReload");
+  if (!bar) return;
+  clearTimeout(MT_STATE.netTimer);
+  if (label && text) label.textContent = text;
+  bar.classList.toggle("ok", !!opts.ok);
+  if (btn) btn.style.display = opts.reload ? "inline-block" : "none";
+  bar.style.display = "flex";
+  MT_STATE.netOn = true;
+}
+function mtHideNetBar() {
+  clearTimeout(MT_STATE.netTimer);
+  const bar = document.getElementById("netBar");
+  if (bar) bar.style.display = "none";
+  MT_STATE.netOn = false;
 }
 async function mtFetchStatus() {
   const ctl = new AbortController();
@@ -1436,34 +1731,36 @@ function mtEnterMaintenance(opts) {
   opts = opts || {};
   mtStopTick();
   mtHideNotice();
+  mtHideNetBar();
   const { mask } = mtEls();
   if (!mask) return;
   const title = document.getElementById("mtTitle");
   const sub = document.getElementById("mtSub");
   const info = document.getElementById("mtInfo");
   const foot = document.getElementById("mtFoot");
-  if (opts.offline) {
-    title.textContent = "系统暂时不可用";
-    sub.textContent = "系统正在进行维护，请稍后再试。";
-    info.innerHTML = "页面会自动检测服务状态，恢复后自动返回，无需手动刷新。";
-  } else {
-    title.textContent = "系统维护中";
-    sub.textContent = opts.message || "系统正在停机维护，给您带来不便敬请谅解。";
-    info.innerHTML = opts.eta ? `预计维护时长约 <b>${opts.eta} 分钟</b>，请稍后重新访问。` : "请稍后重新访问。";
-  }
+  title.textContent = "系统维护中";
+  sub.textContent = opts.message || "系统正在停机维护，给您带来不便敬请谅解。";
+  info.innerHTML = opts.eta ? `预计维护时长约 <b>${opts.eta} 分钟</b>，请稍后重新访问。` : "请稍后重新访问。";
   if (foot) foot.textContent = "正在检测服务状态，服务恢复后会自动返回…";
   mask.style.display = "flex";
   MT_STATE.maskOn = true;
   MT_STATE.recovering = false;
   mtPollInterval(3000); // 维护中加快检测频率
 }
+/* 服务恢复：直接撤掉遮罩，不刷新页面——刷新会清空正在录入但未提交的单据 */
 function mtRecover() {
   if (MT_STATE.recovering) return;
   MT_STATE.recovering = true;
   mtStopTick();
-  const foot = document.getElementById("mtFoot");
-  if (foot) foot.textContent = "服务已恢复，正在返回系统…";
-  setTimeout(() => location.reload(), 1200);
+  const { mask } = mtEls();
+  if (mask) mask.style.display = "none";
+  MT_STATE.maskOn = false;
+  MT_STATE.misses = 0;
+  mtPollInterval(15000);
+  mtShowNetBar("服务已恢复，可继续操作（已填写的内容都还在）", { ok: true, reload: true });
+  MT_STATE.recoverUntil = Date.now() + 35000; // 期间不要被「已重新连接」覆盖刷新入口
+  MT_STATE.netTimer = setTimeout(mtHideNetBar, 30000);
+  setTimeout(() => { MT_STATE.recovering = false; }, 800);
 }
 function mtStartCountdown(st) {
   MT_STATE.remaining = st.remaining_seconds || 0;
@@ -1485,13 +1782,19 @@ async function mtCheck() {
   const r = await mtFetchStatus();
   if (!r.ok) {
     MT_STATE.misses += 1;
-    // 502/503/504：后端已停（典型停服场景）→ 立刻上维护页；网络抖动则连续 2 次再上
-    if (!MT_STATE.maskOn && (r.status >= 500 || MT_STATE.misses >= 2)) {
-      mtEnterMaintenance({ offline: true });
+    // 只有服务端明确返回「维护中」才上整屏维护页；接口超时 / 5xx / 断网一律不遮罩，
+    // 否则后端一卡就把正在录单的人挡在维护页，恢复后刷新还会丢掉未提交的数据。
+    if (!MT_STATE.maskOn && MT_STATE.misses >= 3) {
+      mtShowNetBar("与服务器连接中断，正在自动重试…已填写的内容不会丢失，请先不要关闭页面");
     }
     return;
   }
+  const wasOffline = MT_STATE.netOn;
   MT_STATE.misses = 0;
+  if (wasOffline && !MT_STATE.maskOn && Date.now() > MT_STATE.recoverUntil) {
+    mtShowNetBar("已重新连接服务器，可继续操作", { ok: true });
+    MT_STATE.netTimer = setTimeout(mtHideNetBar, 3000);
+  }
   const st = r.data || {};
   const mode = st.mode || "off";
   if (mode === "maintenance") {
@@ -2672,12 +2975,15 @@ function adpQuick(kind) {
   } else if (kind === "today") {
     $("adpDateFrom").value = today();
     $("adpDateTo").value = today();
+  } else if (kind === "month") {
+    $("adpDateFrom").value = monthStart();
+    $("adpDateTo").value = today();
   } else if (kind === "lastmonth") {
     $("adpDateFrom").value = adpYmd(new Date(d.getFullYear(), d.getMonth() - 1, 1));
     $("adpDateTo").value = adpYmd(new Date(d.getFullYear(), d.getMonth(), 0));
   } else {
-    $("adpDateFrom").value = monthStart();
-    $("adpDateTo").value = today();
+    $("adpDateFrom").value = "";
+    $("adpDateTo").value = "";
   }
   loadAdProfit();
 }
@@ -2850,11 +3156,12 @@ function renderAdProfitSku() {
     const rev = Number(r.revenue) || 0;
     r.gp_rate = rev ? (Number(r.gross_after) || 0) / rev : null;
   }
-  // 名称后展示的标签也参与搜索（如「入仓品」「未匹配ERP」「未填编码」），空格写法与无空格写法都算命中
+  // 名称后展示的标签也参与搜索（如「入仓品」「未匹配ERP」「有资料·无成交」「未填编码」），空格写法与无空格写法都算命中
   const tagTextOf = (r) => {
     if (r.source === "profit") return "入仓品";
     if (r.ad_only) {
-      return "未匹配ERP 未匹配 ERP" + (r.is_warehouse_in ? " 入仓品 入仓品无利润缓存" : "");
+      const base = r.unknown ? "未匹配ERP 未匹配 ERP" : "有资料无成交 有资料 · 无成交";
+      return base + (r.is_warehouse_in ? " 入仓品 入仓品无利润缓存" : "");
     }
     return r.no_code ? "未填编码" : "";
   };
@@ -2875,8 +3182,13 @@ function renderAdProfitSku() {
   const negSum = negRows.reduce((a, r) => a + Number(r.gross_after), 0);
   if (stat) {
     const un = Number(totals.unmatched_ads) || 0;
+    // 旧接口没有 unknown_skus/no_sales_skus 时退回 ad_only_skus，保证页面不炸
+    const unknownN = totals.unknown_skus != null ? Number(totals.unknown_skus) : (Number(totals.ad_only_skus) || 0);
+    const noSaleN = Number(totals.no_sales_skus) || 0;
+    const noSaleAds = Number(totals.no_sales_ads) || 0;
     const pr = (ADP_SKU.profit_ranges || []).slice(-1)[0];
-    stat.innerHTML = `${totals.sku_count || 0} 个 SKU · 匹配广告 ${totals.matched_skus || 0} 个 · 未匹配广告 ${totals.ad_only_skus || 0} 个`
+    stat.innerHTML = `${totals.sku_count || 0} 个 SKU · 匹配广告 ${totals.matched_skus || 0} 个 · 未匹配广告 ${unknownN} 个`
+      + (noSaleN ? ` · 有资料无成交 ${noSaleN} 个${noSaleAds > 0.005 ? `（广告费 ${fmtMoney(noSaleAds)}）` : ""}` : "")
       + (Number(totals.warehouse_sku_count) ? ` · 入仓品 ${totals.warehouse_sku_count} 个（利润缓存 ${esc(pr || "无")}）` : "")
       + (un > 0.005 ? ` · <span style="color:var(--red);">未匹配广告费 ${fmtMoney(un)}</span>` : "")
       + (negRows.length ? ` · <span style="color:var(--red);">${negRows.length} 个 SKU 广告后亏损，合计 ${fmtMoney(negSum)}</span>` : "");
@@ -2888,8 +3200,10 @@ function renderAdProfitSku() {
   const tagOf = (r) => {
     if (r.source === "profit") return ` <span class="badge pack" title="入仓品：成交件数/毛利取自 jdfenxi 月度利润缓存">入仓品</span>`;
     if (r.ad_only) {
-      return ` <span class="badge out" title="有广告花费，但 ERP 商品明细里没有这个编码（京东 skuId）的销售记录">未匹配 ERP</span>`
-        + (r.is_warehouse_in ? ` <span class="badge pack" title="入仓品，但该月没有利润缓存，成交件数/毛利未补全">入仓品无利润缓存</span>` : "");
+      const tag = r.unknown
+        ? ` <span class="badge out" title="有广告花费，但 ERP 商品资料里没有这个编码（京东 skuId）">未匹配 ERP</span>`
+        : ` <span class="badge adjust" title="ERP 商品资料里有这个编码，但所选区间内没有销售记录（收入记 0）">有资料 · 无成交</span>`;
+      return tag + (r.is_warehouse_in ? ` <span class="badge pack" title="入仓品，但该月没有利润缓存，成交件数/毛利未补全">入仓品无利润缓存</span>` : "");
     }
     return r.no_code ? ` <span class="badge pack" title="商品资料没填编码，无法匹配广告花费">未填编码</span>` : "";
   };

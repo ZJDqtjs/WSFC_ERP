@@ -282,7 +282,8 @@ class _DesktopAdProfitScreenState extends State<DesktopAdProfitScreen> {
           wsS(r['name']),
           if (r['is_warehouse_in'] == true) '入仓品',
           if (r['no_code'] == true) '未填编码',
-          if (r['ad_only'] == true) '未匹配ERP',
+          if (r['ad_only'] == true && r['unknown'] == true) '未匹配ERP',
+          if (r['ad_only'] == true && r['unknown'] != true) '有资料无成交 有资料 · 无成交',
         ].join(' ').toLowerCase();
         return tags.contains(kw);
       }).toList();
@@ -294,7 +295,7 @@ class _DesktopAdProfitScreenState extends State<DesktopAdProfitScreen> {
     final name = wsS(r['name'], fallback: '—');
     final tags = <String>[
       if (r['is_warehouse_in'] == true) '入仓',
-      if (r['ad_only'] == true) '仅广告',
+      if (r['ad_only'] == true) r['unknown'] == true ? '未匹配ERP' : '有资料·无成交',
       if (r['no_code'] == true) '未填编码',
     ];
     return tags.isEmpty ? name : '$name（${tags.join(' / ')}）';

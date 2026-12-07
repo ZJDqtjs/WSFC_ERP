@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, selectinload
 from ..auth import get_current_user
 from ..database import get_db
 from ..models import Product, StockMovement, User
-from ..services import fmt_qty, recompute_product, search_hit, split_search_keywords
+from ..services import _fifo_replay, fmt_qty, recompute_product, search_hit, split_search_keywords
 
 router = APIRouter(prefix="/api", tags=["inventory"])
 
@@ -49,10 +49,11 @@ MV_SORT_KEYS = ("date", "product_name", "move_type", "quantity_base", "amount", 
 
 
 def _mv_merge_out(rows: list[dict]) -> list[dict]:
-    """出库行按「同一商品 + 同一每单扣减量」合并成一行。
+    """出库行按「同一天 + 同一商品 + 同一每单扣减量」合并成一行。
 
     出库是按单逐笔记账的（一个订单一行），同一商品同一规格一天可能几十行，
-    不合并的话一页 100 条连一天都看不完。合并后把涉及的单号（CK…）收在 remark 里。
+    不合并的话一页 100 条连一天都看不完；按天合并后，与入库/盘点等按日展示口径保持统一。
+    合并后把涉及的单号（CK…）收在 remark 里。
     非出库行（入库 / 盘点 / 工作量 / 包装消耗…）原样保留。
     """
     groups: dict[tuple, dict] = {}
@@ -62,18 +63,18 @@ def _mv_merge_out(rows: list[dict]) -> list[dict]:
             rest.append(m)
             continue
         v = m["quantity_display"] if m["quantity_display"] is not None else m["quantity_base"]
-        key = (m["product_id"], m["product_name"], m["unit"] or "", v)
+        key = (m["date"], m["product_id"], m["product_name"], m["unit"] or "", v)
         g = groups.get(key)
         if g is None:
             g = groups[key] = {
+                "date": m["date"],
                 "product_id": m["product_id"], "product_name": m["product_name"],
                 "unit": m["unit"] or "", "per": v, "count": 0, "total": 0.0,
-                "amount": 0.0, "dates": set(), "operators": set(), "codes": [],
+                "amount": 0.0, "operators": set(), "codes": [],
             }
         g["count"] += 1
         g["total"] += v
         g["amount"] += m["amount"] or 0.0
-        g["dates"].add(m["date"])
         if m["operator"]:
             g["operators"].add(m["operator"])
         hit = re.search(r"(CK\S+)", m["remark"] or "")
@@ -82,11 +83,10 @@ def _mv_merge_out(rows: list[dict]) -> list[dict]:
 
     merged = []
     for g in groups.values():
-        dates = sorted(g["dates"])
         merged.append(
             {
-                "date": f"{dates[0]} ~ {dates[-1]}" if len(dates) > 1 else dates[0],
-                "_date_sort": dates[0],  # 合并行按「最早一天」参与排序
+                "date": g["date"],
+                "_date_sort": g["date"],
                 "product_id": g["product_id"],
                 "product_name": g["product_name"],
                 "move_type": "out",
@@ -98,7 +98,7 @@ def _mv_merge_out(rows: list[dict]) -> list[dict]:
                 "remark": "、".join(g["codes"]),
                 "_merged": {
                     "count": g["count"], "per": g["per"], "total": g["total"],
-                    "unit": g["unit"], "days": len(dates),
+                    "unit": g["unit"], "days": 1,
                     "codes": g["codes"], "more": 0,
                 },
             }
@@ -651,19 +651,67 @@ def delete_adjustment(gid: int, db: Session = Depends(get_db), user: User = Depe
 def stock_overview(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     # 人工/快递 无真实库存，不进入库存总览
     NO_STOCK_CATS = ["人工", "快递"]
-    rows = db.execute(
-        select(Product).where(
-            Product.is_active.is_(True),
-            Product.product_type == "stock",
-            Product.category.not_in(NO_STOCK_CATS),
-        )
-        .order_by(Product.category, Product.name)
-    ).scalars()
+    rows = list(
+        db.execute(
+            select(Product).where(
+                Product.is_active.is_(True),
+                Product.product_type == "stock",
+                Product.category.not_in(NO_STOCK_CATS),
+            )
+            .order_by(Product.category, Product.name)
+        ).scalars()
+    )
+    # 一次查出所有在售库存商品的流水，按商品分组重放 FIFO，算出「目前系统正生效采用中的成本」：
+    # - 有剩余批次(正库存)：取 FIFO 队列最前面那批（下一笔出库将最先消耗的批次）到岸单价；
+    # - 无剩余批次(0/负库存)：取最近入库单价(base)，无入库记录则回退参考成本(unit_cost)。
+    moves_by_pid: dict[int, list] = defaultdict(list)
+    pids = [p.id for p in rows]
+    if pids:
+        for i in range(0, len(pids), 500):
+            mv_rows = db.execute(
+                select(
+                    StockMovement.product_id,
+                    StockMovement.id,
+                    StockMovement.move_type,
+                    StockMovement.quantity_base,
+                    StockMovement.amount,
+                    StockMovement.ref_type,
+                    StockMovement.ref_id,
+                    StockMovement.cost_locked,
+                    StockMovement.date,
+                )
+                .where(StockMovement.product_id.in_(pids[i:i + 500]))
+                .order_by(StockMovement.product_id, StockMovement.date, StockMovement.id)
+            ).all()
+            for m in mv_rows:
+                moves_by_pid[m.product_id].append(m)
     result = []
     for p in rows:
         # 用默认展示/出库单位显示库存与成本（如 斤/公斤/个），而非基础单位（克）
         du = p.default_unit or p.base_unit
         f = (p.conversions or {}).get(du, 1) or 1
+        fallback = float(p.unit_cost or 0.0)
+        _, _, layers, base, _ = _fifo_replay(moves_by_pid.get(p.id, ()), fallback=fallback)
+        if layers:
+            current_cost = float(layers[0][1])
+            cost_source = "fifo"
+            fifo_batch_qty = round(float(layers[0][0]), 6)
+            fifo_batch_count = len(layers)
+        elif base > 0:
+            current_cost = float(base)
+            cost_source = "latest"
+            fifo_batch_qty = 0.0
+            fifo_batch_count = 0
+        elif fallback > 0:
+            current_cost = fallback
+            cost_source = "ref"
+            fifo_batch_qty = 0.0
+            fifo_batch_count = 0
+        else:
+            current_cost = 0.0
+            cost_source = "none"
+            fifo_batch_qty = 0.0
+            fifo_batch_count = 0
         result.append(
             {
                 "id": p.id,
@@ -675,6 +723,10 @@ def stock_overview(db: Session = Depends(get_db), user: User = Depends(get_curre
                 "stock": p.stock,
                 "stock_display": f"{fmt_qty(p.stock / f)} {du}",
                 "avg_cost": p.avg_cost,
+                "current_cost": round(current_cost, 6),
+                "current_cost_source": cost_source,
+                "fifo_batch_qty": fifo_batch_qty,
+                "fifo_batch_count": fifo_batch_count,
                 "stock_value": p.stock_value,
             }
         )

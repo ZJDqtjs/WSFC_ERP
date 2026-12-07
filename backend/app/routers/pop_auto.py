@@ -126,10 +126,12 @@ def _validate(data: SettingsIn) -> None:
 
 @router.get("/settings")
 def get_settings(user: User = Depends(get_current_user)):
-    key = get_current_key()
+    cur = get_current_key()
     d = st.load()
+    key = _cfg_key(cur)
     wh = st.wh_of(d, key)
     name = next((w.get("name") or key for w in get_warehouses() if w.get("key") == key), key)
+    cur_name = next((w.get("name") or cur for w in get_warehouses() if w.get("key") == cur), cur)
     pending = st.pending_open(key)
     for a in wh["accounts"]:
         a["deduction"] = _deduction_view(a.get("customer") or a.get("label") or a.get("account") or "")
@@ -137,6 +139,8 @@ def get_settings(user: User = Depends(get_current_user)):
         "warehouse": {**wh, "key": key, "name": name},
         "warehouse_key": key,
         "warehouse_name": name,
+        "current_warehouse_key": cur,
+        "current_warehouse_name": cur_name,
         "service_url": st.service_url(d),
         "service_url_default": client.DEFAULT_URL,
         "statuses": st.STATUS_CHOICES,
@@ -149,12 +153,33 @@ def get_settings(user: User = Depends(get_current_user)):
         "last_run": wh.get("last_run") or {},
         "pending": pending,
         "pending_count": len(pending),
+        # 配置归属：POP 账号配在哪个分仓，定时任务就按那个分仓的配置跑
+        "owner": _owner_of(d),
     }
+
+
+def _owner_of(d: dict) -> dict:
+    """第一个配置了 POP 账号的分仓（定时导入按它的设置跑）。"""
+    key = next((k for k, v in (d.get("warehouses") or {}).items()
+                if isinstance(v, dict) and (v.get("accounts") or [])), "")
+    name = next((w.get("name") or w.get("key") for w in get_warehouses()
+                 if w.get("key") == key), key)
+    return {"key": key, "name": name}
+
+
+def _cfg_key(cur: str) -> str:
+    """当前分仓没配 POP 账号时，改用「配置归属仓」：
+    这样在任意分仓点开这一页，改的都是真正生效的那份配置，不会白改。"""
+    d = st.load()
+    owner = _owner_of(d)
+    if owner["key"] and not (st.wh_of(d, cur).get("accounts")):
+        return owner["key"]
+    return cur
 
 
 @router.post("/settings")
 def save_settings(data: SettingsIn, user: User = Depends(get_current_user)):
-    key = get_current_key()
+    key = _cfg_key(get_current_key())
     _validate(data)
     st.patch(st.load(), key, data.model_dump())
     return get_settings(user)
@@ -170,7 +195,7 @@ def check(data: SettingsIn | None = None, user: User = Depends(get_current_user)
 @router.post("/run")
 def run(data: RunIn, user: User = Depends(get_current_user)):
     """立即执行一次（后台跑；用 /status 看进度，/history 看结果）。"""
-    key = get_current_key()
+    key = _cfg_key(get_current_key())
     cfg = st.wh_of(st.load(), key)
     if not cfg.get("accounts"):
         raise HTTPException(400, "请先配置 POP 店铺账号与店铺名")
@@ -211,7 +236,7 @@ def run_status(_: User = Depends(get_current_user)):
 
 @router.get("/history")
 def history(limit: int = 20, _: User = Depends(get_current_user)):
-    key = get_current_key()
+    key = _cfg_key(get_current_key())
     runs = st.wh_of(st.load(), key).get("runs") or []
     return {"runs": runs[: max(1, min(limit, 50))]}
 
@@ -219,7 +244,7 @@ def history(limit: int = 20, _: User = Depends(get_current_user)):
 @router.post("/pending/resolve")
 def resolve_pending(data: ResolveIn, db=Depends(get_db), user: User = Depends(get_current_user)):
     """把未匹配的京东 SKU 指到系统商品：写 code_mappings(source=jdpop)，之后重跑即可建单。"""
-    key = get_current_key()
+    key = _cfg_key(get_current_key())
     saved = 0
     for m in data.mappings:
         code = (m.external_code or "").strip()
@@ -245,7 +270,7 @@ def resolve_pending(data: ResolveIn, db=Depends(get_db), user: User = Depends(ge
 
 @router.post("/pending/close")
 def close_pending(data: CloseIn, _: User = Depends(get_current_user)):
-    key = get_current_key()
+    key = _cfg_key(get_current_key())
     rec = st.close_pending(key, data.id, status=data.status or "done")
     if not rec:
         raise HTTPException(404, "待办不存在")

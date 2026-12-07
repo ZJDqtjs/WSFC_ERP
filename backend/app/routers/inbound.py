@@ -12,15 +12,19 @@ from ..services import (
     create_inbound,
     create_purchase_return,
     inbound_edit_impact,
+    inbound_fee_total,
     inbound_pay_fields,
     inbound_unit_factor,
     pay_due,
+    pending_fee_inbounds,
     purge_inbounds,
     recompute_product,
     returned_qty_of_inbound,
     sync_compensation_expense,
     sync_doc_edit,
+    sync_inbound_batch_movement,
     sync_inbound_fee_expenses,
+    validate_fee_target,
 )
 
 router = APIRouter(prefix="/api/inbounds", tags=["inbound"])
@@ -47,11 +51,15 @@ class InboundIn(BaseModel):
     # 金额调整（抹零/凑整）：正=多付给供应商，负=少付。商品成本按原价不变，差额自动记「金额调整」其他收支
     adjust_amount: float = 0.0
     # 运费 / 装卸费 / 转账手续费（选填，≥0）：计入该批次到岸成本（体现在这个品的毛利上），
-    # 并自动在「其他收支」生成镜像行供查询（ref_type="inbound_fee"，报表期间费用不重复扣）。
-    # 数量为 0 时不进库存/批次成本，这几项按期间费用计（镜像行 ref_type="inbound_fee_exp"）。
+    # 并自动在「其他收支 → 商品运卸费」生成镜像行供查询（ref_type="inbound_fee"，报表期间费用不重复扣）。
+    # 数量为 0 时 fee_for_id 可选：填了立即并入该批次；不填=待摊，等该商品下次有数量入库自动并入。
     freight: float = 0.0
     handling: float = 0.0
     fee: float = 0.0
+    fee_for_id: int | None = None
+    # 新批次吸收同商品待摊运费时：金额相同 → "skip"（默认，跳过重复那笔）/ "add"（两笔都算）；
+    # 金额不同忽略此值，固定两笔相加。
+    pending_fee_mode: str = ""
     # 供应商补偿（选填，≥0）：供应商退的钱/赔偿，自动记「其他收支 → 供应商补偿」负数行冲减期间费用
     compensation: float = 0.0
 
@@ -68,10 +76,12 @@ class InboundUpdate(BaseModel):
     # 部分付款时的已付金额：None = 沿用单据上已有的已付金额（改其它字段时不至于把已付清空）
     paid_amount: float | None = None
     # 运费 / 装卸费 / 转账手续费（选填，≥0）：None = 不修改；填了会重算批次到岸成本与该品均价/毛利，
-    # 并同步「其他收支」镜像行（日期随入库单日期）。
+    # 并同步「其他收支 → 商品运卸费」镜像行（日期随入库单日期）。
     freight: float | None = None
     handling: float | None = None
     fee: float | None = None
+    # 数量 0 的运费单：这笔费用并入哪张同商品入库单（可选；不填=待摊，等下次同商品入库自动并入）
+    fee_for_id: int | None = None
     # 供应商补偿（选填，≥0）：None = 不修改；填了/清零会同步「其他收支 → 供应商补偿」镜像行
     compensation: float | None = None
     # 数量（按单据单位）/ 单价（元/单位）：None = 不修改；填了会改库存流水与采购支出，并按 FIFO 重算
@@ -85,7 +95,7 @@ class InboundBatchIn(BaseModel):
     items: list[InboundIn] = []
 
 
-def _to_dict(r: Inbound, returned: float = 0.0, return_code: str = "") -> dict:
+def _to_dict(r: Inbound, returned: float = 0.0, return_code: str = "", fee_for_code: str = "") -> dict:
     status = getattr(r, "pay_status", "paid") or "paid"
     adjust = round(getattr(r, "adjust_amount", 0.0) or 0.0, 2)
     freight = round(getattr(r, "freight", 0.0) or 0.0, 2)
@@ -118,6 +128,21 @@ def _to_dict(r: Inbound, returned: float = 0.0, return_code: str = "") -> dict:
         "freight": freight,
         "handling": handling,
         "fee": fee,
+        # 数量 0 的运费单：费用并入的目标入库单（code 供列表/明细直接展示）
+        "fee_for_id": getattr(r, "fee_for_id", None),
+        "fee_for_code": fee_for_code,
+        # 是否计入成本 / 待摊 / 与本次运费重复被跳过
+        "fee_in_cost": bool(getattr(r, "fee_in_cost", False)),
+        "fee_pending": bool(
+            float(r.quantity_base or 0.0) <= 0
+            and not getattr(r, "fee_for_id", None)
+            and getattr(r, "fee_in_cost", False)
+        ),
+        "fee_skipped": bool(
+            float(r.quantity_base or 0.0) <= 0
+            and getattr(r, "fee_for_id", None)
+            and not getattr(r, "fee_in_cost", False)
+        ),
         "landed_amount": round((r.total_amount or 0.0) + freight + handling + fee, 2),
         "supplier": r.supplier,
         "operator": r.operator,
@@ -161,7 +186,67 @@ def list_inbounds(date_from: str = "", date_to: str = "", db: Session = Depends(
     ret = _returned_map(db)
     rows = list(db.execute(q).scalars())
     code_of = {r.id: r.code for r in rows}
-    return [_to_dict(r, ret.get(r.id, 0.0), code_of.get(getattr(r, "return_of_id", 0) or 0, "")) for r in rows]
+    # 数量 0 运费单可能挂在日期区间之外的入库单上：单独按 id 补目标单号，列表才能显示「并入 RK…」
+    fee_target_ids = {r.fee_for_id for r in rows if getattr(r, "fee_for_id", None)}
+    fee_code_of = dict(code_of)
+    if fee_target_ids:
+        fee_code_of.update(dict(db.execute(
+            select(Inbound.id, Inbound.code).where(Inbound.id.in_(fee_target_ids))
+        ).all()))
+    return [
+        _to_dict(
+            r, ret.get(r.id, 0.0),
+            code_of.get(getattr(r, "return_of_id", 0) or 0, ""),
+            fee_code_of.get(getattr(r, "fee_for_id", None) or 0, ""),
+        )
+        for r in rows
+    ]
+
+
+@router.get("/fee-targets")
+def list_fee_targets(product_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """数量 0 运费单可并入的入库批次：同商品、有数量、非退货，按日期倒序取最近 50 张。"""
+    rows = db.execute(
+        select(Inbound)
+        .where(
+            Inbound.product_id == product_id,
+            Inbound.quantity_base > 0,
+            Inbound.is_return.is_(False),
+        )
+        .order_by(Inbound.date.desc(), Inbound.id.desc())
+        .limit(50)
+    ).scalars()
+    return [
+        {
+            "id": r.id, "code": r.code, "date": r.date,
+            "quantity": r.quantity, "unit": r.unit,
+            "unit_price": r.unit_price,
+            "freight": round(float(r.freight or 0.0), 2),
+            "handling": round(float(r.handling or 0.0), 2),
+            "fee": round(float(r.fee or 0.0), 2),
+        }
+        for r in rows
+    ]
+
+
+@router.get("/pending-fees")
+def list_pending_fees(product_id: int, date: str = "", own_fee: float = 0,
+                      db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """新建有数量入库单前查询：同商品有多少待摊运费、合计多少、是否与本次费用金额相同。
+
+    金额相同 → 前端弹窗让用户选「跳过待摊那笔」或「两笔都算」；
+    金额不同 → 后端创建时会自动两笔相加，这里只用于提示。
+    """
+    rows = pending_fee_inbounds(db, product_id, (date or "").strip())
+    total = round(sum(inbound_fee_total(r) for r in rows), 2)
+    own = round(abs(float(own_fee or 0.0)), 2)
+    return {
+        "count": len(rows),
+        "total": total,
+        "own_fee": own,
+        "same": bool(total > 0 and own > 0 and abs(total - own) <= 0.005),
+        "codes": [r.code for r in rows[:5]],
+    }
 
 
 @router.post("/batch")
@@ -171,6 +256,7 @@ def create_inbounds_batch(data: InboundBatchIn, db: Session = Depends(get_db), u
     单行失败不影响其它行（各自用 savepoint 包住），失败的连同行号一起返回，前端好提示。
     """
     created, failed, ids = 0, [], []
+    pending_fees: list[dict] = []
     for i, it in enumerate(data.items or []):
         no = i + 1
         p = db.get(Product, it.product_id)
@@ -182,11 +268,15 @@ def create_inbounds_batch(data: InboundBatchIn, db: Session = Depends(get_db), u
                 rec = create_inbound(db, {**it.model_dump(), "operator": user.name}, operator=user.name)
                 db.flush()
                 ids.append(rec.id)
+                info = getattr(rec, "_pending_fee_info", None)
+                if info:
+                    pending_fees.append({"id": rec.id, "code": rec.code, **info})
             created += 1
         except ValueError as e:
             failed.append({"row": no, "reason": str(e)})
     db.commit()
-    return {"ok": True, "created": created, "failed": failed, "failed_count": len(failed), "ids": ids}
+    return {"ok": True, "created": created, "failed": failed, "failed_count": len(failed),
+            "ids": ids, "pending_fees": pending_fees}
 
 
 @router.post("")
@@ -205,7 +295,15 @@ def create_inbound_api(data: InboundIn, db: Session = Depends(get_db), user: Use
         raise HTTPException(400, str(e))
     db.commit()
     db.refresh(rec)
-    return _to_dict(rec)
+    fee_code = ""
+    if rec.fee_for_id:
+        target = db.get(Inbound, rec.fee_for_id)
+        fee_code = target.code if target else ""
+    out = _to_dict(rec, fee_for_code=fee_code)
+    info = getattr(rec, "_pending_fee_info", None)
+    if info:
+        out["pending_fee"] = info
+    return out
 
 
 @router.get("/{rid}/returnable")
@@ -287,6 +385,7 @@ def _today() -> str:
 def inbound_edit_impact_api(rid: int, quantity: float | None = None, unit_price: float | None = None,
                             date: str = "", freight: float | None = None,
                             handling: float | None = None, fee: float | None = None,
+                            fee_for_id: int | None = None,
                             db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """修改前核算影响范围：这批货有没有被出库用掉、会连带重算哪些出库单（不落库）。"""
     rec = db.get(Inbound, rid)
@@ -295,7 +394,8 @@ def inbound_edit_impact_api(rid: int, quantity: float | None = None, unit_price:
     if date and not DATE_RE.match(date):
         raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
     try:
-        return inbound_edit_impact(db, rec, quantity, unit_price, date or None, freight, handling, fee)
+        return inbound_edit_impact(db, rec, quantity, unit_price, date or None,
+                                   freight, handling, fee, fee_for_id=fee_for_id)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -320,11 +420,64 @@ def update_inbound(rid: int, data: InboundUpdate, db: Session = Depends(get_db),
     if not DATE_RE.match(date):
         raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
     qty_changed = data.quantity is not None or data.unit_price is not None
+    was_fee_only = float(rec.quantity_base or 0.0) <= 0
+    old_fee_for_id = getattr(rec, "fee_for_id", None)
+    old_fee = round(float(rec.freight or 0.0) + float(rec.handling or 0.0) + float(getattr(rec, "fee", 0.0) or 0.0), 2)
+
+    # 先把新数量 / 单价 / 费用 / 归属批次算清楚并校验（校验失败不落库、不改内存对象）
+    new_qty = round(float(rec.quantity if data.quantity is None else data.quantity), 6)
+    new_price = round(float(rec.unit_price if data.unit_price is None else data.unit_price), 6)
+    if new_qty < 0:
+        raise HTTPException(400, "数量不能为负数")
+    if new_price < 0:
+        raise HTTPException(400, "单价不能为负数")
+    if new_qty <= 0 and not was_fee_only:
+        raise HTTPException(400, "已有库存的入库单数量必须大于 0；要撤销这笔入库请直接删除该单")
+    freight = round(float(data.freight), 2) if data.freight is not None else round(float(rec.freight or 0.0), 2)
+    handling = round(float(data.handling), 2) if data.handling is not None else round(float(rec.handling or 0.0), 2)
+    fee = round(float(data.fee), 2) if data.fee is not None else round(float(getattr(rec, "fee", 0.0) or 0.0), 2)
+    if freight < 0 or handling < 0 or fee < 0:
+        raise HTTPException(400, "运费 / 装卸费 / 手续费不能为负数")
+    new_fee = round(freight + handling + fee, 2)
+    if new_qty <= 0 and new_fee <= 0:
+        raise HTTPException(400, "数量为 0 时请至少填运费/装卸费/手续费")
+
+    # 数量 0 的运费单：可不选批次（待摊，等下次同商品入库自动并入）；选了就并入该批次。
+    # 改成有数量后不再挂靠。
+    new_fee_for_id = old_fee_for_id if was_fee_only else None
+    fee_link_provided = "fee_for_id" in data.model_fields_set
+    if fee_link_provided:
+        new_fee_for_id = None if data.fee_for_id in (None, 0, "", "0") else int(data.fee_for_id)
+    if new_qty <= 0 and new_fee_for_id:
+        try:
+            new_fee_for_id = validate_fee_target(db, rec.product_id, new_fee_for_id).id
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    if new_qty > 0:
+        new_fee_for_id = None
+    # 计入成本：选了/换了批次或改了费用=计入；没动过则保留原状态（已跳过的仍是跳过）
+    old_fee_in_cost = bool(getattr(rec, "fee_in_cost", False))
+    target_changed = (new_fee_for_id != old_fee_for_id)
+    fee_changed = abs(new_fee - old_fee) > 0.005
+    if new_qty > 0:
+        new_fee_in_cost = False
+    elif new_fee_for_id:
+        new_fee_in_cost = True if (target_changed or fee_changed) else old_fee_in_cost
+    elif fee_link_provided and old_fee_for_id:
+        # 从「已挂批次/已跳过」改成不指定 → 回到待摊
+        new_fee_in_cost = True
+    else:
+        # 不指定批次 → 待摊（历史仅开支的单子改一次也转为待摊，等下次入库并入）
+        new_fee_in_cost = True
+
     impact = None
     if qty_changed:
         try:
-            impact = inbound_edit_impact(db, rec, data.quantity, data.unit_price, date,
-                                         data.freight, data.handling, data.fee)
+            impact = inbound_edit_impact(
+                db, rec, data.quantity, data.unit_price, date,
+                data.freight, data.handling, data.fee,
+                fee_for_id=(new_fee_for_id if new_fee_for_id else (0 if was_fee_only else None)),
+            )
         except ValueError as e:
             raise HTTPException(400, str(e))
     rec.supplier = (data.supplier or "").strip()
@@ -332,30 +485,21 @@ def update_inbound(rid: int, data: InboundUpdate, db: Session = Depends(get_db),
     rec.operator = user.name   # 记录为后来的修改人（忽略前端传值）
 
     # 数量 / 单价（可选）：都按单据单位；单价 < 0 直接拒绝。
-    # 数量可以为 0（货没到、先记运费的开支单）；但已有库存的单据不允许改成 0。
     fin_exists = False
     if qty_changed:
-        qty = round(float(rec.quantity if data.quantity is None else data.quantity), 6)
-        price = round(float(rec.unit_price if data.unit_price is None else data.unit_price), 6)
-        if qty < 0:
-            raise HTTPException(400, "数量不能为负数")
-        if price < 0:
-            raise HTTPException(400, "单价不能为负数")
-        if qty <= 0 and float(rec.quantity_base or 0.0) > 0:
-            raise HTTPException(400, "已有库存的入库单数量必须大于 0；要撤销这笔入库请直接删除该单")
         if not getattr(rec, "is_return", False):
             already = returned_qty_of_inbound(db, rid)
-            if already > 0 and qty < already - 1e-6:
+            if already > 0 and new_qty < already - 1e-6:
                 raise HTTPException(400, f"这张入库单已退货 {already:g}{rec.unit or ''}，数量不能改得比它小")
-            if already > 0 and abs(price - float(rec.unit_price or 0.0)) > 1e-9:
+            if already > 0 and abs(new_price - float(rec.unit_price or 0.0)) > 1e-9:
                 raise HTTPException(400, "已退货的入库单不能再改单价（退货金额按原单单价/退货单价单独记录）")
         factor = inbound_unit_factor(rec.product, rec)   # 必须在改 quantity 之前取（老单据靠原值折算）
-        rec.quantity = qty
-        rec.quantity_base = qty * factor
-        rec.unit_price = price
-        rec.total_amount = round(qty * price, 2)
+        rec.quantity = new_qty
+        rec.quantity_base = new_qty * factor
+        rec.unit_price = new_price
+        rec.total_amount = round(new_qty * new_price, 2)
         # 采购支出流水按新的货款金额（金额调整、运费等镜像行各自独立，不在这里动）；
-        # 数量为 0 的开支单没有采购支出流水，等数量改成 >0 时再补建
+        # 数量为 0 的运费单没有采购支出流水，等数量改成 >0 时再补建
         fin_rows = list(db.execute(
             select(FinanceRecord).where(FinanceRecord.ref_type == "inbound", FinanceRecord.ref_id == rid)
         ).scalars())
@@ -363,18 +507,9 @@ def update_inbound(rid: int, data: InboundUpdate, db: Session = Depends(get_db),
         for f in fin_rows:
             f.amount = rec.total_amount
 
-    # 运费/装卸费/手续费：不传 = 保持原值；传了就按新值算（选填，≥0）
-    old_fee = round(float(rec.freight or 0.0) + float(rec.handling or 0.0) + float(getattr(rec, "fee", 0.0) or 0.0), 2)
-    freight = round(float(data.freight), 2) if data.freight is not None else round(float(rec.freight or 0.0), 2)
-    handling = round(float(data.handling), 2) if data.handling is not None else round(float(rec.handling or 0.0), 2)
-    fee = round(float(data.fee), 2) if data.fee is not None else round(float(getattr(rec, "fee", 0.0) or 0.0), 2)
-    if freight < 0 or handling < 0 or fee < 0:
-        raise HTTPException(400, "运费 / 装卸费 / 手续费不能为负数")
     rec.freight, rec.handling, rec.fee = freight, handling, fee
-    new_fee = round(freight + handling + fee, 2)
-    # 零数量入库单必须有费用可记，否则就是一张空单
-    if rec.quantity <= 0 and new_fee <= 0:
-        raise HTTPException(400, "数量为 0 时请至少填运费/装卸费/手续费")
+    rec.fee_for_id = new_fee_for_id
+    rec.fee_in_cost = new_fee_in_cost
 
     # 供应商补偿：不传 = 保持原值；传了就按新值记（≥0）
     if data.compensation is not None:
@@ -401,7 +536,7 @@ def update_inbound(rid: int, data: InboundUpdate, db: Session = Depends(get_db),
     rec.pay_status, rec.paid_at, rec.paid_amount = pay["pay_status"], pay["paid_at"], pay["paid_amount"]
     pay_link = {k: pay[k] for k in ("pay_status", "paid_at")}
 
-    # 零数量开支单后来补上了数量 → 补建对应的采购支出流水（与 create_inbound 口径一致）
+    # 数量 0 的运费单后来补上了数量 → 补建对应的采购支出流水（与 create_inbound 口径一致）
     if qty_changed and rec.total_amount > 0 and not fin_exists:
         db.add(FinanceRecord(
             type="expense", category="采购支出", product_id=rec.product_id,
@@ -411,33 +546,31 @@ def update_inbound(rid: int, data: InboundUpdate, db: Session = Depends(get_db),
         ))
 
     sync_doc_edit(db, "inbound", rid, date, user.name, pay_link)   # 日期/操作员/收付款状态（含运费镜像行）
-    if new_fee != old_fee or qty_changed:
-        landed = round((rec.total_amount or 0.0) + new_fee, 2)
-        has_mv = False
-        for m in db.execute(
-            select(StockMovement).where(StockMovement.ref_type == "inbound", StockMovement.ref_id == rid)
-        ).scalars():
-            has_mv = True
-            m.amount = landed
-            if qty_changed:
-                m.quantity_base = rec.quantity_base
-            m.remark = f"入库 {rec.code}" + (f"（含运费/装卸/手续费 ¥{new_fee}）" if new_fee else "")
-        # 零数量开支单后来补上了数量 → 补建库存流水（之前没有）
-        if qty_changed and rec.quantity_base > 0 and not has_mv:
-            db.add(StockMovement(
-                product_id=rec.product_id, move_type="in", quantity_base=rec.quantity_base,
-                amount=landed, ref_type="inbound", ref_id=rid, date=date,
-                operator=user.name,
-                remark=f"入库 {rec.code}" + (f"（含运费/装卸/手续费 ¥{new_fee}）" if new_fee else ""),
-            ))
-        # 金额/数量变了 → 重算该品 FIFO 批次/均价（后续出库的结转成本按新成本重放）
-        recompute_product(db, rec.product_id)
+    # 库存流水金额重算：本单（有数量时）/ 原归属批次（费用挪走后扣回）/ 新归属批次（费用并入）
+    link_changed = (new_fee_for_id != old_fee_for_id) or (new_fee_in_cost != old_fee_in_cost)
+    if qty_changed or new_fee != old_fee or link_changed:
+        db.flush()
+        sync_ids = set()
+        if float(rec.quantity_base or 0.0) > 0:
+            sync_ids.add(rec.id)
+        if old_fee_for_id and old_fee_for_id != rec.id:
+            sync_ids.add(old_fee_for_id)
+        if float(rec.quantity_base or 0.0) <= 0 and rec.fee_for_id:
+            sync_ids.add(rec.fee_for_id)
+        for tid in sync_ids:
+            target = db.get(Inbound, tid)
+            if target and float(target.quantity_base or 0.0) > 0:
+                sync_inbound_batch_movement(db, target)
     # 每项 >0 生成一行镜像、清零则删除（日期=入库单日期），幂等
     sync_inbound_fee_expenses(db, rec, rec.product.name if rec.product else "", pay_link)
     sync_compensation_expense(db, rec)   # 供应商补偿：负数其他收支（冲减期间费用），清零则删
     db.commit()
     db.refresh(rec)
-    result = _to_dict(rec)
+    fee_code = ""
+    if rec.fee_for_id:
+        target = db.get(Inbound, rec.fee_for_id)
+        fee_code = target.code if target else ""
+    result = _to_dict(rec, fee_for_code=fee_code)
     if impact is not None:
         result["impact"] = impact   # 保存前的影响评估结果，前端用来提示「重算了哪些单」
     return result
@@ -456,22 +589,39 @@ def delete_inbound(rid: int, db: Session = Depends(get_db), user: User = Depends
     ) or 0
     if has_ret:
         raise HTTPException(400, "这张入库单已有退货单，请先删除退货单再删原单")
+    # 这张单是某笔「数量 0 运费」的归属批次时先拦住：直接删会让那笔费用从成本里消失
+    linked_count = db.scalar(
+        select(func.count()).select_from(Inbound).where(Inbound.fee_for_id == rid)
+    ) or 0
+    if linked_count:
+        raise HTTPException(400, f"这张入库单已被 {linked_count} 笔运费单并入成本，请先删除或改挂这些运费单")
     pid = rec.product_id
+    had_movement = float(rec.quantity_base or 0.0) > 0
+    old_fee_for_id = getattr(rec, "fee_for_id", None)
     for m in db.execute(select(StockMovement).where(StockMovement.ref_type == "inbound", StockMovement.ref_id == rid)).scalars():
         db.delete(m)
     for f in db.execute(select(FinanceRecord).where(FinanceRecord.ref_type == "inbound", FinanceRecord.ref_id == rid)).scalars():
         db.delete(f)
-    # 金额调整 / 运费装卸镜像行（含零数量开支单）/ 供应商补偿带出的其他收支一并删除，
+    # 金额调整 / 运费装卸镜像行（含零数量运费单）/ 供应商补偿带出的其他收支一并删除，
     # 避免删单后报表或「其他收支」还挂着这些记录
     for e in db.execute(
         select(OtherExpense).where(
-            OtherExpense.ref_type.in_(["inbound", "inbound_fee", "inbound_fee_exp", "inbound_comp"]),
+            OtherExpense.ref_type.in_([
+                "inbound", "inbound_fee", "inbound_fee_pending", "inbound_fee_exp", "inbound_comp",
+            ]),
             OtherExpense.ref_id == rid,
         )
     ).scalars():
         db.delete(e)
     db.delete(rec)
-    recompute_product(db, pid)
+    db.flush()
+    # 删的是「数量 0 运费单」→ 把它从归属批次的到岸成本里扣回来并重算
+    if old_fee_for_id and old_fee_for_id != rid:
+        target = db.get(Inbound, old_fee_for_id)
+        if target:
+            sync_inbound_batch_movement(db, target)
+    elif had_movement:
+        recompute_product(db, pid)
     db.commit()
     return {"ok": True}
 
@@ -488,6 +638,10 @@ def batch_delete_inbounds(data: BatchIds, db: Session = Depends(get_db), user: U
     ]
     if blocked:
         raise HTTPException(400, "以下入库单已有退货单，请先删除退货单：" + "、".join(blocked[:5]))
-    deleted, missing, _affected = purge_inbounds(db, data.ids)
+    try:
+        deleted, missing, _affected = purge_inbounds(db, data.ids)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(400, str(e))
     db.commit()
     return {"ok": True, "deleted": deleted, "missing": missing}

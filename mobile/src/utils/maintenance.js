@@ -5,7 +5,7 @@
  * 主服务经 GET /api/maintenance/status 下发，免登录）：
  *  - announce    ：顶部滚动提示「还有 X 分钟停机维护」并秒级倒计时，归零自动进维护页
  *  - maintenance ：整屏维护页，直到主服务再次启动（或后台手动结束维护）
- *  - 接口不可达（主服务已停 / nginx 502）：同样进维护页，服务恢复后自动返回
+ *  - 接口超时 / 5xx / 断网：只显示连接提示，不遮罩、不刷新，避免丢掉正在录入的单据
  */
 import { reactive } from 'vue'
 import { apiPath } from '../api'
@@ -13,7 +13,7 @@ import { apiPath } from '../api'
 export const mtState = reactive({
   noticeOn: false,    // 顶部滚动公告
   maskOn: false,      // 整屏维护页
-  offline: false,     // 维护页是否由「服务不可达」触发
+  linkDown: false,    // 与后端连接异常（仅提示，不遮罩）
   message: '',        // 自定义公告文案
   eta: 0,             // 预计维护时长（分钟）
   remaining: 0,       // 公告倒计时剩余秒数
@@ -55,22 +55,25 @@ function hideNotice() {
   mtState.noticeOn = false
 }
 
-function enterMask(offline, eta, message) {
+function enterMask(eta, message) {
   stopTick()
   hideNotice()
+  mtState.linkDown = false
   mtState.maskOn = true
-  mtState.offline = !!offline
   mtState.eta = eta || 0
   mtState.message = message || ''
   mtState.recovering = false
   setPoll(POLL_MAINT)
 }
 
+/* 服务恢复：撤掉遮罩即可，不 reload —— 刷新会清空当前页面还没提交的录入 */
 function recover() {
   if (mtState.recovering) return
   mtState.recovering = true
   stopTick()
-  setTimeout(() => location.reload(), 1200)
+  mtState.maskOn = false
+  setPoll(POLL_NORMAL)
+  setTimeout(() => { mtState.recovering = false }, 800)
 }
 
 function startTick(st) {
@@ -93,15 +96,17 @@ async function check() {
   const r = await fetchStatus()
   if (!r.ok) {
     misses += 1
-    // 502/503/504：后端已停（典型停服场景）→ 立刻上维护页；网络抖动则连续 2 次再上
-    if (!mtState.maskOn && (r.status >= 500 || misses >= 2)) enterMask(true, mtState.eta, mtState.message)
+    // 只有服务端明确返回「维护中」才上整屏维护页；超时 / 5xx / 断网只提示连接异常，
+    // 否则后端一卡就挡住正在录单的人，恢复后刷新还会丢掉未提交的内容。
+    if (!mtState.maskOn && misses >= 3) mtState.linkDown = true
     return
   }
   misses = 0
+  mtState.linkDown = false
   const st = r.data || {}
   const mode = st.mode || 'off'
   if (mode === 'maintenance') {
-    enterMask(false, st.eta_minutes, st.message)
+    enterMask(st.eta_minutes, st.message)
     return
   }
   if (mode === 'announce' && (st.remaining_seconds || 0) > 0) {
@@ -137,13 +142,6 @@ export function noticeText() {
 
 /** 维护页文案。 */
 export function maskText() {
-  if (mtState.offline) {
-    return {
-      title: '系统暂时不可用',
-      sub: '系统正在进行维护，请稍后再试。',
-      info: '页面会自动检测服务状态，恢复后自动返回。',
-    }
-  }
   return {
     title: '系统维护中',
     sub: mtState.message || '系统正在停机维护，给您带来不便敬请谅解。',
