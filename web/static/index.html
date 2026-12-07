@@ -1071,12 +1071,13 @@
             <div class="card-head">
               <h3>
                 SKU 明细 · 成交口径
-                <button type="button" class="help-btn" data-help="按商品编码（京东 skuId）匹配广告花费。入仓品成交件数与毛利取 jdfenxi 本地缓存，利润 = 毛利 − 广告费。商品资料里没这个编码的单列为「未匹配 ERP」；建了编码但区间内没成交的单列为「有资料 · 无成交」（收入记 0）。">?</button>
+                <button type="button" class="help-btn" data-help="按商品编码（京东 skuId）匹配广告花费。入仓品成交件数与毛利取 jdfenxi 本地缓存，利润 = 毛利 − 广告费。商品资料里没这个编码的单列为「未匹配 ERP」；建了编码但区间内没成交的单列为「有资料 · 无成交」（收入记 0）。多端商品（同规格多店铺多编码）默认并成一行、广告费合计，想看单店铺可以勾「按京东 SKU 拆行」，合计不变。">?</button>
               </h3>
               <span class="muted" id="adpSkuStat"></span>
               <div class="grow"></div>
               <label class="rep-switch"><input type="checkbox" id="adpSkuOnlyAds" onchange="renderAdProfitSku()" /><span>有广告费</span></label>
               <label class="rep-switch"><input type="checkbox" id="adpSkuOnlyLoss" onchange="renderAdProfitSku()" /><span>广告后亏损</span></label>
+              <label class="rep-switch" title="多端商品（同规格多店铺多编码）默认并成一行、广告费合计；勾上后一行一个京东 skuId，销量/销售额/成本按出库单店铺拆到各自编码，方便和 jdfenxi 的按 SKU 表逐行核对。合计不变。"><input type="checkbox" id="adpSkuSplit" onchange="adpSkuSplitChange(this)" /><span>按京东 SKU 拆行</span></label>
               <select id="adpSkuSort" onchange="adpSkuSortBySel()">
                 <option value="ads">按广告费</option>
                 <option value="revenue">按销售额</option>

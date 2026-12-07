@@ -39,8 +39,11 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..auth import get_current_user
-from ..database import DATA_DIR, get_db_wh, get_sessionmaker, load_warehouses, resolve_key
+from ..database import (DATA_DIR, current_warehouse_name, get_db_wh, get_sessionmaker,
+                        load_warehouses, resolve_key)
 from ..models import FinanceRecord, Outbound, Product, User, WarehouseProduct
+# 「多端商品按出库单店铺挑哪个 skuId」与对外成本表是同一套规则，复用它，别在这儿另写一遍
+from .open_api import _code_entries, _pick_code
 from .report import ALL_WH, _heavy_cached, _summary_all, _summary_of
 
 router = APIRouter(prefix="/api", tags=["adprofit"])
@@ -1441,6 +1444,71 @@ def ad_profit_summary(
     return result
 
 
+def _bucket_add(buckets: dict, code: str, p: dict) -> dict:
+    """把报表的一条商品行累进「按编码」的桶（没填编码的按商品名单列）。
+
+    收入口径与报表一致：商品销售金额 + 客户代收的关联结算（包材/人工/快递）。
+    """
+    bkey = ("sku", code) if code else ("name", str(p.get("name") or ""))
+    b = buckets.get(bkey)
+    if b is None:
+        b = buckets[bkey] = {
+            "code": code, "name": str(p.get("name") or ""), "unit": "",
+            "qty": 0.0, "revenue": 0.0, "cogs": 0.0, "gross_before": 0.0,
+        }
+    b["qty"] += float(p.get("qty") or 0)
+    b["revenue"] += float(p.get("amount") or 0) + float(p.get("settle_income") or 0)
+    b["cogs"] += float(p.get("total_cogs") or 0)
+    b["gross_before"] += float(p.get("gross_profit") or 0)
+    if not b["unit"] and p.get("unit"):
+        b["unit"] = str(p["unit"])
+    return b
+
+
+def _summary_by_code(s_iso: str, e_iso: str, wh_key: str, exclude_other: bool,
+                     db: Session) -> list[dict]:
+    """按京东 skuId 拆开的 ERP 出库销售（多端商品按出库单店铺归到各自的编码）。
+
+    与默认口径（整商品并一行）只差「拆行方式」：这里一行就是一个编码，销量/销售额/成本
+    按出库单的店铺落到对应 skuId 上，两种视图的合计完全相同。
+    汇总规则仍走报表的 ``_summary_of(split_shop=...)``，结算成本/分摊不在本模块另写一套。
+    """
+    def _one(session: Session, key: str) -> list[tuple[str, dict]]:
+        codes_of = _code_entries(session)
+        multi = {pid for pid, info in codes_of.items() if info.get("multi")}
+        data = _summary_of(session, s_iso, e_iso, key, exclude_other, split_shop=multi or None)
+        out: list[tuple[str, dict]] = []
+        for r in data.get("by_product") or []:
+            # 入仓台账的备货结算不是 SKU 成交，入仓品由月度利润行展示（与默认视图同一处理）
+            if r.get("is_warehouse_in"):
+                continue
+            code = _pick_code(codes_of.get(r.get("product_id")), r.get("shop") or "")
+            out.append((code or str(r.get("code") or "").strip(), r))
+        return out
+
+    pairs: list[tuple[str, dict]] = []
+    if wh_key == ALL_WH:
+        for w in load_warehouses().get("list") or []:
+            k = str((w or {}).get("key") or "")
+            if not k:
+                continue
+            try:
+                session = get_sessionmaker(k)()
+            except Exception:  # noqa: BLE001 - 某个仓文件坏了不影响其他仓
+                continue
+            try:
+                pairs.extend(_one(session, k))
+            finally:
+                session.close()
+    else:
+        pairs.extend(_one(db, wh_key))
+
+    buckets: dict[tuple[str, str], dict] = {}
+    for code, p in pairs:
+        _bucket_add(buckets, code, p)
+    return list(buckets.values())
+
+
 @router.get("/adprofit/skus")
 def ad_profit_skus(
     date_from: str = "",
@@ -1449,6 +1517,7 @@ def ad_profit_skus(
     exclude_other: int = 1,
     refresh: int = 0,
     sort: str = "ads",            # ads=按广告费倒序（默认） / revenue / gross
+    split_code: int = 0,          # 1=按京东 skuId 拆行（多端商品按店铺拆到各自编码）
     db: Session = Depends(get_db_wh),
     user: User = Depends(get_current_user),
 ):
@@ -1457,20 +1526,47 @@ def ad_profit_skus(
     匹配口径：ERP 商品的「编码」= 挂载服务花费明细里的 SKU（京东 skuId）。
     没填编码的商品按商品名称单列（不参与广告费匹配）；只有广告花费、没有 ERP 销售的 SKU
     也单独列出（收入为 0），方便看出「广告在烧、货没卖」的款。
+
+    split_code=1：多端商品不再并成一行，改成一行一个京东 skuId（销量/销售额/成本按出库单的
+    店铺归到各自的编码），用来和挂载服务/商智的「按 SKU」表逐行核对。两种视图合计相同。
     """
     wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
     start, end = _parse_range(date_from, date_to, db=db, wh_key=wh_key)
     s_iso, e_iso = start.isoformat(), end.isoformat()
     key = ("summary", wh_key, s_iso, e_iso, 1 if exclude_other else 0)
-
-    def _compute():
-        if wh_key == ALL_WH:
-            return _summary_all(s_iso, e_iso, bool(exclude_other))
-        return _summary_of(db, s_iso, e_iso, wh_key, bool(exclude_other))
-
     # 与 summary 共用同一个缓存键：SKU 页不额外算一遍财务数据
-    base = _heavy_cached(key, _compute)
     ads, warnings = _sku_ads_map(start, end, bool(refresh))
+
+    # ---- ERP 商品明细按「编码」合并（同编码多规格/代发/入仓合并为一行）----
+    buckets: dict[tuple[str, str], dict] = {}
+    if split_code:
+        # 拆行视图：一行一个京东 skuId（多端商品按出库单店铺落到各自编码），单独一个缓存键
+        items = _heavy_cached(
+            ("summary_by_code", wh_key, s_iso, e_iso, 1 if exclude_other else 0),
+            lambda: _summary_by_code(s_iso, e_iso, wh_key, bool(exclude_other), db),
+        )
+        buckets = {("sku", it["code"]) if it["code"] else ("name", it["name"]): it for it in items}
+        # 每个编码只认自己的广告费；不再把同商品其它编码的花费并进来
+        aliases: dict[str, list[str]] = {}
+        is_all = wh_key == ALL_WH
+        wh_meta = {"key": wh_key, "name": "全仓合计" if is_all else current_warehouse_name(wh_key)}
+    else:
+        def _compute():
+            if wh_key == ALL_WH:
+                return _summary_all(s_iso, e_iso, bool(exclude_other))
+            return _summary_of(db, s_iso, e_iso, wh_key, bool(exclude_other))
+
+        base = _heavy_cached(key, _compute)
+        for p in base.get("by_product") or []:
+            # 入仓台账（备货入库）不是 SKU 成交，且没有商品编码；入仓品由下面的月度利润行按 SKU 展示，
+            # 两边都算会把同一批货的「入仓采购结算」和「京东成交」重复加进合计
+            if p.get("is_warehouse_in"):
+                continue
+            _bucket_add(buckets, str(p.get("code") or "").strip(), p)
+        # 多端商品（多店铺多编码）：广告费要把该商品所有编码的花费累加到同一行，避免掉进「未匹配 ERP」
+        aliases = _code_aliases(wh_key, db)
+        wh_meta = base.get("warehouse") or {"key": wh_key, "name": ""}
+        is_all = bool(base.get("is_all"))
 
     # 入仓品：ERP 里没有它们的出库销售（只按袋入仓），成交件数/毛利只有 jdfenxi 月度利润有
     wh_skus = _warehouse_skus(wh_key, db)
@@ -1479,31 +1575,6 @@ def ad_profit_skus(
     profit_rows, profit_warn, profit_ranges = _profit_for_range(start, end, bool(refresh))
     warnings.extend(profit_warn)
 
-    # ---- ERP 商品明细按「编码」合并（同编码多规格/代发/入仓合并为一行）----
-    buckets: dict[tuple[str, str], dict] = {}
-    for p in base.get("by_product") or []:
-        # 入仓台账（备货入库）不是 SKU 成交，且没有商品编码；入仓品由下面的月度利润行按 SKU 展示，
-        # 两边都算会把同一批货的「入仓采购结算」和「京东成交」重复加进合计
-        if p.get("is_warehouse_in"):
-            continue
-        code = str(p.get("code") or "").strip()
-        bkey = ("sku", code) if code else ("name", str(p.get("name") or ""))
-        b = buckets.get(bkey)
-        if b is None:
-            b = buckets[bkey] = {
-                "code": code, "name": str(p.get("name") or ""), "unit": "",
-                "qty": 0.0, "revenue": 0.0, "cogs": 0.0, "gross_before": 0.0,
-            }
-        b["qty"] += float(p.get("qty") or 0)
-        # 收入口径与报表一致：商品销售金额 + 客户代收的关联结算（包材/人工/快递）
-        b["revenue"] += float(p.get("amount") or 0) + float(p.get("settle_income") or 0)
-        b["cogs"] += float(p.get("total_cogs") or 0)
-        b["gross_before"] += float(p.get("gross_profit") or 0)
-        if not b["unit"] and p.get("unit"):
-            b["unit"] = str(p["unit"])
-
-    # 多端商品（多店铺多编码）：广告费要把该商品所有编码的花费累加到同一行，避免掉进「未匹配 ERP」
-    aliases = _code_aliases(wh_key, db)
     rows: list[dict] = []
     matched: set[str] = set()
     for b in buckets.values():
@@ -1632,8 +1703,9 @@ def ad_profit_skus(
         "ok": True,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "range": {"start": s_iso, "end": e_iso, "days": (end - start).days + 1},
-        "warehouse": base.get("warehouse") or {"key": wh_key, "name": ""},
-        "is_all": bool(base.get("is_all")),
+        "warehouse": wh_meta,
+        "is_all": is_all,
+        "split_code": bool(split_code),
         "profit_ranges": profit_ranges,
         "rows": rows,
         "totals": {

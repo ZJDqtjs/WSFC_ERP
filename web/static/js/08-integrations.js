@@ -2924,12 +2924,17 @@ let ADP_SKU = null;      // 按 SKU 明细接口的返回（搜索/排序只在�
 let ADP_SKU_FULL = false; // 是否展开「显示全部」
 let ADP_SUMMARY = null;   // 利润概览接口的返回：财务口径 + 入仓台账明细
 let ADP_SKU_ERROR = "";   // 成交口径（SKU）加载失败原因，避免页面一直显示「加载中」
+// 按京东 skuId 拆行：多端商品（同规格多店铺多编码）默认并成一行，勾上后一行一个 skuId，
+// 与挂载服务/商智的按 SKU 表逐行对得上；合计不变，只是拆行方式不同。
+let ADP_SPLIT = localStorage.getItem("adpSkuSplit") === "1";
 let adpInited = false;
 let ADP_BF_TIMER = null;  // 补抓进度轮询定时器
 let adpWhLoaded = false;
 
 const adpYmd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 const adpPct = (v) => (v == null || isNaN(Number(v))) ? "—" : (Number(v) * 100).toFixed(1) + "%";
+// 分仓参数：广告利润 summary / skus 两个接口共用一份，别各写一遍
+const adpWhQs = () => (ADP_SCOPE === "all" ? "&wh=all" : (ADP_WH ? `&wh=${encodeURIComponent(ADP_WH)}` : ""));
 
 async function adpEnsureWhOptions() {
   if (adpWhLoaded) return;
@@ -2964,6 +2969,13 @@ function adpToggleExcludeOther(chk) {
   localStorage.setItem(EXCLUDE_OTHER_KEY, EXCLUDE_OTHER ? "1" : "0");
   syncExcludeOtherHint();
   loadAdProfit();
+}
+
+/* 「按京东 SKU 拆行」只换 SKU 明细的拆行方式（合计不变），所以只重拉 skus，不重算财务汇总 */
+function adpSkuSplitChange(chk) {
+  ADP_SPLIT = !!chk.checked;
+  localStorage.setItem("adpSkuSplit", ADP_SPLIT ? "1" : "0");
+  loadAdProfitSku($("adpDateFrom").value, $("adpDateTo").value, adpWhQs(), false);
 }
 
 function adpQuick(kind) {
@@ -3019,9 +3031,11 @@ async function loadAdProfit(refresh) {
     if (!$("adpDateTo").value) $("adpDateTo").value = today();
     syncExcludeOtherHint();
     if (ADP_SCOPE === "one") await adpEnsureWhOptions();
+    const sp = $("adpSkuSplit");
+    if (sp) sp.checked = ADP_SPLIT;   // 上次勾的「按京东 SKU 拆行」在刷新后保持
   }
   const from = $("adpDateFrom").value, to = $("adpDateTo").value;
-  const whQs = ADP_SCOPE === "all" ? "&wh=all" : (ADP_WH ? `&wh=${encodeURIComponent(ADP_WH)}` : "");
+  const whQs = adpWhQs();
   const hint = $("adpStatHint");
   if (hint) hint.textContent = "加载中…";
   // 区间/分仓变了，上一轮的 SKU 合计不能继续显示，等新数据回来再填
@@ -3112,7 +3126,7 @@ async function loadAdProfitSku(from, to, whQs, refresh) {
   const stat = $("adpSkuStat");
   if (stat) stat.textContent = "按 SKU 加载中…";
   try {
-    const d = await api(`/api/adprofit/skus?date_from=${from}&date_to=${to}${whQs}${excludeOtherQs()}${refresh ? "&refresh=1" : ""}`);
+    const d = await api(`/api/adprofit/skus?date_from=${from}&date_to=${to}${whQs}${excludeOtherQs()}${refresh ? "&refresh=1" : ""}${ADP_SPLIT ? "&split_code=1" : ""}`);
     ADP_SKU = d;
     ADP_SKU_FULL = false;
     renderAdProfitSku();
@@ -3187,7 +3201,8 @@ function renderAdProfitSku() {
     const noSaleN = Number(totals.no_sales_skus) || 0;
     const noSaleAds = Number(totals.no_sales_ads) || 0;
     const pr = (ADP_SKU.profit_ranges || []).slice(-1)[0];
-    stat.innerHTML = `${totals.sku_count || 0} 个 SKU · 匹配广告 ${totals.matched_skus || 0} 个 · 未匹配广告 ${unknownN} 个`
+    stat.innerHTML = (ADP_SKU.split_code ? `<strong>按京东 SKU 拆行</strong> · ` : "")
+      + `${totals.sku_count || 0} 个 SKU · 匹配广告 ${totals.matched_skus || 0} 个 · 未匹配广告 ${unknownN} 个`
       + (noSaleN ? ` · 有资料无成交 ${noSaleN} 个${noSaleAds > 0.005 ? `（广告费 ${fmtMoney(noSaleAds)}）` : ""}` : "")
       + (Number(totals.warehouse_sku_count) ? ` · 入仓品 ${totals.warehouse_sku_count} 个（利润缓存 ${esc(pr || "无")}）` : "")
       + (un > 0.005 ? ` · <span style="color:var(--red);">未匹配广告费 ${fmtMoney(un)}</span>` : "")
