@@ -767,7 +767,9 @@ def workload_report(
         p = db.get(Product, pid)
         if not p:
             continue
-        rate = p.avg_cost or p.unit_cost or 0
+        # 人工单价以「参考成本」为准（人工没有真实库存，不存在 FIFO 均价；
+        # 历史流水均价只作没填参考成本时的兜底，否则手改单价会被历史流水盖住）
+        rate = p.unit_cost or p.avg_cost or 0
         by_product.append(
             {
                 "id": p.id,
