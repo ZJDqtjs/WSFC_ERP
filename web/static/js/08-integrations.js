@@ -1953,6 +1953,10 @@ function openBatchModal(kind) {
   if (!cfg) return;
   if (isJstLike(kind)) __WH_PICK__ = {};   // 换文件/重开弹窗：清掉上次的跨仓选择
   $("modalBox").classList.remove("wide"); // 汇总预览会加宽弹窗，回到选文件界面时还原
+  if (kind === "brush") {
+    openBrushOutModal("import");
+    return;
+  }
   openModal(`
     <h3>${cfg.title} <button class="close" onclick="closeModal()">✕</button></h3>
     <p class="hint" style="margin-bottom:12px;">${cfg.hint}</p>
@@ -1963,6 +1967,346 @@ function openBatchModal(kind) {
       <button class="btn secondary" onclick="closeModal()">取消</button>
       <button class="btn" onclick="runBatchModal('${kind}')">${cfg.preview ? "解析预览" : "开始导入"}</button>
     </div>`);
+}
+
+/* ==================== 刷单出库双模式弹窗（导入聚水潭 / 手动刷单） ==================== */
+let __MB_PREVIEW__ = null;
+let __MB_EXP_TOUCHED__ = false;
+let __MB_TIMER__ = null;
+let __MB_OPTS__ = null;
+
+function openBrushOutModal(mode = "import") {
+  const cfg = BATCH_MODAL.brush;
+  __WH_PICK__ = {};
+  __MB_PREVIEW__ = null;
+  __MB_EXP_TOUCHED__ = false;
+  if (mode === "manual") $("modalBox").classList.add("wide");
+  else $("modalBox").classList.remove("wide");
+
+  const tabs = `
+    <div class="seg" style="margin-bottom:14px;">
+      <button class="seg-item ${mode === "import" ? "active" : ""}" onclick="openBrushOutModal('import')">导入聚水潭出库单</button>
+      <button class="seg-item ${mode === "manual" ? "active" : ""}" onclick="openBrushOutModal('manual')">手动刷单出库</button>
+    </div>`;
+
+  if (mode === "import") {
+    openModal(`
+      <h3>${cfg.title} <button class="close" onclick="closeModal()">✕</button></h3>
+      ${tabs}
+      <p class="hint" style="margin-bottom:12px;">${cfg.hint}</p>
+      <div class="field"><label>选择 Excel 文件</label><input type="file" id="bmFile" accept=".xlsx" /></div>
+      <div id="bmResult"></div>
+      <div class="modal-foot">
+        <button class="btn secondary" onclick="closeModal()">取消</button>
+        <button class="btn" onclick="runBatchModal('brush')">解析预览</button>
+      </div>`);
+    return;
+  }
+
+  // 模式二：手动刷单出库
+  const activeProds = (PRODUCTS || [])
+    .filter((p) => p.is_active !== false && !["人工", "快递", "包材"].includes(p.category))
+    .sort((a, b) => {
+      const ao = (a.product_type === "order") ? 0 : 1;
+      const bo = (b.product_type === "order") ? 0 : 1;
+      if (ao !== bo) return ao - bo;
+      return String(a.name || "").localeCompare(String(b.name || ""), "zh-CN");
+    });
+  const prodOpts = `<option value="">请选择刷单商品…</option>` + activeProds.map((p) => {
+    const extra = [p.spec ? `规格:${p.spec}` : "", p.warehouse_party ? p.warehouse_party : ""].filter(Boolean).join(" · ");
+    return `<option value="${p.id}">${esc(p.name)}${extra ? `（${esc(extra)}）` : ""}</option>`;
+  }).join("");
+
+  const defDate = (typeof today === "function") ? today() : new Date().toISOString().slice(0, 10);
+  openModal(`
+    <h3>${cfg.title} <button class="close" onclick="closeModal()">✕</button></h3>
+    ${tabs}
+    <div class="pm-section">
+      <div class="pm-grid-3">
+        <div class="field pm-span-2">
+          <label>选择商品 *</label>
+          <select id="mbProd" class="searchable" onchange="mbOnProdChange()">${prodOpts}</select>
+        </div>
+        <div class="field">
+          <label>刷单日期 *</label>
+          <input id="mbDate" type="date" value="${esc(defDate)}" onchange="mbPreview()" />
+        </div>
+        <div class="field">
+          <label>单子仓储方 *</label>
+          <select id="mbWarehouse" onchange="mbOnWhChange()">
+            <option value="芳谊放单仓">芳谊放单仓</option>
+            <option value="沛沛佳pop">沛沛佳pop</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>单数（单）*</label>
+          <input id="mbOrders" type="number" min="1" max="500" step="1" value="1" oninput="mbRecalc(); mbSchedulePreview()" />
+        </div>
+        <div class="field">
+          <label>每单件数 *</label>
+          <input id="mbQtyPer" type="number" min="0.01" step="1" value="1" oninput="mbOnQtyChange()" />
+        </div>
+        <div class="field">
+          <label>每件结算价（元）*</label>
+          <input id="mbPrice" type="number" min="0" step="0.01" placeholder="如 19.90" oninput="mbRecalc()" />
+        </div>
+        <div class="field">
+          <label>每件刷单成本（元）*</label>
+          <input id="mbCost" type="number" min="0" step="0.01" placeholder="如 15.00" oninput="mbRecalc()" />
+        </div>
+        <div class="field">
+          <label>每单快递费（元，按重量自动算）</label>
+          <input id="mbExpFee" type="number" min="0" step="0.01" placeholder="选商品后自动计算" oninput="__MB_EXP_TOUCHED__=true; mbRecalc()" />
+          <div class="muted" id="mbExpHint" style="font-size:11.5px;margin-top:3px;">按每单件数对应的商品重量自动计算</div>
+        </div>
+        <div class="field pm-span-3">
+          <label>备注（选填）</label>
+          <input id="mbRemark" placeholder="选填刷单备注…" />
+        </div>
+      </div>
+      <div id="mbWhRuleHint" class="note" style="margin-top:4px;"></div>
+    </div>
+
+    <div class="stat-grid" id="mbSummary" style="margin-bottom:12px;"></div>
+    <div id="mbRevertBox"></div>
+    <div id="mbSubmitMsg"></div>
+    <div class="modal-foot">
+      <button class="btn secondary" onclick="closeModal()">取消</button>
+      <button class="btn" id="mbConfirmBtn" onclick="submitManualBrush()">确认刷单出库</button>
+    </div>`);
+
+  bindSearchable($("modalBox"));
+  mbLoadOptions();
+  mbUpdateWhHint();
+  mbRecalc();
+}
+
+async function mbLoadOptions() {
+  try {
+    const r = await api("/api/brush-out/manual/options");
+    __MB_OPTS__ = r;
+    const sel = $("mbWarehouse");
+    if (sel && r && r.warehouses && r.warehouses.length) {
+      const cur = sel.value;
+      sel.innerHTML = r.warehouses.map((w) => `<option value="${esc(w)}">${esc(w)}</option>`).join("");
+      if (cur && r.warehouses.includes(cur)) sel.value = cur;
+    }
+    mbUpdateWhHint();
+  } catch (e) { /* 保留默认选项 */ }
+}
+
+function mbUpdateWhHint() {
+  const box = $("mbWhRuleHint");
+  const wh = ($("mbWarehouse") && $("mbWarehouse").value) || "芳谊放单仓";
+  if (!box) return;
+  const brushWhs = (__MB_OPTS__ && __MB_OPTS__.brush_warehouses) || ["芳谊放单仓"];
+  if (brushWhs.includes(wh)) {
+    box.innerHTML = `<b>芳谊放单仓</b>：直接按刷单口径结算（不扣库存、不耗包材，净利 = 总结算价 − 总快递费 − 总刷单成本）。`;
+  } else if (wh.toLowerCase().includes("沛沛佳pop")) {
+    box.innerHTML = `<b>沛沛佳pop</b>：自动查找刷单日期当天该规格的「沛沛佳pop」出库单，确认时<b>回冲原单货款与库存</b>（盘点记录留痕），再按刷单口径产生结算与刷单成本。`;
+  } else {
+    box.innerHTML = `<b>${esc(wh)}</b>：自动查找刷单日期当天对应仓库同规格的原出库单（无需匹配单号），确认时<b>回冲原出库单</b>（删单回滚库存 + 盘点留痕），再按刷单口径产生结算与刷单成本。`;
+  }
+}
+
+function mbOnProdChange() {
+  __MB_EXP_TOUCHED__ = false;
+  mbPreview(true);
+}
+
+function mbOnQtyChange() {
+  __MB_EXP_TOUCHED__ = false;
+  mbRecalc();
+  mbSchedulePreview();
+}
+
+function mbOnWhChange() {
+  mbUpdateWhHint();
+  mbPreview();
+}
+
+function mbSchedulePreview() {
+  clearTimeout(__MB_TIMER__);
+  __MB_TIMER__ = setTimeout(() => mbPreview(), 260);
+}
+
+async function mbPreview(fillPrice = false) {
+  const pid = Number(($("mbProd") && $("mbProd").value) || 0);
+  const date = ($("mbDate") && $("mbDate").value) || "";
+  const orders = Math.max(1, parseInt(($("mbOrders") && $("mbOrders").value) || "1", 10) || 1);
+  const qtyPer = Number(($("mbQtyPer") && $("mbQtyPer").value) || 0);
+  const wh = ($("mbWarehouse") && $("mbWarehouse").value) || "芳谊放单仓";
+  if (!pid || qtyPer <= 0) {
+    __MB_PREVIEW__ = null;
+    if ($("mbRevertBox")) $("mbRevertBox").innerHTML = "";
+    mbRecalc();
+    return;
+  }
+  try {
+    const r = await api("/api/brush-out/manual/preview", "POST", {
+      product_id: pid,
+      date,
+      order_count: orders,
+      qty_per_order: qtyPer,
+      warehouse_party: wh,
+    });
+    __MB_PREVIEW__ = r;
+    if (fillPrice && $("mbPrice") && !$("mbPrice").value && r.default_price > 0) {
+      $("mbPrice").value = r.default_price;
+    }
+    if (!__MB_EXP_TOUCHED__ && $("mbExpFee")) {
+      $("mbExpFee").value = r.per_order_express_fee != null ? Number(r.per_order_express_fee).toFixed(2) : "0.00";
+    }
+    const hint = $("mbExpHint");
+    if (hint) {
+      hint.textContent = r.per_order_weight_kg > 0
+        ? `每单净重 ${r.per_order_weight_kg} kg · ${r.carrier_name || "默认快递"} → ¥${Number(r.per_order_express_fee || 0).toFixed(2)}/单`
+        : "该商品未配置净重（或包邮），默认快递费 ¥0.00/单，可手动修改";
+    }
+    mbRenderRevertBox(r);
+    mbRecalc();
+  } catch (e) {
+    if ($("mbRevertBox")) $("mbRevertBox").innerHTML = `<div class="alert warn">试算失败：${esc(e.message)}</div>`;
+  }
+}
+
+function mbRenderRevertBox(r) {
+  const box = $("mbRevertBox");
+  if (!box) return;
+  if (!r || r.mode === "direct") {
+    box.innerHTML = "";
+    return;
+  }
+  const cands = r.candidates || [];
+  const recSet = new Set((r.recommended || []).map((x) => `${x.wh_key}:${x.outbound_id}`));
+  const label = r.mode === "pop" ? "沛沛佳pop" : (r.warehouse_party || "对应仓库");
+  if (!cands.length) {
+    box.innerHTML = `<div class="alert warn" style="margin-bottom:10px;">
+      未在 <b>${esc($("mbDate")?.value || "")}</b> 查到规格匹配的「${esc(label)}」原出库单；若确认出库，将仅按刷单口径记账（不回冲原单）。
+    </div>`;
+    return;
+  }
+  box.innerHTML = `
+    <div class="pm-section" style="margin-bottom:10px;">
+      <div class="pm-sec-head" style="margin-bottom:6px;">
+        <h4>待回冲原出库单（${esc(label)} · 共匹配 ${cands.length} 单）</h4>
+        <span class="muted" id="mbRevertSum" style="font-size:12px;"></span>
+      </div>
+      <div class="table-wrap" style="max-height:200px;overflow:auto;">
+        <table>
+          <thead><tr>
+            <th style="width:36px;"><input type="checkbox" onchange="mbToggleAllRevert(this)" /></th>
+            <th>所属分仓</th>
+            <th>原出库单号</th>
+            <th>客户 / 仓储</th>
+            <th class="num">数量</th>
+            <th class="num">原货款</th>
+            <th class="num">原成本</th>
+            <th>备注</th>
+          </tr></thead>
+          <tbody>${cands.map((c) => {
+            const k = `${c.wh_key}:${c.outbound_id}`;
+            const checked = !c.has_return && recSet.has(k) ? "checked" : "";
+            const dis = c.has_return ? "disabled" : "";
+            return `<tr>
+              <td><input type="checkbox" class="mb-rev-ck" data-wh="${esc(c.wh_key)}" data-id="${c.outbound_id}" data-amt="${c.total_amount}" ${checked} ${dis} onchange="mbUpdateRevertSum()" /></td>
+              <td>${esc(c.wh_name)}</td>
+              <td class="mono">${esc(c.code)}${c.has_return ? ' <span class="badge out">有退货</span>' : ""}</td>
+              <td>${esc(c.customer || "—")}</td>
+              <td class="num mono">${fmtNum(c.qty)}${esc(c.unit || "")}</td>
+              <td class="num mono">${fmtMoney(c.total_amount)}</td>
+              <td class="num mono muted">${fmtMoney(c.total_cogs)}</td>
+              <td class="muted" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(c.remark)}">${esc(c.remark || "—")}</td>
+            </tr>`;
+          }).join("")}</tbody>
+        </table>
+      </div>
+    </div>`;
+  mbUpdateRevertSum();
+}
+
+function mbToggleAllRevert(master) {
+  document.querySelectorAll("#mbRevertBox .mb-rev-ck:not(:disabled)").forEach((ck) => { ck.checked = !!master.checked; });
+  mbUpdateRevertSum();
+}
+
+function mbUpdateRevertSum() {
+  const el = $("mbRevertSum");
+  if (!el) return;
+  const cks = [...document.querySelectorAll("#mbRevertBox .mb-rev-ck:checked")];
+  const amt = cks.reduce((s, x) => s + (Number(x.dataset.amt) || 0), 0);
+  el.textContent = `已选 ${cks.length} 单回冲 · 回冲原货款 ${fmtMoney(amt)}`;
+}
+
+function mbRecalc() {
+  const box = $("mbSummary");
+  if (!box) return;
+  const orders = Math.max(0, parseInt(($("mbOrders") && $("mbOrders").value) || "0", 10) || 0);
+  const qtyPer = Math.max(0, Number(($("mbQtyPer") && $("mbQtyPer").value) || 0));
+  const price = Math.max(0, Number(($("mbPrice") && $("mbPrice").value) || 0));
+  const cost = Math.max(0, Number(($("mbCost") && $("mbCost").value) || 0));
+  const expPer = Math.max(0, Number(($("mbExpFee") && $("mbExpFee").value) || 0));
+
+  const totalQty = +(orders * qtyPer).toFixed(4);
+  const totalRev = +(totalQty * price).toFixed(2);
+  const totalExp = +(orders * expPer).toFixed(2);
+  const totalCost = +(totalQty * cost).toFixed(2);
+  const net = +(totalRev - totalExp - totalCost).toFixed(2);
+  const unit = (__MB_PREVIEW__ && __MB_PREVIEW__.unit) || "件";
+
+  box.innerHTML = `
+    <div class="stat"><div class="label">刷单总量</div><div class="value">${fmtNum(totalQty)} ${esc(unit)}</div><div class="sub">${orders} 单 × ${fmtNum(qtyPer)} ${esc(unit)}/单</div></div>
+    <div class="stat blue"><div class="label">总结算价（收入）</div><div class="value">${fmtMoney(totalRev)}</div><div class="sub">${fmtMoney(price)}/${esc(unit)}</div></div>
+    <div class="stat amber"><div class="label">总快递费</div><div class="value">${fmtMoney(totalExp)}</div><div class="sub">${fmtMoney(expPer)}/单 × ${orders} 单</div></div>
+    <div class="stat red"><div class="label">总刷单成本</div><div class="value">${fmtMoney(totalCost)}</div><div class="sub">${fmtMoney(cost)}/${esc(unit)}</div></div>
+    <div class="stat ${net >= 0 ? "green" : "red"}"><div class="label">预计净利</div><div class="value">${fmtMoney(net)}</div><div class="sub">结算价 − 快递费 − 刷单成本</div></div>`;
+}
+
+async function submitManualBrush() {
+  const pid = Number(($("mbProd") && $("mbProd").value) || 0);
+  const date = ($("mbDate") && $("mbDate").value) || "";
+  const orders = parseInt(($("mbOrders") && $("mbOrders").value) || "0", 10) || 0;
+  const qtyPer = Number(($("mbQtyPer") && $("mbQtyPer").value) || 0);
+  const price = Number(($("mbPrice") && $("mbPrice").value) || 0);
+  const cost = Number(($("mbCost") && $("mbCost").value) || 0);
+  const expFee = Number(($("mbExpFee") && $("mbExpFee").value) || 0);
+  const wh = ($("mbWarehouse") && $("mbWarehouse").value) || "芳谊放单仓";
+  const remark = (($("mbRemark") && $("mbRemark").value) || "").trim();
+
+  if (!pid) { toast("请先选择商品"); return; }
+  if (!date) { toast("请选择刷单日期"); return; }
+  if (orders < 1 || orders > 500) { toast("单数需在 1 ~ 500 之间"); return; }
+  if (qtyPer <= 0) { toast("每单件数必须大于 0"); return; }
+
+  const revertTargets = [...document.querySelectorAll("#mbRevertBox .mb-rev-ck:checked")].map((ck) => ({
+    wh_key: ck.dataset.wh,
+    outbound_id: Number(ck.dataset.id),
+  }));
+
+  const btn = $("mbConfirmBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
+  try {
+    const r = await api("/api/brush-out/manual/confirm", "POST", {
+      product_id: pid,
+      date,
+      order_count: orders,
+      qty_per_order: qtyPer,
+      unit_price: price,
+      unit_brush_cost: cost,
+      per_order_express_fee: expFee,
+      warehouse_party: wh,
+      revert_targets: revertTargets,
+      remark,
+    });
+    closeModal();
+    toast(`刷单出库成功：建单 ${r.created} 单${r.revert_note ? `，${r.revert_note}` : ""}，净利 ${fmtMoney(r.net_profit)}`);
+    if (typeof loadOutbounds === "function") loadOutbounds();
+  } catch (e) {
+    if ($("mbSubmitMsg")) $("mbSubmitMsg").innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
+    toast("刷单出库失败：" + e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "确认刷单出库"; }
+  }
 }
 /* 从「导入与关联」页带文件打开批量弹窗 */
 function batchFromImport(kind) {
