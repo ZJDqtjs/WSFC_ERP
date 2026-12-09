@@ -599,12 +599,14 @@ def preview_manual_brush(
         {"wh_key": c["wh_key"], "outbound_id": c["outbound_id"]}
         for c in candidates if not c["has_return"]
     ][:order_count]
+    ref_factor = float((p.conversions or {}).get(unit) or 1.0) or 1.0
+    default_price = round(float(p.sale_price or 0) * ref_factor, 4)
     return {
         "product_id": p.id,
         "product_name": p.name,
         "unit": unit,
         "spec": (p.spec or "").strip(),
-        "default_price": round(float(p.default_price or 0), 4),
+        "default_price": default_price,
         "mode": mode,
         "warehouse_party": party,
         **exp,
