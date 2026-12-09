@@ -19,7 +19,7 @@ function renderStock(overview) {
   const kws = splitSearchKeywords($("stockSearch")?.value);
   const cat = catSel ? catSel.value : "";
   let rows = overview.filter((p) =>
-    searchHit(`${p.name || ""} ${p.category || ""}`, kws) &&
+    searchHit(`${p.name || ""} ${p.category || ""}`, kws, p.category) &&
     (!cat || p.category === cat)
   );
   const t = $("stockTable");
@@ -190,7 +190,7 @@ function renderAdjustments() {
   let rows = ADJ_ROWS;
   if (kws.length) {
     rows = rows.filter((r) =>
-      searchHit([r.product_name, r.remark, r.operator, r.date, r.created_at].join(" "), kws));
+      searchHit([r.product_name, r.remark, r.operator, r.date, r.created_at].join(" "), kws, prodCatsOf(r.product_id, r.product_name)));
   }
   rows = applyTableSort(t, rows);
   if (!rows.length) {

@@ -3124,7 +3124,7 @@ function renderMappings() {
   const f = $("mpFilter")?.value || "";
   let items = d.items || [];
   if (kws.length) items = items.filter((m) =>
-    searchHit(`${m.external_code || ""} ${m.product_name || ""}`, kws));
+    searchHit(`${m.external_code || ""} ${m.product_name || ""}`, kws, prodCatsOf(m.product_id, m.product_name)));
   if (f === "linked") items = items.filter((m) => m.product_id);
   else if (f === "unlinked") items = items.filter((m) => !m.product_id);
   else if (f === "order") items = items.filter((m) => m.product_type === "order");
@@ -3526,7 +3526,7 @@ function renderAdProfitSku() {
   let rows = all.filter((r) =>
     (!onlyAds || r.ads_total > 0) &&
     (!onlyLoss || (Number(r.gross_after) < -0.005 && !r.ad_only)) &&
-    searchHit(`${r.sku || ""} ${r.name || ""} ${tagTextOf(r)}`, kws)
+    searchHit(`${r.sku || ""} ${r.name || ""} ${tagTextOf(r)}`, kws, [r.category, ...prodCatsOf(r.product_id, r.name)])
   );
   if (!t._sort) t._sort = { key: "ads_total", dir: -1 };
   const sel = $("adpSkuSort");
