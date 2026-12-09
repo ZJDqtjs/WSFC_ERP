@@ -11,6 +11,7 @@ from ..brush import brush_adjust, brush_fee_of
 from ..database import get_db
 from ..models import DropshipBill, FinanceRecord, OtherExpense, Outbound, OutboundLine, Product, StockMovement, User
 from ..services import (
+    _deduction_plan,
     build_order,
     create_inbound,
     create_outbound,
@@ -194,6 +195,7 @@ def _to_dict(o: Outbound) -> dict:
         "has_dropship": any(bool(getattr(l, "is_dropship", False)) for l in o.lines),
         # 销售退货（红冲单）：金额/数量/成本都是负数，库存已按原单成本回补
         "is_return": bool(getattr(o, "is_return", False)),
+        "is_price_discount": bool(str(getattr(o, "code", "") or "").startswith("YH")),
         "return_of_id": getattr(o, "return_of_id", None),
         "lines": [
             {
@@ -292,6 +294,128 @@ def quick_recovery(data: QuickRecoveryIn, db: Session = Depends(get_db), user: U
         "net_profit": net,
         "warnings": warnings,
     }
+
+
+class PriceDiscountIn(BaseModel):
+    """线下优惠 / 价格折让：不找原单、不动库存与成本，直接按「日期 + 商品」冲减销售收入。"""
+
+    product_id: int
+    date: str
+    discount_amount: float = Field(..., gt=0)
+    qty: float = 0.0
+    per_unit_discount: float = 0.0
+    customer: str = ""
+    remark: str = ""
+
+
+def _gen_discount_code(db: Session, date: str) -> str:
+    prefix = f"YH{date}-"
+    existing = db.execute(
+        select(Outbound.code).where(Outbound.code.like(f"{prefix}%"))
+    ).scalars().all()
+    seq = 1
+    for c in existing:
+        tail = str(c or "").replace(prefix, "", 1)
+        if tail.isdigit():
+            seq = max(seq, int(tail) + 1)
+    return f"{prefix}{seq:03d}"
+
+
+@router.post("/price-discount")
+def create_price_discount(
+    data: PriceDiscountIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """登记线下优惠 / 价格折让单（无需定位原出库单号/oid）。
+
+    落库为 is_return=True、数量=0、成本=0、收入=-discount_amount 的价格折让单，
+    绑定到对应商品与日期：不扣库存、不虚增出库单数、不影响成本，同时在利润表、
+    商品销售明细、现金流量表和财务流水中自动精准扣减收入与毛利（含「排除其他收支」模式）。
+    """
+    date = (data.date or "").strip()
+    if not DATE_RE.match(date):
+        raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+    p = db.get(Product, data.product_id)
+    if not p:
+        raise HTTPException(404, "商品不存在")
+    amt = round(float(data.discount_amount or 0), 2)
+    if amt <= 0:
+        raise HTTPException(400, "优惠金额必须大于 0")
+
+    unit = p.default_unit or p.base_unit or "件"
+    deds, _ = _deduction_plan(db, p, 1.0)
+    is_dropship = (not deds) and ((p.product_type or "stock") != "stock")
+
+    parts = ["线下优惠折让"]
+    if data.qty > 0 and data.per_unit_discount > 0:
+        parts.append(f"{data.qty:g}{unit} × 每{unit}减 ¥{data.per_unit_discount:g}")
+    elif data.qty > 0:
+        parts.append(f"{data.qty:g}{unit}")
+    if (data.remark or "").strip():
+        parts.append(data.remark.strip())
+    rmk = " · ".join(parts)[:250]
+
+    code = _gen_discount_code(db, date)
+    rec = Outbound(
+        code=code,
+        import_group="",
+        customer=(data.customer or "").strip(),
+        operator=user.name,
+        date=date,
+        remark=rmk,
+        total_amount=-amt,
+        adjust_amount=0.0,
+        total_cogs=0.0,
+        total_fee=0.0,
+        settle_income=0.0,
+        settle_cats="",
+        brush_cost=0.0,
+        brush_fee=0.0,
+        brush_auto_fee=0.0,
+        is_return=True,
+        return_of_id=None,
+        pay_status="paid",
+        paid_at=date,
+    )
+    db.add(rec)
+    db.flush()
+
+    db.add(
+        OutboundLine(
+            outbound_id=rec.id,
+            product_id=p.id,
+            line_type="sale",
+            spec=(p.spec or "").strip(),
+            unit=unit,
+            quantity=0.0,
+            quantity_base=0.0,
+            unit_price=0.0,
+            amount=-amt,
+            gross_sales=0.0,
+            cogs=0.0,
+            pack_fee=0.0,
+            is_dropship=is_dropship,
+        )
+    )
+    db.add(
+        FinanceRecord(
+            type="income",
+            category="销售折让",
+            product_id=p.id,
+            amount=-amt,
+            date=date,
+            operator=user.name,
+            remark=f"{rmk} {code}"[:250],
+            ref_type="outbound",
+            ref_id=rec.id,
+            pay_status="paid",
+            paid_at=date,
+        )
+    )
+    db.commit()
+    db.refresh(rec)
+    return {"ok": True, "order": _to_dict(rec)}
 
 
 @router.post("/preview")

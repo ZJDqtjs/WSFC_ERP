@@ -754,7 +754,7 @@ function renderOutRow(o) {
   const checked = outSel.has(o.id) ? "checked" : "";
   return `<tr>
       <td class="cb-col"><input type="checkbox" value="${o.id}" ${checked} onchange="toggleSel('out',${o.id},this.checked)" /></td>
-      <td class="mono">${o.code}${payTag(o.pay_status)}${o.is_return ? ' <span class="badge expense">退货</span>' : ""}${o.has_dropship ? ' <span class="badge income">含代发</span>' : ""}</td>
+      <td class="mono">${o.code}${payTag(o.pay_status)}${o.is_price_discount ? ' <span class="badge pack">优惠折让</span>' : (o.is_return ? ' <span class="badge expense">退货</span>' : "")}${o.has_dropship ? ' <span class="badge income">含代发</span>' : ""}</td>
       <td>${esc(o.customer) || "—"}</td>
       <td><button class="detail-toggle" onclick="toggleOutDetail(${o.id})">▸ 查看明细</button></td>
       <td class="num mono">${fmtMoney(o.final_amount != null ? o.final_amount : o.total_amount)}${o.adjust_amount ? `<div class="muted" style="font-size:11px;">调整 ${o.adjust_amount > 0 ? "+" : "-"}${fmtMoney(Math.abs(o.adjust_amount))}</div>` : ""}${o.settle_income ? `<div class="muted" style="font-size:11px;" title="客户随货款一起付的关联结算（${esc(settleCatsLabel(o.settle_cats))}）：成本里已含包材/快递，这里是客户付回来的那部分">含代收 ${fmtMoney(o.settle_income)}</div>` : ""}</td>
@@ -767,7 +767,7 @@ function renderOutRow(o) {
       <tr id="od-${o.id}" style="display:none;"><td colspan="11"><div class="subtable"><table>` +
       o.lines.map((l) => `<tr>
         <td>${esc(l.product_name)}${l.is_dropship ? ' <span class="badge income">代发</span>' : ""}${l.spec ? `<div class="muted" style="font-size:11px;">规格 ${esc(l.spec)}</div>` : ""}</td>
-        <td>${o.is_return ? '<span class="badge expense">退货</span>' : (l.line_type === "sale" ? '<span class="badge out">销售</span>' : '<span class="badge pack">包装消耗</span>')}</td>
+        <td>${o.is_price_discount ? '<span class="badge pack">优惠折让</span>' : (o.is_return ? '<span class="badge expense">退货</span>' : (l.line_type === "sale" ? '<span class="badge out">销售</span>' : '<span class="badge pack">包装消耗</span>'))}</td>
         <td>${fmtNum(l.quantity)} ${l.unit}</td>
         <td>= ${fmtNum(l.quantity_base)} ${l.base_unit || ""}</td>
         <td class="num">${fmtMoney(l.amount)}</td>
@@ -775,6 +775,148 @@ function renderOutRow(o) {
         <td class="num">${l.pack_fee ? "费 " + fmtMoney(l.pack_fee) : ""}</td>
       </tr>`).join("") + `</table></div></td></tr>`;
 }
+/* ---------- 线下优惠 / 价格折让（无需找原单号，按「日期 + 商品」冲减销售收入） ---------- */
+let __PD_MODE__ = "by_qty";   // "by_qty" 按件算 | "total" 直接填总优惠
+
+function openPriceDiscountModal() {
+  __PD_MODE__ = "by_qty";
+  $("modalBox").classList.remove("wide");
+  const activeProds = (PRODUCTS || [])
+    .filter((p) => p.is_active !== false && !["人工", "快递", "包材"].includes(p.category))
+    .sort((a, b) => {
+      const ao = a.product_type === "order" ? 0 : 1;
+      const bo = b.product_type === "order" ? 0 : 1;
+      if (ao !== bo) return ao - bo;
+      return String(a.name || "").localeCompare(String(b.name || ""), "zh-CN");
+    });
+  const prodOpts = `<option value="">请选择优惠对应的商品…</option>` + activeProds.map((p) => {
+    const extra = [p.spec ? `规格:${p.spec}` : "", p.warehouse_party ? p.warehouse_party : ""].filter(Boolean).join(" · ");
+    return `<option value="${p.id}">${esc(p.name)}${extra ? `（${esc(extra)}）` : ""}</option>`;
+  }).join("");
+
+  const defDate = ($("outDateFrom") && $("outDateFrom").value) || today();
+  openModal(`
+    <h3>线下优惠 / 价格折让 <button class="close" onclick="closeModal()">✕</button></h3>
+    <p class="hint" style="margin-bottom:12px;">
+      大客户线下议价/小刀专用：无需查找原出库单号，直接按「日期 + 商品」记一笔价格折让单。<b>不扣库存、不改成本、不虚增单数</b>，利润表、商品销售明细（均价/毛利率）、财务流水自动精准扣减。
+    </p>
+    <div class="pm-section">
+      <div class="pm-grid-3">
+        <div class="field pm-span-2">
+          <label>选择商品 *</label>
+          <select id="pdProd" class="searchable" onchange="pdRecalc()">${prodOpts}</select>
+        </div>
+        <div class="field">
+          <label>日期 *</label>
+          <input id="pdDate" type="date" value="${esc(defDate)}" />
+        </div>
+        <div class="field pm-span-3" style="margin-bottom:4px;">
+          <div class="seg" id="pdModeSeg" style="margin-bottom:0;">
+            <button type="button" class="seg-item active" data-mode="by_qty" onclick="pdSetMode('by_qty')">按件数算优惠</button>
+            <button type="button" class="seg-item" data-mode="total" onclick="pdSetMode('total')">直接填总优惠额</button>
+          </div>
+        </div>
+        <div class="field pd-qty-field">
+          <label>涉及件数（份/单）*</label>
+          <input id="pdQty" type="number" min="0.01" step="1" placeholder="如 50" oninput="pdRecalc()" />
+        </div>
+        <div class="field pd-qty-field">
+          <label>每件便宜（元）*</label>
+          <input id="pdPer" type="number" min="0.01" step="0.01" placeholder="如 2.00" oninput="pdRecalc()" />
+        </div>
+        <div class="field pd-total-field" style="display:none;">
+          <label>总优惠金额（元）*</label>
+          <input id="pdTotal" type="number" min="0.01" step="0.01" placeholder="如 100.00" oninput="pdRecalc()" />
+        </div>
+        <div class="field">
+          <label>客户名称（选填）</label>
+          <input id="pdCustomer" placeholder="如 大客户张总" />
+        </div>
+        <div class="field pm-span-3">
+          <label>备注（选填）</label>
+          <input id="pdRemark" placeholder="如 线下协商优惠 50 份每份便宜 2 元" />
+        </div>
+      </div>
+    </div>
+    <div id="pdSummary" class="alert ok" style="margin-bottom:10px;">请输入优惠金额查看入账预览</div>
+    <div id="pdMsg"></div>
+    <div class="modal-foot">
+      <button class="btn secondary" onclick="closeModal()">取消</button>
+      <button class="btn" id="pdSubmitBtn" onclick="submitPriceDiscount()">确认登记优惠</button>
+    </div>`);
+  bindSearchable($("modalBox"));
+  pdRecalc();
+}
+
+function pdSetMode(mode) {
+  __PD_MODE__ = mode;
+  document.querySelectorAll("#pdModeSeg .seg-item").forEach((b) =>
+    b.classList.toggle("active", b.dataset.mode === mode));
+  document.querySelectorAll(".pd-qty-field").forEach((el) => { el.style.display = mode === "by_qty" ? "" : "none"; });
+  document.querySelectorAll(".pd-total-field").forEach((el) => { el.style.display = mode === "total" ? "" : "none"; });
+  pdRecalc();
+}
+
+function pdComputeAmount() {
+  if (__PD_MODE__ === "by_qty") {
+    const q = Math.max(0, Number(($("pdQty") && $("pdQty").value) || 0));
+    const per = Math.max(0, Number(($("pdPer") && $("pdPer").value) || 0));
+    return { qty: q, per, amount: +(q * per).toFixed(2) };
+  }
+  const tot = Math.max(0, Number(($("pdTotal") && $("pdTotal").value) || 0));
+  return { qty: 0, per: 0, amount: +tot.toFixed(2) };
+}
+
+function pdRecalc() {
+  const box = $("pdSummary");
+  if (!box) return;
+  const { qty, per, amount } = pdComputeAmount();
+  if (amount <= 0) {
+    box.className = "alert warn";
+    box.innerHTML = __PD_MODE__ === "by_qty"
+      ? "请填写「涉及件数」和「每件便宜金额」，系统自动计算总优惠额"
+      : "请填写「总优惠金额」";
+    return;
+  }
+  box.className = "alert ok";
+  const detail = __PD_MODE__ === "by_qty" ? `（${fmtNum(qty)} 件 × 每件减 ${fmtMoney(per)}）` : "";
+  box.innerHTML = `将生成一笔 <b>优惠折让单</b>：冲减该商品销售收入 <b style="color:var(--red)">-${fmtMoney(amount)}</b>${detail}，库存与商品成本不变。`;
+}
+
+async function submitPriceDiscount() {
+  const pid = Number(($("pdProd") && $("pdProd").value) || 0);
+  const date = ($("pdDate") && $("pdDate").value) || "";
+  const customer = (($("pdCustomer") && $("pdCustomer").value) || "").trim();
+  const remark = (($("pdRemark") && $("pdRemark").value) || "").trim();
+  const { qty, per, amount } = pdComputeAmount();
+
+  if (!pid) { toast("请先选择商品"); return; }
+  if (!date) { toast("请选择日期"); return; }
+  if (amount <= 0) { toast("优惠金额必须大于 0"); return; }
+
+  const btn = $("pdSubmitBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
+  try {
+    const r = await api("/api/outbounds/price-discount", "POST", {
+      product_id: pid,
+      date,
+      discount_amount: amount,
+      qty,
+      per_unit_discount: per,
+      customer,
+      remark,
+    });
+    closeModal();
+    toast(`已登记优惠折让单 ${r.order.code}（冲减收入 -${fmtMoney(amount)}）`);
+    loadOutbounds();
+  } catch (e) {
+    if ($("pdMsg")) $("pdMsg").innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
+    toast("登记失败：" + e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "确认登记优惠"; }
+  }
+}
+
 /* ---------- 销售退货（红冲）：退回的货按原单结转成本回补库存，收入/成本反向冲减 ---------- */
 let RT_INFO = null;   // 当前退货弹窗的原单信息（行 + 已退 / 还能退）
 
@@ -1258,7 +1400,7 @@ function editOutboundInGroup(groupKey) {
     <div style="max-height:50vh;overflow:auto;">
       <table class="table"><thead><tr><th>单号</th><th>客户</th><th class="num">金额</th><th>日期</th><th></th></tr></thead><tbody>
       ${recs.map((o) => `<tr>
-        <td class="mono">${esc(o.code)}${payTag(o.pay_status)}${o.is_return ? ' <span class="badge expense">退货</span>' : ""}</td>
+        <td class="mono">${esc(o.code)}${payTag(o.pay_status)}${o.is_price_discount ? ' <span class="badge pack">优惠折让</span>' : (o.is_return ? ' <span class="badge expense">退货</span>' : "")}</td>
         <td>${esc(o.customer) || "—"}</td>
         <td class="num mono">${fmtMoney(o.final_amount != null ? o.final_amount : o.total_amount)}</td>
         <td>${esc(o.date)}</td>
