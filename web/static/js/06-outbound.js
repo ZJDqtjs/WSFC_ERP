@@ -99,7 +99,7 @@ function openSalePicker(inp) {
   openModal(`
     <h3>选择销售商品 <button class="close" onclick="closeModal()">✕</button></h3>
     <div class="toolbar" style="margin-bottom:10px;">
-      <input id="spSearch" placeholder="🔍 搜索商品名称 / 分类…（「；」任一命中，「：」同时命中）" oninput="renderSalePicker()" />
+      <input id="spSearch" placeholder="🔍 搜索商品名称 / 分类…（「；」任一命中，「：」同时命中，「#分类」按类型）" oninput="renderSalePicker()" />
       <select id="spType" onchange="renderSalePicker()"><option value="">全部类型</option><option value="order">订单商品</option><option value="stock">库存商品</option></select>
       <select id="spCat" class="searchable" onchange="renderSalePicker()"><option value="">全部分类</option>${cats.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}</select>
     </div>
@@ -111,7 +111,7 @@ function renderSalePicker() {
   const type = $("spType")?.value || "";
   const cat = $("spCat")?.value || "";
   const rows = saleProducts().filter((p) =>
-    searchHit(`${p.name} ${p.category || ""}`, kws) &&
+    searchHit(`${p.name} ${p.category || ""}`, kws, prodCatsOf(p)) &&
     (!type || p.product_type === type) &&
     (!cat || p.category === cat)
   );
@@ -321,7 +321,7 @@ function openPackItemPicker() {
   openModal(`
     <h3>选择关联出库物品 <button class="close" onclick="closeModal()">✕</button></h3>
     <div class="toolbar" style="margin-bottom:10px;">
-      <input id="ppSearch" placeholder="🔍 搜索商品名称 / 分类…（「；」任一命中，「：」同时命中）" oninput="renderPackItemPicker()" />
+      <input id="ppSearch" placeholder="🔍 搜索商品名称 / 分类…（「；」任一命中，「：」同时命中，「#分类」按类型）" oninput="renderPackItemPicker()" />
       <select id="ppCat" class="searchable" onchange="renderPackItemPicker()"><option value="">全部分类</option>${cats.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}</select>
     </div>
     <div class="sp-list" id="ppList" style="max-height:52vh;overflow-y:auto;"></div>`);
@@ -332,7 +332,7 @@ function renderPackItemPicker() {
   const kws = splitSearchKeywords($("ppSearch")?.value);
   const cat = $("ppCat")?.value || "";
   const rows = PRODUCTS.filter((p) => p.is_active
-    && searchHit(`${p.name || ""} ${p.category || ""}`, kws)
+    && searchHit(`${p.name || ""} ${p.category || ""}`, kws, p.category)
     && (!cat || p.category === cat));
   const list = $("ppList");
   if (!list) return;
@@ -471,42 +471,93 @@ function clearPreview() {
   if ($("outAdjust")) $("outAdjust").value = "";
   if ($("outFeeHint")) $("outFeeHint").textContent = "";
 }
-/* ---------- 货款回收：同一商品快速入库 + 按销售价出库，算这一笔的净利 ---------- */
+/* ---------- 货款回收 / 转卖：支持「从现有库存转卖（FIFO / 选入库批次 / 手填购入价）」与「现采现卖」 ---------- */
+let QR_MODE = "stock";         // "stock" 从现有库存转卖/回收 | "buy_sell" 现采现卖
+let QR_COST_MODE = "auto";     // "auto" FIFO | "batches" 选入库批次 | "custom" 手填实际购入价
+let QR_BATCH_DATA = null;      // /api/inbounds/batches 返回的数据
+let QR_FIFO_COST = null, QR_FIFO_WARN = "", QR_FIFO_KEY = "", QR_FIFO_FAILED = "", QR_FIFO_SEQ = 0, QR_PREVIEW_TIMER = null;
+
 async function openQuickRecovery() {
   try {
     if (!PRODUCTS.length) PRODUCTS = await api("/api/products");
   } catch (e) { toast("商品资料加载失败：" + e.message); return; }
-  const opts = PRODUCTS.filter((p) => p.is_active !== false)
-    .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "zh"))
+  const opts = PRODUCTS.filter((p) => p.is_active !== false && !["人工", "快递", "包材"].includes(p.category))
+    .sort((a, b) => {
+      const as = (a.product_type || "stock") === "stock" ? 0 : 1;
+      const bs = (b.product_type || "stock") === "stock" ? 0 : 1;
+      if (as !== bs) return as - bs;
+      return String(a.name || "").localeCompare(String(b.name || ""), "zh");
+    })
     .map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
   if (!opts) { toast("还没有可用的商品，请先到「商品资料」新增"); return; }
+
+  QR_MODE = "stock";
+  QR_COST_MODE = "auto";
+  QR_BATCH_DATA = null;
+  QR_FIFO_COST = null; QR_FIFO_WARN = ""; QR_FIFO_KEY = ""; QR_FIFO_FAILED = "";
+  $("modalBox").classList.add("wide");
+
   openModal(`
-    <h3>货款回收 <button class="close" onclick="closeModal()">✕</button></h3>
-    <div class="form-grid">
-      <div class="field"><label>日期 *</label><input id="qrDate" type="date" value="${today()}" /></div>
-      <div class="field"><label>商品 *</label><select id="qrProduct" class="searchable" onchange="qrProductChanged()">${opts}</select></div>
-      <div class="field"><label>单位</label><select id="qrUnit" onchange="qrUnitChanged()"></select></div>
-      <div class="field"><label>客户（出库单）</label><input id="qrCustomer" placeholder="可不填" /></div>
+    <h3>货款回收 / 库存转卖 <button class="close" onclick="closeModal()">✕</button></h3>
+    <div class="seg" id="qrModeSeg" style="margin-bottom:14px;">
+      <button type="button" class="seg-item active" data-mode="stock" onclick="qrSetMode('stock')">从现有库存转卖 / 回收</button>
+      <button type="button" class="seg-item" data-mode="buy_sell" onclick="qrSetMode('buy_sell')">现采现卖（先入库再出库）</button>
     </div>
-    <h4 class="block-title">入库（采购）</h4>
-    <div class="form-grid">
-      <div class="field"><label>数量 *</label><input id="qrInQty" type="number" step="any" min="0" value="1" oninput="qrInQtyChanged(this)" /><div class="field-hint">填 0 = 本次不采购，只卖现有库存（成本按库存 FIFO 算）</div></div>
-      <div class="field"><label>单价（元/单位）*</label><input id="qrInPrice" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /><div class="field-hint" id="qrInPriceHint"></div></div>
-      <div class="field"><label>运费</label><input id="qrInFreight" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
-      <div class="field"><label>装卸费</label><input id="qrInHandling" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
-      <div class="field"><label>调整（抹零/补整）</label><input id="qrInAdjust" type="number" step="any" placeholder="0.00" oninput="qrCalc()" /><div class="field-hint">正=多付给供应商，负=少付</div></div>
+
+    <div class="pm-section">
+      <div class="pm-sec-head">
+        <h4>基本信息</h4>
+        <span class="muted" id="qrStockChip" style="font-size:12.5px;"></span>
+      </div>
+      <div class="pm-grid-3">
+        <div class="field pm-span-2"><label>选择商品 *</label><select id="qrProduct" class="searchable" onchange="qrProductChanged()">${opts}</select></div>
+        <div class="field"><label>日期 *</label><input id="qrDate" type="date" value="${today()}" /></div>
+        <div class="field"><label>单位 *</label><select id="qrUnit" onchange="qrUnitChanged()"></select></div>
+        <div class="field pm-span-2"><label>买家 / 客户（选填）</label><input id="qrCustomer" placeholder="如：同行批发商 / 某大客户（退回时可在出库单直接点退货）" /></div>
+      </div>
     </div>
-    <h4 class="block-title">出库（销售）</h4>
-    <div class="form-grid">
-      <div class="field"><label>数量 *</label><input id="qrOutQty" type="number" step="any" min="0" value="1" oninput="this.dataset.touched='1';qrCalc()" /></div>
-      <div class="field"><label>单价（元/单位）*</label><input id="qrOutPrice" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
-      <div class="field"><label>运费</label><input id="qrOutFreight" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
-      <div class="field"><label>装卸费</label><input id="qrOutHandling" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
-      <div class="field"><label>手续费</label><input id="qrOutFee" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
-      <div class="field"><label>调整（抹零/补整）</label><input id="qrOutAdjust" type="number" step="any" placeholder="0.00" oninput="qrCalc()" /><div class="field-hint">正=加收，负=抹零</div></div>
+
+    <!-- 现采现卖专属：入库块 -->
+    <div class="pm-section" id="qrBuySection" style="display:none;">
+      <div class="pm-sec-head"><h4>本次采购入库</h4><span class="muted" id="qrInPriceHint" style="font-size:12px;"></span></div>
+      <div class="pm-grid-3">
+        <div class="field"><label>采购数量 *</label><input id="qrInQty" type="number" step="any" min="0" value="1" oninput="qrInQtyChanged(this)" /></div>
+        <div class="field"><label>采购单价（元/单位）*</label><input id="qrInPrice" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
+        <div class="field"><label>入库运费</label><input id="qrInFreight" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
+        <div class="field"><label>入库装卸费</label><input id="qrInHandling" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
+        <div class="field"><label>入库调整（抹零/补整）</label><input id="qrInAdjust" type="number" step="any" placeholder="正=多付 / 负=少付" oninput="qrCalc()" /></div>
+      </div>
     </div>
+
+    <!-- 出库转卖与成本口径 -->
+    <div class="pm-section">
+      <div class="pm-sec-head">
+        <h4>转卖 / 回收出库</h4>
+        <div class="seg" id="qrCostSeg" style="margin-bottom:0;">
+          <button type="button" class="seg-item active" data-cm="auto" onclick="qrSetCostMode('auto')">自动 FIFO 成本</button>
+          <button type="button" class="seg-item" data-cm="batches" onclick="qrSetCostMode('batches')">选入库批次</button>
+          <button type="button" class="seg-item" data-cm="custom" onclick="qrSetCostMode('custom')">手填实际购入价</button>
+        </div>
+      </div>
+      <div class="pm-grid-3">
+        <div class="field"><label>出库数量 *</label><input id="qrOutQty" type="number" step="any" min="0" value="1" oninput="this.dataset.touched='1';qrCalc()" /></div>
+        <div class="field"><label>转卖 / 回收单价（元/单位）*</label><input id="qrOutPrice" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
+        <div class="field" id="qrCustomCostWrap" style="display:none;">
+          <label>实际购入单价（元/单位）*</label>
+          <input id="qrCustomCost" type="number" step="any" min="0" placeholder="锁定本次成本" oninput="qrCalc()" />
+        </div>
+        <div class="field"><label>出库运费</label><input id="qrOutFreight" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
+        <div class="field"><label>出库装卸费</label><input id="qrOutHandling" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
+        <div class="field"><label>手续费 / 杂费</label><input id="qrOutFee" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
+        <div class="field"><label>抹零 / 补整</label><input id="qrOutAdjust" type="number" step="any" placeholder="正=加收 / 负=抹零" oninput="qrCalc()" /></div>
+      </div>
+      <div id="qrBatchBox" style="display:none;margin-top:10px;"></div>
+    </div>
+
+    <div class="stat-grid" id="qrKpi" style="margin-bottom:12px;"></div>
+
     <div class="field">
-      <label>备注</label>
+      <label>备注 / 凭证附件</label>
       <textarea id="qrRemark" rows="2" placeholder="可选；可直接 Ctrl+V 粘贴图片 / 附件" onpaste="pasteRemarkFiles('qrRemark', event)"></textarea>
       <div class="attach-bar">
         <button type="button" class="btn sm secondary" onclick="$('qrRemarkFile').click()"><svg class="ic"><use href="#i-paperclip"/></svg> 图片 / 附件</button>
@@ -515,30 +566,140 @@ async function openQuickRecovery() {
       </div>
       <div class="attach-list" id="qrRemarkFiles"></div>
     </div>
-    <div class="alert ok" id="qrProfit" style="margin-top:12px;">净利 ¥0.00</div>
-    <div class="toolbar" style="justify-content:flex-end;margin-top:12px;">
+
+    <div class="modal-foot">
       <button class="btn secondary" onclick="closeModal()">取消</button>
-      <button class="btn" onclick="submitQuickRecovery()">确认回收</button>
+      <button class="btn" id="qrSubmitBtn" onclick="submitQuickRecovery()">确认回收出库</button>
     </div>`);
-  clearRemarkField("qrRemark");   // 每次打开清空上一次的备注附件
-  QR_FIFO_COST = null; QR_FIFO_WARN = ""; QR_FIFO_KEY = ""; QR_FIFO_FAILED = "";
+  clearRemarkField("qrRemark");
+  bindSearchable($("modalBox"));
   const sel = $("qrProduct");
-  if (sel) sel.dispatchEvent(new Event("change", { bubbles: true }));   // 初值同步到搜索框 + 带出单位
+  if (sel) sel.dispatchEvent(new Event("change", { bubbles: true }));
   else qrProductChanged();
 }
+
 function qrNum(id) { return parseFloat($(id)?.value) || 0; }
-/* 入库数量为 0（只卖旧库存）时，成本要按库存 FIFO 实算：用出库预览接口取真实成本 */
-let QR_FIFO_COST = null, QR_FIFO_WARN = "", QR_FIFO_KEY = "", QR_FIFO_FAILED = "", QR_FIFO_SEQ = 0, QR_PREVIEW_TIMER = null;
+
+function qrSetMode(mode) {
+  QR_MODE = mode;
+  document.querySelectorAll("#qrModeSeg .seg-item").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+  if ($("qrBuySection")) $("qrBuySection").style.display = mode === "buy_sell" ? "" : "none";
+  if ($("qrCostSeg")) $("qrCostSeg").style.display = mode === "stock" ? "" : "none";
+  if (mode === "buy_sell") {
+    if ($("qrCustomCostWrap")) $("qrCustomCostWrap").style.display = "none";
+    if ($("qrBatchBox")) $("qrBatchBox").style.display = "none";
+  } else {
+    qrSetCostMode(QR_COST_MODE);
+  }
+  qrCalc();
+}
+
+function qrSetCostMode(cm) {
+  QR_COST_MODE = cm;
+  document.querySelectorAll("#qrCostSeg .seg-item").forEach((b) => b.classList.toggle("active", b.dataset.cm === cm));
+  if ($("qrCustomCostWrap")) $("qrCustomCostWrap").style.display = cm === "custom" ? "" : "none";
+  if ($("qrBatchBox")) $("qrBatchBox").style.display = cm === "batches" ? "" : "none";
+  if (cm === "custom" && $("qrCustomCost") && !$("qrCustomCost").value && QR_BATCH_DATA) {
+    const unitPrice = qrConvertDuPrice(QR_BATCH_DATA.avg_cost_du || 0);
+    if (unitPrice > 0) $("qrCustomCost").value = +unitPrice.toFixed(4);
+  }
+  if (cm === "batches") qrRenderBatches();
+  qrCalc();
+}
+
+function qrConvertDuPrice(pricePerDu) {
+  const p = PRODUCTS.find((x) => x.id === +(($("qrProduct") || {}).value || 0));
+  if (!p) return pricePerDu;
+  const du = p.default_unit || p.base_unit;
+  const curU = ($("qrUnit") && $("qrUnit").value) || du;
+  const fDu = (p.conversions || {})[du] || 1;
+  const fCur = (p.conversions || {})[curU] || 1;
+  return pricePerDu * (fCur / fDu);
+}
+
+async function qrLoadBatches() {
+  const pid = +(($("qrProduct") || {}).value || 0);
+  if (!pid) { QR_BATCH_DATA = null; return; }
+  try {
+    const d = await api(`/api/inbounds/batches?product_id=${pid}`);
+    QR_BATCH_DATA = d;
+    if ($("qrStockChip")) {
+      $("qrStockChip").innerHTML = `当前库存 <b>${fmtNum(d.stock_du)} ${esc(d.default_unit)}</b> · 库存均价 <b>${fmtMoney(d.avg_cost_du)}/${esc(d.default_unit)}</b>`;
+    }
+    if (QR_COST_MODE === "batches") qrRenderBatches();
+    if (QR_COST_MODE === "custom" && $("qrCustomCost") && !$("qrCustomCost").value && d.avg_cost_du > 0) {
+      $("qrCustomCost").value = +qrConvertDuPrice(d.avg_cost_du).toFixed(4);
+    }
+    qrCalc();
+  } catch (e) {
+    QR_BATCH_DATA = null;
+    if ($("qrStockChip")) $("qrStockChip").textContent = "";
+  }
+}
+
+function qrRenderBatches() {
+  const box = $("qrBatchBox");
+  if (!box) return;
+  const d = QR_BATCH_DATA;
+  const list = (d && d.batches) || [];
+  if (!list.length) {
+    box.innerHTML = `<div class="alert warn">该商品暂无入库批次记录，请切换为「手填实际购入价」或「自动 FIFO 成本」。</div>`;
+    return;
+  }
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+      <span class="muted" style="font-size:12px;">勾选本次转卖对应的入库批次（支持跨多批勾选），系统自动按勾选批次加权计算真实购入价</span>
+      <span id="qrBatchPickedHint" style="font-size:12.5px;font-weight:600;color:var(--primary);"></span>
+    </div>
+    <div class="table-wrap" style="max-height:190px;overflow:auto;">
+      <table>
+        <thead><tr>
+          <th style="width:34px;"></th>
+          <th>入库日期</th>
+          <th>入库单号</th>
+          <th>供应商</th>
+          <th class="num">入库量</th>
+          <th class="num">到岸单价</th>
+        </tr></thead>
+        <tbody>${list.map((b) => `<tr>
+          <td><input type="checkbox" class="qr-batch-ck" data-qty-du="${b.remain_du || b.quantity}" data-price-du="${b.landed_per_du}" data-code="${esc(b.code)}" onchange="qrCalc()" /></td>
+          <td class="mono">${esc(b.date)}</td>
+          <td class="mono">${esc(b.code)}</td>
+          <td>${esc(b.supplier || "—")}</td>
+          <td class="num mono">${fmtNum(b.quantity)} ${esc(b.unit)}</td>
+          <td class="num mono"><b>${fmtMoney(b.landed_unit_price)}</b>/${esc(b.unit)}</td>
+        </tr>`).join("")}</tbody>
+      </table>
+    </div>`;
+}
+
+function qrSelectedBatchUnitPrice() {
+  const cks = [...document.querySelectorAll("#qrBatchBox .qr-batch-ck:checked")];
+  if (!cks.length) return { count: 0, unitPrice: null, codes: [] };
+  let sumQ = 0, sumVal = 0;
+  const codes = [];
+  cks.forEach((ck) => {
+    const q = Math.max(0.0001, Number(ck.dataset.qtyDu) || 1);
+    const pDu = Number(ck.dataset.priceDu) || 0;
+    sumQ += q;
+    sumVal += q * pDu;
+    if (ck.dataset.code) codes.push(ck.dataset.code);
+  });
+  const avgDu = sumQ > 0 ? sumVal / sumQ : 0;
+  return { count: cks.length, unitPrice: +qrConvertDuPrice(avgDu).toFixed(4), codes };
+}
+
 function qrFifoKey() {
   const p = PRODUCTS.find((x) => x.id === +(($("qrProduct") || {}).value || 0));
   const unit = ($("qrUnit") || {}).value || "";
   const qty = qrNum("qrOutQty");
   return (p && unit && qty > 0) ? `${p.id}|${unit}|${qty}` : "";
 }
+
 function qrScheduleFifoCost() {
   const key = qrFifoKey();
-  if (key === QR_FIFO_KEY && QR_FIFO_COST != null) return;   // 同输入已算过，别重复请求
-  if (key && key === QR_FIFO_FAILED) return;                // 失败过就不自动重试，改输入再试
+  if (key === QR_FIFO_KEY && QR_FIFO_COST != null) return;
+  if (key && key === QR_FIFO_FAILED) return;
   clearTimeout(QR_PREVIEW_TIMER);
   QR_FIFO_KEY = key;
   QR_FIFO_COST = null;
@@ -566,22 +727,30 @@ function qrScheduleFifoCost() {
       QR_FIFO_FAILED = key;
       qrCalc();
     }
-  }, 300);
+  }, 260);
 }
+
 function qrProductChanged() {
   const p = PRODUCTS.find((x) => x.id === +(($("qrProduct") || {}).value || 0));
   const unit = p ? (p.default_unit || p.base_unit || "kg") : "kg";
   const html = p ? unitOptions(p, unit) : "";
   $("qrUnit").innerHTML = html || `<option value="${esc(unit)}">${esc(unit)}</option>`;
+  if ($("qrCustomCost")) $("qrCustomCost").value = "";
+  QR_FIFO_KEY = ""; QR_FIFO_COST = null; QR_FIFO_FAILED = "";
   qrFillInPrice();
+  qrLoadBatches();
   qrCalc();
 }
-/** 换单位：和入库页一样按新单位重新带出价格（最近入库价 → 参考成本） */
+
 function qrUnitChanged() {
+  if ($("qrCustomCost") && QR_BATCH_DATA && QR_BATCH_DATA.avg_cost_du > 0) {
+    $("qrCustomCost").value = +qrConvertDuPrice(QR_BATCH_DATA.avg_cost_du).toFixed(4);
+  }
+  QR_FIFO_KEY = ""; QR_FIFO_COST = null; QR_FIFO_FAILED = "";
   qrFillInPrice();
   qrCalc();
 }
-/** 入库单价自动带出：优先最近一次入库价（按所选单位换算），没有则用参考成本；可手改 */
+
 function qrFillInPrice() {
   const p = PRODUCTS.find((x) => x.id === +(($("qrProduct") || {}).value || 0));
   const inp = $("qrInPrice");
@@ -595,75 +764,129 @@ function qrFillInPrice() {
   const hint = $("qrInPriceHint");
   if (hint) {
     hint.textContent = lastBase > 0
-      ? `最近入库价 ¥${fmtNum(per(lastBase))}/${unit}（${p.last_in_date || "—"}），可改`
-      : (refBase > 0 ? `按参考成本 ¥${fmtNum(per(refBase))}/${unit} 填入，可改` : "还没入库过、也没设参考成本，请手动填");
+      ? `最近入库价 ¥${fmtNum(per(lastBase))}/${unit}（${p.last_in_date || "—"}）`
+      : (refBase > 0 ? `参考成本 ¥${fmtNum(per(refBase))}/${unit}` : "暂无历史进价，请手填");
   }
 }
-/** 入库数量改动时，出库数量跟着同步（用户手动改过出库数量后就不再联动） */
+
 function qrInQtyChanged(inp) {
   const out = $("qrOutQty");
   if (out && out.dataset.touched !== "1") out.value = inp.value;
   qrCalc();
 }
+
 function qrCalc() {
-  const inQty = qrNum("qrInQty"), inPrice = qrNum("qrInPrice");
-  const inFreight = qrNum("qrInFreight"), inHandling = qrNum("qrInHandling");
-  const inAdjust = qrNum("qrInAdjust");   // 入库抹零/补整：正=多付，负=少付
+  const kpi = $("qrKpi");
+  if (!kpi) return;
+  const unit = ($("qrUnit") && $("qrUnit").value) || "";
   const outQty = qrNum("qrOutQty"), outPrice = qrNum("qrOutPrice");
-  const outAdjust = qrNum("qrOutAdjust"); // 出库抹零/补整：正=加收，负=抹零
+  const outAdjust = qrNum("qrOutAdjust");
   const outFees = qrNum("qrOutFreight") + qrNum("qrOutHandling") + qrNum("qrOutFee");
-  const revenue = outQty * outPrice;
-  const box = $("qrProfit");
-  if (!box) return;
-  if (inQty > 0) {
-    // 有本次采购：成本按本批到岸价算，并作废「只卖旧库存」的 FIFO 预览结果
-    QR_FIFO_KEY = ""; QR_FIFO_COST = null; QR_FIFO_WARN = ""; QR_FIFO_FAILED = "";
-    const purchase = inQty * inPrice + inFreight + inHandling;
-    const landed = purchase / inQty;
-    const net = revenue + outAdjust - outQty * landed - outFees - inAdjust;
-    box.innerHTML = `净利 <b style="font-size:18px;">${fmtMoney(net)}</b>`
-      + `<span class="muted" style="margin-left:10px;">出库收入净额 ${fmtMoney(revenue + outAdjust)} − 入库成本净额 ${fmtMoney(outQty * landed + inAdjust)} − 出库费用 ${fmtMoney(outFees)}</span>`;
-    return;
+  const revNet = +(outQty * outPrice + outAdjust).toFixed(2);
+
+  let costAmt = null, costSub = "", extraInAdj = 0;
+  if (QR_MODE === "buy_sell") {
+    const inQty = qrNum("qrInQty"), inPrice = qrNum("qrInPrice");
+    const inFreight = qrNum("qrInFreight"), inHandling = qrNum("qrInHandling");
+    extraInAdj = qrNum("qrInAdjust");
+    if (inQty > 0) {
+      const landed = (inQty * inPrice + inFreight + inHandling) / inQty;
+      costAmt = +(outQty * landed).toFixed(2);
+      costSub = `本批到岸价 ${fmtMoney(landed)}/${unit}`;
+    } else {
+      costAmt = 0;
+      costSub = "请填写采购数量";
+    }
+  } else if (QR_COST_MODE === "custom") {
+    const cu = qrNum("qrCustomCost");
+    costAmt = +(outQty * cu).toFixed(2);
+    costSub = `锁定购入价 ${fmtMoney(cu)}/${unit}`;
+  } else if (QR_COST_MODE === "batches") {
+    const picked = qrSelectedBatchUnitPrice();
+    const h = $("qrBatchPickedHint");
+    if (picked.count > 0 && picked.unitPrice != null) {
+      costAmt = +(outQty * picked.unitPrice).toFixed(2);
+      costSub = `已选 ${picked.count} 批 · 加权 ${fmtMoney(picked.unitPrice)}/${unit}`;
+      if (h) h.textContent = `已选 ${picked.count} 批，加权购入价 ${fmtMoney(picked.unitPrice)}/${unit}`;
+    } else {
+      costAmt = null;
+      costSub = "请在上方勾选入库批次";
+      if (h) h.textContent = "请勾选至少 1 个入库批次";
+    }
+  } else {
+    qrScheduleFifoCost();
+    costAmt = QR_FIFO_COST;
+    costSub = QR_FIFO_COST == null ? (QR_FIFO_FAILED ? "预览失败" : "按 FIFO 计算中…") : "系统 FIFO 结转";
   }
-  // 入库为 0：只卖现有库存，成本按库存 FIFO 预览
-  qrScheduleFifoCost();
-  if (QR_FIFO_COST == null) {
-    box.innerHTML = `净利 <b style="font-size:18px;">${QR_FIFO_FAILED ? "—" : "计算中…"}</b>`
-      + `<span class="muted" style="margin-left:10px;">入库填 0：按库存 FIFO 成本计算；${esc(QR_FIFO_WARN)}</span>`;
-    return;
-  }
-  const net = revenue + outAdjust - QR_FIFO_COST - outFees;
-  box.innerHTML = `净利 <b style="font-size:18px;">${fmtMoney(net)}</b>`
-    + `<span class="muted" style="margin-left:10px;">出库收入净额 ${fmtMoney(revenue + outAdjust)} − 出库成本(FIFO) ${fmtMoney(QR_FIFO_COST)} − 出库费用 ${fmtMoney(outFees)}</span>`
-    + (QR_FIFO_WARN ? `<div class="muted" style="font-size:11px;color:var(--amber);">⚠ ${esc(QR_FIFO_WARN)}</div>` : "");
+
+  const net = costAmt != null ? +(revNet - costAmt - outFees - extraInAdj).toFixed(2) : null;
+  kpi.innerHTML = `
+    <div class="stat blue"><div class="label">转卖 / 回收收入</div><div class="value">${fmtMoney(revNet)}</div><div class="sub">${fmtNum(outQty)} ${esc(unit)} × ${fmtMoney(outPrice)}${outAdjust ? ` (调 ${fmtMoney(outAdjust)})` : ""}</div></div>
+    <div class="stat amber"><div class="label">结转购入成本</div><div class="value">${costAmt != null ? fmtMoney(costAmt) : "—"}</div><div class="sub">${esc(costSub)}</div></div>
+    <div class="stat"><div class="label">费用合计</div><div class="value">${fmtMoney(outFees + extraInAdj)}</div><div class="sub">运费/装卸/手续费</div></div>
+    <div class="stat ${net == null ? "" : (net >= 0 ? "green" : "red")}"><div class="label">预计净利</div><div class="value">${net != null ? fmtMoney(net) : "—"}</div><div class="sub">收入 − 成本 − 费用</div></div>`;
 }
+
 async function submitQuickRecovery() {
   const p = PRODUCTS.find((x) => x.id === +(($("qrProduct") || {}).value || 0));
   if (!p) { toast("请选择商品"); return; }
   const date = $("qrDate").value || today();
   const unit = $("qrUnit").value;
-  const inQty = qrNum("qrInQty"), outQty = qrNum("qrOutQty");
+  const outQty = qrNum("qrOutQty");
   if (!unit) { toast("请选择单位"); return; }
-  if (inQty < 0 || outQty <= 0) { toast("出库数量要大于 0；入库数量可填 0（只卖现有库存）"); return; }
-  if (inQty > 0 && outQty > inQty + 1e-9) { toast("出库数量不能大于本次入库数量"); return; }
+  if (outQty <= 0) { toast("出库数量要大于 0"); return; }
+
+  let inQty = 0, costMode = "auto", costUnitPrice = null, extraNote = "";
+  if (QR_MODE === "buy_sell") {
+    inQty = qrNum("qrInQty");
+    if (inQty <= 0) { toast("「现采现卖」模式请填写采购数量；若卖现有库存请切回「从现有库存转卖」"); return; }
+    if (outQty > inQty + 1e-9) { toast("出库数量不能大于本次采购数量"); return; }
+  } else {
+    costMode = QR_COST_MODE;
+    if (costMode === "custom") {
+      const cu = qrNum("qrCustomCost");
+      if (cu < 0 || $("qrCustomCost").value === "") { toast("请填写实际购入单价"); return; }
+      costUnitPrice = cu;
+      extraNote = `[指定购入价 ¥${cu}/${unit}]`;
+    } else if (costMode === "batches") {
+      const picked = qrSelectedBatchUnitPrice();
+      if (!picked.count || picked.unitPrice == null) { toast("请至少勾选 1 个入库批次"); return; }
+      costUnitPrice = picked.unitPrice;
+      extraNote = `[按批次 ${picked.codes.slice(0, 3).join("/")}${picked.codes.length > 3 ? "等" : ""} 均价 ¥${picked.unitPrice}/${unit}]`;
+    }
+  }
+
+  const baseRmk = remarkValue("qrRemark");
+  const finalRmk = [extraNote, baseRmk].filter(Boolean).join(" ");
+  const btn = $("qrSubmitBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
   try {
     const r = await api("/api/outbounds/quick-recovery", "POST", {
       date, product_id: p.id, unit,
-      in_quantity: inQty, in_price: qrNum("qrInPrice"),
-      in_freight: qrNum("qrInFreight"), in_handling: qrNum("qrInHandling"), in_adjust: qrNum("qrInAdjust"),
+      in_quantity: inQty,
+      in_price: QR_MODE === "buy_sell" ? qrNum("qrInPrice") : 0,
+      in_freight: QR_MODE === "buy_sell" ? qrNum("qrInFreight") : 0,
+      in_handling: QR_MODE === "buy_sell" ? qrNum("qrInHandling") : 0,
+      in_adjust: QR_MODE === "buy_sell" ? qrNum("qrInAdjust") : 0,
       out_quantity: outQty, out_price: qrNum("qrOutPrice"),
       out_freight: qrNum("qrOutFreight"), out_handling: qrNum("qrOutHandling"), out_fee: qrNum("qrOutFee"),
       out_adjust: qrNum("qrOutAdjust"),
       customer: ($("qrCustomer").value || "").trim(),
-      remark: remarkValue("qrRemark"),
+      remark: finalRmk,
+      cost_mode: costMode,
+      cost_unit_price: costUnitPrice,
     });
     closeModal();
     clearRemarkField("qrRemark");
     const warns = (r.warnings || []).length ? `\n⚠ ${r.warnings.join("；")}` : "";
-    const inTip = r.inbound_code ? `入库 ${r.inbound_code} / ` : "（只出库）";
-    toast(`货款回收已入账：${inTip}出库 ${r.outbound_code}，净利 ${fmtMoney(r.net_profit)}${warns}`, 4200);
+    const inTip = r.inbound_code ? `入库 ${r.inbound_code} / ` : "";
+    toast(`已入账：${inTip}出库 ${r.outbound_code}，净利 ${fmtMoney(r.net_profit)}${warns}`, 4200);
     loadOutbounds(); loadInbounds(); loadStock();
-  } catch (e) { toast("货款回收失败：" + e.message); }
+  } catch (e) {
+    toast("货款回收失败：" + e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "确认回收出库"; }
+  }
 }
 async function submitOutbound() {
   const lines = collectSaleLines();
@@ -712,14 +935,18 @@ async function loadOutbounds() {
       rows.push({ _group: false, rec: o });
     }
   }
+  const outCats = (o) => (o.lines || [])
+    .filter((l) => l.line_type === "sale")
+    .flatMap((l) => prodCatsOf(l.product_id, l.product_name));
+  const grpCats = (g) => (g.records || []).flatMap(outCats);
   for (const [key, recs] of groups) {
     const g = buildOutGroup(recs);
-    if (searchHit([g.code, g.customer, g.date].join(" "), kws)) rows.push({ _group: true, g });
+    if (searchHit([g.code, g.customer, g.date].join(" "), kws, grpCats(g))) rows.push({ _group: true, g });
   }
-  // 兼容旧筛选：进一步按单号/客户过滤（批次行存储成员以支持检索）
+  // 兼容旧筛选：进一步按单号/客户/商品分类过滤（批次行存储成员以支持检索）
   if (kws.length) rows = rows.filter((r) => r._group
-    ? (r.g.records || []).some((o) => searchHit([o.code, o.customer].join(" "), kws))
-    : searchHit([r.rec.code, r.rec.customer].join(" "), kws));
+    ? (r.g.records || []).some((o) => searchHit([o.code, o.customer].join(" "), kws, outCats(o)))
+    : searchHit([r.rec.code, r.rec.customer].join(" "), kws, outCats(r.rec)));
   const t = $("outTable");
   // 提供可排序的统一字段
   const sortable = rows.map((r) => r._group
@@ -1192,8 +1419,8 @@ function renderOutGroup() {
   const rows = OUT_GROUP;
   const kws = splitSearchKeywords($("ogSearch")?.value);
   const t = $("ogTable");
-  // 销售商品可额外按出库方式筛：输入「代发」/「库存」即可筛出对应商品
-  const kwHit = (a, extra = "") => searchHit(`${a.name} ${extra}`, kws);
+  // 销售商品可额外按出库方式筛：输入「代发」/「库存」即可筛出对应商品，支持 #分类
+  const kwHit = (a, extra = "") => searchHit(`${a.name} ${extra}`, kws, prodCatsOf(a.product_id, a.name));
   const aggSale = outAggBy(rows, "sale").filter((a) => kwHit(a, a.is_dropship ? "代发 外发" : "库存出库"));
   const aggPack = outAggBy(rows, "pack").filter((a) => kwHit(a));
   const aggLabor = outAggBy(rows, "labor").filter((a) => kwHit(a));

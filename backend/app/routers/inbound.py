@@ -9,6 +9,7 @@ from ..auth import get_current_user
 from ..database import get_db
 from ..models import FinanceRecord, Inbound, OtherExpense, Product, StockMovement, User
 from ..services import (
+    create_cross_purchase_return,
     create_inbound,
     create_purchase_return,
     inbound_edit_impact,
@@ -304,6 +305,137 @@ def create_inbound_api(data: InboundIn, db: Session = Depends(get_db), user: Use
     if info:
         out["pending_fee"] = info
     return out
+
+
+class CrossPurchaseReturnIn(BaseModel):
+    """跨批次采购退货（退次货给供应商，不受单张入库单数量限制）。"""
+
+    product_id: int
+    unit: str
+    quantity: float
+    unit_price: float = 0.0
+    date: str
+    supplier: str = ""
+    remark: str = ""
+    cost_mode: str = "auto"           # auto=FIFO | custom=手填原购入价 | batches=勾选批次加权原进价
+    cost_unit_price: float | None = None
+
+
+@router.get("/batches")
+def list_product_batches(
+    product_id: int,
+    limit: int = 40,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """查询某商品近期入库批次（供「货款回收/转卖」与「跨批采购退货」挑选批次、核算真实进价）。"""
+    p = db.get(Product, product_id)
+    if not p:
+        raise HTTPException(404, "商品不存在")
+    du = p.default_unit or p.base_unit or ""
+    du_factor = float((p.conversions or {}).get(du) or 1.0) or 1.0
+    ret_map = _returned_map(db)
+    rows = db.execute(
+        select(Inbound)
+        .where(
+            Inbound.product_id == product_id,
+            Inbound.is_return.is_(False),
+            Inbound.quantity_base > 0,
+        )
+        .order_by(Inbound.date.desc(), Inbound.id.desc())
+        .limit(max(1, min(int(limit or 40), 100)))
+    ).scalars().all()
+
+    batches = []
+    for r in rows:
+        qty = float(r.quantity or 0.0)
+        if qty <= 0:
+            continue
+        returned = float(ret_map.get(r.id, 0.0))
+        remain = max(0.0, round(qty - returned, 4))
+        landed_total = (
+            float(r.total_amount or 0.0)
+            + float(r.freight or 0.0)
+            + float(r.handling or 0.0)
+            + float(r.fee or 0.0)
+            - float(r.compensation or 0.0)
+        )
+        # 换算到商品默认单位下的单价，方便跨单位批次统一加权
+        f_row = inbound_unit_factor(p, r) or 1.0
+        qty_du = round((float(r.quantity_base or 0.0)) / du_factor, 4)
+        remain_du = round(remain * f_row / du_factor, 4)
+        landed_per_row_unit = round(landed_total / qty, 4)
+        landed_per_du = round(landed_total / qty_du, 4) if qty_du > 0 else landed_per_row_unit
+        batches.append({
+            "id": r.id,
+            "code": r.code,
+            "date": r.date,
+            "supplier": r.supplier or "",
+            "unit": r.unit,
+            "quantity": round(qty, 4),
+            "returned": round(returned, 4),
+            "remain": remain,
+            "remain_du": remain_du,
+            "unit_price": round(float(r.unit_price or 0.0), 4),
+            "landed_unit_price": landed_per_row_unit,
+            "landed_per_du": landed_per_du,
+            "total_amount": round(landed_total, 2),
+        })
+
+    stock_du = round(float(p.stock or 0.0) / du_factor, 4)
+    avg_cost_du = round(float(p.avg_cost or 0.0) * du_factor, 4)
+    return {
+        "product_id": p.id,
+        "product_name": p.name,
+        "base_unit": p.base_unit,
+        "default_unit": du,
+        "conversions": p.conversions or {},
+        "stock_du": stock_du,
+        "avg_cost_du": avg_cost_du,
+        "batches": batches,
+    }
+
+
+@router.post("/purchase-return")
+def create_cross_purchase_return_api(
+    data: CrossPurchaseReturnIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """跨批次采购退货（退次货给供应商，可跨多张入库单退 100kg 并指定真实购入成本）。"""
+    date = (data.date or "").strip()
+    if not DATE_RE.match(date):
+        raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+    use_cost = (
+        (data.cost_mode or "auto") in ("custom", "batches")
+        and data.cost_unit_price is not None
+        and float(data.cost_unit_price) >= 0
+    )
+    try:
+        rec, cost_amt = create_cross_purchase_return(
+            db,
+            product_id=data.product_id,
+            unit=data.unit,
+            quantity=data.quantity,
+            unit_price=data.unit_price,
+            date=date,
+            operator=user.name,
+            supplier=data.supplier,
+            remark=data.remark,
+            cost_unit_price=float(data.cost_unit_price) if use_cost else None,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.commit()
+    db.refresh(rec)
+    refund = round(abs(float(rec.total_amount or 0.0)), 2)
+    return {
+        "ok": True,
+        "order": _to_dict(rec),
+        "refund_amount": refund,
+        "cost_amount": cost_amt,
+        "loss_amount": round(cost_amt - refund, 2),
+    }
 
 
 @router.get("/{rid}/returnable")

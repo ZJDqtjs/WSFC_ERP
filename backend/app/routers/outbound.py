@@ -122,6 +122,9 @@ class QuickRecoveryIn(BaseModel):
     customer: str = ""
     # 备注（纯文本 + 附件 /uploads/xxx，与其它单据备注同一格式）：同时带到入库单和出库单
     remark: str = ""
+    # 现有库存回收/转卖时的成本口径：auto=FIFO | custom=手填购入单价 | batches=勾选批次加权购入单价
+    cost_mode: str = "auto"
+    cost_unit_price: float | None = None
 
 
 class ReturnLineIn(BaseModel):
@@ -259,13 +262,21 @@ def quick_recovery(data: QuickRecoveryIn, db: Session = Depends(get_db), user: U
                 "fee": 0.0, "date": data.date, "remark": in_remark, "pay_status": "paid",
                 "adjust_amount": data.in_adjust,
             }, operator=user.name)
+        use_locked_cost = (
+            data.in_quantity <= 0
+            and (data.cost_mode or "auto") in ("custom", "batches")
+            and data.cost_unit_price is not None
+            and float(data.cost_unit_price) >= 0
+        )
+        locked_cogs = round(data.out_quantity * float(data.cost_unit_price), 2) if use_locked_cost else None
         out_rec, warnings = create_outbound(db, {
             "customer": data.customer, "operator": user.name, "date": data.date,
             "remark": out_remark,
             "lines": [{"product_id": data.product_id, "unit": data.unit,
                        "quantity": data.out_quantity, "price": data.out_price,
-                       # 有本次入库才按本批结转；只卖旧库存时按正常 FIFO
-                       "latest_batch": data.in_quantity > 0}],
+                       # 有本次入库才按本批结转；只卖旧库存时可按指定购入价锁价，否则走 FIFO
+                       "latest_batch": data.in_quantity > 0,
+                       "locked_cogs": locked_cogs}],
             "pack_lines": [], "pack_fee_total": out_fees, "auto_express": False,
             # 出库费用（运费/装卸/手续费）记成一笔「货款回收费用」，别混进人工打包费
             "fee_category": "货款回收费用",
