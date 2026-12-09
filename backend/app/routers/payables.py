@@ -32,7 +32,7 @@ from ..models import (
     User,
     WarehouseIn,
 )
-from ..services import pay_due
+from ..services import pay_due, product_category_map
 
 router = APIRouter(prefix="/api", tags=["payables"])
 
@@ -555,12 +555,14 @@ def list_dropship_bills(
         if not g["sale_price"]:
             g["sale_price"] = round(b.sale_price or 0.0, 4)
 
+    cat_map = product_category_map(db)
     out: list[dict] = []
     for (pid, spec, unit, day), g in groups.items():
         qty = round(g["quantity"], 4)
         out.append({
             "product_id": pid,
             "product_name": g["product_name"],
+            "category": cat_map.get(pid, ""),
             "spec": spec,
             "unit": unit,
             "date": day,
