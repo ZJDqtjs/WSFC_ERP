@@ -387,20 +387,36 @@ function fmtCost(p) {
   const f = unitFactor(p, du);
   return `${fmtMoney(p.avg_cost * f)}/${du}`;
 }
-/* 参考成本（默认单位）：优先库存均价（先进先出，自动随出入库重算），无则用参考成本 */
+/* 人工（服务类）商品没有真实库存，也就不存在 FIFO 均价：它每单的价格就是你在商品里手填的
+   「参考成本」，出库结算也是按这个单价结转的。以前这一格优先显示库存均价，人工流水一录
+   就把手填单价盖住了（改完参考成本列表还是老数字，看起来像改不动），所以人工这类一律以
+   手填参考成本为准，只有没填时才回落历史流水均价。 */
+function refCostPrimary(p) {
+  const avg = Number(p.avg_cost) || 0;
+  const unit = Number(p.unit_cost) || 0;
+  if (p && p.category === "人工") return unit > 0 ? unit : avg;
+  return avg > 0 ? avg : unit;
+}
+/* 参考成本（默认单位）：库存商品/订单商品优先库存均价（先进先出，自动随出入库重算），无则用参考成本 */
 function refCostHtml(p) {
   const du = defaultUnit(p);
   const f = unitFactor(p, du);
-  if (p.avg_cost > 0) return `${fmtMoney(p.avg_cost * f)}/${du}`;
-  if (p.unit_cost > 0) return `${fmtMoney(p.unit_cost * f)}/${du}`;
+  const c = refCostPrimary(p);
+  if (c > 0) return `${fmtMoney(c * f)}/${du}`;
   return "—";
 }
-/* 「成本」格的悬停说明：这格优先显示库存均价（随出入库自动重算），没有均价才用它手填的参考成本。
+/* 「成本」格的悬停说明：这格优先显示库存均价（随出入库自动重算），没有均价才用它手填的参考成本；
+   人工商品反过来——只认手填单价。
    （用户容易以为这格就是自己填的参考成本，所以鼠标停上去要说清楚） */
 function refCostTitle(p) {
   const du = defaultUnit(p);
   const f = unitFactor(p, du);
   const ref = p.unit_cost > 0 ? `${fmtMoney(p.unit_cost * f)}/${du}` : "未设置";
+  if (p && p.category === "人工") {
+    return p.unit_cost > 0
+      ? `人工单价 ${ref}（你手填的参考成本，出库人工按它结转；改它就能改人工费）`
+      : `未设置人工单价：可到编辑页填「参考成本」，列表暂时按历史流水均价 ${fmtMoney((p.avg_cost || 0) * f)}/${du} 显示`;
+  }
   if (p.avg_cost > 0) {
     return `显示的是库存均价 ${fmtMoney(p.avg_cost * f)}/${du}（随出入库自动重算）；你手填的参考成本：${ref}`;
   }
@@ -411,7 +427,7 @@ function refCostTitle(p) {
 /* 参考成本那一格的「排序值」：与 refCostHtml 的显示规则完全一致（均价优先，无则参考成本，按默认单位换算）。
    两者都为 0 时这一格显示「—」，排序时按空值处理（详见 compareVal），免得点了表头却看不出变化。 */
 function refCostValue(p) {
-  const c = Number(p.avg_cost) > 0 ? Number(p.avg_cost) : (Number(p.unit_cost) || 0);
+  const c = refCostPrimary(p);
   if (!(c > 0)) return null;
   return c * (unitFactor(p, defaultUnit(p)) || 1);
 }

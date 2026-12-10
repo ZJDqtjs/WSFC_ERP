@@ -32,7 +32,7 @@ from ..models import (
 from .warehouse_in import net_weight_kg
 from ..services import (
     AD_PREPAID_CATEGORY, INBOUND_FEE_PENDING_REF, INBOUND_FEE_REF,
-    _fifo_replay, inbound_fee_total, is_ad_prepay,
+    _fifo_replay, inbound_fee_total, is_ad_prepay, product_category_map,
 )
 
 router = APIRouter(prefix="/api", tags=["report"])
@@ -1734,6 +1734,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         .group_by(OutboundLine.product_id, spec_expr, dr_expr, rec_expr, br_expr)
     ).all())
 
+    cat_map = product_category_map(db)
     product_rows = []
     for _key, d in sorted(by_product.items(), key=lambda kv: -kv[1]["amount"]):
         goods = round(d["goods_cogs"], 2)
@@ -1762,6 +1763,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
                 # 店铺：只有对外成本表（多端商品按店铺拆行）会用，报表页不显示（默认全为空串）
                 "shop": d.get("shop") or "",
                 "name": d["name"],
+                "category": cat_map.get(d["product_id"], ""),
                 # 商品编码：订单商品上一般填的是平台 SKU（京东为数字 skuId）
                 "code": d.get("code") or "",
                 # 销量（已折算成商品默认单位）与单位：前端「销量」列直接拼成「20公斤」
@@ -1877,6 +1879,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         cat = (w.category or "").strip()
         b = wi_buckets.setdefault((nm, cat), {
             "product_id": w.product_id, "name": nm, "spec": cat, "unit": w.unit or "袋",
+            "category": cat or cat_map.get(w.stock_product_id, ""),
             "qty": 0.0, "amount": 0.0, "gross_sales": 0.0,
             "goods": 0.0, "freight": 0.0, "pack": 0.0, "fixed": 0.0, "weight": 0.0,
         })
@@ -1905,6 +1908,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             "is_warehouse_in": True,   # 前端据此把「出库方式」标成「入仓」
             "source": "入仓",          # 来源列：入仓台账（对面是 手动出库 / 聚水潭出库 / 导入出库）
             "name": b["name"] or "（未命名入仓品）",
+            "category": b.get("category") or "",
             "code": "",
             "unit": b["unit"],         # 入仓按「袋」计；出库行没有这个字段
             "qty": round(b["qty"], 4),
@@ -2301,11 +2305,13 @@ def _merge_summaries(parts: list[dict], date_from: str, date_to: str, failed: li
                 for f in num_fields:
                     d[f] = 0.0
                 d["_srcs"] = set()
+                d["_cats"] = set()
                 buckets[k] = d
             for f in num_fields:
                 d[f] = float(d.get(f) or 0) + float(r.get(f) or 0)
             # 来源跨分仓取并集（同一商品在不同分仓可能是手动建单或聚水潭导入）
             d["_srcs"].update(x.strip() for x in str(r.get("source") or "").split("＋") if x.strip())
+            d["_cats"].update(x.strip() for x in str(r.get("category") or "").split("/") if x.strip())
     product_rows: list[dict] = []
     for d in buckets.values():
         goods = round(d["goods_cogs"], 2)
@@ -2325,6 +2331,7 @@ def _merge_summaries(parts: list[dict], date_from: str, date_to: str, failed: li
             "qty": round(d["qty"], 4),
             # 来源：合并各分仓后取并集
             "source": " ＋ ".join(sorted(d.get("_srcs") or [])) or (d.get("source") or ""),
+            "category": "/".join(sorted(d.get("_cats") or [])) or (d.get("category") or ""),
             "amount": amount,
             "gross_sales": gross_sales,
             "settle_income": settle,
@@ -2550,6 +2557,17 @@ def _sales_by_spec_of(db: Session, date_from: str, date_to: str, key: str) -> di
             },
         })
 
+    cat_map = product_category_map(db)
+    spec_cats: dict[str, set[str]] = {}
+    for spec, pid in db.execute(
+        select(spec_col, OutboundLine.product_id)
+        .select_from(OutboundLine).join(Outbound, Outbound.id == OutboundLine.outbound_id)
+        .where(*sale_conds).distinct()
+    ):
+        c = cat_map.get(pid, "")
+        if c:
+            spec_cats.setdefault(spec, set()).add(c)
+
     spec_cols = sorted(specs.values(), key=lambda x: (-x["orders"], -x["qty"]))
     return {
         "date_from": date_from,
@@ -2558,6 +2576,7 @@ def _sales_by_spec_of(db: Session, date_from: str, date_to: str, key: str) -> di
         "specs": [
             {
                 "name": s["name"], "orders": s["orders"], "days": s["days"],
+                "category": "/".join(sorted(spec_cats.get(s["name"]) or [])),
                 "qty": round(s["qty"], 2), "unit": _unit(s["units"]), "amount": round(s["amount"], 2),
                 "dropship_qty": round(s["dropship_qty"], 2), "dropship_cogs": round(s["dropship_cogs"], 2),
             }
@@ -2584,8 +2603,14 @@ def _sales_by_spec_all(date_from: str, date_to: str) -> dict:
         return {"orders": 0, "qty": 0.0, "amount": 0.0, "unit": "", "dropship_qty": 0.0, "dropship_cogs": 0.0}
 
     days: dict[str, dict] = {}
+    spec_cats: dict[str, set[str]] = {}
     totals = {"orders": 0, "qty": 0.0, "amount": 0.0, "dropship_qty": 0.0, "dropship_cogs": 0.0}
     for p in parts:
+        for sp in p.get("specs") or []:
+            nm = sp.get("name") or ""
+            for c in str(sp.get("category") or "").split("/"):
+                if c.strip():
+                    spec_cats.setdefault(nm, set()).add(c.strip())
         t = p.get("totals") or {}
         totals["orders"] += int(t.get("orders") or 0)
         for f in ("qty", "amount", "dropship_qty", "dropship_cogs"):
@@ -2642,6 +2667,7 @@ def _sales_by_spec_all(date_from: str, date_to: str) -> dict:
         "specs": [
             {
                 "name": x["name"], "orders": x["orders"], "days": len(x["days"]),
+                "category": "/".join(sorted(spec_cats.get(x["name"]) or [])),
                 "qty": round(x["qty"], 2), "unit": x["unit"], "amount": round(x["amount"], 2),
                 "dropship_qty": round(x["dropship_qty"], 2), "dropship_cogs": round(x["dropship_cogs"], 2),
             }

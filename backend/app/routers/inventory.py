@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, selectinload
 from ..auth import get_current_user
 from ..database import get_db
 from ..models import Product, StockMovement, User
-from ..services import _fifo_replay, fmt_qty, recompute_product, search_hit, split_search_keywords
+from ..services import _fifo_replay, fmt_qty, product_category_map, recompute_product, search_hit, split_search_keywords
 
 router = APIRouter(prefix="/api", tags=["inventory"])
 
@@ -196,7 +196,8 @@ def list_movements(
         rows = _mv_merge_out(rows)
     kws = split_search_keywords(keyword)
     if kws:
-        rows = [r for r in rows if search_hit(_mv_search_text(r), kws)]
+        cat_map = product_category_map(db)
+        rows = [r for r in rows if search_hit(_mv_search_text(r), kws, cat_map.get(r.get("product_id"), ""))]
     rows.sort(key=lambda r: _mv_sort_val(r, sort), reverse=(dir != "asc"))
     total = len(rows)
 
@@ -767,7 +768,9 @@ def workload_report(
         p = db.get(Product, pid)
         if not p:
             continue
-        rate = p.avg_cost or p.unit_cost or 0
+        # 人工单价以「参考成本」为准（人工没有真实库存，不存在 FIFO 均价；
+        # 历史流水均价只作没填参考成本时的兜底，否则手改单价会被历史流水盖住）
+        rate = p.unit_cost or p.avg_cost or 0
         by_product.append(
             {
                 "id": p.id,

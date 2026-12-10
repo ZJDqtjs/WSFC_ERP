@@ -239,7 +239,11 @@ function renderFinanceTable() {
   if (FIN.type === "income") rows = rows.filter((f) => f.type === "income");
   else if (FIN.type === "expense") rows = rows.filter((f) => f.type !== "income");
   else if (FIN.type === "manual") rows = rows.filter((f) => f.ref_type === "manual");
-  if (kws.length) rows = rows.filter((f) => searchHit([f.category, f.product_name, f.remark, f.operator, f.type, f.warehouse, f.date].join(" "), kws));
+  if (kws.length) rows = rows.filter((f) => searchHit(
+    [f.category, f.product_name, f.remark, f.operator, f.type, f.warehouse, f.date].join(" "),
+    kws,
+    [f.category, ...prodCatsOf(f.product_id, f.product_name)]
+  ));
 
   // 顶部收支摘要条
   let incSum = 0, incCnt = 0, expSum = 0, expCnt = 0;
@@ -934,9 +938,9 @@ function renderReportGoods() {
   const kwEl = $("repGoodsKw");
   const kw = ((kwEl && kwEl.value) || "").trim();
   const kws = splitSearchKeywords(kw);
-  // 关键词命中：商品名 / 规格 / 出库方式 / 来源（输入「入仓」「刷单」「货款回收」「代发」「手动」「聚水潭」都能筛）
+  // 关键词命中：商品名 / 规格 / 出库方式 / 来源（输入「入仓」「刷单」「货款回收」「代发」「手动」「聚水潭」都能筛，支持 #分类）
   const hit = (kws.length ? all.filter((p) =>
-    searchHit(`${p.name || ""} ${p.spec || ""} ${wayTextOf(p)} ${p.source || ""}`, kws)) : all)
+    searchHit(`${p.name || ""} ${p.spec || ""} ${wayTextOf(p)} ${p.source || ""}`, kws, prodCatsOf(p))) : all)
     .map((p) => (p._way === undefined ? { ...p, _way: wayTextOf(p) } : p));
   const prodRows = applyTableSort(pt, hit);
   const hint = $("repGoodsHint");
@@ -1134,7 +1138,7 @@ function renderSpecView() {
     if (REP_SPEC_TYPE === "dropship" && dropQty <= 0) return false;
     if (kws.length) {
       const wayText = dropQty > 0 ? (selfQty > 0 ? "自发 代发" : "代发") : "自发 库存出库";
-      if (!searchHit(`${s.name || ""} ${wayText}`, kws)) return false;
+      if (!searchHit(`${s.name || ""} ${wayText}`, kws, prodCatsOf(s.product_id, s.name, s.category))) return false;
     }
     return true;
   };
@@ -1593,7 +1597,7 @@ function renderExpenseItemRows() {
   if (src) rows = rows.filter((r) => r.source === src);
   if (kws.length) {
     rows = rows.filter((r) =>
-      searchHit([r.date, r.source, r.category, r.item, r.remark, r.operator, r.ref, r.warehouse].join(" "), kws));
+      searchHit([r.date, r.source, r.category, r.item, r.remark, r.operator, r.ref, r.warehouse].join(" "), kws, [r.category, ...prodCatsOf(r.product_id, r.item)]));
   }
   const MAX = 200;
   const shown = rows.slice(0, MAX);
@@ -2004,7 +2008,7 @@ function renderOtherExpenseList() {
   let rows = OE_ROWS.filter((r) => (income ? (Number(r.amount) || 0) < 0 : (Number(r.amount) || 0) >= 0)
     && r.ref_type !== "inbound_fee" && r.ref_type !== "inbound_fee_pending");
   if (cat) rows = rows.filter((r) => r.category === cat);
-  if (kws.length) rows = rows.filter((r) => searchHit([r.category, r.remark, r.operator, r.date].join(" "), kws));
+  if (kws.length) rows = rows.filter((r) => searchHit([r.category, r.remark, r.operator, r.date].join(" "), kws, [r.category, ...prodCatsOf(r.product_id, r.product_name)]));
   const t = $("oeTable");
   t.innerHTML = `<thead><tr>
     <th>日期</th><th>费用类型</th><th class="num">金额</th><th>操作员</th><th>备注</th><th style="width:120px;"></th></tr></thead><tbody>` +
@@ -2057,7 +2061,7 @@ function renderProductFeeList() {
     r.ref_type === "inbound_fee" || r.ref_type === "inbound_fee_pending" || r.ref_type === "inbound_fee_exp");
   if (kws.length) {
     rows = rows.filter((r) => searchHit(
-      [r.product_name, r.ref_code, r.fee_for_code, r.remark, r.operator, r.date].join(" "), kws));
+      [r.product_name, r.ref_code, r.fee_for_code, r.remark, r.operator, r.date].join(" "), kws, prodCatsOf(r.product_id, r.product_name)));
   }
   const groups = new Map();
   rows.forEach((r) => {
@@ -2268,7 +2272,7 @@ function payFilterRows() {
   let rows = PAY_ROWS;
   if (kws.length) {
     rows = rows.filter((r) =>
-      searchHit([r.date, r.source, r.title, r.sub, r.code, r.remark, r.operator].join(" "), kws));
+      searchHit([r.date, r.source, r.title, r.sub, r.code, r.remark, r.operator].join(" "), kws, prodCatsOf(r.product_id, r.title)));
   }
   let undated = 0;
   if (f.from || f.to) {
@@ -2612,7 +2616,7 @@ function dsFilterGroups() {
   let groups = DS_GROUPS;
   if (kws.length) {
     groups = groups.filter((g) =>
-      searchHit([g.product_name, g.spec, g.unit, g.operator].join(" "), kws));
+      searchHit([g.product_name, g.spec, g.unit, g.operator].join(" "), kws, prodCatsOf(g.product_id, g.product_name, g.category)));
   }
   if (from || to) {
     groups = groups.filter((g) => {

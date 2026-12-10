@@ -139,7 +139,7 @@
               <button class="btn sm ghost" onclick="dsReconcileOpen()"><svg class="ic"><use href="#i-receipt"/></svg> 代发核对</button>
             </div>
             <div class="toolbar ai-input-row">
-              <input id="aiText" placeholder="输入入库/出库/盘点描述，或直接 Ctrl+V 粘贴票据图片（可附补充说明）…" style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter')aiRun()" oninput="if(AI_PENDING.length)aiRenderPending()" />
+              <input id="aiText" placeholder="输入入库/出库/盘点/商品运费（如草莓番茄100运费）/其他开支（如买碗筷300、场租500），或 Ctrl+V 粘贴票据…" style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter')aiRun()" oninput="if(AI_PENDING.length)aiRenderPending()" />
               <button class="btn secondary" onclick="aiPickImage()" title="从相册选择图片"><svg class="ic"><use href="#i-paperclip"/></svg> 选图</button>
               <button class="btn secondary" onclick="aiCaptureImage()" title="拍照录入"><svg class="ic"><use href="#i-camera"/></svg> 拍照</button>
               <button class="btn green" id="aiBtn" onclick="aiRun()"><svg class="ic"><use href="#i-ai"/></svg> 识别并录入</button>
@@ -216,6 +216,7 @@
               <button class="seg-item" data-tab="in" onclick="evaTab('in')">入库<span class="badge" id="evaTabIn"></span></button>
               <button class="seg-item" data-tab="out" onclick="evaTab('out')">出库<span class="badge" id="evaTabOut"></span></button>
               <button class="seg-item" data-tab="st" onclick="evaTab('st')">盘点<span class="badge" id="evaTabSt"></span></button>
+              <button class="seg-item" data-tab="exp" onclick="evaTab('exp')">其他收支<span class="badge" id="evaTabExp"></span></button>
             </div>
             <div class="stat-grid" id="evaStats"></div>
 
@@ -283,6 +284,18 @@
                 <button class="btn green" onclick="evaSubmitChecked('stocktake')"><svg class="ic"><use href="#i-check"/></svg> 批量提交盘点</button>
               </div>
               <div id="evaStList"></div>
+            </div>
+
+            <div class="card eva-panel" id="evaPanelExp" style="display:none;">
+              <div class="card-head">
+                <h3>
+                  <svg class="ic"><use href="#i-receipt"/></svg> 其他收支待办
+                  <button type="button" class="help-btn" data-help="日常开支（场租、水电、生活用品等）与其他收入，核对后直接写入「其他收支」台账。">?</button>
+                </h3>
+                <div class="grow"></div>
+                <button class="btn green" onclick="evaSubmitChecked('expense')"><svg class="ic"><use href="#i-check"/></svg> 批量提交其他收支</button>
+              </div>
+              <div id="evaExpList"></div>
             </div>
           </div>
 
@@ -404,6 +417,7 @@
             <div class="card-head">
               <h3>入库记录 <span class="hint" id="inListHint"></span></h3>
               <div class="grow"></div>
+              <button class="btn secondary" onclick="openCrossPurchaseReturn()"><svg class="ic"><use href="#i-out"/></svg> 采购退货</button>
               <div class="dropdown">
                 <button type="button" class="btn secondary dropdown-toggle">更多操作 <svg class="ic"><use href="#i-chev"/></svg></button>
                 <div class="dropdown-menu">
@@ -459,7 +473,8 @@
             <div class="card-head">
               <h3>出库记录 <span class="hint" id="outListHint"></span></h3>
               <div class="grow"></div>
-              <button class="btn secondary" onclick="openQuickRecovery()"><svg class="ic"><use href="#i-wallet"/></svg> 货款回收</button>
+              <button class="btn secondary" onclick="openQuickRecovery()"><svg class="ic"><use href="#i-wallet"/></svg> 货款回收 / 转卖</button>
+              <button class="btn secondary" onclick="openPriceDiscountModal()"><svg class="ic"><use href="#i-edit"/></svg> 线下优惠</button>
               <button class="btn secondary" onclick="openBatchModal('brush')"><svg class="ic"><use href="#i-out"/></svg> 刷单出库</button>
               <div class="dropdown">
                 <button type="button" class="btn secondary dropdown-toggle">更多操作 <svg class="ic"><use href="#i-chev"/></svg></button>
@@ -1071,12 +1086,13 @@
             <div class="card-head">
               <h3>
                 SKU 明细 · 成交口径
-                <button type="button" class="help-btn" data-help="按商品编码（京东 skuId）匹配广告花费。入仓品成交件数与毛利取 jdfenxi 本地缓存，利润 = 毛利 − 广告费。商品资料里没这个编码的单列为「未匹配 ERP」；建了编码但区间内没成交的单列为「有资料 · 无成交」（收入记 0）。">?</button>
+                <button type="button" class="help-btn" data-help="按商品编码（京东 skuId）匹配广告花费。入仓品成交件数与毛利取 jdfenxi 本地缓存，利润 = 毛利 − 广告费。商品资料里没这个编码的单列为「未匹配 ERP」；建了编码但区间内没成交的单列为「有资料 · 无成交」（收入记 0）。多端商品（同规格多店铺多编码）默认并成一行、广告费合计，想看单店铺可以勾「按京东 SKU 拆行」，合计不变。">?</button>
               </h3>
               <span class="muted" id="adpSkuStat"></span>
               <div class="grow"></div>
               <label class="rep-switch"><input type="checkbox" id="adpSkuOnlyAds" onchange="renderAdProfitSku()" /><span>有广告费</span></label>
               <label class="rep-switch"><input type="checkbox" id="adpSkuOnlyLoss" onchange="renderAdProfitSku()" /><span>广告后亏损</span></label>
+              <label class="rep-switch" title="多端商品（同规格多店铺多编码）默认并成一行、广告费合计；勾上后一行一个京东 skuId，销量/销售额/成本按出库单店铺拆到各自编码，方便和 jdfenxi 的按 SKU 表逐行核对。合计不变。"><input type="checkbox" id="adpSkuSplit" onchange="adpSkuSplitChange(this)" /><span>按京东 SKU 拆行</span></label>
               <select id="adpSkuSort" onchange="adpSkuSortBySel()">
                 <option value="ads">按广告费</option>
                 <option value="revenue">按销售额</option>

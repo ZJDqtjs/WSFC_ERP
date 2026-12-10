@@ -63,10 +63,51 @@ def split_search_keywords(raw: str) -> list[list[str]]:
     return groups
 
 
-def search_hit(text: str, groups: list[list[str]]) -> bool:
-    """组内每个关键词都要出现在 text 里，组间任一命中即可；空条件视为全部命中。"""
+def search_hit(text: str, groups: list[list[str]], categories=None) -> bool:
+    """组内每个关键词都要命中（且），组间任一命中即可（或）；空条件视为全部命中。
+
+    以 # 或 ＃ 开头的词按商品分类/类型（categories）匹配，如 #蔬菜、#干货；#商品。
+    """
+    if not groups:
+        return True
     t = str(text or "").lower()
-    return not groups or any(all(k in t for k in g) for g in groups)
+    cat_list: list[str] | None = None
+
+    def _cats() -> list[str]:
+        nonlocal cat_list
+        if cat_list is not None:
+            return cat_list
+        raw = categories if isinstance(categories, (list, tuple, set)) else ([categories] if categories else [])
+        out: list[str] = []
+        for c in raw:
+            for part in re.split(r"[；;，,、/\s]+", str(c or "").strip().lower()):
+                if part:
+                    out.append(part)
+        cat_list = out
+        return cat_list
+
+    def _match_one(k: str) -> bool:
+        if k.startswith("#") or k.startswith("＃"):
+            target = k[1:].strip()
+            if not target:
+                return True
+            return any(target in c for c in _cats())
+        return k in t
+
+    return any(all(_match_one(k) for k in g) for g in groups)
+
+
+def product_category_map(db: Session) -> dict[int, str]:
+    """返回 {product_id: category}；订单商品自身分类为空时回退到关联库存商品的分类。"""
+    rows = db.execute(select(Product.id, Product.category, Product.stock_product_id)).all()
+    raw = {pid: (cat or "").strip() for pid, cat, _ in rows}
+    out: dict[int, str] = {}
+    for pid, cat, sid in rows:
+        c = (cat or "").strip()
+        if not c and sid:
+            c = raw.get(sid, "")
+        out[pid] = c
+    return out
 
 
 def seed_units(db: Session) -> None:
@@ -379,8 +420,9 @@ def _movement_rows(db: Session, product_id: int):
         select(
             StockMovement.id, StockMovement.move_type, StockMovement.quantity_base,
             StockMovement.amount, StockMovement.ref_type, StockMovement.ref_id,
-            StockMovement.cost_locked,   # 指定批次（货款回收）：出库优先消耗最新入库批次
+            StockMovement.cost_locked,   # 指定批次（货款回收）：出库优先消耗最新入库批次；带「[锁价]」则锁定原金额
             StockMovement.date,   # 评估入库改单影响（改日期会改变 FIFO 顺序）时需要
+            StockMovement.remark,
         ).where(StockMovement.product_id == product_id)
         .order_by(StockMovement.date, StockMovement.id)
     ).all()
@@ -457,9 +499,11 @@ def _fifo_replay(moves, fallback: float = 0.0) -> tuple[float, float, list, floa
             stock += qty
             continue
         # 出库 / 包装消耗 / 盘点减少：默认先进先出扣减；
-        # cost_locked=True（货款回收）时改为优先扣「最新入库批次」，保证这一单用本次入库的成本。
+        # cost_locked=True（货款回收）时改为优先扣「最新入库批次」；
+        # 若备注带「[锁价]」（用户指定实际购入价/跨批加权价），保留该笔锁定成本不被 FIFO 覆盖。
         out = -qty
         latest = bool(getattr(m, "cost_locked", False))
+        fixed_price = latest and ("[锁价]" in str(getattr(m, "remark", "") or ""))
         cost = 0.0
         remain = out
         while remain > 1e-9 and layers:
@@ -479,9 +523,13 @@ def _fifo_replay(moves, fallback: float = 0.0) -> tuple[float, float, list, floa
             if base <= 0:
                 base = assumed  # 无任何入库批次时，用兜底成本参与均价展示与后续暂估
             cost += remain * assumed
-            backorders.append([remain, assumed, m.id])
+            if not fixed_price:
+                backorders.append([remain, assumed, m.id])
         stock -= out
-        out_costs[m.id] = out_costs.get(m.id, 0.0) + cost
+        if fixed_price:
+            out_costs[m.id] = round(float(m.amount or 0.0), 4)
+        else:
+            out_costs[m.id] = out_costs.get(m.id, 0.0) + cost
     return stock, _layers_value(), list(layers), base, out_costs
 
 
@@ -1699,6 +1747,91 @@ def create_purchase_return(db: Session, inbound_id: int, quantity: float, unit_p
     return rec
 
 
+def create_cross_purchase_return(
+    db: Session,
+    product_id: int,
+    unit: str,
+    quantity: float,
+    unit_price: float,
+    date: str,
+    operator: str = "",
+    supplier: str = "",
+    remark: str = "",
+    cost_unit_price: float | None = None,
+) -> tuple[Inbound, float]:
+    """跨批次采购退货（退次货给供应商，不绑单张入库单，支持退 100kg 等跨批累计量）。
+
+    - 数量、金额记负数（冲减本期进货，不虚增销售收入）；
+    - 若指定 cost_unit_price（手填或勾选入库批次加权算得的原购入单价），
+      则锁定该笔出库流水的成本（[锁价]），不被历史 FIFO 覆盖；否则按 FIFO 结转；
+    - 返回 (退货单, 实际结转的原购入成本)。
+    """
+    product = db.get(Product, product_id)
+    if not product:
+        raise ValueError("商品不存在")
+    if (product.product_type or "stock") == "order":
+        raise ValueError(f"「{product.name}」是订单商品（小类），请对其关联的库存商品（大类）做采购退货")
+    qty = round(float(quantity or 0.0), 6)
+    if qty <= 0:
+        raise ValueError("退货数量必须大于 0")
+    price = round(float(unit_price or 0.0), 6)
+    if price < 0:
+        raise ValueError("退货单价不能为负数")
+    u = (unit or product.default_unit or product.base_unit or "").strip()
+    if not u:
+        raise ValueError("请选择单位")
+    qty_base = round(unit_to_base(product, u, qty), 6)
+    if qty_base <= 0:
+        raise ValueError("退货数量换算成基础单位后为 0，请检查单位")
+    refund = round(qty * price, 2)
+    op = (operator or "").strip()
+
+    is_locked = cost_unit_price is not None and float(cost_unit_price) >= 0
+    locked_cost = round(qty * float(cost_unit_price), 2) if is_locked else 0.0
+    code = gen_inbound_return_code(db, date)
+    rmk = (remark or "").strip() or f"跨批采购退货 {fmt_qty(qty)}{u}"
+
+    rec = Inbound(
+        code=code,
+        product_id=product.id,
+        unit=u,
+        quantity=-qty,
+        quantity_base=-qty_base,
+        unit_price=price,
+        total_amount=-refund,
+        adjust_amount=0.0,
+        freight=0.0, handling=0.0, fee=0.0, compensation=0.0,
+        supplier=(supplier or "").strip(),
+        operator=op,
+        date=date,
+        remark=rmk[:250],
+        pay_status="paid",
+        paid_at=date,
+        is_return=True,
+        return_of_id=None,
+    )
+    db.add(rec)
+    db.flush()
+    mv = StockMovement(
+        product_id=product.id,
+        move_type="out",
+        quantity_base=-qty_base,
+        amount=locked_cost,
+        cost_locked=is_locked,
+        ref_type="inbound",
+        ref_id=rec.id,
+        date=date,
+        operator=op,
+        remark=(f"[锁价] 采购退货 {code}（{fmt_qty(qty)}{u}）" if is_locked else f"采购退货 {code}（{fmt_qty(qty)}{u}）")[:250],
+    )
+    db.add(mv)
+    db.flush()
+    recompute_product(db, product.id)
+    db.flush()
+    db.refresh(mv)
+    return rec, round(float(mv.amount or 0.0), 2)
+
+
 # ---------------- 出库「实收金额」口径：关联结算里哪几类由客户承担 ----------------
 # 客户随货款一起付给我们的关联结算（包材 / 人工 / 快递费）：
 #   实收金额 = 销售收入 + 抹零凑整 + settle_income（勾选类别的关联结算金额）
@@ -1818,6 +1951,7 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
             ov_mult = getattr(ln, "multiplier", 1.0)
             gross = getattr(ln, "gross_sales", None)
             latest = bool(getattr(ln, "latest_batch", False))
+            locked_cogs = getattr(ln, "locked_cogs", None)
         else:  # dict（批量导入）
             pid, unit, quantity = ln["product_id"], ln["unit"], ln["quantity"]
             price = float(ln.get("price", 0) or 0)
@@ -1827,6 +1961,7 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
             ov_mult = ln.get("multiplier", 1.0)
             gross = ln.get("gross_sales")
             latest = bool(ln.get("latest_batch", False))
+            locked_cogs = ln.get("locked_cogs")
         p = db.get(Product, pid)
         if not p:
             raise ValueError("商品不存在")
@@ -1916,6 +2051,10 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
                                              for sp, _ in deds
                                              if (getattr(sp, "express_carrier", "") or "").strip()), ""))
             cogs = round(cogs, 2)
+        if locked_cogs is not None and float(locked_cogs) >= 0:
+            cogs = round(float(locked_cogs), 2)
+            if len(ded_info) == 1:
+                ded_info[0]["cogs"] = cogs
         if fee is None:
             fee = p.pack_fee
         sale_rows.append(
@@ -1931,8 +2070,9 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
                 "scheme_name": scheme_name if not is_dropship else "",
                 "unit_price": price, "amount": amount, "cogs": cogs, "pack_fee": fee, "gross_sales": gross_sales,
                 "line_type": "sale", "spec": spec,
-                # 指定批次：这一行的出库成本优先扣本次最新入库批次（货款回收用）
-                "cost_locked": latest,
+                # 指定批次/锁价：货款回收可按最新批次或用户指定的实际购入价锁定成本
+                "cost_locked": bool(latest or (locked_cogs is not None and float(locked_cogs) >= 0)),
+                "price_locked": bool(locked_cogs is not None and float(locked_cogs) >= 0),
             }
         )
         total_amount += amount
@@ -2217,11 +2357,11 @@ def create_outbound(db: Session, payload: dict, operator: str = "", import_group
                             ref_type="outbound",
                             ref_id=rec.id,
                             line_id=line.id,
-                            # 指定批次（货款回收）：优先消耗本次最新入库批次，成本与录入一致
+                            # 指定批次/锁价（货款回收）：带「[锁价]」则锁定用户指定的实际购入成本
                             cost_locked=bool(r.get("cost_locked")),
                             date=date,
                             operator=op,
-                            remark=f"销售 {rec.code}",
+                            remark=(f"[锁价] 销售 {rec.code}" if r.get("price_locked") else f"销售 {rec.code}"),
                         )
                     )
                     affected.add(move_pid)

@@ -267,7 +267,7 @@ function openInboundPicker(inp) {
   openModal(`
     <h3>选择入库商品 <button class="close" onclick="closeModal()">✕</button></h3>
     <div class="toolbar" style="margin-bottom:10px;">
-      <input id="spSearch" placeholder="🔍 搜索商品名称 / 分类…（「；」任一命中，「：」同时命中）" oninput="renderInboundPicker()" />
+      <input id="spSearch" placeholder="🔍 搜索商品名称 / 分类…（「；」任一命中，「：」同时命中，「#分类」按类型）" oninput="renderInboundPicker()" />
       <select id="spType" style="display:none;"><option value="">全部类型</option><option value="stock">库存商品</option></select>
       <select id="spCat" class="searchable" onchange="renderInboundPicker()"><option value="">全部分类</option>${cats.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}</select>
     </div>
@@ -278,7 +278,7 @@ function renderInboundPicker() {
   const kws = splitSearchKeywords($("spSearch")?.value);
   const cat = $("spCat")?.value || "";
   const rows = inboundProducts().filter((p) =>
-    searchHit(`${p.name} ${p.category || ""}`, kws) &&
+    searchHit(`${p.name} ${p.category || ""}`, kws, p.category) &&
     (!cat || p.category === cat));
   const list = $("spList");
   if (!rows.length) { list.innerHTML = `<div class="empty" style="padding:30px;">无匹配商品</div>`; return; }
@@ -593,7 +593,7 @@ async function loadInbounds() {
   const all = await api(`/api/inbounds?date_from=${from || ""}&date_to=${to || ""}`);
   const kws = splitSearchKeywords($("inSearch")?.value);
   let rows = all;
-  if (kws.length) rows = rows.filter((r) => searchHit([r.code, r.product_name, r.supplier, r.operator].join(" "), kws));
+  if (kws.length) rows = rows.filter((r) => searchHit([r.code, r.product_name, r.supplier, r.operator].join(" "), kws, prodCatsOf(r.product_id, r.product_name)));
   const t = $("inTable");
   rows = applyTableSort(t, rows);
   const active = !!(kws.length || from || to);
@@ -1062,5 +1062,278 @@ async function saveInboundEdit(id) {
     loadStock();   // 成本变了，库存列表的均价/货值跟着刷新
     api("/api/products").then((ps) => { PRODUCTS = ps; }).catch(() => {});   // 参考成本/均价缓存同步
   } catch (e) { toast("保存失败：" + e.message); }
+}
+
+/* ==================== 跨批次采购退货（退次货给供应商，不受单张入库单限制） ==================== */
+let CPR_COST_MODE = "auto";    // "auto" FIFO | "batches" 跨批勾选 | "custom" 手填原购入价
+let CPR_BATCH_DATA = null;
+
+async function openCrossPurchaseReturn() {
+  try {
+    if (!PRODUCTS.length) PRODUCTS = await api("/api/products");
+  } catch (e) { toast("商品资料加载失败：" + e.message); return; }
+  const stockProds = PRODUCTS.filter((p) => p.is_active !== false && (p.product_type || "stock") === "stock" && !["人工", "快递"].includes(p.category))
+    .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "zh"));
+  if (!stockProds.length) { toast("没有可退货的库存商品"); return; }
+
+  CPR_COST_MODE = "auto";
+  CPR_BATCH_DATA = null;
+  $("modalBox").classList.add("wide");
+
+  openModal(`
+    <h3>采购退货 · 退给供应商 <button class="close" onclick="closeModal()">✕</button></h3>
+    <p class="hint" style="margin-bottom:12px;">
+      退次货/余货给供应商专用：<b>不受单张入库单数量限制</b>（如攒了多批共 100 公斤可一次退回）。直接扣减库存并冲减「本期进货」，不虚增销售收入；支持跨批勾选入库单或手填原购入价锁定成本。
+    </p>
+
+    <div class="pm-section">
+      <div class="pm-sec-head">
+        <h4>退货商品与数量</h4>
+        <span class="muted" id="cprStockChip" style="font-size:12.5px;"></span>
+      </div>
+      <div class="pm-grid-3">
+        <div class="field pm-span-2">
+          <label>选择库存商品 *</label>
+          <select id="cprProd" class="searchable" onchange="cprProdChanged()">
+            ${stockProds.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field"><label>退货日期 *</label><input id="cprDate" type="date" value="${today()}" /></div>
+        <div class="field"><label>单位 *</label><select id="cprUnit" onchange="cprUnitChanged()"></select></div>
+        <div class="field"><label>退货数量 *</label><input id="cprQty" type="number" step="any" min="0.01" placeholder="如 100" oninput="cprCalc()" /></div>
+        <div class="field">
+          <label>供应商退款单价（元/单位）*</label>
+          <input id="cprRefundPrice" type="number" step="any" min="0" placeholder="按原价或折价退" oninput="cprCalc()" />
+        </div>
+        <div class="field"><label>供应商（选填）</label><input id="cprSupplier" placeholder="勾选入库批次可自动带出" /></div>
+        <div class="field pm-span-2"><label>备注（选填）</label><input id="cprRemark" placeholder="如：挑出次货退回供应商" /></div>
+      </div>
+    </div>
+
+    <div class="pm-section">
+      <div class="pm-sec-head">
+        <h4>原购入成本口径</h4>
+        <div class="seg" id="cprCostSeg" style="margin-bottom:0;">
+          <button type="button" class="seg-item active" data-cm="auto" onclick="cprSetCostMode('auto')">自动 FIFO 成本</button>
+          <button type="button" class="seg-item" data-cm="batches" onclick="cprSetCostMode('batches')">跨批勾选入库单</button>
+          <button type="button" class="seg-item" data-cm="custom" onclick="cprSetCostMode('custom')">手填原购入价</button>
+        </div>
+      </div>
+      <div id="cprCustomWrap" style="display:none;max-width:300px;">
+        <div class="field">
+          <label>原购入单价（元/单位）*</label>
+          <input id="cprCustomCost" type="number" step="any" min="0" placeholder="如 5.20" oninput="cprCalc()" />
+        </div>
+      </div>
+      <div id="cprBatchBox" style="display:none;"></div>
+    </div>
+
+    <div class="stat-grid" id="cprKpi" style="margin-bottom:12px;"></div>
+    <div id="cprMsg"></div>
+    <div class="modal-foot">
+      <button class="btn secondary" onclick="closeModal()">取消</button>
+      <button class="btn" id="cprSubmitBtn" onclick="submitCrossPurchaseReturn()">确认采购退货</button>
+    </div>`);
+  bindSearchable($("modalBox"));
+  const sel = $("cprProd");
+  if (sel) sel.dispatchEvent(new Event("change", { bubbles: true }));
+  else cprProdChanged();
+}
+
+function cprConvertDuPrice(pricePerDu) {
+  const p = PRODUCTS.find((x) => x.id === +(($("cprProd") || {}).value || 0));
+  if (!p) return pricePerDu;
+  const du = p.default_unit || p.base_unit;
+  const curU = ($("cprUnit") && $("cprUnit").value) || du;
+  const fDu = (p.conversions || {})[du] || 1;
+  const fCur = (p.conversions || {})[curU] || 1;
+  return pricePerDu * (fCur / fDu);
+}
+
+async function cprProdChanged() {
+  const p = PRODUCTS.find((x) => x.id === +(($("cprProd") || {}).value || 0));
+  const unit = p ? (p.default_unit || p.base_unit || "公斤") : "公斤";
+  $("cprUnit").innerHTML = (p ? unitOptions(p, unit) : "") || `<option value="${esc(unit)}">${esc(unit)}</option>`;
+  if ($("cprCustomCost")) $("cprCustomCost").value = "";
+  if (!p) return;
+  try {
+    const d = await api(`/api/inbounds/batches?product_id=${p.id}`);
+    CPR_BATCH_DATA = d;
+    if ($("cprStockChip")) {
+      $("cprStockChip").innerHTML = `当前库存 <b>${fmtNum(d.stock_du)} ${esc(d.default_unit)}</b> · 当前均价 <b>${fmtMoney(d.avg_cost_du)}/${esc(d.default_unit)}</b>`;
+    }
+    const defP = cprConvertDuPrice(d.avg_cost_du || 0);
+    if ($("cprRefundPrice") && !$("cprRefundPrice").value && defP > 0) {
+      $("cprRefundPrice").value = +defP.toFixed(4);
+    }
+    if (CPR_COST_MODE === "batches") cprRenderBatches();
+    if (CPR_COST_MODE === "custom" && $("cprCustomCost") && !$("cprCustomCost").value && defP > 0) {
+      $("cprCustomCost").value = +defP.toFixed(4);
+    }
+    cprCalc();
+  } catch (e) {
+    CPR_BATCH_DATA = null;
+  }
+}
+
+function cprUnitChanged() {
+  if (CPR_BATCH_DATA && CPR_BATCH_DATA.avg_cost_du > 0) {
+    const defP = cprConvertDuPrice(CPR_BATCH_DATA.avg_cost_du);
+    if ($("cprCustomCost")) $("cprCustomCost").value = +defP.toFixed(4);
+  }
+  cprCalc();
+}
+
+function cprSetCostMode(cm) {
+  CPR_COST_MODE = cm;
+  document.querySelectorAll("#cprCostSeg .seg-item").forEach((b) => b.classList.toggle("active", b.dataset.cm === cm));
+  if ($("cprCustomWrap")) $("cprCustomWrap").style.display = cm === "custom" ? "" : "none";
+  if ($("cprBatchBox")) $("cprBatchBox").style.display = cm === "batches" ? "" : "none";
+  if (cm === "custom" && $("cprCustomCost") && !$("cprCustomCost").value && CPR_BATCH_DATA && CPR_BATCH_DATA.avg_cost_du > 0) {
+    $("cprCustomCost").value = +cprConvertDuPrice(CPR_BATCH_DATA.avg_cost_du).toFixed(4);
+  }
+  if (cm === "batches") cprRenderBatches();
+  cprCalc();
+}
+
+function cprRenderBatches() {
+  const box = $("cprBatchBox");
+  if (!box) return;
+  const list = (CPR_BATCH_DATA && CPR_BATCH_DATA.batches) || [];
+  if (!list.length) {
+    box.innerHTML = `<div class="alert warn">该商品暂无入库批次记录，请切换为「手填原购入价」或「自动 FIFO 成本」。</div>`;
+    return;
+  }
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+      <span class="muted" style="font-size:12px;">可跨多张入库单勾选凑数，自动按勾选批次加权算原购入价</span>
+      <span id="cprBatchHint" style="font-size:12.5px;font-weight:600;color:var(--primary);"></span>
+    </div>
+    <div class="table-wrap" style="max-height:190px;overflow:auto;">
+      <table>
+        <thead><tr>
+          <th style="width:34px;"></th>
+          <th>入库日期</th>
+          <th>入库单号</th>
+          <th>供应商</th>
+          <th class="num">入库量</th>
+          <th class="num">到岸单价</th>
+        </tr></thead>
+        <tbody>${list.map((b) => `<tr>
+          <td><input type="checkbox" class="cpr-batch-ck" data-qty-du="${b.remain_du || b.quantity}" data-price-du="${b.landed_per_du}" data-supplier="${esc(b.supplier)}" data-code="${esc(b.code)}" onchange="cprOnBatchPick(this)" /></td>
+          <td class="mono">${esc(b.date)}</td>
+          <td class="mono">${esc(b.code)}</td>
+          <td>${esc(b.supplier || "—")}</td>
+          <td class="num mono">${fmtNum(b.quantity)} ${esc(b.unit)}</td>
+          <td class="num mono"><b>${fmtMoney(b.landed_unit_price)}</b>/${esc(b.unit)}</td>
+        </tr>`).join("")}</tbody>
+      </table>
+    </div>`;
+}
+
+function cprOnBatchPick(ck) {
+  if (ck.checked && ck.dataset.supplier && $("cprSupplier") && !$("cprSupplier").value.trim()) {
+    $("cprSupplier").value = ck.dataset.supplier;
+  }
+  cprCalc();
+}
+
+function cprPickedBatches() {
+  const cks = [...document.querySelectorAll("#cprBatchBox .cpr-batch-ck:checked")];
+  if (!cks.length) return { count: 0, unitPrice: null, codes: [] };
+  let sumQ = 0, sumVal = 0;
+  const codes = [];
+  cks.forEach((ck) => {
+    const q = Math.max(0.0001, Number(ck.dataset.qtyDu) || 1);
+    const pDu = Number(ck.dataset.priceDu) || 0;
+    sumQ += q; sumVal += q * pDu;
+    if (ck.dataset.code) codes.push(ck.dataset.code);
+  });
+  return { count: cks.length, unitPrice: +cprConvertDuPrice(sumVal / sumQ).toFixed(4), codes };
+}
+
+function cprCalc() {
+  const kpi = $("cprKpi");
+  if (!kpi) return;
+  const unit = ($("cprUnit") && $("cprUnit").value) || "";
+  const qty = Math.max(0, parseFloat($("cprQty")?.value) || 0);
+  const refundPrice = Math.max(0, parseFloat($("cprRefundPrice")?.value) || 0);
+  const refundAmt = +(qty * refundPrice).toFixed(2);
+
+  let costAmt = null, costSub = "";
+  if (CPR_COST_MODE === "custom") {
+    const cu = Math.max(0, parseFloat($("cprCustomCost")?.value) || 0);
+    costAmt = +(qty * cu).toFixed(2);
+    costSub = `锁定原进价 ${fmtMoney(cu)}/${unit}`;
+  } else if (CPR_COST_MODE === "batches") {
+    const picked = cprPickedBatches();
+    const h = $("cprBatchHint");
+    if (picked.count > 0 && picked.unitPrice != null) {
+      costAmt = +(qty * picked.unitPrice).toFixed(2);
+      costSub = `已选 ${picked.count} 批 · 加权 ${fmtMoney(picked.unitPrice)}/${unit}`;
+      if (h) h.innerHTML = `已选 ${picked.count} 批，加权进价 ${fmtMoney(picked.unitPrice)}/${unit} <button type="button" class="btn sm ghost" style="margin-left:6px;" onclick="$('cprRefundPrice').value=${picked.unitPrice};cprCalc();">填入退款单价</button>`;
+    } else {
+      costSub = "请勾选入库批次";
+      if (h) h.textContent = "请勾选至少 1 张入库单";
+    }
+  } else {
+    const avg = CPR_BATCH_DATA ? cprConvertDuPrice(CPR_BATCH_DATA.avg_cost_du || 0) : 0;
+    costAmt = avg > 0 ? +(qty * avg).toFixed(2) : null;
+    costSub = avg > 0 ? `参考均价 ${fmtMoney(avg)}/${unit}（落库按 FIFO）` : "落库按 FIFO 结转";
+  }
+
+  const diff = costAmt != null ? +(refundAmt - costAmt).toFixed(2) : null;
+  kpi.innerHTML = `
+    <div class="stat"><div class="label">退货数量</div><div class="value">${fmtNum(qty)} ${esc(unit)}</div><div class="sub">扣减库存，不虚增销售额</div></div>
+    <div class="stat blue"><div class="label">供应商退款</div><div class="value">${fmtMoney(refundAmt)}</div><div class="sub">${fmtMoney(refundPrice)}/${esc(unit)}</div></div>
+    <div class="stat amber"><div class="label">原购入成本</div><div class="value">${costAmt != null ? fmtMoney(costAmt) : "—"}</div><div class="sub">${esc(costSub)}</div></div>
+    <div class="stat ${diff == null ? "" : (diff >= 0 ? "green" : "red")}"><div class="label">退货差额 / 折损</div><div class="value">${diff != null ? (diff >= 0 ? "+" : "-") + fmtMoney(Math.abs(diff)) : "—"}</div><div class="sub">退款 − 原购入成本</div></div>`;
+}
+
+async function submitCrossPurchaseReturn() {
+  const pid = +(($("cprProd") || {}).value || 0);
+  const unit = ($("cprUnit") && $("cprUnit").value) || "";
+  const qty = parseFloat($("cprQty")?.value) || 0;
+  const refundPrice = parseFloat($("cprRefundPrice")?.value);
+  const date = ($("cprDate") && $("cprDate").value) || today();
+  const supplier = (($("cprSupplier") && $("cprSupplier").value) || "").trim();
+  const remark = (($("cprRemark") && $("cprRemark").value) || "").trim();
+
+  if (!pid) { toast("请选择商品"); return; }
+  if (!unit) { toast("请选择单位"); return; }
+  if (qty <= 0) { toast("退货数量必须大于 0"); return; }
+  if (isNaN(refundPrice) || refundPrice < 0) { toast("请填写供应商退款单价"); return; }
+
+  let costUnitPrice = null, extra = "";
+  if (CPR_COST_MODE === "custom") {
+    const cu = parseFloat($("cprCustomCost")?.value);
+    if (isNaN(cu) || cu < 0) { toast("请填写原购入单价"); return; }
+    costUnitPrice = cu;
+    extra = `[原进价 ¥${cu}/${unit}]`;
+  } else if (CPR_COST_MODE === "batches") {
+    const picked = cprPickedBatches();
+    if (!picked.count || picked.unitPrice == null) { toast("请至少勾选 1 张入库单"); return; }
+    costUnitPrice = picked.unitPrice;
+    extra = `[跨批退货 ${picked.codes.slice(0, 3).join("/")}${picked.codes.length > 3 ? "等" : ""} 均价 ¥${picked.unitPrice}/${unit}]`;
+  }
+
+  const btn = $("cprSubmitBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
+  try {
+    const r = await api("/api/inbounds/purchase-return", "POST", {
+      product_id: pid, unit, quantity: qty, unit_price: refundPrice,
+      date, supplier, remark: [extra, remark].filter(Boolean).join(" "),
+      cost_mode: CPR_COST_MODE, cost_unit_price: costUnitPrice,
+    });
+    closeModal();
+    const lossTip = r.loss_amount > 0 ? `，折损 ${fmtMoney(r.loss_amount)}` : "";
+    toast(`采购退货成功 ${r.order.code}：退款 ${fmtMoney(r.refund_amount)}，结转成本 ${fmtMoney(r.cost_amount)}${lossTip}`, 4200);
+    loadInbounds(); loadStock();
+  } catch (e) {
+    if ($("cprMsg")) $("cprMsg").innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
+    toast("采购退货失败：" + e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "确认采购退货"; }
+  }
 }
 

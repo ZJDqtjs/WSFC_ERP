@@ -23,14 +23,26 @@
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
+from pydantic import BaseModel
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..auth import get_current_user
 from ..brush import BRUSH_WAREHOUSES, DEFAULT_BRUSH_FEE, is_brush_warehouse
 from ..database import get_current_key, get_db, get_sessionmaker, get_warehouses
-from ..models import Outbound, Product, StockMovement, User
-from ..services import purge_outbounds
+from ..models import Outbound, OutboundLine, Product, StockMovement, User
+from ..services import (
+    _deduction_plan,
+    compute_express_fee,
+    create_outbound,
+    deduction_net_weight_kg,
+    express_carrier_cfg,
+    line_weight_kg,
+    load_express_config,
+    purge_outbounds,
+    unit_to_base,
+    warehouse_tokens,
+)
 from .imports import (
     ConfirmOutIn,
     _confirm_orders,
@@ -351,3 +363,404 @@ def confirm_brush_out(
     if revert_note:
         res["revert_note"] = revert_note
     return res
+
+
+# ==================== 手动刷单出库（按商品 / 日期 / 单数 / 每单件数 / 仓储方） ====================
+
+class ManualBrushPreviewIn(BaseModel):
+    product_id: int
+    date: str
+    order_count: int = 1
+    qty_per_order: float = 1.0
+    warehouse_party: str = ""
+
+
+class ManualRevertTarget(BaseModel):
+    wh_key: str
+    outbound_id: int
+
+
+class ManualBrushConfirmIn(BaseModel):
+    product_id: int
+    date: str
+    order_count: int = 1
+    qty_per_order: float = 1.0
+    unit_price: float = 0.0
+    unit_brush_cost: float = 0.0
+    per_order_express_fee: float | None = None
+    warehouse_party: str = ""
+    revert_targets: list[ManualRevertTarget] = []
+    remark: str = ""
+
+
+def _is_pop_party(name: str | None) -> bool:
+    s = str(name or "").strip().lower()
+    return "沛沛佳pop" in s or s == "pop"
+
+
+def _calc_per_order_express(db: Session, p: Product, unit: str, qty_per_order: float) -> dict:
+    """按 1 单的件数推导净重(kg)并调用系统快递费规则计算每单快递费。"""
+    qty_base = unit_to_base(p, unit, qty_per_order)
+    deds, _ = _deduction_plan(db, p, qty_base)
+    net_kg = 0.0
+    carrier_hint = (getattr(p, "express_carrier", "") or "").strip()
+    if deds:
+        for sp, ded_qty in deds:
+            kg = deduction_net_weight_kg(sp, ded_qty)
+            if kg <= 0:
+                kg = line_weight_kg(sp, ded_qty)
+            net_kg += kg
+            if not carrier_hint:
+                carrier_hint = (getattr(sp, "express_carrier", "") or "").strip()
+    if net_kg <= 0:
+        net_kg = line_weight_kg(p, qty_base)
+    net_kg = round(net_kg, 4)
+    cfg = load_express_config()
+    carrier_cfg = express_carrier_cfg(cfg, carrier_hint or None)
+    fee = compute_express_fee(net_kg, cfg, carrier_hint or None) if net_kg > 0 else 0.0
+    return {
+        "per_order_weight_kg": net_kg,
+        "carrier_name": carrier_cfg.get("name") or "默认快递",
+        "per_order_express_fee": round(fee, 2),
+    }
+
+
+def _line_matches_product(line: OutboundLine, target_name: str, target_spec: str) -> bool:
+    """规格匹配：同名商品或同规格即视为命中（跨分仓时 product_id 不同，按名称/规格对齐）。"""
+    lp = line.product
+    if not lp:
+        return False
+    lname = (lp.name or "").strip()
+    lspec = (line.spec or lp.spec or "").strip()
+    if target_name and lname == target_name:
+        return True
+    if target_spec and lspec and lspec == target_spec and (not target_name or target_name in lname or lname in target_name):
+        return True
+    return False
+
+
+def _find_manual_candidates(
+    db: Session,
+    p: Product,
+    date: str,
+    warehouse_party: str,
+    qty_per_order: float,
+) -> list[dict]:
+    """按刷单日期 + 商品规格 + 仓储方查出可回冲的原出库单（跨所有分仓）。"""
+    party = str(warehouse_party or "").strip()
+    if not party or is_brush_warehouse(party):
+        return []
+    is_pop = _is_pop_party(party)
+    target_name = (p.name or "").strip()
+    target_spec = (p.spec or "").strip()
+    cur = get_current_key()
+    all_wh = get_warehouses()
+    # 如果所选仓储方正好匹配某个 ERP 分仓名，优先只查该分仓；否则在所有分仓里按条件检索
+    matched_wh_keys = [
+        str(w.get("key") or "") for w in all_wh
+        if w.get("key") and (str(w.get("name") or "").strip() == party or str(w.get("key") or "").strip() == party)
+    ]
+    search_keys = matched_wh_keys if (not is_pop and matched_wh_keys) else _warehouse_keys(cur)
+
+    out: list[dict] = []
+    for key in search_keys:
+        s = db if key == cur else get_sessionmaker(key)()
+        try:
+            rows = s.execute(
+                select(Outbound)
+                .options(selectinload(Outbound.lines).selectinload(OutboundLine.product))
+                .where(
+                    Outbound.date == date,
+                    Outbound.is_return.is_(False),
+                )
+                .order_by(Outbound.id)
+            ).scalars().all()
+            if not rows:
+                continue
+            cand_objs: list[tuple[Outbound, float, str]] = []
+            for o in rows:
+                if float(o.brush_cost or 0) or float(o.brush_fee or 0):
+                    continue
+                cust = (o.customer or "").strip()
+                rem = (o.remark or "").strip()
+                is_order_pop = ("沛沛佳pop" in cust.lower()) or ("京东pop" in rem.lower()) or ("沛沛佳pop" in rem.lower())
+                if is_pop and not is_order_pop:
+                    continue
+                if not is_pop and is_order_pop:
+                    continue
+                hit_qty = 0.0
+                hit_unit = ""
+                matched_party = bool(matched_wh_keys)
+                for ln in o.lines:
+                    if ln.line_type != "sale":
+                        continue
+                    if _line_matches_product(ln, target_name, target_spec):
+                        hit_qty += float(ln.quantity or 0)
+                        if not hit_unit:
+                            hit_unit = ln.unit or (ln.product.default_unit if ln.product else "") or ""
+                        if not is_pop and not matched_party:
+                            lp_party = getattr(ln.product, "warehouse_party", "") or ""
+                            if not lp_party or party in warehouse_tokens(lp_party) or party in cust or party in rem:
+                                matched_party = True
+                if hit_qty <= 0:
+                    continue
+                if not is_pop and not matched_party and party not in cust and party not in rem:
+                    # 仍允许兜底命中同日期同规格订单，但排在后面（用标记区分）
+                    pass
+                cand_objs.append((o, hit_qty, hit_unit))
+
+            if not cand_objs:
+                continue
+            rets = set(_return_codes_map(s, [o.id for o, _, _ in cand_objs]))
+            for o, hit_qty, hit_unit in cand_objs:
+                exact_qty = abs(hit_qty - float(qty_per_order or 0)) < 1e-6
+                out.append({
+                    "outbound_id": o.id,
+                    "code": o.code,
+                    "wh_key": key,
+                    "wh_name": _wh_label(key),
+                    "date": o.date,
+                    "customer": o.customer or "",
+                    "qty": round(hit_qty, 4),
+                    "unit": hit_unit,
+                    "total_amount": round(o.total_amount or 0, 2),
+                    "total_cogs": round(o.total_cogs or 0, 2),
+                    "remark": o.remark or "",
+                    "has_return": o.id in rets,
+                    "exact_qty": exact_qty,
+                })
+        finally:
+            if s is not db:
+                s.close()
+
+    # 优先排：无退货 > 每单件数精确匹配 > 单号顺序
+    out.sort(key=lambda x: (1 if x["has_return"] else 0, 0 if x["exact_qty"] else 1, x["outbound_id"]))
+    return out
+
+
+def _return_codes_map(db: Session, ids: list[int]) -> set[int]:
+    """返回挂有退货单的原出库单 id 集合。"""
+    if not ids:
+        return set()
+    return {
+        int(rid) for rid in db.execute(
+            select(Outbound.return_of_id).where(Outbound.return_of_id.in_(ids))
+        ).scalars() if rid
+    }
+
+
+@router.get("/manual/options")
+def manual_brush_options(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """手动刷单表单的仓储方下拉选项（芳谊放单仓 / 沛沛佳pop / 各分仓与商品仓储方）。"""
+    seen: list[str] = []
+    def _add(v: str):
+        s = str(v or "").strip()
+        if s and s not in seen:
+            seen.append(s)
+
+    for bw in BRUSH_WAREHOUSES:
+        _add(bw)
+    _add("沛沛佳pop")
+    for w in get_warehouses():
+        _add(w.get("name") or "")
+    for wp in db.execute(select(Product.warehouse_party).where(Product.warehouse_party != "")).scalars():
+        for tok in warehouse_tokens(wp):
+            _add(tok)
+    return {
+        "warehouses": seen,
+        "brush_warehouses": list(BRUSH_WAREHOUSES),
+        "default_brush_fee": round(float(DEFAULT_BRUSH_FEE), 2),
+    }
+
+
+@router.post("/manual/preview")
+def preview_manual_brush(
+    data: ManualBrushPreviewIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """手动刷单实时试算：按每单件数算单重与快递费，并查出刷单日期当天可回冲的原出库单。"""
+    p = db.get(Product, data.product_id)
+    if not p:
+        raise HTTPException(404, "商品不存在")
+    order_count = max(1, int(data.order_count or 1))
+    qty_per_order = float(data.qty_per_order or 0)
+    if qty_per_order <= 0:
+        raise HTTPException(400, "每单件数必须大于 0")
+    unit = p.default_unit or p.base_unit or "件"
+    exp = _calc_per_order_express(db, p, unit, qty_per_order)
+    party = (data.warehouse_party or "").strip() or _brush_warehouse()
+    mode = "direct" if is_brush_warehouse(party) else ("pop" if _is_pop_party(party) else "other")
+    candidates = _find_manual_candidates(db, p, (data.date or "").strip(), party, qty_per_order) if data.date else []
+    recommended = [
+        {"wh_key": c["wh_key"], "outbound_id": c["outbound_id"]}
+        for c in candidates if not c["has_return"]
+    ][:order_count]
+    ref_factor = float((p.conversions or {}).get(unit) or 1.0) or 1.0
+    default_price = round(float(p.sale_price or 0) * ref_factor, 4)
+    return {
+        "product_id": p.id,
+        "product_name": p.name,
+        "unit": unit,
+        "spec": (p.spec or "").strip(),
+        "default_price": default_price,
+        "mode": mode,
+        "warehouse_party": party,
+        **exp,
+        "total_express_fee": round(exp["per_order_express_fee"] * order_count, 2),
+        "candidates": candidates,
+        "recommended": recommended,
+    }
+
+
+@router.post("/manual/confirm")
+def confirm_manual_brush(
+    data: ManualBrushConfirmIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """确认手动刷单出库：
+    - 芳谊放单仓：直接按刷单口径建单结算；
+    - 沛沛佳pop / 其他仓库：先回冲选中的原出库单（删单恢复库存并扣减原货款 + 盘点留痕），再按刷单口径建单。
+    """
+    p = db.get(Product, data.product_id)
+    if not p:
+        raise HTTPException(404, "商品不存在")
+    date = (data.date or "").strip()
+    if not date:
+        raise HTTPException(400, "请选择刷单日期")
+    order_count = int(data.order_count or 0)
+    if order_count < 1 or order_count > 500:
+        raise HTTPException(400, "单数需在 1 ~ 500 之间")
+    qty_per_order = float(data.qty_per_order or 0)
+    if qty_per_order <= 0:
+        raise HTTPException(400, "每单件数必须大于 0")
+    unit_price = float(data.unit_price or 0)
+    unit_brush_cost = float(data.unit_brush_cost or 0)
+    if unit_price < 0 or unit_brush_cost < 0:
+        raise HTTPException(400, "结算价与刷单成本不能为负数")
+
+    unit = p.default_unit or p.base_unit or "件"
+    exp = _calc_per_order_express(db, p, unit, qty_per_order)
+    per_exp = (
+        round(float(data.per_order_express_fee), 2)
+        if data.per_order_express_fee is not None
+        else exp["per_order_express_fee"]
+    )
+    if per_exp < 0:
+        raise HTTPException(400, "每单快递费不能为负数")
+
+    party = (data.warehouse_party or "").strip() or _brush_warehouse()
+    target = _brush_warehouse()
+    cur = get_current_key()
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    # 1) 非放单仓：回冲选中的原出库单（删单恢复库存并冲减原货款 + 盘点留痕）
+    revert_done: list[dict] = []
+    notes: list[str] = []
+    if not is_brush_warehouse(party) and data.revert_targets:
+        purge_by_wh: dict[str, list[int]] = {}
+        seen_pair: set[tuple[str, int]] = set()
+        for rt in data.revert_targets:
+            k = (rt.wh_key or cur).strip()
+            oid = int(rt.outbound_id)
+            if (k, oid) in seen_pair:
+                continue
+            seen_pair.add((k, oid))
+            purge_by_wh.setdefault(k, []).append(oid)
+
+        aux: dict[str, Session] = {}
+        owned: list[Session] = []
+        def _sess(key: str) -> Session:
+            if key == cur:
+                return db
+            if key not in aux:
+                aux[key] = get_sessionmaker(key)()
+                owned.append(aux[key])
+            return aux[key]
+
+        try:
+            for key, ids in purge_by_wh.items():
+                s = _sess(key)
+                rets = _return_codes(s, ids)
+                if rets:
+                    raise HTTPException(
+                        400,
+                        f"原出库单还挂着退货单（{'、'.join(rets)}，{_wh_label(key)}），请先删掉退货单再回冲",
+                    )
+                origs = s.execute(
+                    select(Outbound)
+                    .options(selectinload(Outbound.lines).selectinload(OutboundLine.product))
+                    .where(Outbound.id.in_(ids))
+                ).scalars().all()
+                plans = [(o.code, _revert_marks_snapshot(o)) for o in origs]
+                for o in origs:
+                    revert_done.append({**_revert_summary(o), "wh_key": key, "wh_name": _wh_label(key)})
+                deleted, _missing, _affected = purge_outbounds(s, ids)
+                s.flush()
+                for code, marks in plans:
+                    _write_revert_marks(s, marks, f"手动刷单-{party}-{code}", user.name, today)
+                s.commit()
+                label = "" if key == cur else f"{_wh_label(key)}："
+                notes.append(f"{label}回冲 {deleted} 单")
+        finally:
+            for s in owned:
+                try:
+                    s.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    revert_note = "；".join(notes)
+
+    # 2) 按刷单口径建单（每单一条 Outbound，同批次共享 import_group 方便汇总与管理）
+    batch_group = f"brush_manual_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+    per_brush_cost = round(unit_brush_cost * qty_per_order, 2)
+    extra_rmk = (data.remark or "").strip()
+    base_rmk = f"手动刷单（{party}）" + (f" · {revert_note}" if revert_note else "") + (f" · {extra_rmk}" if extra_rmk else "")
+    created_codes: list[str] = []
+    for idx in range(order_count):
+        rmk = base_rmk if order_count == 1 else f"{base_rmk} [{idx + 1}/{order_count}]"
+        rec, _warns = create_outbound(
+            db,
+            {
+                "customer": party,
+                "warehouse": target,
+                "date": date,
+                "operator": user.name,
+                "remark": rmk[:250],
+                "brush_cost": per_brush_cost,
+                "brush_fee": per_exp,
+                "lines": [{
+                    "product_id": p.id,
+                    "unit": unit,
+                    "quantity": qty_per_order,
+                    "price": unit_price,
+                    "spec": (p.spec or "").strip(),
+                }],
+            },
+            operator=user.name,
+            import_group=batch_group,
+        )
+        created_codes.append(rec.code)
+    db.commit()
+
+    total_qty = round(order_count * qty_per_order, 4)
+    total_revenue = round(unit_price * total_qty, 2)
+    total_express = round(per_exp * order_count, 2)
+    total_brush_cost = round(per_brush_cost * order_count, 2)
+    net_profit = round(total_revenue - total_express - total_brush_cost, 2)
+    return {
+        "ok": True,
+        "created": len(created_codes),
+        "codes": created_codes,
+        "import_group": batch_group,
+        "revert": revert_done,
+        "revert_note": revert_note,
+        "total_qty": total_qty,
+        "total_revenue": total_revenue,
+        "total_express": total_express,
+        "total_brush_cost": total_brush_cost,
+        "net_profit": net_profit,
+    }

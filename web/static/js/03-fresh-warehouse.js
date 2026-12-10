@@ -73,7 +73,7 @@ async function openFreshConfig() {
             候选商品（<b id="fcCount">0</b> 个）
             <label style="float:right;font-weight:400;cursor:pointer;"><input type="checkbox" id="fcFreshOnly" onchange="renderFreshConfig()" /> 只看鲜货分类</label>
           </div>
-          <input id="fcSearch" placeholder="🔍 搜索名称 / 分类…（「；」任一命中，「：」同时命中）" oninput="renderFreshConfig()" style="margin-bottom:8px;" />
+          <input id="fcSearch" placeholder="🔍 搜索名称 / 分类…（「；」任一命中，「：」同时命中，「#分类」按类型）" oninput="renderFreshConfig()" style="margin-bottom:8px;" />
           <div id="fcOptions" class="fc-list"></div>
         </div>
         <div class="fc-pane">
@@ -94,7 +94,7 @@ function renderFreshConfig() {
   const selSet = new Set(FC_SEL);
   const rows = FC_ALL
     .filter((p) => !freshOnly || FC_CATS.includes(p.category))   // 「只看鲜货分类」按蔬菜/干货筛
-    .filter((p) => searchHit(`${p.name} ${p.category || ""}`, kws));
+    .filter((p) => searchHit(`${p.name} ${p.category || ""}`, kws, p.category));
   const optHtml = rows
     .map((p) => `<div class="fc-opt ${selSet.has(p.id) ? "on" : ""}" onclick="fcToggle(${p.id})">${esc(p.name)} <span class="muted">${esc(p.category)}</span></div>`)
     .join("");
@@ -226,7 +226,7 @@ function renderFreshInbound() {
   FIN_DONE_SET = finDoneLoad();   // 今日已入库（日期变了就自动空）
   const matched = finRowIds().filter((id) => {
     const p = finProduct(id);
-    return searchHit(`${p.name} ${p.category || ""}`, kws);
+    return searchHit(`${p.name} ${p.category || ""}`, kws, p.category);
   });
   // 今日已入库的先隐藏，让表里只剩「还没入库」的；点了「显示」才灰显列出来
   const hidden = matched.filter((id) => FIN_DONE_SET.has(id));

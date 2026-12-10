@@ -243,6 +243,7 @@ function unitOptions(product, selected) {
 /** 把搜索框内容拆成关键词分组（小写）。
     外层「；」分开的是平行条件：任一命中即显示，每个词都从整张表里找（例：「牛油果；代发」）。
     同一段里用「：」「:」、空格（含全角）、逗号、顿号、竖线分开的是递进条件：全部命中才显示（例：「牛油果：进口」）。
+    以「#」或「＃」开头的词按商品分类/类型筛选（例：「#蔬菜」「#干货；#商品」「#蔬菜：彩椒」）。
     返回拍平后的全部关键词数组（.length 与旧版一致），分组挂在 .groups 上。 */
 function splitSearchKeywords(raw) {
   const groups = String(raw || "")
@@ -254,11 +255,107 @@ function splitSearchKeywords(raw) {
   flat.groups = groups;
   return flat;
 }
-/** 多关键词匹配：组内每个词都要命中（递进），组间任一命中即可（平行）。关键词为空视为全部命中。 */
-function searchHit(hay, kws) {
-  const text = String(hay || "").toLowerCase();
+/** 懒建 PRODUCTS 分类索引，O(1) 查商品（含关联结算订单商品回退到库存大类）的分类。 */
+let _prodCatCache = { len: -1, first: null, last: null, byId: new Map(), byName: new Map() };
+function _getProdCatIndex() {
+  const list = typeof PRODUCTS !== "undefined" && Array.isArray(PRODUCTS) ? PRODUCTS : [];
+  const first = list.length ? list[0] : null;
+  const last = list.length ? list[list.length - 1] : null;
+  if (_prodCatCache.len === list.length && _prodCatCache.first === first && _prodCatCache.last === last) {
+    return _prodCatCache;
+  }
+  const rawById = new Map();
+  for (const p of list) rawById.set(p.id, (p.category || "").trim());
+  const byId = new Map();
+  const byName = new Map();
+  const addName = (nm, cats) => {
+    const k = String(nm || "").trim().toLowerCase();
+    if (!k || !cats.length) return;
+    let set = byName.get(k);
+    if (!set) { set = new Set(); byName.set(k, set); }
+    for (const c of cats) set.add(c);
+  };
+  for (const p of list) {
+    const cats = [];
+    const own = (p.category || "").trim();
+    if (own) cats.push(own);
+    else {
+      // 关联结算（订单商品）自身未填分类时，回退取关联库存大类的分类
+      const sids = [];
+      if (p.stock_product_id) sids.push(p.stock_product_id);
+      if (Array.isArray(p.stock_links)) {
+        for (const l of p.stock_links) if (l && l.product_id) sids.push(l.product_id);
+      }
+      if (Array.isArray(p.stock_schemes)) {
+        for (const sc of p.stock_schemes) {
+          for (const l of (sc && sc.links) || []) if (l && l.product_id) sids.push(l.product_id);
+        }
+      }
+      for (const sid of sids) {
+        const sc = rawById.get(sid);
+        if (sc && !cats.includes(sc)) cats.push(sc);
+      }
+    }
+    byId.set(p.id, cats);
+    addName(p.name, cats);
+  }
+  _prodCatCache = { len: list.length, first, last, byId, byName };
+  return _prodCatCache;
+}
+/** 解析任意商品 / 单据行对应的分类列表，供 searchHit 的 #分类 筛选使用。
+ *  支持传对象（含 product_id/id/name/product_name/category）或 (productId, productName, extraCat)。 */
+function prodCatsOf(idOrObj, fallbackName, extraCat) {
+  const idx = _getProdCatIndex();
+  const out = new Set();
+  const pushStr = (s) => {
+    for (const part of String(s || "").split(/[；;，,、/\s]+/)) {
+      const t = part.trim();
+      if (t) out.add(t);
+    }
+  };
+  let pid = null, name = fallbackName || "";
+  if (idOrObj && typeof idOrObj === "object") {
+    if (idOrObj.category) pushStr(idOrObj.category);
+    if (idOrObj.product_category) pushStr(idOrObj.product_category);
+    pid = idOrObj.product_id != null ? idOrObj.product_id : idOrObj.id;
+    name = idOrObj.product_name || idOrObj.name || name;
+  } else {
+    pid = idOrObj;
+  }
+  if (extraCat) pushStr(extraCat);
+  if (pid != null && idx.byId.has(pid)) {
+    for (const c of idx.byId.get(pid)) out.add(c);
+  }
+  if (name) {
+    const byN = idx.byName.get(String(name).trim().toLowerCase());
+    if (byN) for (const c of byN) out.add(c);
+  }
+  return [...out];
+}
+/** 多关键词匹配：组内每个词都要命中（递进），组间任一命中即可（平行）。
+ *  以 # / ＃ 开头的词按 cats（分类列表）匹配；关键词为空视为全部命中。 */
+function searchHit(hay, kws, cats) {
   const groups = (kws && kws.groups) || (kws && kws.length ? [kws] : []);
-  return !groups.length || groups.some((g) => g.every((k) => text.includes(k)));
+  if (!groups.length) return true;
+  const text = String(hay || "").toLowerCase();
+  let catList = null;
+  const getCats = () => {
+    if (catList !== null) return catList;
+    const raw = Array.isArray(cats) ? cats : (cats ? [cats] : []);
+    catList = raw
+      .flatMap((c) => String(c || "").split(/[；;，,、/\s]+/))
+      .map((c) => c.trim().toLowerCase())
+      .filter(Boolean);
+    return catList;
+  };
+  return groups.some((g) => g.every((k) => {
+    if (k.startsWith("#") || k.startsWith("＃")) {
+      const target = k.slice(1).trim();
+      if (!target) return true;
+      return getCats().some((c) => c.includes(target));
+    }
+    return text.includes(k);
+  }));
 }
 /** 商品列表「编码」格：主编码 + 多端商品的其它编码（悬停看全部） */
 function codeCellHtml(p) {
@@ -329,7 +426,7 @@ async function renderProducts() {
     return [p.name, p.category, p.spec, p.code, extraCodes, p.warehouse_party || "", p.unit, p.base_unit, way, packs]
       .join(" ").toLowerCase();
   };
-  const kwHit = (p) => searchHit(hayOf(p), kws);   // 多个关键词：全部命中才算匹配
+  const kwHit = (p) => searchHit(hayOf(p), kws, prodCatsOf(p));   // 多个关键词：全部命中才算匹配
   const cat = forced ? "" : (catSel ? catSel.value : "");
   const ptype = $("prodType")?.value || "";
   let rows = PRODUCTS.filter((p) =>
@@ -1290,7 +1387,8 @@ function renderPackRules() {
       (r.items || []).map((it) => it.name || "").join(" "),
       (r.box_items || []).map((it) => it.name || "").join(" "),
     ].join(" ");
-    return searchHit(hay, kws) && (!box || (r.box_type || "") === box);
+    const prCats = (r.match_items || []).flatMap((it) => prodCatsOf(it.product_id, it.name));
+    return searchHit(hay, kws, prCats) && (!box || (r.box_type || "") === box);
   });
   // 停用的规则排到最后，不与启用的混在一起
   rows.sort((a, b) => (a.is_active === false ? 1 : 0) - (b.is_active === false ? 1 : 0));
