@@ -23,8 +23,8 @@ from sqlalchemy.orm import Session
 from ..auth import get_current_user
 from ..config import llm_config
 from ..database import get_db
-from ..models import AiMemory, Inbound, OutboundLine, Product, Unit, User
-from ..services import build_order, get_or_create_express_product
+from ..models import AiMemory, Inbound, OtherExpense, Outbound, OutboundLine, Product, Unit, User
+from ..services import build_order, get_or_create_express_product, pay_due
 from .others import INCOME_PRESET_CATEGORIES, PRESET_CATEGORIES
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
@@ -54,17 +54,26 @@ SYSTEM_PROMPT = """你是「企业台账系统」的自然语言录入解析器�
 - 商品单独运费入库：我今天草莓番茄花了100运费（→ type="inbound"，草莓番茄 quantity=0, unit_price=0, freight=100）
 - 出库：出库2单七彩土豆3斤，每单15元，客户叫张三
 - 其他收支：今天花了300买碗筷，花了场租500（→ type="expense"，expenses 里拆成两笔）
+- 二次转手 / 次货处理 / 货款回收：今天二次转手了40公斤红彩椒和黄彩椒的次货，总共卖出了410元（→ type="recovery"，记录 total_quantity=40、total_revenue=410 与两个商品，缺失的拆分和成本口径交由系统追问用户）
+- 线下折让 / 价格优惠：张三那批土豆品相不好给优惠了50元（→ type="discount"）
+- 赊欠结清 / 账单核销：今天给金米饭转了1000还欠款 / 结清金米饭的赊欠（→ type="pay_settle"）
+- 混合多类业务：今天入库100斤土豆200元，顺便花了50买碗筷和300场租（→ type="multi"，actions 里分别放 inbound 和 expense）
 
 处理要求：
-1. 判断业务类型 type（四选一）：
+1. 判断业务类型 type：
    - 入库 -> "inbound"：采购进货，**或者给某个具体库存商品单独记运费/装卸费/转账手续费**（如「今天草莓番茄花了100运费」「鲜紫土豆装卸费50」→ 属于该商品的零数量费用入库单，不要归到 expense！）；
-   - 出库 -> "outbound"：销售/卖出/发货给客户；
+   - 出库 -> "outbound"：常规销售/卖出/发货给客户；
+   - 二次转手 / 次货处理 / 货款回收 -> "recovery"：明确提到「二次转手 / 转卖 / 处理次货 / 次品卖了 / 尾货处理 / 货款回收 / 现买现卖」，或者多个商品混在一起只给了总重量和总售价（如「转手了40公斤红彩椒和黄彩椒的次货，总共卖了410元」）。
+     - **禁止瞎猜拆分**：如果用户只说了「40公斤红彩椒和黄彩椒总共卖410元」，**不要自己平分成 20/20**！把 `total_quantity: 40`、`total_revenue: 410` 写在顶层，`lines` 里列出 `红彩椒` 和 `黄彩椒`（各自未知的 `quantity` 填 0、`out_price` 填 0），`cost_mode` 留空字符串 `""`（只有用户明确说了「按均价 / 按批次 / 进价多少」时才填 `cost_mode`）。系统会自动弹出方案卡片追问用户！
+   - 线下折让 / 价格优惠 -> "discount"：不退货、不动库存，只给客户减免/便宜/补差/折让一笔钱（如「土豆品相不好便宜了50」）；输出 `lines: [{ "product": "...", "discount_amount": 50, "qty": 0, "customer": "...", "remark": "..." }]`。
+   - 赊欠结清 / 账单核销 -> "pay_settle"：还清/结清/支付之前的赊欠/待付款账单（如「给金米饭转了1000还欠款」「结清12月5号金米饭的赊欠」）；可先调用 `list_unpaid_bills` 查未付账单，输出 `keyword`（供应商/客户/单号关键词）、`pay_amount`（本次付款金额，没提填 0）、`fee`（转账手续费，没提填 0）、`bill_ids`（若能唯一定位则填对应 id 列表，否则留空由用户勾选）。
    - 盘点 -> "stocktake"：盘库/盘点库存/清点/实盘/校对库存。
      - stocktake（盘点）时：quantity 默认是「实盘数量」（盘点后的库存数），系统会按「实盘数 − 当前库存」换算成增减量去调整库存；unit 照写；unit_price 一律填 0；不需要供应商/客户。
      - 若用户说的是增减（「多了 100 个 / 少了 3 斤 / 盘盈 / 盘亏」），quantity 就填那个增减量，并在该行加 "rel": true。
      - 用户没提「盘点 / 盘库 / 实盘 / 结存」等词时，一律不要输出 stocktake（否则会凭空调整库存）。
    - 其他收支 -> "expense"：不涉及具体库存商品进出的日常开支或非销售收入，例如买碗筷/生活用品、场租/房租、水电费、网线费、安装费、机器费、设备维修、办公用品、餐饮费、工资、杂费、供应商补偿/返利/废品收入等。
      - **区分原则**：提到具体商品（如草莓番茄、鲜紫土豆等库存商品）的运费/装卸费/手续费 → `type="inbound"`（零数量费用入库单，用于计入该商品批次成本）；日常杂项开支（买碗筷、场租、水电、维修等）→ `type="expense"`。
+   - 复合多类业务 -> "multi"：当用户**一句话里同时包含两种及以上不同业务**（例如既有采购入库、又有日常开支买碗筷/场租）时，输出 `"type": "multi"`，在 `"actions": [ ... ]` 里按顺序放每个子业务对象（每个子对象与单业务结构完全一致）。单一业务不要包进 multi。
 2. 商品名称 product：输出用户提到的商品名称（原词即可，简洁，不要加多余说明）。
 3. 数量、单位、单价：直接保留用户表述的数字与单位（如 quantity=100, unit="斤", unit_price=25），禁止自行换算单位、禁止改数字。
    - **商品单独记运费/装卸费/手续费（零数量费用入库单）**：没有采购数量时，`quantity` 必须填 `0`、`unit_price` 必须填 `0`，把费用金额填进对应的 `freight`（运费）/ `handling`（装卸费）/ `fee`（转账手续费）；禁止把运费金额填成 `unit_price` 或编造 `quantity=1`！
@@ -119,7 +128,7 @@ SYSTEM_PROMPT = """你是「企业台账系统」的自然语言录入解析器�
 JSON 要紧凑输出：单行、无缩进无换行、字段间不留多余空格；supplier/customer/remark 为空、或费用为 0 时省略该字段。
 JSON 结构：
 {
-  "type": "inbound" | "outbound" | "stocktake" | "expense",
+  "type": "inbound" | "outbound" | "stocktake" | "expense" | "recovery" | "discount" | "pay_settle" | "multi",
   "date": "YYYY-MM-DD",
   "supplier": "",
   "customer": "",
@@ -130,13 +139,18 @@ JSON 结构：
   "freight": 0,
   "handling": 0,
   "fee": 0,
+  "total_quantity": 0,
+  "total_revenue": 0,
+  "cost_mode": "",
+  "keyword": "",
+  "pay_amount": 0,
   "lines": [
-    { "category": "库存商品", "product": "商品名称", "quantity": 100, "unit": "斤", "unit_price": 25, "date": "YYYY-MM-DD", "pay_status": "paid", "paid_amount": 0, "adjust_amount": 0, "freight": 0, "handling": 0, "fee": 0 }
+    { "category": "库存商品", "product": "商品名称", "quantity": 100, "unit": "斤", "unit_price": 25, "date": "YYYY-MM-DD", "pay_status": "paid", "paid_amount": 0, "adjust_amount": 0, "freight": 0, "handling": 0, "fee": 0, "out_price": 0, "revenue": 0, "in_quantity": 0, "in_price": 0, "cost_mode": "", "cost_unit_price": 0, "discount_amount": 0 }
   ],
   "expenses": [
-    { "kind": "expense", "category": "生活用品", "amount": 300, "fee": 0, "date": "YYYY-MM-DD", "pay_status": "paid", "remark": "买碗筷" },
-    { "kind": "expense", "category": "场租", "amount": 500, "fee": 0, "date": "YYYY-MM-DD", "pay_status": "paid", "remark": "场租" }
+    { "kind": "expense", "category": "生活用品", "amount": 300, "fee": 0, "date": "YYYY-MM-DD", "pay_status": "paid", "remark": "买碗筷" }
   ],
+  "actions": [],
   "charges": [
     { "name": "运费", "amount": 10.6 },
     { "name": "泡沫箱", "amount": 4, "quantity": 2, "unit": "个" },
@@ -651,10 +665,11 @@ def _extract_json(content: str) -> dict:
 
 # 文本里带明确日期（「8月17日」「2026-08-17」「2026年8月17日」）→ 不用本地快速解析，交给大模型按行分配
 _EXPLICIT_DATE_RE = re.compile(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}|\d{1,2}月\d{1,2}[日号]")
-# 文本里含付款状态（赊欠/未付/部分付款等）或入库附加费用（运费/装卸/手续费/抹零）→ 交给大模型精确抽取
+# 文本里含付款状态、附加费用、二次转手、折让、核销或复合开支 → 交给大模型精确抽取
 _QUICK_BYPASS_RE = re.compile(
     r"赊欠|赊账|赊还|挂账|欠款|未付|待付|应付|月结|暂欠|未结|部分付|先付|定金|预付|欠\d|"
-    r"运费|物流费|快递费|送货费|装卸|搬运|过磅|手续费|抹零|优惠|凑整|少付|多付|金额调整"
+    r"运费|物流费|快递费|送货费|装卸|搬运|过磅|手续费|抹零|优惠|凑整|少付|多付|金额调整|"
+    r"转手|转卖|次货|次品|尾货|货款回收|折让|补差|还欠|结清|核销|还款|顺便|场租|房租|碗筷|水电"
 )
 
 # 快速解析时误并入商品名开头的动作词/时间词（「入库苹果10箱」→「苹果」）
@@ -1412,7 +1427,42 @@ _GET_TOOL = {
         },
     },
 }
-AI_TOOLS = [_SEARCH_TOOL, _GET_TOOL]
+_BATCHES_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "list_inbound_batches",
+        "description": (
+            "查当前分仓某个商品最近的入库批次（只读）：单号、日期、数量、单位、单价、到岸单价、供应商。"
+            "用于二次转手/货款回收按批次核算成本、或核对近期进价。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name_or_id": {"type": "string", "description": "商品名称或商品 id"},
+                "limit": {"type": "integer", "description": "最多返回几批，默认 8（上限 20）"},
+            },
+            "required": ["name_or_id"],
+        },
+    },
+}
+_UNPAID_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "list_unpaid_bills",
+        "description": (
+            "查当前分仓未结清的待付款/部分付款账单（只读）：含入库赊欠、其他开支待付款、出库未收款。"
+            "用于「结清某供应商欠款 / 核销待付款账单」。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string", "description": "可选：供应商/客户/商品名/单号/日期关键词"},
+                "limit": {"type": "integer", "description": "最多返回几条，默认 15（上限 30）"},
+            },
+        },
+    },
+}
+AI_TOOLS = [_SEARCH_TOOL, _GET_TOOL, _BATCHES_TOOL, _UNPAID_TOOL]
 
 _CAT_ALIASES = {
     "库存商品": "stock", "库存": "stock", "stock": "stock",
@@ -1475,6 +1525,197 @@ def _ai_tool_get(db: Session, args: dict) -> dict:
     return {"matched": None, "hint": "没有完全同名的商品", "candidates": [_tool_product_brief(x) for x in near]}
 
 
+def _product_avg_cost_display(p: Product | None) -> float:
+    """商品当前库存均价（折算到默认展示单位），无均价则回退参考成本。"""
+    if not p:
+        return 0.0
+    du = p.default_unit or p.base_unit or ""
+    f = float((p.conversions or {}).get(du) or 1.0)
+    c = float(p.avg_cost or 0.0) or float(p.unit_cost or 0.0)
+    return round(c * f, 4)
+
+
+def _product_recent_batches(db: Session, p: Product | None, limit: int = 8) -> list[dict]:
+    """取某商品最近有数量的非退货入库批次（供 AI 追问选批次或参考进价）。"""
+    if not p:
+        return []
+    limit = max(1, min(int(limit or 8), 20))
+    rows = (
+        db.query(Inbound)
+        .filter(
+            Inbound.product_id == p.id,
+            Inbound.quantity_base > 0,
+            Inbound.is_return.is_(False),
+        )
+        .order_by(Inbound.date.desc(), Inbound.id.desc())
+        .limit(limit)
+        .all()
+    )
+    du = p.default_unit or p.base_unit or ""
+    conv = p.conversions or {}
+    f_du = float(conv.get(du) or 1.0)
+    out = []
+    for r in rows:
+        qty = float(r.quantity or 0.0)
+        qbase = float(r.quantity_base or 0.0)
+        freight = float(getattr(r, "freight", 0.0) or 0.0)
+        handling = float(getattr(r, "handling", 0.0) or 0.0)
+        fee = float(getattr(r, "fee", 0.0) or 0.0)
+        landed_total = float(r.total_amount or 0.0) + freight + handling + fee
+        # 折算到商品默认展示单位的到岸单价，方便多批次直接加权比较
+        qty_du = (qbase / f_du) if f_du else qty
+        landed_du = round(landed_total / qty_du, 4) if qty_du > 0 else round(float(r.unit_price or 0.0), 4)
+        out.append({
+            "id": r.id,
+            "code": r.code or f"RK#{r.id}",
+            "date": r.date or "",
+            "quantity": round(qty, 4),
+            "quantity_du": round(qty_du, 4),
+            "unit": r.unit or du,
+            "display_unit": du or r.unit or "",
+            "unit_price": round(float(r.unit_price or 0.0), 4),
+            "landed_unit_price": landed_du,
+            "supplier": r.supplier or "",
+        })
+    return out
+
+
+def _query_unpaid_bills(db: Session, keyword: str = "", limit: int = 20) -> list[dict]:
+    """查询当前分仓未结清账单（入库 / 其他收支 / 出库），供 AI 账单核销追问。"""
+    kw = (keyword or "").strip().lower()
+    limit = max(1, min(int(limit or 20), 30))
+    items: list[dict] = []
+
+    in_rows = (
+        db.query(Inbound)
+        .filter(Inbound.pay_status.in_(("unpaid", "partial")))
+        .order_by(Inbound.date.desc(), Inbound.id.desc())
+        .limit(100)
+        .all()
+    )
+    for r in in_rows:
+        due = pay_due(
+            r.total_amount,
+            getattr(r, "adjust_amount", 0.0) or 0.0,
+            getattr(r, "freight", 0.0) or 0.0,
+            getattr(r, "handling", 0.0) or 0.0,
+            getattr(r, "fee", 0.0) or 0.0,
+        )
+        paid = float(getattr(r, "paid_amount", 0.0) or 0.0) if r.pay_status == "partial" else 0.0
+        unpaid = round(max(due - paid, 0.0), 2)
+        if unpaid <= 0.005:
+            continue
+        pname = r.product.name if r.product else ""
+        title = f"{pname} {r.quantity:g}{r.unit}" + (f" · {r.supplier}" if r.supplier else "")
+        hay = f"{r.code} {r.date} {r.supplier} {pname} {r.remark}".lower()
+        if kw and not all(tok in hay for tok in kw.split()):
+            continue
+        items.append({
+            "kind": "inbound",
+            "source": "入库",
+            "id": r.id,
+            "code": r.code or f"RK#{r.id}",
+            "date": r.date or "",
+            "party": r.supplier or "",
+            "title": title,
+            "unpaid_amount": unpaid,
+            "due_amount": round(due, 2),
+            "pay_status": r.pay_status,
+        })
+
+    oe_rows = (
+        db.query(OtherExpense)
+        .filter(OtherExpense.pay_status == "unpaid", OtherExpense.amount > 0)
+        .order_by(OtherExpense.date.desc(), OtherExpense.id.desc())
+        .limit(60)
+        .all()
+    )
+    for e in oe_rows:
+        amt = round(float(e.amount or 0.0), 2)
+        if amt <= 0.005:
+            continue
+        title = f"{e.category}" + (f" · {e.remark}" if e.remark else "")
+        hay = f"{e.date} {e.category} {e.remark}".lower()
+        if kw and not all(tok in hay for tok in kw.split()):
+            continue
+        items.append({
+            "kind": "otherexp",
+            "source": "其他收支",
+            "id": e.id,
+            "code": f"OE#{e.id}",
+            "date": e.date or "",
+            "party": "",
+            "title": title,
+            "unpaid_amount": amt,
+            "due_amount": amt,
+            "pay_status": "unpaid",
+        })
+
+    out_rows = (
+        db.query(Outbound)
+        .filter(Outbound.pay_status == "unpaid")
+        .order_by(Outbound.date.desc(), Outbound.id.desc())
+        .limit(60)
+        .all()
+    )
+    for o in out_rows:
+        amt = round(
+            float(o.total_amount or 0.0)
+            + float(getattr(o, "adjust_amount", 0.0) or 0.0)
+            + float(getattr(o, "settle_income", 0.0) or 0.0),
+            2,
+        )
+        if amt <= 0.005:
+            continue
+        title = f"出库 {o.code}" + (f" · {o.customer}" if o.customer else "")
+        hay = f"{o.code} {o.date} {o.customer} {o.remark}".lower()
+        if kw and not all(tok in hay for tok in kw.split()):
+            continue
+        items.append({
+            "kind": "outbound",
+            "source": "出库",
+            "id": o.id,
+            "code": o.code or f"CK#{o.id}",
+            "date": o.date or "",
+            "party": o.customer or "",
+            "title": title,
+            "unpaid_amount": amt,
+            "due_amount": amt,
+            "pay_status": "unpaid",
+        })
+
+    items.sort(key=lambda x: (x["date"], x["id"]), reverse=True)
+    return items[:limit]
+
+
+def _ai_tool_batches(db: Session, args: dict) -> dict:
+    """list_inbound_batches：按商品名称或 id 查最近入库批次。"""
+    key = str(args.get("name_or_id") or "").strip()[:AI_TOOL_KEYWORD_MAX]
+    if not key:
+        return {"batches": []}
+    p = None
+    if key.isdigit():
+        p = db.query(Product).filter(Product.id == int(key)).first()
+    if p is None:
+        p = db.query(Product).filter(Product.name == key).first()
+    if p is None:
+        p = _match_product(db, key, "stock")
+    if p is None:
+        return {"matched": None, "batches": []}
+    return {
+        "product": _tool_product_brief(p),
+        "avg_cost_display": _product_avg_cost_display(p),
+        "batches": _product_recent_batches(db, p, int(args.get("limit") or 8)),
+    }
+
+
+def _ai_tool_unpaid(db: Session, args: dict) -> list[dict]:
+    """list_unpaid_bills：查当前分仓待付款账单。"""
+    kw = str(args.get("keyword") or "").strip()[:AI_TOOL_KEYWORD_MAX]
+    limit = int(args.get("limit") or 15)
+    return _query_unpaid_bills(db, kw, limit)
+
+
 def _run_ai_tool(db: Session, name: str, args_json: str, budget: list[int]) -> str:
     """执行模型请求的只读工具调用：白名单 + 限参 + 分仓隔离 + 审计，返回给模型的 JSON 文本。"""
     try:
@@ -1483,20 +1724,28 @@ def _run_ai_tool(db: Session, name: str, args_json: str, budget: list[int]) -> s
             args = {}
     except Exception:  # noqa: BLE001
         args = {}
-    if name not in ("search_products", "get_product"):
+    allowed = ("search_products", "get_product", "list_inbound_batches", "list_unpaid_bills")
+    if name not in allowed:
         log.warning("AI 请求了白名单外的工具，已拒绝：%s", name)
-        return json.dumps({"error": f"没有这个工具：{name}；可用工具只有 search_products / get_product"},
+        return json.dumps({"error": f"没有这个工具：{name}；可用工具只有 {', '.join(allowed)}"},
                           ensure_ascii=False)
     if budget[0] <= 0:
         return json.dumps({"error": "本次查询次数已用完，请用已知信息直接输出结果"}, ensure_ascii=False)
     budget[0] -= 1
     try:
-        out = _ai_tool_search(db, args) if name == "search_products" else _ai_tool_get(db, args)
+        if name == "search_products":
+            out = _ai_tool_search(db, args)
+        elif name == "get_product":
+            out = _ai_tool_get(db, args)
+        elif name == "list_inbound_batches":
+            out = _ai_tool_batches(db, args)
+        else:
+            out = _ai_tool_unpaid(db, args)
     except Exception as e:  # noqa: BLE001 - 工具出错不该让整次识别失败
         log.warning("AI 工具 %s 执行失败：%s: %s", name, type(e).__name__, e)
         return json.dumps({"error": f"查询失败：{type(e).__name__}"}, ensure_ascii=False)
-    n = len(out) if isinstance(out, list) else 1
-    log.info("AI 查本仓商品资料：%s %s → %s 条", name, json.dumps(args, ensure_ascii=False)[:120], n)
+    n = len(out) if isinstance(out, list) else (len(out.get("batches", [])) if isinstance(out, dict) and "batches" in out else 1)
+    log.info("AI 只读查库：%s %s → %s 条", name, json.dumps(args, ensure_ascii=False)[:120], n)
     return json.dumps(out, ensure_ascii=False)
 
 
@@ -1943,6 +2192,286 @@ def _build_expense_result(parsed: dict, text: str) -> dict:
     }
 
 
+def _norm_cost_mode(raw) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("auto", "fifo", "均价", "库存均价", "自动"):
+        return "auto"
+    if s in ("batches", "batch", "批次", "按批次", "入库批次"):
+        return "batches"
+    if s in ("custom", "manual", "手填", "指定", "进货价"):
+        return "custom"
+    return ""
+
+
+def _build_recovery_result(db: Session, parsed: dict, text: str) -> dict:
+    """二次转手 / 次货处理 / 货款回收（对接 POST /api/outbounds/quick-recovery）。
+
+    支持多商品共享总重量/总售价（如「40公斤红彩椒和黄彩椒次货，共卖410元」）：
+    若未拆分数量/售价或未指明成本核算口径，自动返回 status="need_clarification" 与结构化 questions[]。
+    """
+    lines_in = parsed.get("lines") or []
+    if not lines_in:
+        raise HTTPException(400, "未能识别二次转手的商品明细，请补充商品名称")
+    doc_date = _safe_date(parsed.get("date"), None) or date.today()
+    aliases = _parse_aliases(text)
+    total_qty = round(max(0.0, _safe_float(parsed.get("total_quantity"), 0.0)), 4)
+    total_rev = round(max(0.0, _safe_float(parsed.get("total_revenue"), 0.0)), 2)
+    doc_cost_mode = _norm_cost_mode(parsed.get("cost_mode"))
+    customer = str(parsed.get("customer") or "").strip()
+    remark = str(parsed.get("remark") or "").strip()
+
+    out_lines = []
+    for ln in lines_in:
+        if not isinstance(ln, dict):
+            continue
+        name = str(ln.get("product") or "").strip()
+        if aliases and name:
+            name = _apply_aliases(name, aliases)
+        p = _resolve_inbound_product(db, name) if name else None
+        du = (p.default_unit or p.base_unit) if p else (_canonical_unit(str(ln.get("unit") or "").strip()) or "公斤")
+        unit = _canonical_unit(str(ln.get("unit") or "").strip()) or du
+        qty = round(max(0.0, _safe_float(ln.get("quantity"), 0.0)), 4)
+        # 斤 → 公斤换算（与商品默认单位对齐）
+        if p and unit == "斤" and du == "公斤" and qty > 0:
+            qty = round(qty * 0.5, 4)
+            unit = "公斤"
+        elif p and du:
+            unit = du
+        out_price = round(max(0.0, _safe_float(ln.get("out_price") or ln.get("unit_price"), 0.0)), 4)
+        rev = round(max(0.0, _safe_float(ln.get("revenue"), 0.0)), 2)
+        if rev <= 0 and qty > 0 and out_price > 0:
+            rev = round(qty * out_price, 2)
+        elif out_price <= 0 and qty > 0 and rev > 0:
+            out_price = round(rev / qty, 4)
+        in_qty = round(max(0.0, _safe_float(ln.get("in_quantity"), 0.0)), 4)
+        in_price = round(max(0.0, _safe_float(ln.get("in_price"), 0.0)), 4)
+        cm = _norm_cost_mode(ln.get("cost_mode")) or doc_cost_mode
+        cost_up = _safe_float(ln.get("cost_unit_price"), -1.0)
+        if cost_up >= 0 and not cm:
+            cm = "custom"
+        avg_cost = _product_avg_cost_display(p)
+        conv_f = float((p.conversions or {}).get(du) or 1.0) if p else 1.0
+        stock_disp = round((float(p.stock or 0.0) / conv_f), 4) if p else 0.0
+        batches = _product_recent_batches(db, p, limit=8) if p else []
+        d = (_safe_date(ln.get("date"), doc_date) or doc_date).isoformat()
+        out_lines.append({
+            "product_id": p.id if p else 0,
+            "product_name": p.name if p else name,
+            "recognized_name": name,
+            "matched": bool(p),
+            "unit": unit,
+            "quantity": qty,
+            "out_price": out_price,
+            "revenue": rev,
+            "in_quantity": in_qty,
+            "in_price": in_price,
+            "cost_mode": cm,
+            "cost_unit_price": round(cost_up, 4) if cost_up >= 0 else None,
+            "batch_ids": [],
+            "avg_cost": avg_cost,
+            "stock_display": stock_disp,
+            "batches": batches,
+            "date": d,
+            "customer": str(ln.get("customer") or customer).strip(),
+            "remark": str(ln.get("remark") or remark).strip(),
+        })
+
+    if not out_lines:
+        raise HTTPException(400, "未能提取到有效的二次转手商品")
+
+    # 单商品且给了顶层总量/总价时直接补到该行
+    if len(out_lines) == 1:
+        x = out_lines[0]
+        if x["quantity"] <= 0 and total_qty > 0:
+            x["quantity"] = total_qty
+        if x["revenue"] <= 0 and total_rev > 0:
+            x["revenue"] = total_rev
+            if x["quantity"] > 0:
+                x["out_price"] = round(x["revenue"] / x["quantity"], 4)
+
+    # 确定性规则检查：是否需要向用户追问拆分 & 成本口径
+    sum_qty = round(sum(x["quantity"] for x in out_lines), 4)
+    sum_rev = round(sum(x["revenue"] for x in out_lines), 2)
+    need_split = (
+        len(out_lines) > 1
+        and (
+            any(x["quantity"] <= 0 for x in out_lines)
+            or (total_qty > 0 and abs(sum_qty - total_qty) > 0.01)
+            or (total_rev > 0 and any(x["revenue"] <= 0 for x in out_lines))
+        )
+    )
+    need_cost_plan = any(x["in_quantity"] <= 0 and not x["cost_mode"] for x in out_lines)
+
+    questions = []
+    if need_split:
+        questions.append({
+            "id": "split",
+            "kind": "split",
+            "title": "请确认各商品的卖出数量与金额拆分",
+            "hint": "可点击「均分」或「按当前库存比例分」，也可直接手动填写",
+            "total_quantity": total_qty or sum_qty,
+            "total_revenue": total_rev or sum_rev,
+            "unit": out_lines[0]["unit"] or "公斤",
+        })
+    if need_cost_plan:
+        questions.append({
+            "id": "cost_plan",
+            "kind": "cost_plan",
+            "title": "这批货的成本按哪种方案核算？",
+            "hint": "不同方案只影响本次转手的毛利核算口径，系统会精确按所选方案锁定成本",
+            "options": [
+                {"value": "auto", "label": "① 按当前库存均价 / FIFO 自动结转", "desc": "系统按现有库存先进先出自动结转成本"},
+                {"value": "batches", "label": "② 按指定入库批次成本结转", "desc": "从下方勾选对应的入库批次，按批次加权到岸价核算"},
+                {"value": "custom", "label": "③ 手动输入进货单价", "desc": "直接填这批货的进货单价（元/单位）"},
+            ],
+        })
+
+    # 若不需追问，默认补齐 auto 与预计成本/毛利
+    for x in out_lines:
+        if not x["cost_mode"] and not need_cost_plan:
+            x["cost_mode"] = "auto"
+        est_up = (
+            float(x["cost_unit_price"])
+            if (x["cost_mode"] in ("custom", "batches") and x["cost_unit_price"] is not None)
+            else float(x["avg_cost"] or 0.0)
+        )
+        x["est_cogs"] = round(x["quantity"] * est_up, 2)
+        x["est_profit"] = round(x["revenue"] - x["est_cogs"], 2)
+
+    return {
+        "type": "recovery",
+        "status": "need_clarification" if questions else "ready",
+        "questions": questions,
+        "date": doc_date.isoformat(),
+        "supplier": "",
+        "customer": customer,
+        "remark": remark,
+        "total_quantity": total_qty or sum_qty,
+        "total_revenue": total_rev or sum_rev,
+        "lines": out_lines,
+        "raw": text,
+    }
+
+
+def _build_discount_result(db: Session, parsed: dict, text: str) -> dict:
+    """线下折让 / 价格优惠（对接 POST /api/outbounds/price-discount）。"""
+    lines_in = parsed.get("lines") or []
+    if not lines_in:
+        raise HTTPException(400, "未能识别折让商品与金额，请补充商品名和折让金额")
+    doc_date = _safe_date(parsed.get("date"), None) or date.today()
+    aliases = _parse_aliases(text)
+    customer = str(parsed.get("customer") or "").strip()
+    remark = str(parsed.get("remark") or "").strip()
+    out_lines = []
+    for ln in lines_in:
+        if not isinstance(ln, dict):
+            continue
+        name = str(ln.get("product") or "").strip()
+        if aliases and name:
+            name = _apply_aliases(name, aliases)
+        p = _resolve_outbound_product(db, name) if name else None
+        amt = round(abs(_safe_float(ln.get("discount_amount") or ln.get("amount") or ln.get("unit_price"), 0.0)), 2)
+        if amt <= 0:
+            continue
+        qty = round(max(0.0, _safe_float(ln.get("qty") or ln.get("quantity"), 0.0)), 4)
+        per_unit = round(amt / qty, 4) if qty > 0 else 0.0
+        d = (_safe_date(ln.get("date"), doc_date) or doc_date).isoformat()
+        out_lines.append({
+            "product_id": p.id if p else 0,
+            "product_name": p.name if p else name,
+            "recognized_name": name,
+            "matched": bool(p),
+            "discount_amount": amt,
+            "qty": qty,
+            "per_unit_discount": per_unit,
+            "date": d,
+            "customer": str(ln.get("customer") or customer).strip(),
+            "remark": str(ln.get("remark") or remark).strip(),
+        })
+    if not out_lines:
+        raise HTTPException(400, "未能提取到有效的折让金额（需大于 0）")
+    return {
+        "type": "discount",
+        "status": "ready",
+        "date": doc_date.isoformat(),
+        "supplier": "",
+        "customer": customer,
+        "remark": remark,
+        "lines": out_lines,
+        "raw": text,
+    }
+
+
+def _build_pay_settle_result(db: Session, parsed: dict, text: str) -> dict:
+    """赊欠结清 / 待付款账单核销（对接 POST /api/payables/pay）。"""
+    doc_date = _safe_date(parsed.get("date"), None) or date.today()
+    kw = str(parsed.get("keyword") or parsed.get("supplier") or parsed.get("customer") or "").strip()
+    pay_amount = round(max(0.0, _safe_float(parsed.get("pay_amount") or parsed.get("amount"), 0.0)), 2)
+    fee = round(max(0.0, _safe_float(parsed.get("fee"), 0.0)), 2)
+    bills = _query_unpaid_bills(db, kw, limit=25)
+    if not bills and kw:
+        # 关键词过细没命中时，兜底返回全部未结清账单让用户勾选
+        bills = _query_unpaid_bills(db, "", limit=25)
+    raw_ids = {int(x) for x in (parsed.get("bill_ids") or []) if str(x).isdigit()}
+    selected_bills = [b for b in bills if b["id"] in raw_ids] if raw_ids else ([] if len(bills) != 1 else bills)
+    for b in bills:
+        b["selected"] = any(s["id"] == b["id"] and s["kind"] == b["kind"] for s in selected_bills)
+    need_pick = (len(bills) > 1 and not selected_bills) or (len(bills) == 0)
+    questions = []
+    if need_pick:
+        questions.append({
+            "id": "bill_pick",
+            "kind": "bill_pick",
+            "title": "请选择本次要结清核销的待付款账单",
+            "hint": (f"本次付款参考金额 ¥{pay_amount:.2f}，请勾选对应的未结清账单" if pay_amount > 0 else "勾选本次已支付结清的账单"),
+            "pay_amount": pay_amount,
+        })
+    return {
+        "type": "pay_settle",
+        "status": "need_clarification" if questions else "ready",
+        "questions": questions,
+        "date": doc_date.isoformat(),
+        "keyword": kw,
+        "pay_amount": pay_amount,
+        "fee": fee,
+        "remark": str(parsed.get("remark") or "").strip(),
+        "lines": bills,
+        "raw": text,
+    }
+
+
+def _build_multi_result(db: Session, parsed: dict, text: str) -> dict:
+    """一句话混合多类操作（如同时录入库单 + 其他开支）：逐个规范化后统一返回。"""
+    raw_actions = parsed.get("actions") or []
+    if not raw_actions:
+        raise HTTPException(400, "未能识别复合操作明细")
+    doc_date = _safe_date(parsed.get("date"), None) or date.today()
+    built = []
+    for act in raw_actions:
+        if not isinstance(act, dict):
+            continue
+        if not act.get("date"):
+            act["date"] = doc_date.isoformat()
+        try:
+            sub = _build_result(db, act, text)
+            built.append(sub)
+        except HTTPException:
+            continue
+    if not built:
+        raise HTTPException(400, "复合指令中没有可执行的有效明细")
+    if len(built) == 1:
+        return built[0]
+    return {
+        "type": "multi",
+        "status": "ready",
+        "date": doc_date.isoformat(),
+        "remark": str(parsed.get("remark") or "").strip(),
+        "actions": built,
+        "lines": [ln for a in built for ln in (a.get("lines") or [])],
+        "raw": text,
+    }
+
+
 def _build_result(db: Session, parsed: dict, text: str) -> dict:
     """把模型抽取结果规范化：校验类型/日期，匹配商品，换算单位。
 
@@ -1950,10 +2479,18 @@ def _build_result(db: Session, parsed: dict, text: str) -> dict:
     这样用户粘贴票据后可以补一句「京东8号->8号纸箱」来纠正识别结果。
     """
     op_type = str(parsed.get("type", "")).strip().lower()
+    if op_type in ("multi", "composite", "混合"):
+        return _build_multi_result(db, parsed, text)
+    if op_type in ("recovery", "quick_recovery", "quick-recovery", "二次转手", "转手", "货款回收", "次货处理"):
+        return _build_recovery_result(db, parsed, text)
+    if op_type in ("discount", "price_discount", "price-discount", "折让", "优惠", "价格折让"):
+        return _build_discount_result(db, parsed, text)
+    if op_type in ("pay_settle", "settle", "payable", "核销", "还款", "结清"):
+        return _build_pay_settle_result(db, parsed, text)
     if op_type in ("expense", "other_expense", "other-expense", "其他收支", "其他开支", "开支"):
         return _build_expense_result(parsed, text)
     if op_type not in ("inbound", "outbound", "stocktake"):
-        raise HTTPException(400, "无法识别业务类型（入库 / 出库 / 盘点 / 其他收支），请换个说法")
+        raise HTTPException(400, "无法识别业务类型（入库 / 出库 / 盘点 / 其他收支 / 二次转手 / 折让 / 账单核销），请换个说法")
     lines_in = parsed.get("lines") or []
     if not lines_in:
         raise HTTPException(400, "未能从描述中提取商品明细，请补充商品名称、数量与价格")
@@ -2322,7 +2859,13 @@ def parse_stream(data: ParseIn, db: Session = Depends(get_db), user: User = Depe
                 parsed = _extract_json(buf)
             except Exception:  # noqa: BLE001
                 parsed = None
-            if not parsed or not (parsed.get("lines") or parsed.get("expenses")):
+            has_payload = bool(
+                parsed and (
+                    parsed.get("lines") or parsed.get("expenses") or parsed.get("actions")
+                    or str(parsed.get("type") or "").strip().lower() in ("pay_settle", "settle", "payable")
+                )
+            )
+            if not has_payload:
                 # 工具没查到、模型也没给出明细 → 再跑一次「不用工具」，让它照票据原文输出（走新建流程）
                 yield event({"stage": "没对上库存资料，再按原始内容识别一次…"})
                 buf2 = ""
@@ -2431,7 +2974,13 @@ async def parse_image_stream(
                 parsed = _extract_json(buf)
             except Exception:  # noqa: BLE001
                 parsed = None
-            if not parsed or not (parsed.get("lines") or parsed.get("expenses")):
+            has_payload = bool(
+                parsed and (
+                    parsed.get("lines") or parsed.get("expenses") or parsed.get("actions")
+                    or str(parsed.get("type") or "").strip().lower() in ("pay_settle", "settle", "payable")
+                )
+            )
+            if not has_payload:
                 # 工具没查到、模型也没给出明细 → 再跑一次「不用工具」，让它照票据原文输出（走新建流程）
                 yield event({"stage": "没对上库存资料，再按票据原文识别一次…"})
                 buf2 = ""
@@ -2490,6 +3039,141 @@ def outbound_preview(
         "extra_pack_lines": result.get("extra_pack_lines") or [],
         "warnings": result.get("warnings") or [],
     }
+
+
+class ResolveClarificationIn(BaseModel):
+    """前端结构化追问卡片的回答：由后端精确计算拆分、批次加权成本、账单勾选项，无需重跑大模型。"""
+
+    draft: dict
+    answers: dict = {}
+
+
+def _resolve_clarification_impl(db: Session, draft: dict, answers: dict) -> dict:
+    """确定性合并用户的追问方案回答，生成 status='ready' 的可执行草稿。"""
+    import copy
+
+    out = copy.deepcopy(draft or {})
+    op_type = str(out.get("type") or "").strip().lower()
+    ans = answers or {}
+
+    if op_type == "recovery":
+        lines = out.get("lines") or []
+        splits = {int(s["index"]): s for s in (ans.get("splits") or []) if isinstance(s, dict) and "index" in s}
+        line_costs = ans.get("line_costs") or {}
+        global_cm = _norm_cost_mode(ans.get("cost_mode")) or "auto"
+
+        for idx, ln in enumerate(lines):
+            if ln.get("_deleted"):
+                continue
+            sp = splits.get(idx)
+            if sp:
+                if sp.get("product_id"):
+                    pid = int(sp["product_id"])
+                    if pid != int(ln.get("product_id") or 0):
+                        p = db.get(Product, pid)
+                        if p:
+                            ln["product_id"] = p.id
+                            ln["product_name"] = p.name
+                            ln["matched"] = True
+                            ln["unit"] = p.default_unit or p.base_unit or ln.get("unit") or "公斤"
+                            ln["avg_cost"] = _product_avg_cost_display(p)
+                            ln["batches"] = _product_recent_batches(db, p, limit=8)
+                qty = round(max(0.0, _safe_float(sp.get("quantity"), ln.get("quantity") or 0.0)), 4)
+                rev = round(max(0.0, _safe_float(sp.get("revenue"), ln.get("revenue") or 0.0)), 2)
+                ln["quantity"] = qty
+                ln["revenue"] = rev
+                ln["out_price"] = round(rev / qty, 4) if qty > 0 else 0.0
+
+            lc = line_costs.get(str(idx)) or line_costs.get(idx) or {}
+            cm = _norm_cost_mode(lc.get("cost_mode")) or global_cm
+            ln["cost_mode"] = cm
+            unit = ln.get("unit") or "公斤"
+
+            if cm == "batches":
+                bids = [int(x) for x in (lc.get("batch_ids") or []) if str(x).isdigit()]
+                if not bids:
+                    raise HTTPException(400, f"「{ln.get('product_name') or '第 ' + str(idx + 1) + ' 行'}」选择了按批次成本，请至少勾选 1 个入库批次")
+                p = db.get(Product, int(ln.get("product_id") or 0))
+                conv = (p.conversions or {}) if p else {}
+                f_du = float(conv.get(unit) or 1.0)
+                rows = (
+                    db.query(Inbound)
+                    .filter(Inbound.id.in_(bids), Inbound.quantity_base > 0)
+                    .all()
+                )
+                if not rows:
+                    raise HTTPException(400, "勾选的入库批次不存在或无有效数量")
+                total_cost = 0.0
+                total_qty_du = 0.0
+                codes = []
+                for r in rows:
+                    freight = float(getattr(r, "freight", 0.0) or 0.0)
+                    handling = float(getattr(r, "handling", 0.0) or 0.0)
+                    fee = float(getattr(r, "fee", 0.0) or 0.0)
+                    total_cost += float(r.total_amount or 0.0) + freight + handling + fee
+                    q_du = (float(r.quantity_base or 0.0) / f_du) if f_du else float(r.quantity or 0.0)
+                    total_qty_du += q_du
+                    codes.append(r.code or f"RK#{r.id}")
+                w_price = round(total_cost / total_qty_du, 4) if total_qty_du > 0 else 0.0
+                ln["cost_unit_price"] = w_price
+                ln["batch_ids"] = [r.id for r in rows]
+                ln["cost_note"] = f"按 {len(rows)} 批入库加权成本 ¥{w_price:g}/{unit}（{'、'.join(codes[:3])}）"
+            elif cm == "custom":
+                cu = _safe_float(lc.get("cost_unit_price"), -1.0)
+                if cu < 0:
+                    raise HTTPException(400, f"「{ln.get('product_name') or '第 ' + str(idx + 1) + ' 行'}」请填写有效的进货单价（≥0）")
+                ln["cost_unit_price"] = round(cu, 4)
+                ln["batch_ids"] = []
+                ln["cost_note"] = f"手填进货单价 ¥{ln['cost_unit_price']:g}/{unit}"
+            else:
+                ln["cost_mode"] = "auto"
+                ln["cost_unit_price"] = None
+                ln["batch_ids"] = []
+                ln["cost_note"] = f"按当前库存 FIFO / 均价自动结转（参考均价 ¥{float(ln.get('avg_cost') or 0):g}/{unit}）"
+
+            est_up = (
+                float(ln["cost_unit_price"])
+                if (ln["cost_mode"] in ("custom", "batches") and ln["cost_unit_price"] is not None)
+                else float(ln.get("avg_cost") or 0.0)
+            )
+            qty = float(ln.get("quantity") or 0.0)
+            rev = float(ln.get("revenue") or 0.0)
+            ln["est_cogs"] = round(qty * est_up, 2)
+            ln["est_profit"] = round(rev - ln["est_cogs"], 2)
+
+        out["total_quantity"] = round(sum(float(x.get("quantity") or 0) for x in lines if not x.get("_deleted")), 4)
+        out["total_revenue"] = round(sum(float(x.get("revenue") or 0) for x in lines if not x.get("_deleted")), 2)
+        out["status"] = "ready"
+        out["questions"] = []
+        return out
+
+    if op_type == "pay_settle":
+        sel_keys = set(str(k) for k in (ans.get("selected_keys") or []))
+        lines = out.get("lines") or []
+        for b in lines:
+            key = f"{b.get('kind')}:{b.get('id')}"
+            b["selected"] = key in sel_keys
+        if not any(b.get("selected") for b in lines):
+            raise HTTPException(400, "请至少勾选 1 笔要核销结清的账单")
+        if "fee" in ans:
+            out["fee"] = round(max(0.0, _safe_float(ans.get("fee"), 0.0)), 2)
+        out["status"] = "ready"
+        out["questions"] = []
+        return out
+
+    out["status"] = "ready"
+    out["questions"] = []
+    return out
+
+
+@router.post("/resolve-clarification")
+def resolve_clarification(
+    data: ResolveClarificationIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """合并用户在前端追问卡片中的方案选择，返回可直接核对提交的 ready 草稿（无需再调大模型）。"""
+    return _resolve_clarification_impl(db, data.draft, data.answers)
 
 
 class NewProductIn(BaseModel):
