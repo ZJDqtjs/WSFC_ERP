@@ -15,6 +15,7 @@ from app.routers.ai import (
     _quick_parse_text,
 )
 from app.routers.inbound import InboundIn
+from app.routers.others import OtherExpenseIn
 
 
 class AiInboundRecognitionTests(unittest.TestCase):
@@ -178,8 +179,72 @@ class AiInboundRecognitionTests(unittest.TestCase):
 
     def test_prompts_contain_credit_and_inbound_fee_instructions(self):
         for prompt in (SYSTEM_PROMPT, IMAGE_SYSTEM_PROMPT):
-            for kw in ("赊欠", "pay_status", "paid_amount", "adjust_amount", "freight", "handling", "fee"):
+            for kw in ("赊欠", "pay_status", "paid_amount", "adjust_amount", "freight", "handling", "fee", "expense", "expenses"):
                 self.assertIn(kw, prompt)
+
+    def test_build_result_zero_qty_fee_only_inbound(self):
+        """类似「今天鲜紫土豆花了100运费」：生成零数量费用入库单，且不自动补历史单价。"""
+        parsed = {
+            "type": "inbound",
+            "date": "2026-12-10",
+            "lines": [
+                {"product": "鲜紫土豆", "quantity": 0, "unit": "", "unit_price": 0, "freight": 100},
+            ],
+        }
+        res = _build_result(self.db, parsed, "我今天鲜紫土豆花了100运费")
+        self.assertEqual(res["type"], "inbound")
+        self.assertEqual(len(res["lines"]), 1)
+        ln = res["lines"][0]
+        self.assertEqual(ln["product_name"], "鲜紫土豆")
+        self.assertEqual(ln["quantity"], 0.0)
+        self.assertEqual(ln["unit"], "公斤")
+        self.assertEqual(ln["unit_price"], 0.0)
+        self.assertFalse(ln["price_defaulted"])
+        self.assertTrue(ln["fee_only"])
+        self.assertEqual(ln["freight"], 100.0)
+        self.assertNotIn("未能换算单位", ln["hint"])
+        obj = InboundIn(
+            product_id=ln["product_id"],
+            unit=ln["unit"],
+            quantity=ln["quantity"],
+            unit_price=ln["unit_price"],
+            date=ln["date"],
+            freight=ln["freight"],
+            pay_status=ln["pay_status"],
+        )
+        self.assertEqual(obj.quantity, 0.0)
+        self.assertEqual(obj.freight, 100.0)
+
+    def test_build_result_other_expenses(self):
+        """类似「今天花了300买碗筷，花了场租500」：识别为其他收支多笔待办。"""
+        parsed = {
+            "type": "expense",
+            "date": "2026-12-10",
+            "expenses": [
+                {"kind": "expense", "category": "生活用品", "amount": 300, "remark": "买碗筷"},
+                {"kind": "expense", "category": "场租", "amount": 500, "pay_status": "unpaid", "remark": "场租"},
+                {"kind": "income", "category": "返利", "amount": 120, "pay_status": "unpaid", "remark": "供应商返利"},
+            ],
+        }
+        res = _build_result(self.db, parsed, "今天花了300买碗筷，花了场租500待付款，返利120")
+        self.assertEqual(res["type"], "expense")
+        self.assertEqual(len(res["lines"]), 3)
+        e0, e1, e2 = res["lines"]
+        self.assertEqual((e0["kind"], e0["category"], e0["amount"], e0["pay_status"]), ("expense", "生活用品", 300.0, "paid"))
+        self.assertEqual((e1["kind"], e1["category"], e1["amount"], e1["pay_status"]), ("expense", "场租", 500.0, "unpaid"))
+        # 收入强制为 paid、fee=0
+        self.assertEqual((e2["kind"], e2["category"], e2["amount"], e2["pay_status"], e2["fee"]), ("income", "返利", 120.0, "paid", 0.0))
+        for item in res["lines"]:
+            obj = OtherExpenseIn(
+                category=item["category"],
+                amount=item["amount"],
+                fee=item["fee"],
+                date=item["date"],
+                remark=item["remark"],
+                pay_status=item["pay_status"],
+                kind=item["kind"],
+            )
+            self.assertEqual(obj.amount, item["amount"])
 
 
 if __name__ == "__main__":

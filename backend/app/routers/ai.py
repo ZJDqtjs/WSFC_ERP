@@ -25,6 +25,7 @@ from ..config import llm_config
 from ..database import get_db
 from ..models import AiMemory, Inbound, OutboundLine, Product, Unit, User
 from ..services import build_order, get_or_create_express_product
+from .others import INCOME_PRESET_CATEGORIES, PRESET_CATEGORIES
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 log = logging.getLogger("ai")
@@ -48,17 +49,25 @@ ZH_LANG_RULE = """
 语言要求：无论用户使用什么语言，你必须用简体中文作答，上面要求的「思路」必须逐行使用简体中文书写。
 最后再次强调：只输出「思路」（简体中文，3~6 行）和一个 JSON 对象，不要输出任何其他解释、前后缀或 markdown 代码块标记。"""
 
-SYSTEM_PROMPT = """你是「企业台账系统」的自然语言录入解析器。用户会用口语描述入库（进货/采购/进仓）或出库（销售/卖出/发货）业务，例如：
+SYSTEM_PROMPT = """你是「企业台账系统」的自然语言录入解析器。用户会用口语描述入库（进货/采购/进仓/商品单独记运费）、出库（销售/卖出/发货）、盘点、或其他收支（日常开支/场租/水电/日用品/设备维修/其他收入），例如：
 - 入库：今天入库了100斤木耳，25一斤
+- 商品单独运费入库：我今天草莓番茄花了100运费（→ type="inbound"，草莓番茄 quantity=0, unit_price=0, freight=100）
 - 出库：出库2单七彩土豆3斤，每单15元，客户叫张三
+- 其他收支：今天花了300买碗筷，花了场租500（→ type="expense"，expenses 里拆成两笔）
 
 处理要求：
-1. 判断业务类型 type：入库 -> "inbound"；出库 -> "outbound"；盘点（盘库/盘点库存/清点/实盘/校对库存）-> "stocktake"。按用户第一个明确的动作词判断。
-   - stocktake（盘点）时：quantity 默认是「实盘数量」（盘点后的库存数），系统会按「实盘数 − 当前库存」换算成增减量去调整库存；unit 照写；unit_price 一律填 0；不需要供应商/客户。
-   - 若用户说的是增减（「多了 100 个 / 少了 3 斤 / 盘盈 / 盘亏」），quantity 就填那个增减量，并在该行加 "rel": true。
-   - 用户没提「盘点 / 盘库 / 实盘 / 结存」等词时，一律不要输出 stocktake（否则会凭空调整库存）。
+1. 判断业务类型 type（四选一）：
+   - 入库 -> "inbound"：采购进货，**或者给某个具体库存商品单独记运费/装卸费/转账手续费**（如「今天草莓番茄花了100运费」「鲜紫土豆装卸费50」→ 属于该商品的零数量费用入库单，不要归到 expense！）；
+   - 出库 -> "outbound"：销售/卖出/发货给客户；
+   - 盘点 -> "stocktake"：盘库/盘点库存/清点/实盘/校对库存。
+     - stocktake（盘点）时：quantity 默认是「实盘数量」（盘点后的库存数），系统会按「实盘数 − 当前库存」换算成增减量去调整库存；unit 照写；unit_price 一律填 0；不需要供应商/客户。
+     - 若用户说的是增减（「多了 100 个 / 少了 3 斤 / 盘盈 / 盘亏」），quantity 就填那个增减量，并在该行加 "rel": true。
+     - 用户没提「盘点 / 盘库 / 实盘 / 结存」等词时，一律不要输出 stocktake（否则会凭空调整库存）。
+   - 其他收支 -> "expense"：不涉及具体库存商品进出的日常开支或非销售收入，例如买碗筷/生活用品、场租/房租、水电费、网线费、安装费、机器费、设备维修、办公用品、餐饮费、工资、杂费、供应商补偿/返利/废品收入等。
+     - **区分原则**：提到具体商品（如草莓番茄、鲜紫土豆等库存商品）的运费/装卸费/手续费 → `type="inbound"`（零数量费用入库单，用于计入该商品批次成本）；日常杂项开支（买碗筷、场租、水电、维修等）→ `type="expense"`。
 2. 商品名称 product：输出用户提到的商品名称（原词即可，简洁，不要加多余说明）。
 3. 数量、单位、单价：直接保留用户表述的数字与单位（如 quantity=100, unit="斤", unit_price=25），禁止自行换算单位、禁止改数字。
+   - **商品单独记运费/装卸费/手续费（零数量费用入库单）**：没有采购数量时，`quantity` 必须填 `0`、`unit_price` 必须填 `0`，把费用金额填进对应的 `freight`（运费）/ `handling`（装卸费）/ `fee`（转账手续费）；禁止把运费金额填成 `unit_price` 或编造 `quantity=1`！
 4. category 商品分类：逐条判断该商品属于哪一类，按以下四选一输出原词：
    - "库存商品"：采购入库/库存货品（如 木耳、佛手柑大果、七彩土豆）
    - "订单商品"：销售的小规格商品（如 佛手柑大果2个、七彩土豆3斤）
@@ -82,7 +91,13 @@ SYSTEM_PROMPT = """你是「企业台账系统」的自然语言录入解析器�
    - `fee`：转账手续费 / 手续费（≥0）；
    - `adjust_amount`：金额调整 / 抹零 / 优惠 / 折扣 / 凑整（**正=多付，负=少付/抹零/优惠**，如「抹零5元」「少收5元」填 `-5`）；
    - 明确属于某一行的费用写进该行，整单费用写在顶层即可；没有则省略。
-10. charges 出库附加项（只对 type="outbound" 输出；入库不要输出）：用户描述里除商品以外的费用项，
+10. **其他收支明细 expenses（只对 type="expense" 输出）**：一句话里有多笔开支/收入时逐笔列出，每项结构：
+   `{ "kind": "expense" | "income", "category": "费用类型", "amount": 金额, "fee": 手续费, "date": "YYYY-MM-DD", "pay_status": "paid" | "unpaid", "remark": "事项说明" }`
+   - `kind`：日常支出填 `"expense"`（默认）；供应商补偿/返利/赔偿/废品收入/利息等非销售收入填 `"income"`；
+   - `category`：简洁的费用类型（≤12字），如 `场租`、`房租`、`水电费`、`网线费`、`安装费`、`机器费`、`样品费`、`设备维修`、`搬运费`、`办公用品`、`生活用品`、`餐饮费`、`工资`、`供应商补偿`、`返利`、`其他`（例：「花了300买碗筷」→ `category: "生活用品"`, `remark: "买碗筷"`；「花了场租500」→ `category: "场租"`, `remark: "场租"`）；
+   - `amount`：金额正数（若支出含转账手续费，amount 为含手续费合计，fee 填其中手续费）；
+   - `pay_status`：没提到赊欠/未付/待付/应付时默认 `"paid"`，收入恒为 `"paid"`。
+11. charges 出库附加项（只对 type="outbound" 输出；入库/其他收支不要输出）：用户描述里除商品以外的费用项，
    如 包材（泡沫箱/保温袋/自封袋/冰袋/吸水纸/纸箱）、人工工时（工时/人工打包费）、运费（运费/快递费/邮费）、其他杂费。
    每项输出 { "name": "原词", "amount": 金额, "quantity": 数量, "unit": "单位", "for": "属于哪个商品（可省略）" }：
    - 只给了金额、说不好量化（工时、胶带这类）→ amount 填金额，quantity 填 0，unit 留空；
@@ -104,7 +119,7 @@ SYSTEM_PROMPT = """你是「企业台账系统」的自然语言录入解析器�
 JSON 要紧凑输出：单行、无缩进无换行、字段间不留多余空格；supplier/customer/remark 为空、或费用为 0 时省略该字段。
 JSON 结构：
 {
-  "type": "inbound" | "outbound",
+  "type": "inbound" | "outbound" | "stocktake" | "expense",
   "date": "YYYY-MM-DD",
   "supplier": "",
   "customer": "",
@@ -117,6 +132,10 @@ JSON 结构：
   "fee": 0,
   "lines": [
     { "category": "库存商品", "product": "商品名称", "quantity": 100, "unit": "斤", "unit_price": 25, "date": "YYYY-MM-DD", "pay_status": "paid", "paid_amount": 0, "adjust_amount": 0, "freight": 0, "handling": 0, "fee": 0 }
+  ],
+  "expenses": [
+    { "kind": "expense", "category": "生活用品", "amount": 300, "fee": 0, "date": "YYYY-MM-DD", "pay_status": "paid", "remark": "买碗筷" },
+    { "kind": "expense", "category": "场租", "amount": 500, "fee": 0, "date": "YYYY-MM-DD", "pay_status": "paid", "remark": "场租" }
   ],
   "charges": [
     { "name": "运费", "amount": 10.6 },
@@ -132,6 +151,8 @@ IMAGE_SYSTEM_PROMPT = """你是「企业台账系统」的采购票据识别助�
    - 默认 → type = "inbound"：采购发票 / 送货单 / 进货单 / 进货或到货明细表（哪怕表头写「客户」「批次号」这类列、或来源是京东/平台，只要没有明确的销售特征就是入库），supplier 填票据上的供货来源；
    - 只有**明确**是 出货 / 销售 / 发货给客户 / 结算 / 代发（标题写了，或列名出现 泡沫箱/保温袋/胶带/工时/运费/货价 这类代发结算特征，或用户补充说明里说了）→ type = "outbound"，customer 填客户名；
    - 「库存盘点表 / 实盘单 / 结存表」（只有品名 + 实盘数量，没有单价/金额，或标题写着 盘点/实盘/结存/盘库）→ type = "stocktake"：quantity 取该行的实盘数量（系统会据此换算成增减量调整库存），unit 照写，unit_price 一律 0，不需要供应商；
+   - 「其他收支 / 费用报销 / 日常开支票据」（水电费、房租/场租、维修费、网线费、办公/生活用品、非商品采购小票，或用户补充说明说记其他开支/费用）→ type = "expense"，把各笔开支/收入放进 `expenses` 数组（每项 `{ "kind": "expense"|"income", "category": "费用类型", "amount": 金额, "fee": 手续费, "date": "YYYY-MM-DD", "pay_status": "paid"|"unpaid", "remark": "说明" }`）；
+   - 「商品单独运费/装卸费票据」（物流单/货运单且明确针对某个库存商品，如用户补充说「草莓番茄的运费」）→ type = "inbound"，该商品 `quantity: 0`、`unit_price: 0`，金额填进 `freight` / `handling` / `fee`；
    - 表里有「件数/毛重/皮重/标准净重/合计净重」这类列：quantity 取「合计净重」（或净重）那一列，unit 用表头写的单位（公斤/斤），unit_price 取「单价」列。
 2. 逐条提取每条采购商品的：商品名称（product）、数量（quantity）、单位（unit，如 张/个/斤/公斤/袋/箱）、单价（unit_price，每单位的金额，保留小数）。
    - product 必须逐字照抄票据上的名称（保留括号、规格、编号等），不要改写、缩写、纠错，也不要自行补「干货」等字样；名称中不要插入空格。
@@ -187,7 +208,7 @@ IMAGE_SYSTEM_PROMPT = """你是「企业台账系统」的采购票据识别助�
 JSON 要紧凑输出：单行、无缩进无换行、字段间不留多余空格；supplier/customer/remark 为空、或费用为 0 时省略该字段。
 JSON 结构：
 {
-  "type": "inbound" | "outbound",
+  "type": "inbound" | "outbound" | "stocktake" | "expense",
   "date": "YYYY-MM-DD",
   "supplier": "",
   "customer": "",
@@ -200,6 +221,9 @@ JSON 结构：
   "fee": 0,
   "lines": [
     { "category": "库存商品", "product": "商品名称", "quantity": 100, "unit": "个", "unit_price": 0.5, "date": "YYYY-MM-DD", "pay_status": "paid", "paid_amount": 0, "adjust_amount": 0, "freight": 0, "handling": 0, "fee": 0 }
+  ],
+  "expenses": [
+    { "kind": "expense", "category": "场租", "amount": 500, "fee": 0, "date": "YYYY-MM-DD", "pay_status": "paid", "remark": "场租" }
   ],
   "charges": [
     { "name": "运费", "amount": 10.6 },
@@ -1175,6 +1199,8 @@ def _normalize_line(db: Session, p: Product | None, line: dict, op_type: str, au
         elif u in ("公斤", "千克") and "公斤" in conv:
             out["quantity"] = round(qty, 4)
             out["unit"] = "公斤"
+        elif not u:
+            out["unit"] = du if du else unit
         else:
             out["unit"] = du if du else unit
             out["hint"] += "；未能换算单位，请核对"
@@ -1204,8 +1230,19 @@ def _normalize_line(db: Session, p: Product | None, line: dict, op_type: str, au
         out["hint"] += f"；⚠ {out['unit_conflict_msg']}"
 
     # 用户未录入单价（仍为 0）：按该商品上次录入的价格默认填入（已是默认单位，不再换算）
-    # 盘点（stocktake）只关心数量，不填价
-    if not out["unit_price"] and op_type != "stocktake":
+    # 盘点（stocktake）只关心数量，不填价；零数量费用入库单（仅记运费/装卸/手续费）也不自动补单价
+    is_fee_only_line = (
+        op_type == "inbound"
+        and qty == 0
+        and (
+            _safe_float(line.get("freight"), 0.0) > 0
+            or _safe_float(line.get("handling"), 0.0) > 0
+            or _safe_float(line.get("fee"), 0.0) > 0
+        )
+    )
+    if is_fee_only_line:
+        out["fee_only"] = True
+    if not out["unit_price"] and op_type != "stocktake" and not is_fee_only_line:
         last = _last_price_default(db, p, op_type)
         if last:
             out["unit_price"] = round(last, 4)
@@ -1847,6 +1884,65 @@ def _attach_outbound_charges(db: Session, result: dict, parsed: dict,
     result["preview_hint"] = "包材/快递/固定成本都按服务端口径算好了：上面金额与提交后一致，可改商品/数量后再提交"
 
 
+def _build_expense_result(parsed: dict, text: str) -> dict:
+    """把「其他收支 / 日常开支」的识别结果规范化（对应 POST /api/other-expenses）。"""
+    raw_items = parsed.get("expenses") or parsed.get("lines") or []
+    if not raw_items:
+        raise HTTPException(400, "未能从描述中提取到其他收支明细，请补充费用类型与金额")
+    item_dates = [_safe_date(it.get("date"), None) for it in raw_items if isinstance(it, dict)]
+    valid_dates = [x for x in item_dates if x]
+    common_date = max(set(valid_dates), key=valid_dates.count) if valid_dates else None
+    doc_date = _safe_date(parsed.get("date"), None) or common_date or date.today()
+    doc_pay_status = _normalize_pay_status(parsed.get("pay_status"), "paid")
+    if doc_pay_status == "partial":
+        doc_pay_status = "unpaid"
+
+    out_lines = []
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        raw_kind = str(it.get("kind") or "expense").strip().lower()
+        kind = "income" if raw_kind in ("income", "收入", "其他收入", "补偿", "返利") else "expense"
+        cat = str(it.get("category") or it.get("product") or it.get("name") or "").strip()[:32]
+        rmk = str(it.get("remark") or "").strip()
+        if not cat:
+            cat = rmk[:16] if rmk else "其他"
+        amt = round(abs(_safe_float(it.get("amount"), 0.0)), 2)
+        if amt <= 0:
+            # 兼容模型误填成 unit_price / quantity
+            amt = round(abs(_safe_float(it.get("unit_price"), 0.0) * max(1.0, _safe_float(it.get("quantity"), 1.0))), 2)
+        if amt <= 0:
+            continue
+        fee = 0.0 if kind == "income" else round(min(max(0.0, _safe_float(it.get("fee"), 0.0)), amt), 2)
+        pstat = "paid" if kind == "income" else _normalize_pay_status(it.get("pay_status"), doc_pay_status)
+        if pstat == "partial":
+            pstat = "unpaid"
+        d = (_safe_date(it.get("date"), doc_date) or doc_date).isoformat()
+        out_lines.append({
+            "kind": kind,
+            "category": cat,
+            "amount": amt,
+            "fee": fee,
+            "date": d,
+            "pay_status": pstat,
+            "paid": (pstat == "paid"),
+            "remark": rmk,
+        })
+    if not out_lines:
+        raise HTTPException(400, "未能提取到有效的其他收支金额，请补充每笔开支的金额")
+    return {
+        "type": "expense",
+        "date": doc_date.isoformat(),
+        "supplier": "",
+        "customer": "",
+        "remark": str(parsed.get("remark") or ""),
+        "pay_status": doc_pay_status,
+        "lines": out_lines,
+        "preset_categories": list(dict.fromkeys([*PRESET_CATEGORIES, *INCOME_PRESET_CATEGORIES, "场租", "房租", "生活用品", "餐饮费", "工资"])),
+        "raw": text,
+    }
+
+
 def _build_result(db: Session, parsed: dict, text: str) -> dict:
     """把模型抽取结果规范化：校验类型/日期，匹配商品，换算单位。
 
@@ -1854,8 +1950,10 @@ def _build_result(db: Session, parsed: dict, text: str) -> dict:
     这样用户粘贴票据后可以补一句「京东8号->8号纸箱」来纠正识别结果。
     """
     op_type = str(parsed.get("type", "")).strip().lower()
+    if op_type in ("expense", "other_expense", "other-expense", "其他收支", "其他开支", "开支"):
+        return _build_expense_result(parsed, text)
     if op_type not in ("inbound", "outbound", "stocktake"):
-        raise HTTPException(400, "无法识别业务类型（入库 / 出库 / 盘点），请换个说法")
+        raise HTTPException(400, "无法识别业务类型（入库 / 出库 / 盘点 / 其他收支），请换个说法")
     lines_in = parsed.get("lines") or []
     if not lines_in:
         raise HTTPException(400, "未能从描述中提取商品明细，请补充商品名称、数量与价格")
@@ -2075,6 +2173,18 @@ def _build_result(db: Session, parsed: dict, text: str) -> dict:
             note = "已将整单 " + "、".join(attached_notes) + " 暂挂到第 1 行，可按需移到其他行"
             lines[0]["hint"] = (lines[0].get("hint") + "；" if lines[0].get("hint") else "") + note
 
+        # 零数量费用入库单（仅记运费/装卸/手续费，不增库存）：清除自动补的参考单价，并给出明确说明
+        for x in lines:
+            extra_fee = float(x.get("freight") or 0) + float(x.get("handling") or 0) + float(x.get("fee") or 0)
+            if float(x.get("quantity") or 0) == 0 and extra_fee > 0:
+                x["fee_only"] = True
+                if x.get("price_defaulted"):
+                    x["unit_price"] = 0.0
+                    x["price_defaulted"] = False
+                fee_tip = "零数量费用单（仅记运费/装卸/手续费，不增库存；提交后按商品批次待摊或计入成本）"
+                if fee_tip not in (x.get("hint") or ""):
+                    x["hint"] = (x.get("hint") + "；" if x.get("hint") else "") + fee_tip
+
         # 整单部分付款（顶层给了 paid_amount，且行上没分别写 paid_amount）：按行顺序分配，保持总已付精确一致
         if doc_pay_status == "partial" and doc_paid_amount > 0 and not any(_safe_float(x.get("paid_amount"), 0.0) > 0 for x in lines):
             rem = doc_paid_amount
@@ -2212,7 +2322,7 @@ def parse_stream(data: ParseIn, db: Session = Depends(get_db), user: User = Depe
                 parsed = _extract_json(buf)
             except Exception:  # noqa: BLE001
                 parsed = None
-            if not parsed or not (parsed.get("lines") or []):
+            if not parsed or not (parsed.get("lines") or parsed.get("expenses")):
                 # 工具没查到、模型也没给出明细 → 再跑一次「不用工具」，让它照票据原文输出（走新建流程）
                 yield event({"stage": "没对上库存资料，再按原始内容识别一次…"})
                 buf2 = ""
@@ -2321,7 +2431,7 @@ async def parse_image_stream(
                 parsed = _extract_json(buf)
             except Exception:  # noqa: BLE001
                 parsed = None
-            if not parsed or not (parsed.get("lines") or []):
+            if not parsed or not (parsed.get("lines") or parsed.get("expenses")):
                 # 工具没查到、模型也没给出明细 → 再跑一次「不用工具」，让它照票据原文输出（走新建流程）
                 yield event({"stage": "没对上库存资料，再按票据原文识别一次…"})
                 buf2 = ""

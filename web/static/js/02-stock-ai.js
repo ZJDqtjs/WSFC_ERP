@@ -668,6 +668,10 @@ async function aiFillMissingPrices() {
     const pid = +sel.value || 0;
     if (!pid) continue;
     const line = AI_CONFIRM && AI_CONFIRM.lines ? AI_CONFIRM.lines[+tr.dataset.idx] : null;
+    // 零数量费用入库单（仅记运费/装卸/手续费）不自动补单价
+    if (line && line.fee_only) continue;
+    const qtyEl0 = tr.querySelector(".ai-qty");
+    if (qtyEl0 && (+qtyEl0.value || 0) === 0 && ((+(tr.querySelector(".ai-freight") || {}).value || 0) + (+(tr.querySelector(".ai-handling") || {}).value || 0) + (+(tr.querySelector(".ai-fee") || {}).value || 0)) > 0) continue;
     // 手动填的、票据带来的价不动；之前是「自动按最近价」填的，换入库/出库口径后允许刷新
     if (!(line && line.price_defaulted) && priceEl.value !== "" && +priceEl.value !== 0) continue;
     let price = 0;
@@ -853,7 +857,13 @@ async function aiProdChanged(i) {
     if (badgeWrap) badgeWrap.insertAdjacentHTML("beforeend", '<span class="badge ai-newbadge" style="background:var(--amber-light);color:#8a6d00;margin-left:6px;">🆕 提交后新增</span>');
   }
   const priceEl = tr.querySelector(".ai-price");
-  if (!pid || !priceEl) { aiPriceBadge(tr, line); if (tr.classList.contains("ai-in-card") || tr.classList.contains("ai-in-row")) aiInCalc(i); return; }   // 待新增商品：暂无历史价
+  const isFeeOnlyRow = !!(line && line.fee_only) || (
+    (+(tr.querySelector(".ai-qty") || {}).value || 0) === 0
+    && ((+(tr.querySelector(".ai-freight") || {}).value || 0)
+      + (+(tr.querySelector(".ai-handling") || {}).value || 0)
+      + (+(tr.querySelector(".ai-fee") || {}).value || 0)) > 0
+  );
+  if (!pid || !priceEl || isFeeOnlyRow) { aiPriceBadge(tr, line); if (tr.classList.contains("ai-in-card") || tr.classList.contains("ai-in-row")) aiInCalc(i); return; }   // 待新增商品/零数量费用单：不补历史价
   // 用户手填的价格不动；自动填入的价格在换商品后要跟着换成新商品的价格
   const autoFilled = !!(line && line.price_defaulted);
   if (!autoFilled && priceEl.value !== "" && +priceEl.value !== 0) { aiPriceBadge(tr, line); if (tr.classList.contains("ai-in-card") || tr.classList.contains("ai-in-row")) aiInCalc(i); return; }
@@ -881,7 +891,7 @@ let AI_CONFIRM = null;   // 当前确认框对应的识别结果（供提交时�
    盘点是「一个商品一个实盘数」：分开提交会在同一个商品上反复调整（+3500 再 −16000），净额就错了。
    后端识别时已经合并；这里再兜一次，是为了队列里已经存下的老结果也能正确合并与提交。 */
 function aiMergeDupLines(r) {
-  if (!r || !Array.isArray(r.lines) || r.lines.length < 2) return r;
+  if (!r || r.type === "expense" || !Array.isArray(r.lines) || r.lines.length < 2) return r;
   const isStock = r.type === "stocktake";
   const seen = new Map();
   // 合并 = 把被并掉的行标记 _deleted，数组本身不缩短：
@@ -1163,6 +1173,8 @@ function aiInboundRowHtml(ln, i, ctx) {
   const fee = round2(+ln.fee || 0);
   const due = round2(goods + adjust + freight + handling + fee);
   const paidAmt = st === "partial" ? round2(+ln.paid_amount || 0) : 0;
+  const feeOnlyBadge = (qty === 0 && (freight + handling + fee) > 0)
+    ? '<span class="badge" style="background:var(--primary-light);color:var(--primary);margin-left:4px;" title="零数量费用单：仅记运费/装卸/手续费，不增加库存">仅记费用</span>' : "";
   const hintIcon = ln.hint ? `<span class="muted" style="cursor:help;font-size:11px;" title="${esc(ln.hint)}">ℹ</span>` : "";
   return `<tr class="ai-in-row pay-${st}" data-idx="${i}">
     <td class="col-no">${seqNo}</td>
@@ -1170,7 +1182,7 @@ function aiInboundRowHtml(ln, i, ctx) {
       ${prodSel}${aiNewNameHtml(ln)}
       <div class="col-prod-sub ai-badges">
         <select class="ai-cat ai-cat-mini" onchange="aiCatChanged(${i})" title="商品分类">${aiCatOptions(cat)}</select>
-        ${ambiBadge}${unitBadge}${np && !ln.product_id ? '<span class="badge ai-newbadge" style="background:var(--amber-light);color:#8a6d00;">🆕 新增</span>' : ""}${hintIcon}
+        ${feeOnlyBadge}${ambiBadge}${unitBadge}${np && !ln.product_id ? '<span class="badge ai-newbadge" style="background:var(--amber-light);color:#8a6d00;">🆕 新增</span>' : ""}${hintIcon}
         <span class="ai-hint" style="display:none;">${esc(ln.hint || "")}</span>
       </div>
     </td>
@@ -1210,6 +1222,8 @@ function aiInboundCardHtml(ln, i, ctx) {
   const fee = round2(+ln.fee || 0);
   const hasExtra = !!(adjust || freight || handling || fee);
   const paidAmt = st === "partial" ? round2(+ln.paid_amount || 0) : 0;
+  const feeOnlyBadge = (qty === 0 && (freight + handling + fee) > 0)
+    ? '<span class="badge" style="background:var(--primary-light);color:var(--primary);margin-left:6px;" title="零数量费用单：仅记运费/装卸/手续费，不增加库存">仅记费用</span>' : "";
   const payRadios = [["paid", "已付款"], ["partial", "部分付款"], ["unpaid", "待付款"]].map(([v, label]) =>
     `<label class="pay-radio${st === v ? " on" : ""}"><input type="radio" class="ai-pay-radio" name="aiPay_${i}" value="${v}"${st === v ? " checked" : ""} onchange="aiInPayChanged(${i}, '${v}')" /> ${label}</label>`
   ).join("");
@@ -1219,7 +1233,7 @@ function aiInboundCardHtml(ln, i, ctx) {
       <select class="ai-cat" onchange="aiCatChanged(${i})" style="width:94px;">${aiCatOptions(cat)}</select>
       <div class="ai-in-prod">
         ${prodSel}${aiNewNameHtml(ln)}
-        <div class="ai-badges" style="margin-top:4px;">${ambiBadge}${unitBadge}${np && !ln.product_id ? '<span class="badge ai-newbadge" style="background:var(--amber-light);color:#8a6d00;margin-left:6px;">🆕 提交后新增</span>' : ""}</div>
+        <div class="ai-badges" style="margin-top:4px;">${feeOnlyBadge}${ambiBadge}${unitBadge}${np && !ln.product_id ? '<span class="badge ai-newbadge" style="background:var(--amber-light);color:#8a6d00;margin-left:6px;">🆕 提交后新增</span>' : ""}</div>
       </div>
       <span class="ai-in-due"></span>
       <button type="button" class="btn sm secondary" title="删除这一行" onclick="aiDelLine(${i})">🗑 删除</button>
@@ -1256,10 +1270,135 @@ function aiInboundCardHtml(ln, i, ctx) {
   </div>`;
 }
 
+/* ---------- AI 其他收支（日常开支 / 其他收入）确认表 ---------- */
+const AI_EXPENSE_PRESETS = [
+  "场租", "房租", "水电费", "网线费", "生活用品", "办公用品", "设备维修",
+  "安装费", "机器费", "样品费", "搬运费", "餐饮费", "工资", "运费", "装卸费",
+  "供应商补偿", "返利", "赔偿", "利息收入", "其他",
+];
+function aiExpRowHtml(ln, i, ctx) {
+  const { docDate, seqNo } = ctx;
+  const kind = ln.kind === "income" ? "income" : "expense";
+  const st = kind === "income" ? "paid" : (aiPayStatusOf(ln) === "unpaid" ? "unpaid" : "paid");
+  const amt = round2(Math.abs(+ln.amount || 0));
+  const fee = kind === "income" ? 0 : round2(Math.max(0, +ln.fee || 0));
+  return `<tr class="ai-exp-row pay-${st}" data-idx="${i}">
+    <td class="col-no">${seqNo}</td>
+    <td style="min-width:90px;width:90px;">
+      <select class="ai-exp-kind ai-cell-inp" onchange="aiExpKindChanged(${i})">
+        <option value="expense"${kind === "expense" ? " selected" : ""}>支出</option>
+        <option value="income"${kind === "income" ? " selected" : ""}>收入</option>
+      </select>
+    </td>
+    <td style="min-width:140px;width:150px;"><input class="ai-exp-cat ai-cell-inp" list="aiExpCatList" value="${esc(ln.category || "")}" placeholder="如 场租 / 生活用品" oninput="aiExpCalc(${i})" /></td>
+    <td style="min-width:130px;width:130px;"><input type="date" class="ai-date ai-cell-inp" value="${esc(ln.date || docDate)}" /></td>
+    <td style="min-width:100px;width:106px;"><input type="number" min="0" step="any" class="ai-exp-amt ai-cell-inp num" value="${amt ? amt : ""}" placeholder="0.00" oninput="aiExpCalc(${i})" /></td>
+    <td style="min-width:90px;width:94px;"><input type="number" min="0" step="any" class="ai-exp-fee ai-cell-inp num" value="${fee ? fee : ""}" placeholder="0" ${kind === "income" ? "disabled" : ""} oninput="aiExpCalc(${i})" title="其中转账手续费（已含在金额内，仅作备查）" /></td>
+    <td style="min-width:108px;width:112px;">
+      <select class="ai-pay-sel st-${st}" onchange="aiExpCalc(${i})" ${kind === "income" ? "disabled" : ""}>
+        <option value="paid"${st === "paid" ? " selected" : ""}>已付款</option>
+        <option value="unpaid"${st === "unpaid" ? " selected" : ""}>待付款</option>
+      </select>
+    </td>
+    <td style="min-width:180px;"><input class="ai-exp-remark ai-cell-inp" value="${esc(ln.remark || "")}" placeholder="事项说明（如 买碗筷 / 12月场租）" oninput="aiExpCalc(${i})" /></td>
+    <td style="width:42px;text-align:center;"><button type="button" class="btn secondary ai-del-ico" title="删除这一笔" onclick="aiDelLine(${i})">🗑</button></td>
+  </tr>`;
+}
+function aiExpKindChanged(i) {
+  const el = aiLineEl(i);
+  if (!el) return;
+  const kind = (el.querySelector(".ai-exp-kind") || {}).value === "income" ? "income" : "expense";
+  const feeInp = el.querySelector(".ai-exp-fee");
+  const paySel = el.querySelector(".ai-pay-sel");
+  if (feeInp) { feeInp.disabled = kind === "income"; if (kind === "income") feeInp.value = ""; }
+  if (paySel) { paySel.disabled = kind === "income"; if (kind === "income") paySel.value = "paid"; }
+  aiExpCalc(i);
+}
+function aiExpCalc(i) {
+  const el = aiLineEl(i);
+  if (!el || !el.classList.contains("ai-exp-row")) return;
+  const kind = (el.querySelector(".ai-exp-kind") || {}).value === "income" ? "income" : "expense";
+  const cat = ((el.querySelector(".ai-exp-cat") || {}).value || "").trim();
+  const amt = round2(Math.max(0, parseFloat((el.querySelector(".ai-exp-amt") || {}).value) || 0));
+  const fee = kind === "income" ? 0 : round2(Math.max(0, parseFloat((el.querySelector(".ai-exp-fee") || {}).value) || 0));
+  const paySel = el.querySelector(".ai-pay-sel");
+  const st = kind === "income" ? "paid" : ((paySel && paySel.value === "unpaid") ? "unpaid" : "paid");
+  if (paySel) {
+    paySel.classList.remove("st-paid", "st-unpaid", "st-partial");
+    paySel.classList.add("st-" + st);
+  }
+  el.classList.remove("pay-paid", "pay-unpaid", "pay-partial");
+  el.classList.add("pay-" + st);
+  const ln = AI_CONFIRM && AI_CONFIRM.lines ? AI_CONFIRM.lines[i] : null;
+  if (ln) {
+    ln.kind = kind;
+    ln.category = cat;
+    ln.amount = amt;
+    ln.fee = fee;
+    ln.pay_status = st;
+    ln.paid = st === "paid";
+    ln.remark = ((el.querySelector(".ai-exp-remark") || {}).value || "").trim();
+    const dEl = el.querySelector(".ai-date");
+    if (dEl && dEl.value) ln.date = dEl.value;
+  }
+  aiExpUpdateTotal();
+}
+function aiExpBatchPay(status) {
+  const rows = aiLineEls().filter((el) => el.classList.contains("ai-exp-row"));
+  rows.forEach((el) => {
+    const kind = (el.querySelector(".ai-exp-kind") || {}).value;
+    if (kind === "income") return;
+    const sel = el.querySelector(".ai-pay-sel");
+    if (sel) sel.value = status;
+    aiExpCalc(+el.dataset.idx);
+  });
+  toast(`已将全部支出设为「${status === "paid" ? "已付款" : "待付款"}」`);
+}
+function aiExpAddLine() {
+  if (!AI_CONFIRM) return;
+  AI_CONFIRM.lines = AI_CONFIRM.lines || [];
+  const docDate = (($("aiDate") || {}).value) || AI_CONFIRM.date || today();
+  AI_CONFIRM.lines.push({
+    kind: "expense", category: "", amount: 0, fee: 0, date: docDate, pay_status: "paid", paid: true, remark: "",
+  });
+  aiSyncModalToConfirm();
+  openAiConfirm(AI_CONFIRM);
+}
+function aiExpUpdateTotal() {
+  const box = $("aiExpTotal");
+  const rows = aiLineEls().filter((el) => el.classList.contains("ai-exp-row"));
+  let expPaid = 0, expUnpaid = 0, inc = 0, feeSum = 0;
+  rows.forEach((el) => {
+    const kind = (el.querySelector(".ai-exp-kind") || {}).value === "income" ? "income" : "expense";
+    const amt = round2(Math.max(0, parseFloat((el.querySelector(".ai-exp-amt") || {}).value) || 0));
+    const fee = kind === "income" ? 0 : round2(Math.max(0, parseFloat((el.querySelector(".ai-exp-fee") || {}).value) || 0));
+    const st = (el.querySelector(".ai-pay-sel") || {}).value || "paid";
+    if (kind === "income") inc += amt;
+    else {
+      feeSum += fee;
+      if (st === "unpaid") expUnpaid += amt;
+      else expPaid += amt;
+    }
+  });
+  const expSum = round2(expPaid + expUnpaid);
+  if (!box) return;
+  if (!rows.length) { box.style.display = "none"; box.innerHTML = ""; return; }
+  box.style.display = "";
+  const parts = [];
+  if (expSum > 0 || inc === 0) {
+    parts.push(`支出 <b>${fmtMoney(expSum)}</b>`
+      + (expUnpaid > 0 ? `（已付 ${fmtMoney(expPaid)}，待付 <b style="color:var(--amber);">${fmtMoney(expUnpaid)}</b> 进待付款账单）` : `（已全付）`)
+      + (feeSum > 0 ? ` · 含手续费 ${fmtMoney(feeSum)}` : ""));
+  }
+  if (inc > 0) parts.push(`收入 <b style="color:var(--green);">${fmtMoney(inc)}</b>`);
+  box.innerHTML = `共 <b>${rows.length}</b> 笔其他收支：${parts.join(" · ")}`;
+}
+
 function openAiConfirm(r) {
   AI_CONFIRM = aiMergeDupLines(r);
   const isIn = r.type === "inbound";
   const isStock = r.type === "stocktake";   // 盘点：用识别到的数量覆盖当前库存（不是入/出库）
+  const isExp = r.type === "expense";       // 其他收支：日常开支 / 其他收入
   const docDate = r.date || today();
   // 逐行日期：票据每行各有单据日期时，这里按行显示、可单独修改
   (r.lines || []).forEach((ln) => { ln.date = ln.date || docDate; });
@@ -1274,6 +1413,9 @@ function openAiConfirm(r) {
     // 否则删过行之后，下面各行再改商品/单位就会取到「下一行」的商品与库存
     if (ln._deleted) return "";
     seqNo++;
+    if (isExp) {
+      return aiExpRowHtml(ln, i, { docDate, seqNo });
+    }
     const cat = (["stock", "order", "pack", "labor"].includes(ln.category) ? ln.category : (isIn ? "stock" : "order"));
     const np = ln.new_product || null;
     let prodSel;
@@ -1380,39 +1522,69 @@ function openAiConfirm(r) {
            <td colspan="2" id="aiInFootPay"></td>
          </tr></tfoot>
        </table></div>`;
-  const linesSectionHtml = isIn
+  const expPresets = [...new Set([...(r.preset_categories || []), ...AI_EXPENSE_PRESETS])];
+  const expDatalistHtml = isExp
+    ? `<datalist id="aiExpCatList">${expPresets.map((c) => `<option value="${esc(c)}"></option>`).join("")}</datalist>`
+    : "";
+  const linesSectionHtml = isExp
     ? `<div class="ai-in-toolbar">
-         <span><b>入库明细（${seqNo} 行）</b></span>
-         <div class="ai-view-seg" title="切换列表视图 / 卡片视图">
-           <button type="button" class="${inView === "table" ? "active" : ""}" onclick="aiInSwitchView('table')">📋 列表视图</button>
-           <button type="button" class="${inView === "card" ? "active" : ""}" onclick="aiInSwitchView('card')">🗂 卡片视图</button>
-         </div>
+         <span><b>其他收支明细（${seqNo} 笔）</b> · 核对后将写入「其他收支」台账</span>
          <div class="grow"></div>
-         <button type="button" class="btn sm secondary" onclick="aiInBatchPay('paid')">全部设为已付款</button>
-         <button type="button" class="btn sm secondary" onclick="aiInBatchPay('unpaid')">全部设为待付款</button>
+         <button type="button" class="btn sm secondary" onclick="aiExpAddLine()">＋ 新增一笔</button>
+         <button type="button" class="btn sm secondary" onclick="aiExpBatchPay('paid')">全部设为已付款</button>
+         <button type="button" class="btn sm secondary" onclick="aiExpBatchPay('unpaid')">全部设为待付款</button>
        </div>
-       ${inBodyHtml}
-       <div id="aiInTotal" class="ai-in-total" style="display:none;"></div>`
-    : `<div class="table-wrap"><table>
-         <thead><tr><th>分类</th><th>商品</th><th>日期</th><th>${isStock ? "实盘数" : "数量"}</th><th>单位</th><th>${isStock ? "当前 → 调整 → 盘点后" : "售价"}</th>${isStock ? "" : "<th>付款</th>"}<th>说明</th><th>操作</th></tr></thead>
-         <tbody id="aiLines">${linesHtml || `<tr><td colspan="${isStock ? 8 : 9}" class="empty">未识别到明细</td></tr>`}</tbody>
-       </table></div>`;
+       ${expDatalistHtml}
+       <div class="ai-in-table-wrap"><table class="ai-in-table" style="min-width:860px;">
+         <thead><tr>
+           <th style="text-align:center;">#</th>
+           <th>收支</th>
+           <th>费用类型</th>
+           <th>日期</th>
+           <th class="num">金额（元）</th>
+           <th class="num" title="支出金额内包含的转账手续费（备查）">其中手续费</th>
+           <th>付款状态</th>
+           <th>备注说明</th>
+           <th style="text-align:center;">操作</th>
+         </tr></thead>
+         <tbody id="aiLines">${linesHtml || `<tr><td colspan="9" class="empty">未识别到其他收支明细</td></tr>`}</tbody>
+       </table></div>
+       <div id="aiExpTotal" class="ai-in-total" style="display:none;"></div>`
+    : (isIn
+      ? `<div class="ai-in-toolbar">
+           <span><b>入库明细（${seqNo} 行）</b></span>
+           <div class="ai-view-seg" title="切换列表视图 / 卡片视图">
+             <button type="button" class="${inView === "table" ? "active" : ""}" onclick="aiInSwitchView('table')">📋 列表视图</button>
+             <button type="button" class="${inView === "card" ? "active" : ""}" onclick="aiInSwitchView('card')">🗂 卡片视图</button>
+           </div>
+           <div class="grow"></div>
+           <button type="button" class="btn sm secondary" onclick="aiInBatchPay('paid')">全部设为已付款</button>
+           <button type="button" class="btn sm secondary" onclick="aiInBatchPay('unpaid')">全部设为待付款</button>
+         </div>
+         ${inBodyHtml}
+         <div id="aiInTotal" class="ai-in-total" style="display:none;"></div>`
+      : `<div class="table-wrap"><table>
+           <thead><tr><th>分类</th><th>商品</th><th>日期</th><th>${isStock ? "实盘数" : "数量"}</th><th>单位</th><th>${isStock ? "当前 → 调整 → 盘点后" : "售价"}</th>${isStock ? "" : "<th>付款</th>"}<th>说明</th><th>操作</th></tr></thead>
+           <tbody id="aiLines">${linesHtml || `<tr><td colspan="${isStock ? 8 : 9}" class="empty">未识别到明细</td></tr>`}</tbody>
+         </table></div>`);
+  const modalTitle = isExp ? "其他收支" : (isStock ? "盘点（调整库存）" : (isIn ? "入库" : "出库"));
   openModal(`
-    <h3>确认${isStock ? "盘点（调整库存）" : (isIn ? "入库" : "出库")} <button class="close" onclick="closeModal()">✕</button></h3>
+    <h3>确认${modalTitle} <button class="close" onclick="closeModal()">✕</button></h3>
     ${invImg}
     <p class="hint" style="margin-bottom:12px;">已自动识别以下内容，请核对（可修改/可删除行）后提交；🆕 标记的商品为新物品，点「确认提交」后才会新增商品档案（取消不会创建）。<b>付款状态会按票据上的「赊欠 / 应付 / 未付 / 部分付款」自动识别</b>（未识别到赊欠等字样时默认已付款），也可逐行调整。</p>
     ${thinkHtml}
     <div class="form-grid">
       <div class="field"><label>业务类型</label><select id="aiType" onchange="aiTypeChanged()">
-        <option value="inbound" ${r.type === "inbound" ? "selected" : ""}>入库（进货）</option>
+        <option value="inbound" ${r.type === "inbound" ? "selected" : ""}>入库（进货 / 商品运费）</option>
         <option value="outbound" ${r.type === "outbound" ? "selected" : ""}>出库（销售）</option>
         <option value="stocktake" ${isStock ? "selected" : ""}>盘点（增减调整库存）</option>
+        <option value="expense" ${isExp ? "selected" : ""}>其他收支（日常开支 / 其他收入）</option>
       </select></div>
       <div class="field"><label>整单日期</label>
         <input type="date" id="aiDate" value="${esc(docDate)}" />${dateHint}
         <button class="btn-link" style="font-size:12px;margin-left:6px;" onclick="aiApplyDateAll()">应用到所有行</button>
       </div>
-      ${isStock ? "" : `<div class="field"><label>${isIn ? "供应商" : "客户"}</label><input id="aiParty" value="${esc(isIn ? r.supplier : r.customer)}" /></div>`}
+      ${(isStock || isExp) ? "" : `<div class="field"><label>${isIn ? "供应商" : "客户"}</label><input id="aiParty" value="${esc(isIn ? r.supplier : r.customer)}" /></div>`}
       <div class="field"><label>备注（可贴票据/照片）</label>
         <textarea id="aiRemark" rows="1" placeholder="可选；可直接 Ctrl+V 粘贴图片" onpaste="pasteRemarkFiles('aiRemark', event)"></textarea>
         <div class="attach-bar">
@@ -1429,7 +1601,7 @@ function openAiConfirm(r) {
       <h4 class="block-title" style="margin:0 0 6px;">🤖 识别得不对？跟 AI 说一句，让它重新识别</h4>
       <div class="row" style="gap:8px;align-items:flex-start;">
         <textarea id="aiFollowText" rows="1" style="flex:1;min-width:220px;"
-          placeholder="例如：这单是赊欠未付款 ｜ 运费50元，抹零7元 ｜ 先付了300元其余欠着 ｜ 灵芝是按公斤算不是按袋"></textarea>
+          placeholder="例如：这单是赊欠未付款 ｜ 运费50元，抹零7元 ｜ 草莓番茄运费改为120 ｜ 场租改成待付款"></textarea>
         <button class="btn" id="aiFollowBtn" onclick="aiFollowup()">让 AI 重认</button>
       </div>
       <div class="field-hint" id="aiFollowStage">会在原来的文字 / 票据基础上，按你的要求重新识别，结果直接更新到这条待办；可以连续追问多次。</div>
@@ -1442,18 +1614,21 @@ function openAiConfirm(r) {
       <button class="btn green" onclick="aiSubmit()">✓ 确认提交</button>
     </div>`);
   $("modalBox").classList.add("wide");   // 明细列多，弹窗放宽，避免信息被挤没
-  $("modalBox").classList.toggle("ai-table-wide", isIn && inView === "table");
+  $("modalBox").classList.toggle("ai-table-wide", (isIn && inView === "table") || isExp);
   setRemarkValue("aiRemark", r.remark);  // 备注里的 /uploads/xxx（如识别票据）拆成可点开的附件标签
   if (isIn) {
     aiLineEls().forEach((el) => aiInCalc(+el.dataset.idx));
+  }
+  if (isExp) {
+    aiExpUpdateTotal();
   }
   if (r.type === "outbound") aiSettleRecalc();   // 出库：算好「实收金额」给用户核对（含包材/快递/固定成本）
   // 盘点行按「当前库存」重新刷一遍（暂存/重新打开时库存可能已变，避免显示过期对比）
   if (isStock) setTimeout(() => {
     aiLineEls().forEach((tr) => aiStockRefresh(+tr.dataset.idx));
   }, 40);
-  // 打开后兜底补价：已命中商品但单价为空的行，自动带出最近录入价（票据自带的价不动）
-  setTimeout(() => aiFillMissingPrices(), 60);
+  // 打开后兜底补价：已命中商品但单价为空的行，自动带出最近录入价（票据自带的价不动；其他收支不补价）
+  if (!isExp) setTimeout(() => aiFillMissingPrices(), 60);
 }
 /* ---------- AI 出库：关联结算（包材/快递）+ 固定成本 + 实收金额 ----------
    只说了商品名（甚至没说商品）也能出库：包材/快递按服务端口径自动算出来核对；
@@ -1787,6 +1962,20 @@ function aiSyncModalToConfirm() {
   aiLineEls().forEach((tr) => {
     const ln = (AI_CONFIRM.lines || [])[+tr.dataset.idx];
     if (!ln) return;
+    if (tr.classList.contains("ai-exp-row")) {
+      const kind = (tr.querySelector(".ai-exp-kind") || {}).value === "income" ? "income" : "expense";
+      ln.kind = kind;
+      ln.category = ((tr.querySelector(".ai-exp-cat") || {}).value || "").trim();
+      const dEl = tr.querySelector(".ai-date");
+      if (dEl && dEl.value) ln.date = dEl.value;
+      ln.amount = round2(Math.max(0, parseFloat((tr.querySelector(".ai-exp-amt") || {}).value) || 0));
+      ln.fee = kind === "income" ? 0 : round2(Math.max(0, parseFloat((tr.querySelector(".ai-exp-fee") || {}).value) || 0));
+      const pSel = tr.querySelector(".ai-pay-sel");
+      ln.pay_status = kind === "income" ? "paid" : ((pSel && pSel.value === "unpaid") ? "unpaid" : "paid");
+      ln.paid = ln.pay_status === "paid";
+      ln.remark = ((tr.querySelector(".ai-exp-remark") || {}).value || "").trim();
+      return;
+    }
     ln.product_id = +tr.querySelector(".ai-pid").value || 0;
     const catEl = tr.querySelector(".ai-cat");
     if (catEl) ln.category = catEl.value;
@@ -1904,6 +2093,21 @@ function aiConfirmPrevJson() {
   aiSyncModalToConfirm();
   const r = AI_CONFIRM || {};
   const type = (($("aiType") || {}).value) || r.type || "";
+  if (type === "expense") {
+    return JSON.stringify({
+      type: "expense",
+      date: (($("aiDate") || {}).value) || r.date || "",
+      expenses: (r.lines || []).filter((ln) => !ln._deleted).map((ln) => ({
+        kind: ln.kind === "income" ? "income" : "expense",
+        category: ln.category || "",
+        amount: +ln.amount || 0,
+        fee: +ln.fee || 0,
+        date: ln.date || "",
+        pay_status: ln.kind === "income" ? "paid" : (aiPayStatusOf(ln) === "unpaid" ? "unpaid" : "paid"),
+        remark: ln.remark || "",
+      })),
+    });
+  }
   const o = {
     type,
     date: (($("aiDate") || {}).value) || r.date || "",
@@ -2058,6 +2262,7 @@ function aiDelLine(i) {
   const line = AI_CONFIRM && AI_CONFIRM.lines ? AI_CONFIRM.lines[i] : null;
   if (line) line._deleted = true;
   aiInUpdateTotal();
+  aiExpUpdateTotal();
 }
 function aiTypeChanged() {
   // 切换业务类型（入库/出库/盘点）时，保留已改数据并重新渲染确认框（入库用升级卡片，出库/盘点用表格）
@@ -2072,87 +2277,112 @@ function aiTypeChanged() {
 async function aiSubmit() {
   const type = $("aiType").value;
   const date = $("aiDate").value;
-  const partyEl = $("aiParty");                       // 盘点模式没有供应商/客户输入框
+  const partyEl = $("aiParty");                       // 盘点/其他收支模式没有供应商/客户输入框
   const party = partyEl ? partyEl.value.trim() : "";
   const remark = remarkValue("aiRemark");   // 纯文本 + 附件（含识别票据），与其它单据备注同一格式
   const autoFlags = (AI_CONFIRM && AI_CONFIRM.lines) || [];
-  let rows = aiLineEls().map((tr) => {
-    const idx = +tr.dataset.idx;                      // 按行号取回识别结果，删行后也不会串位
-    const line = autoFlags[idx] || {};
-    const pid = +tr.querySelector(".ai-pid").value || 0;
-    const nameEl = tr.querySelector(".ai-newname");
-    const typedName = nameEl ? nameEl.value.trim() : "";
-    // 选中「🆕 新建」（或原本就是新物品）：按输入的名字建档，名字可自行修改
-    const wantNew = !pid && (!!line.new_product || !!line.ambiguous || !!typedName);
-    const spec = wantNew ? {
-      name: typedName || line.recognized_name || line.product_name || "",
-      category: line.category || "stock",
-      unit: tr.querySelector(".ai-unit").value.trim() || line.recognized_unit || "个",
-    } : null;
-    const priceEl2 = tr.querySelector(".ai-price");           // 盘点模式没有单价输入框
-    const priceRaw = priceEl2 ? priceEl2.value.trim() : "";
-    const qtyVal = parseFloat(tr.querySelector(".ai-qty").value);
-    const unitPriceVal = priceRaw === "" ? 0 : parseFloat(priceRaw);
-    // 付款状态（入库列表下拉 / 入库卡片三态单选 / 出库开关）
-    let payStatus = aiPayStatusOf(line);
-    let paidAmount = 0;
-    const paySel = tr.querySelector(".ai-pay-sel");
-    const payRadio = tr.querySelector(".ai-pay-radio:checked");
-    if (paySel || payRadio) {
-      payStatus = (paySel ? paySel.value : payRadio.value) || "paid";
-      if (payStatus === "partial") {
-        paidAmount = parseFloat((tr.querySelector(".ai-pp-paid") || {}).value) || 0;
+  let rows;
+  if (type === "expense") {
+    rows = aiLineEls().map((tr) => {
+      const kind = (tr.querySelector(".ai-exp-kind") || {}).value === "income" ? "income" : "expense";
+      const category = ((tr.querySelector(".ai-exp-cat") || {}).value || "").trim();
+      const amount = round2(Math.max(0, parseFloat((tr.querySelector(".ai-exp-amt") || {}).value) || 0));
+      const fee = kind === "income" ? 0 : round2(Math.max(0, parseFloat((tr.querySelector(".ai-exp-fee") || {}).value) || 0));
+      const payStatus = kind === "income" ? "paid" : (((tr.querySelector(".ai-pay-sel") || {}).value === "unpaid") ? "unpaid" : "paid");
+      return {
+        kind,
+        category,
+        amount,
+        fee,
+        pay_status: payStatus,
+        date: (tr.querySelector(".ai-date") || {}).value || date,
+        remark: ((tr.querySelector(".ai-exp-remark") || {}).value || "").trim(),
+      };
+    });
+    if (!rows.length) { toast("请至少填写一笔其他收支"); return; }
+    if (rows.some((r) => !r.category)) { toast("每笔其他收支都要填写费用类型"); return; }
+    if (rows.some((r) => !r.date)) { toast("每笔其他收支都要有日期"); return; }
+    if (rows.some((r) => !(r.amount > 0))) { toast("每笔金额必须大于 0"); return; }
+    if (rows.some((r) => r.kind !== "income" && r.fee > r.amount + 0.005)) { toast("其中手续费不能高于该笔金额"); return; }
+  } else {
+    rows = aiLineEls().map((tr) => {
+      const idx = +tr.dataset.idx;                      // 按行号取回识别结果，删行后也不会串位
+      const line = autoFlags[idx] || {};
+      const pid = +tr.querySelector(".ai-pid").value || 0;
+      const nameEl = tr.querySelector(".ai-newname");
+      const typedName = nameEl ? nameEl.value.trim() : "";
+      // 选中「🆕 新建」（或原本就是新物品）：按输入的名字建档，名字可自行修改
+      const wantNew = !pid && (!!line.new_product || !!line.ambiguous || !!typedName);
+      const spec = wantNew ? {
+        name: typedName || line.recognized_name || line.product_name || "",
+        category: line.category || "stock",
+        unit: tr.querySelector(".ai-unit").value.trim() || line.recognized_unit || "个",
+      } : null;
+      const priceEl2 = tr.querySelector(".ai-price");           // 盘点模式没有单价输入框
+      const priceRaw = priceEl2 ? priceEl2.value.trim() : "";
+      const qtyVal = parseFloat(tr.querySelector(".ai-qty").value);
+      const unitPriceVal = priceRaw === "" ? 0 : parseFloat(priceRaw);
+      // 付款状态（入库列表下拉 / 入库卡片三态单选 / 出库开关）
+      let payStatus = aiPayStatusOf(line);
+      let paidAmount = 0;
+      const paySel = tr.querySelector(".ai-pay-sel");
+      const payRadio = tr.querySelector(".ai-pay-radio:checked");
+      if (paySel || payRadio) {
+        payStatus = (paySel ? paySel.value : payRadio.value) || "paid";
+        if (payStatus === "partial") {
+          paidAmount = parseFloat((tr.querySelector(".ai-pp-paid") || {}).value) || 0;
+        }
+      } else {
+        const sw = tr.querySelector(".ai-sw-in");
+        if (sw) payStatus = sw.checked ? "paid" : "unpaid";
       }
-    } else {
-      const sw = tr.querySelector(".ai-sw-in");
-      if (sw) payStatus = sw.checked ? "paid" : "unpaid";
-    }
-    const adjustAmount = parseFloat((tr.querySelector(".ai-adjust") || {}).value) || 0;
-    const freight = Math.max(0, parseFloat((tr.querySelector(".ai-freight") || {}).value) || 0);
-    const handling = Math.max(0, parseFloat((tr.querySelector(".ai-handling") || {}).value) || 0);
-    const fee = Math.max(0, parseFloat((tr.querySelector(".ai-fee") || {}).value) || 0);
-    return {
-      product_id: pid,
-      // 待新增商品：提交时才建档，避免用户取消也污染商品资料（含商品类型/包材）
-      new_product: (spec && spec.name) ? spec : null,
-      quantity: qtyVal,
-      unit: tr.querySelector(".ai-unit").value.trim(),
-      unit_price: unitPriceVal,   // 单价允许留空，提交后可在单据里补
-      auto_created: !!line.auto_created,
-      pay_status: payStatus,
-      paid: payStatus === "paid",
-      paid_amount: round2(paidAmount),
-      adjust_amount: round2(adjustAmount),
-      freight: round2(freight),
-      handling: round2(handling),
-      fee: round2(fee),
-      date: (tr.querySelector(".ai-date") || {}).value || date,   // 该行单据日期（对账单逐行日期）
-    };
-  }).filter((r) => r.product_id || r.new_product);
-  if (!rows.length) { toast("请至少填写一条商品"); return; }
-  if (rows.some((r) => !r.date)) { toast("每行都要有日期，请检查"); return; }
-  if (type === "stocktake") {
-    // 盘点填的是「实盘数」，换算出的增减量允许为 0（= 实盘数与当前库存一致，该行不调整、提交时跳过）
-    if (rows.some((r) => isNaN(r.quantity) || !r.unit)) { toast("请填写实盘数与单位"); return; }
-  } else if (type === "inbound") {
-    // 入库允许数量=0但有运费/装卸/手续费（仅记费用入库单），与新增入库单保持一致
-    if (rows.some((r) => isNaN(r.quantity) || r.quantity < 0 || !r.unit || (r.quantity === 0 && (r.freight + r.handling + r.fee) <= 0))) {
-      toast("请填写数量与单位（仅记运费/装卸/手续费时数量可填 0）"); return;
-    }
-    for (let k = 0; k < rows.length; k++) {
-      const r = rows[k];
-      if (r.pay_status === "partial") {
-        const due = round2(r.quantity * r.unit_price + r.adjust_amount + r.freight + r.handling + r.fee);
-        if (!(r.paid_amount > 0) || !(r.paid_amount < due)) {
-          toast(`第 ${k + 1} 行选了「部分付款」，已付金额需大于 0 且小于应付金额（${fmtMoney(due)}）`);
-          return;
+      const adjustAmount = parseFloat((tr.querySelector(".ai-adjust") || {}).value) || 0;
+      const freight = Math.max(0, parseFloat((tr.querySelector(".ai-freight") || {}).value) || 0);
+      const handling = Math.max(0, parseFloat((tr.querySelector(".ai-handling") || {}).value) || 0);
+      const fee = Math.max(0, parseFloat((tr.querySelector(".ai-fee") || {}).value) || 0);
+      return {
+        product_id: pid,
+        // 待新增商品：提交时才建档，避免用户取消也污染商品资料（含商品类型/包材）
+        new_product: (spec && spec.name) ? spec : null,
+        quantity: qtyVal,
+        unit: tr.querySelector(".ai-unit").value.trim(),
+        unit_price: unitPriceVal,   // 单价允许留空，提交后可在单据里补
+        auto_created: !!line.auto_created,
+        pay_status: payStatus,
+        paid: payStatus === "paid",
+        paid_amount: round2(paidAmount),
+        adjust_amount: round2(adjustAmount),
+        freight: round2(freight),
+        handling: round2(handling),
+        fee: round2(fee),
+        date: (tr.querySelector(".ai-date") || {}).value || date,   // 该行单据日期（对账单逐行日期）
+      };
+    }).filter((r) => r.product_id || r.new_product);
+    if (!rows.length) { toast("请至少填写一条商品"); return; }
+    if (rows.some((r) => !r.date)) { toast("每行都要有日期，请检查"); return; }
+    if (type === "stocktake") {
+      // 盘点填的是「实盘数」，换算出的增减量允许为 0（= 实盘数与当前库存一致，该行不调整、提交时跳过）
+      if (rows.some((r) => isNaN(r.quantity) || !r.unit)) { toast("请填写实盘数与单位"); return; }
+    } else if (type === "inbound") {
+      // 入库允许数量=0但有运费/装卸/手续费（仅记费用入库单），与新增入库单保持一致
+      if (rows.some((r) => isNaN(r.quantity) || r.quantity < 0 || !r.unit || (r.quantity === 0 && (r.freight + r.handling + r.fee) <= 0))) {
+        toast("请填写数量与单位（仅记运费/装卸/手续费时数量可填 0）"); return;
+      }
+      for (let k = 0; k < rows.length; k++) {
+        const r = rows[k];
+        if (r.pay_status === "partial") {
+          const due = round2(r.quantity * r.unit_price + r.adjust_amount + r.freight + r.handling + r.fee);
+          if (!(r.paid_amount > 0) || !(r.paid_amount < due)) {
+            toast(`第 ${k + 1} 行选了「部分付款」，已付金额需大于 0 且小于应付金额（${fmtMoney(due)}）`);
+            return;
+          }
         }
       }
+    } else if (rows.some((r) => !(r.quantity > 0) || !r.unit)) {
+      toast("请填写数量与单位（单价可留空，提交后在单据里补）"); return;
     }
-  } else if (rows.some((r) => !(r.quantity > 0) || !r.unit)) {
-    toast("请填写数量与单位（单价可留空，提交后在单据里补）"); return;
+    if (type !== "stocktake" && rows.some((r) => isNaN(r.unit_price))) { toast("单价填的不是数字，请检查"); return; }
   }
-  if (type !== "stocktake" && rows.some((r) => isNaN(r.unit_price))) { toast("单价填的不是数字，请检查"); return; }
   const op = (CURRENT_USER && (CURRENT_USER.name || CURRENT_USER.username)) || "";
   try {
     // 出库：提交前按「当前行」重算一次包材/快递/固定成本（换过商品、改过数量也不会拿旧清单）
@@ -2170,9 +2400,11 @@ async function aiSubmit() {
     }
     closeModal();
     AI_CONFIRM = null;
-    toast(type === "stocktake" ? `盘点完成（调整 ${n} 行）`
-      : (type === "inbound" ? `入库成功（${n} 行）` : `出库成功（${n} 行）`));
+    toast(type === "expense" ? `已记录 ${n} 笔其他收支`
+      : (type === "stocktake" ? `盘点完成（调整 ${n} 行）`
+        : (type === "inbound" ? `入库成功（${n} 行）` : `出库成功（${n} 行）`)));
     loadDashboard(); loadStock(); refreshEvaBadge();
+    if (type === "expense" && typeof loadOtherExpenses === "function") loadOtherExpenses();
     $("aiText").value = "";
   } catch (e) { toast("提交失败：" + e.message); }
 }
@@ -2205,6 +2437,7 @@ function evaTitle(j) {
 function evaMoney(j) {
   const r = j.result || {};
   return (r.lines || []).filter((ln) => !ln._deleted).reduce((a, ln) => {
+    if (r.type === "expense") return a + Math.abs(+ln.amount || 0);
     const base = (+ln.quantity || 0) * (+ln.unit_price || 0);
     if (r.type === "inbound") {
       return a + base + (+ln.adjust_amount || 0) + (+ln.freight || 0) + (+ln.handling || 0) + (+ln.fee || 0);
@@ -2222,8 +2455,12 @@ function evaPaySummaryText(j) {
   if (statuses.has("unpaid") && statuses.size === 1) tags.push("待付款");
   else if (statuses.has("partial") && statuses.size === 1) tags.push("部分付款");
   else if (statuses.has("unpaid") || statuses.has("partial")) tags.push("含待付/部分付");
-  const hasFee = lines.some((ln) => (+ln.adjust_amount || 0) || (+ln.freight || 0) || (+ln.handling || 0) || (+ln.fee || 0));
-  if (hasFee) tags.push("含运卸/调整");
+  if (r.type === "inbound") {
+    const hasFeeOnly = lines.some((ln) => (+ln.quantity || 0) === 0 && ((+ln.freight || 0) + (+ln.handling || 0) + (+ln.fee || 0)) > 0);
+    const hasFee = lines.some((ln) => (+ln.adjust_amount || 0) || (+ln.freight || 0) || (+ln.handling || 0) || (+ln.fee || 0));
+    if (hasFeeOnly) tags.push("商品运费单");
+    else if (hasFee) tags.push("含运卸/调整");
+  }
   return tags.join(" · ");
 }
 function evaDateSpan(j) {
@@ -2404,7 +2641,7 @@ function refreshEvaBadge() {
    AI 识别下再分：ai 队列 / in 入库 / out 出库 / st 盘点（共用 EVA_TAB 一个状态）。 */
 let EVA_TAB = "all";
 let EVA_AI_LAST = "ai";                       // 回到「AI 识别」时停在上次的二级页
-const EVA_AI_TABS = ["ai", "in", "out", "st"];
+const EVA_AI_TABS = ["ai", "in", "out", "st", "exp"];
 const EVA_TABS = ["all", "jst", "pop", ...EVA_AI_TABS];
 /** 任意入口跳转到待办中心的某一页（工作台 / 出库页 / 设置页 / 登录弹窗都走这里） */
 function goTodo(tab) { EVA_TAB = EVA_TABS.includes(tab) ? tab : "all"; goPage("eva"); }
@@ -2419,7 +2656,7 @@ function evaTab(tab) {
   show("evaAiWrap", group === "ai");
   show("evaPanelJst", group === "jst");
   show("evaPanelPop", group === "pop");
-  [["ai", "evaPanelAi"], ["in", "evaPanelIn"], ["out", "evaPanelOut"], ["st", "evaPanelSt"]]
+  [["ai", "evaPanelAi"], ["in", "evaPanelIn"], ["out", "evaPanelOut"], ["st", "evaPanelSt"], ["exp", "evaPanelExp"]]
     .forEach(([k, id]) => show(id, group === "ai" && k === EVA_TAB));
   if (EVA_TAB === "ai") evaRenderLive(); else { const c = $("evaLiveCard"); if (c) c.style.display = "none"; }
   if (group === "all") renderEvaOverview();
@@ -2492,9 +2729,10 @@ function renderEvaOverview() {
     const ty = (j.result || {}).type;
     const payTxt = evaPaySummaryText(j);
     const activeLines = ((j.result || {}).lines || []).filter((ln) => !ln._deleted);
+    const tagMap = { outbound: "出库待审", stocktake: "盘点待审", expense: "其他收支待审" };
     rows.push({
-      lv: 3, tag: ty === "outbound" ? "出库待审" : (ty === "stocktake" ? "盘点待审" : "入库待审"), cls: "accent",
-      title: evaTitle(j), meta: `${activeLines.length} 行 · ${fmtMoney(evaMoney(j))} · ${evaDateSpan(j)}${payTxt ? " · " + payTxt : ""}`,
+      lv: 3, tag: tagMap[ty] || "入库待审", cls: "accent",
+      title: evaTitle(j), meta: `${activeLines.length} ${ty === "expense" ? "笔" : "行"} · ${fmtMoney(evaMoney(j))} · ${evaDateSpan(j)}${payTxt ? " · " + payTxt : ""}`,
       btn: "审核提交", act: `evaReview('${j.id}')`,
     });
   });
@@ -2516,21 +2754,24 @@ function renderEva() {
   const waiting = AI_QUEUE.filter((j) => j.status === "waiting");
   const errors = AI_QUEUE.filter((j) => j.status === "error");
   const done = AI_QUEUE.filter((j) => j.status === "done");
-  const ins = done.filter((j) => !["outbound", "stocktake"].includes((j.result || {}).type));
+  const ins = done.filter((j) => !["outbound", "stocktake", "expense"].includes((j.result || {}).type));
   const outs = done.filter((j) => (j.result || {}).type === "outbound");
   const stocks = done.filter((j) => (j.result || {}).type === "stocktake");
+  const exps = done.filter((j) => (j.result || {}).type === "expense");
   const submitted = AI_QUEUE.filter((j) => j.status === "submitted").length;
   $("evaStats").innerHTML = `
     <div class="stat"><div class="label">识别中 / 排队</div><div class="value">${running.length} / ${waiting.length}</div></div>
     <div class="stat accent"><div class="label">入库待办</div><div class="value">${ins.length}</div></div>
     <div class="stat warn"><div class="label">出库待办</div><div class="value">${outs.length}</div></div>
     <div class="stat"><div class="label">盘点待办</div><div class="value">${stocks.length}</div></div>
+    <div class="stat"><div class="label">其他收支待办</div><div class="value">${exps.length}</div></div>
     <div class="stat ${errors.length ? "danger" : "success"}"><div class="label">识别失败</div><div class="value">${errors.length}</div><div class="sub">已提交 ${submitted} 条</div></div>`;
   const setBadge = (id, n) => { const el = $(id); if (!el) return; el.textContent = String(n); el.style.display = n ? "" : "none"; };
   setBadge("evaTabAiQ", running.length + waiting.length + errors.length);
   setBadge("evaTabIn", ins.length);
   setBadge("evaTabOut", outs.length);
   setBadge("evaTabSt", stocks.length);
+  setBadge("evaTabExp", exps.length);
   const aiItems = [...running, ...waiting, ...errors];
   // 任务一律「按钮左右排列」，点按钮才展开处理，避免纵向堆一大片
   const row = (items, zone, empty) => items.length
@@ -2540,6 +2781,7 @@ function renderEva() {
   $("evaInList").innerHTML = row(ins, "inbound", "暂无待审核的入库识别结果");
   $("evaOutList").innerHTML = row(outs, "outbound", "暂无待审核的出库识别结果");
   $("evaStList").innerHTML = row(stocks, "stocktake", "暂无待审核的盘点结果（说「盘点…」或传盘点表就会出现在这里）");
+  if ($("evaExpList")) $("evaExpList").innerHTML = row(exps, "expense", "暂无待审核的其他收支（说「花了300买碗筷，场租500」就会出现在这里）");
   evaRenderLive();
   evaSyncBadges();
 }
@@ -2553,7 +2795,7 @@ function evaItemHtml(j, zone) {
   const meta = j.status === "done"
     ? (isStockJob
         ? `${activeLines.length} 行 · 净调整 ${stockSum >= 0 ? "+" : ""}${fmtNum(stockSum)} · ${evaDateSpan(j)}`
-        : `${activeLines.length} 行 · ${fmtMoney(evaMoney(j))} · ${evaDateSpan(j)}`)
+        : `${activeLines.length} ${r0.type === "expense" ? "笔" : "行"} · ${fmtMoney(evaMoney(j))} · ${evaDateSpan(j)}`)
     : (j.status === "running" ? "识别中…" : (j.status === "waiting" ? "等待识别…" : ""));
   const draftTag = (j.status === "done" && j.draft_at) ? " · ✎已暂存" : "";   // 你改过并暂存过（打开会带着修改）
   const payBadge = payTxt ? ` <span class="ai-pay-tag ${payTxt.includes("待付") ? "unpaid" : "partial"}">${esc(payTxt)}</span>` : "";
@@ -2608,6 +2850,21 @@ function evaRetry(id) {
 /** 待办结果 → 提交用的明细行（与确认框里的行结构一致） */
 function evaRowsOf(job) {
   const r = job.result || {};
+  if (r.type === "expense") {
+    return (r.lines || []).filter((ln) => !ln._deleted && (+ln.amount || 0) > 0).map((ln) => {
+      const kind = ln.kind === "income" ? "income" : "expense";
+      const payStatus = kind === "income" ? "paid" : (aiPayStatusOf(ln) === "unpaid" ? "unpaid" : "paid");
+      return {
+        kind,
+        category: (ln.category || "其他").trim(),
+        amount: round2(Math.abs(+ln.amount || 0)),
+        fee: kind === "income" ? 0 : round2(Math.max(0, +ln.fee || 0)),
+        pay_status: payStatus,
+        date: ln.date || r.date || today(),
+        remark: (ln.remark || "").trim(),
+      };
+    });
+  }
   aiMergeDupLines(r);   // 老结果兜底：同种商品合并成一行（数量累加），批量提交才不会在同一商品上反复调整
   return (r.lines || []).filter((ln) => !ln._deleted && (ln.product_id || ln.new_product)).map((ln) => {
     const payStatus = aiPayStatusOf(ln);
@@ -2630,10 +2887,10 @@ function evaRowsOf(job) {
     };
   });
 }
-/** 勾选后批量提交（入库/出库各自成单；出库按「日期+付款状态」分单） */
+/** 勾选后批量提交（入库/出库/盘点/其他收支各自成单；出库按「日期+付款状态」分单） */
 async function evaSubmitChecked(type) {
-  const boxId = { inbound: "evaInList", outbound: "evaOutList", stocktake: "evaStList" }[type] || "evaInList";
-  const label = { inbound: "入库", outbound: "出库", stocktake: "盘点" }[type] || "入库";
+  const boxId = { inbound: "evaInList", outbound: "evaOutList", stocktake: "evaStList", expense: "evaExpList" }[type] || "evaInList";
+  const label = { inbound: "入库", outbound: "出库", stocktake: "盘点", expense: "其他收支" }[type] || "入库";
   const ids = [...document.querySelectorAll(`#${boxId} .eva-ck:checked`)].map((x) => x.dataset.id);
   if (!ids.length) { toast("请先勾选要提交的待办（也可以在每条上点「审核提交」逐个核对）"); return; }
   const jobs = ids.map((id) => AI_QUEUE.find((j) => j.id === id)).filter((j) => j && j.result);
@@ -2679,6 +2936,26 @@ async function evaSubmitChecked(type) {
    rows: [{ product_id, new_product, quantity, unit, unit_price, paid, date, auto_created }] */
 async function submitDocRows({ type, party, remark, imageUrl, rows, op, charges, skipPriceCheck = false }) {
   const inv = imageUrl ? `[票据] ${imageUrl}` : "";
+  if (type === "expense") {
+    let n = 0;
+    for (const r of (rows || [])) {
+      const amt = round2(Math.abs(+r.amount || 0));
+      if (!(amt > 0)) continue;
+      const kind = r.kind === "income" ? "income" : "expense";
+      const rmk = [r.remark || "", remark || "", inv].filter(Boolean).join(" ");
+      await api("/api/other-expenses", "POST", {
+        category: (r.category || "其他").trim(),
+        amount: amt,
+        fee: kind === "income" ? 0 : round2(Math.max(0, +r.fee || 0)),
+        date: r.date || today(),
+        remark: rmk,
+        pay_status: kind === "income" ? "paid" : (r.pay_status === "unpaid" ? "unpaid" : "paid"),
+        kind,
+      });
+      n++;
+    }
+    return n;
+  }
   // 入库单价变动确认放在「创建新商品」之前：用户取消时不会留下半成品商品档案
   if (type === "inbound" && !skipPriceCheck) {
     const priceWarn = inboundPriceWarnings(rows.map((r) => ({
