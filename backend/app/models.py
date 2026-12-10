@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
+    Text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -532,5 +533,49 @@ class AiMemory(Base):
     kind: Mapped[str] = mapped_column(String(16), default="alias")           # alias 别名 / unit 装箱换算 / other
     source: Mapped[str] = mapped_column(String(16), default="image")         # image / text / hint / manual
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class WechatIngestBatch(Base):
+    """微信群消息推送批次（存在默认主库，跨分仓共享，用于幂等去重与排查日志）。"""
+
+    __tablename__ = "wechat_ingest_batches"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    batch_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    group_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    group_name: Mapped[str] = mapped_column(String(128), default="")
+    min_seq: Mapped[str] = mapped_column(String(64), default="")
+    max_seq: Mapped[str] = mapped_column(String(64), default="")
+    msg_count: Mapped[int] = mapped_column(Integer, default=0)
+    img_count: Mapped[int] = mapped_column(Integer, default=0)
+    messages_json: Mapped[str] = mapped_column(Text, default="[]")
+    status: Mapped[str] = mapped_column(String(24), default="queued", index=True)  # queued/processing/todo_created/ignored/error
+    ai_reason: Mapped[str] = mapped_column(String(500), default="")
+    error: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class WechatTodo(Base):
+    """微信群自动识别出的包材/货品入库待办（存在默认主库，确认时按 warehouse_key 写入对应分仓）。"""
+
+    __tablename__ = "wechat_todos"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    batch_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    group_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    group_name: Mapped[str] = mapped_column(String(128), default="")
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)  # pending/confirmed/ignored
+    warehouse_key: Mapped[str] = mapped_column(String(64), default="aosidi")
+    warehouse_reason: Mapped[str] = mapped_column(String(255), default="")
+    title: Mapped[str] = mapped_column(String(255), default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    ai_reason: Mapped[str] = mapped_column(String(500), default="")
+    draft_json: Mapped[str] = mapped_column(Text, default="{}")
+    attachments_json: Mapped[str] = mapped_column(Text, default="[]")
+    confirmed_inbound_ids: Mapped[str] = mapped_column(String(255), default="")
+    confirmed_by: Mapped[str] = mapped_column(String(32), default="")
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)

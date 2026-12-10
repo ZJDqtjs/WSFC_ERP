@@ -1869,6 +1869,7 @@ function startMaintenanceWatch() {
   applyHashRoute(); // 支持深链：登录后跳转到指定二级页
   checkJstPending(); // 自动出库待办（商品资料待补全 / 需要验证码）：有就弹窗提醒
   refreshPopPending(); // 京东 POP 待办数 → 侧边栏角标
+  if (typeof refreshWxTodos === "function") refreshWxTodos(); // 微信群入库待办数 → 侧边栏角标
 })();
 
 /* =============== 批量导入 =============== */

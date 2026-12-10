@@ -3189,7 +3189,7 @@ function refreshEvaBadge() {
 let EVA_TAB = "all";
 let EVA_AI_LAST = "ai";                       // 回到「AI 识别」时停在上次的二级页
 const EVA_AI_TABS = ["ai", "in", "out", "st", "exp"];
-const EVA_TABS = ["all", "jst", "pop", ...EVA_AI_TABS];
+const EVA_TABS = ["all", "jst", "pop", "wx", ...EVA_AI_TABS];
 /** 任意入口跳转到待办中心的某一页（工作台 / 出库页 / 设置页 / 登录弹窗都走这里） */
 function goTodo(tab) { EVA_TAB = EVA_TABS.includes(tab) ? tab : "all"; goPage("eva"); }
 function evaTab(tab) {
@@ -3203,10 +3203,12 @@ function evaTab(tab) {
   show("evaAiWrap", group === "ai");
   show("evaPanelJst", group === "jst");
   show("evaPanelPop", group === "pop");
+  show("evaPanelWx", group === "wx");
   [["ai", "evaPanelAi"], ["in", "evaPanelIn"], ["out", "evaPanelOut"], ["st", "evaPanelSt"], ["exp", "evaPanelExp"]]
     .forEach(([k, id]) => show(id, group === "ai" && k === EVA_TAB));
   if (EVA_TAB === "ai") evaRenderLive(); else { const c = $("evaLiveCard"); if (c) c.style.display = "none"; }
   if (group === "all") renderEvaOverview();
+  if (group === "wx" && typeof wxOnTabOpen === "function") wxOnTabOpen();
 }
 function loadEva() {
   renderEva();
@@ -3214,8 +3216,9 @@ function loadEva() {
   loadAiMemories(true);     // 「AI 记忆」（别名 / 装箱换算）
   renderJstPending();       // 聚水潭待办（内联渲染到 #jstPendingList）
   refreshPopPending();      // 京东 POP SKU 未匹配
+  if (typeof refreshWxTodos === "function") refreshWxTodos();
 }
-function evaRefresh() { renderEva(); refreshEvaBadge(); aiQueueTick(); loadAiMemories(true); renderJstPending(); refreshPopPending(); }
+function evaRefresh() { renderEva(); refreshEvaBadge(); aiQueueTick(); loadAiMemories(true); renderJstPending(); refreshPopPending(); if (typeof refreshWxTodos === "function") refreshWxTodos(true); }
 function evaRunQueue() {
   const waiting = AI_QUEUE.filter((j) => j.status === "waiting").length;
   toast(waiting ? `队列里还有 ${waiting} 项，继续识别…` : "队列已全部识别完");
@@ -3228,7 +3231,8 @@ function evaCounts() {
   const ai = AI_QUEUE.filter((j) => ["waiting", "running", "done", "error"].includes(j.status)).length;
   const jst = (typeof JST_PENDING_N === "number" ? JST_PENDING_N : 0) || 0;
   const pop = (typeof POP_PENDING_N === "number" ? POP_PENDING_N : 0) || 0;
-  return { ai, jst, pop, total: ai + jst + pop };
+  const wx = (typeof WX_PENDING_N === "number" ? WX_PENDING_N : 0) || 0;
+  return { ai, jst, pop, wx, total: ai + jst + pop + wx };
 }
 /** 同步所有角标：侧边栏 / 顶部页签 / 出库页入口按钮；待办中心打开着就顺带刷新概览 */
 function evaSyncBadges() {
@@ -3239,6 +3243,7 @@ function evaSyncBadges() {
   setBadge("evaTabAi", c.ai);
   setBadge("evaTabJst", c.jst);
   setBadge("evaTabPop", c.pop);
+  setBadge("evaTabWx", c.wx);
   const pg = $("page-eva");
   if (pg && pg.classList.contains("active") && EVA_TAB === "all") renderEvaOverview();
 }
@@ -3256,10 +3261,17 @@ function renderEvaOverview() {
        <div class="todo-card-n">${n}</div><div class="todo-card-sub">${sub}</div></button>`;
   box.innerHTML =
     card("warn", "i-ai", "AI 识别", c.ai, `待审核 ${aiDone} · 识别中/排队 ${aiRun} · 失败 ${aiErr}`, EVA_AI_LAST) +
+    card("accent", "i-in", "微信群", c.wx, "包材送货 / 票据自动识别", "wx") +
     card("danger", "i-todo", "聚水潭", c.jst, "新商品没规则 / 要验证码", "jst") +
     card("warn", "i-todo", "京东 POP", c.pop, "SKU 未匹配", "pop");
 
   const rows = [];
+  (typeof WX_PENDING_LIST !== "undefined" ? WX_PENDING_LIST : []).forEach((t) => rows.push({
+    lv: 1.5, tag: `微信·${t.warehouse_name || t.warehouse_key}`, cls: "accent",
+    title: t.title || `${t.group_name} 包材入库待办`,
+    meta: `${(t.draft?.lines || []).length} 行 · ${t.created_at || ""}`,
+    btn: "审核入库", act: `evaTab('wx');setTimeout(()=>wxOpenTodo(${t.id}),40)`,
+  }));
   (EVA_TASKS || []).forEach((t) => rows.push({
     lv: 0, tag: "聚水潭", cls: "danger", title: evaTaskLabel(t).replace(/^⚠\s*/, ""),
     meta: t.created_at || "", btn: "去处理", act: "evaTab('jst')",
@@ -3726,51 +3738,278 @@ function splitRemark(rmk) {
    浏览器会连发几十个图片请求、把接口请求都挤慢；点标签照样能预览）。
    缩略图用固定 64×64 方块裁切（样式见 style.css .remark-thumb）：票据多是竖长图，
    若按固定高度缩放，宽度只剩几像素，看上去像附件丢了。 */
+/* 备注渲染：文本原样（换行转 <br>），单张图片显示缩略图，多张图片聚合成带「N张」角标的叠放图，
+   点击打开多图画廊浮层（支持左右切换、缩略图条、滚轮与按钮放大）。 */
+const __REMARK_GALLERIES = new Map();
+let __REMARK_GAL_SEQ = 0;
+
+function openRemarkGallery(gid, idx) {
+  const list = __REMARK_GALLERIES.get(gid);
+  if (!list || !list.length) return;
+  const i = Math.max(0, Math.min(Number(idx) || 0, list.length - 1));
+  openAttachmentPreview(list[i].url, list[i].name, list, i);
+}
+
 function renderRemarkHtml(rmk, opts) {
   if (!rmk) return "—";
   const compact = !!(opts && opts.compact);
-  return splitRemark(rmk).map((s) => {
+  const segs = splitRemark(rmk);
+  const imgs = segs.filter((s) => s.url && s.isImage);
+  let galId = 0;
+  if (imgs.length > 0) {
+    galId = ++__REMARK_GAL_SEQ;
+    if (__REMARK_GALLERIES.size > 600) __REMARK_GALLERIES.clear();
+    __REMARK_GALLERIES.set(galId, imgs.map((x, idx) => ({ url: x.url, name: `票据 ${idx + 1}/${imgs.length} · ${x.name}` })));
+  }
+  let imgRendered = false;
+  return segs.map((s) => {
     if (s.text !== undefined) return esc(s.text).replace(/\n/g, "<br />");
     const u = routePath(s.url);
     if (!s.isImage) {
       return `<a class="attach-link" href="${u}" target="_blank" title="${esc(s.name)} — 点击预览" onclick="openAttachmentPreview('${s.url}','${esc(s.name)}');return false;">📎 ${esc(s.name)}</a>`;
     }
-    if (compact) {
-      return `<a class="attach-link" href="${u}" title="${esc(s.name)} — 点击预览" onclick="openAttachmentPreview('${s.url}','${esc(s.name)}');return false;">🖼 ${esc(s.name)}</a>`;
+    if (imgs.length > 1) {
+      if (imgRendered) return "";
+      imgRendered = true;
+      const firstU = routePath(imgs[0].url);
+      if (compact) {
+        return `<a class="attach-link" href="${firstU}" title="点击查看全部 ${imgs.length} 张票据" onclick="openRemarkGallery(${galId},0);return false;">🖼 ${imgs.length} 张票据</a>`;
+      }
+      return `<span class="remark-gallery" onclick="openRemarkGallery(${galId},0)" title="共 ${imgs.length} 张票据 — 点击放大并切换查看">` +
+        `<span class="remark-gallery-stack"><img src="${firstU}" alt="票据" loading="lazy" decoding="async" /><span class="remark-gallery-badge">${imgs.length}张</span></span>` +
+        `</span>`;
     }
-    return `<span class="remark-thumb" onclick="openAttachmentPreview('${s.url}','${esc(s.name)}')" title="${esc(s.name)} — 点击查看大图"><img src="${u}" alt="${esc(s.name)}" loading="lazy" decoding="async" /></span>`;
+    if (compact) {
+      return `<a class="attach-link" href="${u}" title="${esc(s.name)} — 点击预览" onclick="openRemarkGallery(${galId},0);return false;">🖼 ${esc(s.name)}</a>`;
+    }
+    return `<span class="remark-thumb" onclick="openRemarkGallery(${galId},0)" title="${esc(s.name)} — 点击查看大图"><img src="${u}" alt="${esc(s.name)}" loading="lazy" decoding="async" /></span>`;
   }).join("");
 }
-/* 附件点击预览：图片全屏浮层预览（点遮罩或按 Esc 关闭），非图片（PDF/Excel 等）新标签打开 */
+
+/* 附件点击预览：支持单图 & 多图画廊（左右切换、底部缩略图条、滚轮/按钮缩放、拖拽平移、Esc关闭） */
 let __prevLayer = null;
-function __prevKeydown(e) { if (e.key === "Escape") closeAttachmentPreview(); }
+let __prevState = null;
+
+function __prevKeydown(e) {
+  if (!__prevState) return;
+  if (e.key === "Escape") closeAttachmentPreview();
+  else if (e.key === "ArrowLeft") __prevStep(-1);
+  else if (e.key === "ArrowRight") __prevStep(1);
+  else if (e.key === "+" || e.key === "=") __prevZoom(0.25);
+  else if (e.key === "-") __prevZoom(-0.25);
+  else if (e.key === "0") __prevResetZoom();
+}
+
 function closeAttachmentPreview() {
   if (__prevLayer) { __prevLayer.remove(); __prevLayer = null; }
+  __prevState = null;
   document.removeEventListener("keydown", __prevKeydown);
 }
-function openAttachmentPreview(url, name) {
+
+function __prevApplyTransform() {
+  if (!__prevState) return;
+  const { img, zoomLbl, scale, tx, ty } = __prevState;
+  img.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+  if (zoomLbl) zoomLbl.textContent = `${Math.round(scale * 100)}%`;
+}
+
+function __prevResetZoom() {
+  if (!__prevState) return;
+  __prevState.scale = 1;
+  __prevState.tx = 0;
+  __prevState.ty = 0;
+  __prevApplyTransform();
+}
+
+function __prevZoom(delta) {
+  if (!__prevState) return;
+  const next = Math.max(0.5, Math.min(5, Number((__prevState.scale + delta).toFixed(2))));
+  __prevState.scale = next;
+  if (next <= 1) { __prevState.tx = 0; __prevState.ty = 0; }
+  __prevApplyTransform();
+}
+
+function __prevStep(dir) {
+  if (!__prevState || __prevState.items.length <= 1) return;
+  const n = __prevState.items.length;
+  __prevShowIndex((__prevState.idx + dir + n) % n);
+}
+
+function __prevShowIndex(i) {
+  if (!__prevState) return;
+  const item = __prevState.items[i];
+  if (!item) return;
+  __prevState.idx = i;
+  const u = routePath(item.url);
+  __prevState.scale = 1;
+  __prevState.tx = 0;
+  __prevState.ty = 0;
+  __prevState.img.style.width = "";
+  __prevState.img.src = u;
+  __prevState.img.alt = item.name || "附件";
+  __prevState.titleEl.textContent = item.name || "票据凭证";
+  if (__prevState.countEl) __prevState.countEl.textContent = `${i + 1} / ${__prevState.items.length}`;
+  if (__prevState.openBtn) __prevState.openBtn.onclick = (ev) => { ev.stopPropagation(); window.open(u, "_blank"); };
+  if (__prevState.thumbEls) {
+    __prevState.thumbEls.forEach((el, k) => el.classList.toggle("active", k === i));
+  }
+  __prevApplyTransform();
+}
+
+function openAttachmentPreview(url, name, gallery, startIdx) {
   const u = routePath(url);
   const label = name || "附件";
-  // blob:/data: 是本地预览图（如 AI 待识别图片），同样走全屏图片浮层
-  if (!/^(blob|data):/i.test(u) && !/\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(u)) { window.open(u, "_blank"); return; }
+  const hasGallery = Array.isArray(gallery) && gallery.length > 0;
+  if (!hasGallery && !/^(blob|data):/i.test(u) && !/\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(u)) {
+    window.open(u, "_blank");
+    return;
+  }
   closeAttachmentPreview();
+  const items = hasGallery ? gallery : [{ url, name: label }];
+  const initIdx = hasGallery ? Math.max(0, Math.min(Number(startIdx) || 0, items.length - 1)) : 0;
+
   const lay = document.createElement("div");
   lay.className = "attach-preview";
+
+  // 顶栏：计数 + 标题 + 缩放与关闭按钮
+  const bar = document.createElement("div");
+  bar.className = "attach-preview-bar";
+  bar.addEventListener("click", (ev) => ev.stopPropagation());
+
+  let countEl = null;
+  if (items.length > 1) {
+    countEl = document.createElement("span");
+    countEl.className = "attach-preview-count";
+    bar.appendChild(countEl);
+  }
+  const titleEl = document.createElement("div");
+  titleEl.className = "attach-preview-title";
+  bar.appendChild(titleEl);
+
+  const mkBtn = (txt, title, fn) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "attach-preview-btn";
+    b.textContent = txt;
+    b.title = title;
+    b.addEventListener("click", (ev) => { ev.stopPropagation(); fn(ev); });
+    return b;
+  };
+  const zoomLbl = document.createElement("span");
+  zoomLbl.style.cssText = "min-width:44px;text-align:center;font-size:12px;opacity:.9;";
+  zoomLbl.textContent = "100%";
+
+  bar.appendChild(mkBtn("－", "缩小 (-)", () => __prevZoom(-0.25)));
+  bar.appendChild(zoomLbl);
+  bar.appendChild(mkBtn("＋", "放大 (+)", () => __prevZoom(0.25)));
+  bar.appendChild(mkBtn("重置", "重置缩放 (0)", () => __prevResetZoom()));
+  const openBtn = mkBtn("新窗口", "在新标签页打开原图", () => {});
+  bar.appendChild(openBtn);
+  bar.appendChild(mkBtn("✕ 关闭", "关闭 (Esc)", () => closeAttachmentPreview()));
+
+  // 中间主图区
+  const stage = document.createElement("div");
+  stage.className = "attach-preview-stage";
+
   const img = document.createElement("img");
-  img.className = "attach-preview-img";   // 显式宽高 auto，避免被其它 img 规则影响而"全黑"
-  img.alt = label;
-  img.src = u;
-  const cap = document.createElement("div");
-  cap.className = "attach-preview-cap";
-  cap.textContent = label;
-  img.addEventListener("click", (ev) => ev.stopPropagation());   // 点图片自身不关闭
-  img.addEventListener("error", () => { cap.textContent = "图片加载失败：" + label + "（" + u + "）"; });
-  lay.appendChild(img);
-  lay.appendChild(cap);
-  lay.addEventListener("dblclick", (ev) => { if (ev.target === lay) closeAttachmentPreview(); });
+  img.className = "attach-preview-img";
+  img.draggable = false;
+  img.addEventListener("click", (ev) => ev.stopPropagation());
+  img.addEventListener("load", () => {
+    // 若图片原始分辨率较小（如微信缩略图），默认放大到清晰可读尺寸
+    if (img.naturalWidth > 0 && img.naturalWidth < 460 && __prevState && __prevState.scale === 1) {
+      const targetW = Math.min(window.innerWidth * 0.72, Math.max(img.naturalWidth * 2.4, 520));
+      img.style.width = `${Math.round(targetW)}px`;
+    }
+  });
+  img.addEventListener("error", () => {
+    if (__prevState) __prevState.titleEl.textContent = "图片加载失败：" + (items[__prevState.idx]?.name || "");
+  });
+  // 滚轮缩放
+  stage.addEventListener("wheel", (ev) => {
+    ev.preventDefault();
+    __prevZoom(ev.deltaY < 0 ? 0.2 : -0.2);
+  }, { passive: false });
+  // 拖拽平移
+  let dragStart = null;
+  img.addEventListener("mousedown", (ev) => {
+    if (!__prevState || __prevState.scale <= 1) return;
+    ev.preventDefault();
+    dragStart = { x: ev.clientX - __prevState.tx, y: ev.clientY - __prevState.ty };
+    img.classList.add("dragging");
+  });
+  lay.addEventListener("mousemove", (ev) => {
+    if (!dragStart || !__prevState) return;
+    __prevState.tx = ev.clientX - dragStart.x;
+    __prevState.ty = ev.clientY - dragStart.y;
+    __prevApplyTransform();
+  });
+  const endDrag = () => { dragStart = null; img.classList.remove("dragging"); };
+  lay.addEventListener("mouseup", endDrag);
+  lay.addEventListener("mouseleave", endDrag);
+
+  stage.appendChild(img);
+
+  if (items.length > 1) {
+    const prevBtn = document.createElement("button");
+    prevBtn.type = "button";
+    prevBtn.className = "attach-nav-btn attach-nav-prev";
+    prevBtn.innerHTML = "&#8249;";
+    prevBtn.title = "上一张 (←)";
+    prevBtn.addEventListener("click", (ev) => { ev.stopPropagation(); __prevStep(-1); });
+
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.className = "attach-nav-btn attach-nav-next";
+    nextBtn.innerHTML = "&#8250;";
+    nextBtn.title = "下一张 (→)";
+    nextBtn.addEventListener("click", (ev) => { ev.stopPropagation(); __prevStep(1); });
+
+    stage.appendChild(prevBtn);
+    stage.appendChild(nextBtn);
+  }
+
+  // 底部缩略图条（多图时显示）
+  const thumbEls = [];
+  let thumbsBar = null;
+  if (items.length > 1) {
+    thumbsBar = document.createElement("div");
+    thumbsBar.className = "attach-preview-thumbs";
+    thumbsBar.addEventListener("click", (ev) => ev.stopPropagation());
+    items.forEach((it, idx) => {
+      const tb = document.createElement("div");
+      tb.className = "attach-preview-thumb";
+      tb.title = it.name || `第 ${idx + 1} 张`;
+      const ti = document.createElement("img");
+      ti.src = routePath(it.url);
+      ti.alt = it.name || "";
+      tb.appendChild(ti);
+      tb.addEventListener("click", (ev) => { ev.stopPropagation(); __prevShowIndex(idx); });
+      thumbsBar.appendChild(tb);
+      thumbEls.push(tb);
+    });
+  }
+
+  lay.appendChild(bar);
+  lay.appendChild(stage);
+  if (thumbsBar) lay.appendChild(thumbsBar);
+  else {
+    const cap = document.createElement("div");
+    cap.className = "attach-preview-cap";
+    cap.textContent = "滚轮可放大/缩小 · 点击空白处或按 Esc 关闭";
+    lay.appendChild(cap);
+  }
+
+  // 点击空白遮罩即可关闭
+  lay.addEventListener("click", (ev) => {
+    if (ev.target === lay || ev.target === stage) closeAttachmentPreview();
+  });
+
   document.body.appendChild(lay);
   document.addEventListener("keydown", __prevKeydown);
   __prevLayer = lay;
+  __prevState = { items, idx: initIdx, img, titleEl, countEl, zoomLbl, openBtn, thumbEls, scale: 1, tx: 0, ty: 0 };
+  __prevShowIndex(initIdx);
 }
 
 /* 备注附件与文本分离存放：文本框只保留用户输入的纯文本，附件统一以标签展示；

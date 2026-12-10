@@ -194,6 +194,7 @@
               <button class="seg-item" data-group="ai" onclick="evaTab(EVA_AI_LAST)">AI 识别<span class="badge" id="evaTabAi"></span></button>
               <button class="seg-item" data-group="jst" onclick="evaTab('jst')">聚水潭<span class="badge" id="evaTabJst"></span></button>
               <button class="seg-item" data-group="pop" onclick="evaTab('pop')">京东 POP<span class="badge" id="evaTabPop"></span></button>
+              <button class="seg-item" data-group="wx" onclick="evaTab('wx')">微信群<span class="badge" id="evaTabWx"></span></button>
             </div>
             <div class="grow"></div>
             <button class="btn sm secondary" onclick="dsReconcileOpen()"><svg class="ic"><use href="#i-receipt"/></svg> 代发核对</button>
@@ -317,6 +318,25 @@
               <button class="btn sm ghost" onclick="location.hash='#/settings?tab=jstauto'">去自动出库设置（立即导入）</button>
             </div>
             <div id="evaPopBox"></div>
+          </div>
+
+          <!-- 微信群：自动识别的包材/采购入库待办 -->
+          <div class="card eva-panel" id="evaPanelWx" style="display:none;">
+            <div class="card-head">
+              <h3><svg class="ic"><use href="#i-ai"/></svg> 微信群自动入库待办</h3>
+              <div class="grow"></div>
+              <div class="seg" id="wxStatusSeg" style="margin:0;">
+                <button class="seg-item active" data-status="pending" onclick="wxFilterStatus('pending')">待处理</button>
+                <button class="seg-item" data-status="confirmed" onclick="wxFilterStatus('confirmed')">已入库</button>
+                <button class="seg-item" data-status="ignored" onclick="wxFilterStatus('ignored')">已忽略</button>
+              </div>
+              <button class="btn sm secondary" onclick="refreshWxTodos(true)"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
+            </div>
+            <div id="evaWxList"></div>
+            <details style="margin-top:16px;" id="wxBatchLogBox">
+              <summary class="muted" style="cursor:pointer;">最近微信推送与 AI 筛选日志（含被自动忽略的图稿/闲聊，可手动重试）</summary>
+              <div id="evaWxBatches" style="margin-top:8px;"></div>
+            </details>
           </div>
         </section>
 
@@ -1840,5 +1860,6 @@
   <script src="js/06-outbound.js"></script>
   <script src="js/07-finance.js"></script>
   <script src="js/08-integrations.js"></script>
+  <script src="js/09-wechat-todos.js"></script>
 </body>
 </html>
