@@ -334,13 +334,15 @@ function wxRefreshAllRows() {
 
 function wxUpdateFootSummary() {
   const el = $("wxFootSum");
-  if (!el) return;
   const rows = Array.from(document.querySelectorAll("#wxLinesBody .wx-line-row"));
   const sub = rows.reduce((s, tr) => s + Number(tr.querySelector(".wx-ln-qty")?.value || 0) * Number(tr.querySelector(".wx-ln-price")?.value || 0), 0);
   const freight = Number($("wxFreight")?.value || 0);
   const total = sub + freight;
+  const allAtts = document.querySelectorAll(".wx-att-chk");
   const attN = document.querySelectorAll(".wx-att-chk:checked").length;
-  el.innerHTML = `<span>共 <b>${rows.length}</b> 项</span><span>合计 <b>¥${total.toFixed(2)}</b></span>${attN ? `<span>📎 附 <b>${attN}</b> 张票据</span>` : ""}`;
+  const attLbl = $("wxAttSumLbl");
+  if (attLbl) attLbl.textContent = `📎 票据附件勾选（已选 ${attN}/${allAtts.length} 张 · 点击展开）`;
+  if (el) el.innerHTML = `<span>共 <b>${rows.length}</b> 项</span><span>合计 <b>¥${total.toFixed(2)}</b></span>${attN ? `<span>📎 附 <b>${attN}</b> 张票据</span>` : ""}`;
 }
 
 function wxLineDetail(rid) {
@@ -567,10 +569,11 @@ function wxRenderDetail(t, prods) {
     `<option value="${esc(w.key)}" ${w.key === t.warehouse_key ? "selected" : ""}>${esc(w.name)}</option>`
   ).join("");
 
+  const validAttN = atts.filter((a) => a.valid).length;
   const attHtml = atts.length ? `
-    <div>
-      <div class="wx-sec-title">📎 票据附件勾选 <small>勾选的图片入库时自动挂载</small></div>
-      <div class="wx-atts">
+    <details class="wx-ai-note">
+      <summary id="wxAttSumLbl">📎 票据附件勾选（已选 ${validAttN}/${atts.length} 张 · 点击展开）</summary>
+      <div class="wx-atts" style="margin-top:8px;">
         ${atts.map((a, idx) => `
           <label class="wx-att ${a.valid ? "valid" : ""}">
             <img src="${esc(routePath(a.url))}" alt="群图片" onclick="event.preventDefault();wxPreviewAtt(${t.id}, ${idx})" />
@@ -581,16 +584,24 @@ function wxRenderDetail(t, prods) {
             ${a.reason ? `<div class="wx-att-reason" title="${esc(a.reason)}">${esc(a.reason)}</div>` : ""}
           </label>`).join("")}
       </div>
-    </div>` : "";
+    </details>` : "";
 
-  const aiNoteHtml = (t.warehouse_reason || t.ai_reason) ? `
-    <details class="wx-ai-note">
+  const aiNoteHtml = `
+    <details class="wx-ai-note" open>
       <summary>🤖 AI 识别与分仓依据</summary>
       <div class="wx-ai-note-body">
         ${t.warehouse_reason ? `<div class="wx-ai-note-row"><b>自动分仓</b>${esc(t.warehouse_reason)}</div>` : ""}
         ${t.ai_reason ? `<div class="wx-ai-note-row"><b>识别判断</b>${esc(t.ai_reason)}</div>` : ""}
+        ${readonly ? "" : `
+          <div class="wx-correct-box">
+            <div class="wx-correct-row">
+              <input id="wxCorrectInput" placeholder="补充想法或纠错，如：1板邮政6号箱是100个 / 改成奥斯迪仓 / 已付款" onkeydown="if(event.key==='Enter')wxCorrectTodo(${t.id})" />
+              <button type="button" class="btn sm" id="wxCorrectBtn" onclick="wxCorrectTodo(${t.id})">✨ 重新识别</button>
+            </div>
+            <div class="wx-correct-tip">输入别名或装箱换算规则（如「1板X是100个」）会自动记入 AI 记忆，以后自动套用。</div>
+          </div>`}
       </div>
-    </details>` : "";
+    </details>`;
 
   const footer = readonly
     ? `<span class="wx-pill ok">✓ 已确认入库 · 单号 ${(t.confirmed_inbound_ids || []).join(", ")} · ${esc(t.confirmed_by || "")} · ${esc(t.confirmed_at || "")}</span>`
@@ -735,6 +746,30 @@ async function wxReopenTodo(todoId) {
     await refreshWxTodos(true);
   } catch (e) {
     toast("操作失败：" + e.message);
+  }
+}
+
+async function wxCorrectTodo(todoId) {
+  const inp = $("wxCorrectInput");
+  const btn = $("wxCorrectBtn");
+  const hint = ((inp && inp.value) || "").trim();
+  if (!hint) { toast("请先输入补充说明或纠错内容"); inp && inp.focus(); return; }
+  if (btn) { btn.disabled = true; btn.textContent = "识别中…"; }
+  try {
+    const r = await api(`/api/wechat/todos/${todoId}/correct`, "POST", { hint });
+    if (r && r.todo) {
+      const idx = WX_TODOS.findIndex((x) => x.id === todoId);
+      if (idx >= 0) WX_TODOS[idx] = r.todo;
+      await wxEnsureProducts(r.todo.warehouse_key);
+      await renderWxTodos();
+    }
+    const memSaved = r && r.memory && (r.memory.added || r.memory.reactivated);
+    toast(memSaved ? "已按你的要求重新识别，并自动记住该规则 💡" : "已按你的要求重新识别");
+  } catch (e) {
+    toast("重新识别失败：" + e.message);
+  } finally {
+    const b2 = $("wxCorrectBtn");
+    if (b2) { b2.disabled = false; b2.textContent = "✨ 重新识别"; }
   }
 }
 

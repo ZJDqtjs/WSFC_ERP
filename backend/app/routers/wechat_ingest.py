@@ -438,8 +438,13 @@ def _call_wechat_ai(
     messages: list[dict],
     saved_images: list[dict],
     warehouses: list[dict],
+    prev_result: dict | None = None,
+    user_hint: str = "",
 ) -> dict:
-    """带工具调用（Agent）+ AI 记忆的多模态微信群识别：先查仓库商品档案，再输出精准分仓与入库草稿。"""
+    """带工具调用（Agent）+ AI 记忆的多模态微信群识别：先查仓库商品档案，再输出精准分仓与入库草稿。
+
+    支持用户连续追问/纠错（prev_result + user_hint），用户补充说明优先级最高。
+    """
     cfg = ai_mod._llm_config()
     if not cfg.get("api_key"):
         raise RuntimeError("未配置 LLM（config.local.json / product_rules.json 的 llm 段）")
@@ -463,9 +468,20 @@ def _call_wechat_ai(
                 content = content[:400] + "…"
             chat_lines.append(f"[{t}] {sender}（{mtype}）：{content}")
             plain_texts.append(content)
+    if user_hint:
+        plain_texts.append(user_hint)
 
     today_str = date.today().isoformat()
     mem_block = _all_warehouses_memory_block(warehouses, "\n".join(plain_texts))
+    followup_block = ""
+    if (user_hint or "").strip():
+        prev_compact = json.dumps(prev_result or {}, ensure_ascii=False)
+        followup_block = (
+            "\n\n【用户对上一轮识别的补充与纠错（最高优先级，必须严格按此修改，并保持 should_create_todo=true）】\n"
+            f"上一轮识别结果：{prev_compact}\n"
+            f"用户补充/纠错要求：{user_hint.strip()}\n"
+            "请结合原始聊天、图片、仓库商品工具查询结果与用户的纠错要求，重新输出修正后的完整 JSON。"
+        )
     user_text = (
         f"今天日期：{today_str}\n"
         f"微信群名称：{group_name}\n"
@@ -473,6 +489,7 @@ def _call_wechat_ai(
         f"本批次聊天记录（共 {len(messages)} 条，附带图片 {len(saved_images)} 张）：\n"
         + "\n".join(chat_lines)
         + mem_block
+        + followup_block
     )
 
     user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
@@ -1238,6 +1255,129 @@ def reopen_todo(todo_id: int, user: User = Depends(get_current_user)):
         return {"ok": True}
     finally:
         db.close()
+
+
+class CorrectTodoIn(BaseModel):
+    hint: str
+
+
+def _correct_todo_sync(todo_id: int, hint: str) -> dict:
+    db = _central_session()
+    try:
+        todo = db.get(WechatTodo, todo_id)
+        if not todo:
+            raise HTTPException(404, "待办不存在")
+        if todo.status == "confirmed":
+            raise HTTPException(400, "已入库的待办不能再纠错")
+
+        warehouses = get_warehouses()
+        wh_map = {w["key"]: w for w in warehouses}
+        old_draft = json.loads(todo.draft_json or "{}")
+        old_atts = json.loads(todo.attachments_json or "[]")
+
+        # 构造上下文消息：优先用原批次消息 + 合并后的 summary；附件保留当前待办全部图片
+        batch = db.get(WechatIngestBatch, todo.batch_id) if todo.batch_id else None
+        messages = json.loads(batch.messages_json or "[]") if batch else []
+        if todo.summary:
+            # 若待办经过同日归并，把完整 summary 也作为补充文本确保不丢后续消息
+            messages = list(messages) + [{
+                "time": "",
+                "sender": "合并摘要",
+                "type": "文本",
+                "content": todo.summary,
+            }]
+        saved_images = [
+            {
+                "url": a.get("url") or "",
+                "filename": a.get("filename") or Path(a.get("url") or "img.jpg").name,
+                "sender": a.get("sender") or "",
+                "time": a.get("time") or "",
+            }
+            for a in old_atts
+            if isinstance(a, dict) and a.get("url")
+        ]
+
+        prev_result = {
+            "warehouse_key": todo.warehouse_key,
+            "warehouse_reason": todo.warehouse_reason,
+            "title": todo.title,
+            "inbound": old_draft,
+        }
+        ai_out = _call_wechat_ai(
+            todo.group_name,
+            messages,
+            saved_images,
+            warehouses,
+            prev_result=prev_result,
+            user_hint=hint,
+        )
+
+        wh_key = str(ai_out.get("warehouse_key") or "").strip()
+        if wh_key not in wh_map:
+            wh_key = todo.warehouse_key if todo.warehouse_key in wh_map else _valid_warehouse_key("")
+        wh_reason = str(ai_out.get("warehouse_reason") or "").strip() or todo.warehouse_reason
+
+        # 若用户纠错里包含别名/换算规则（如「1板邮政6号箱是100个」），自动写入目标分仓 AI 记忆
+        mem_info = None
+        wdb = get_sessionmaker(wh_key)()
+        try:
+            mem_info = ai_mod._remember_note(wdb, hint, "hint")
+        except Exception:
+            mem_info = None
+        finally:
+            wdb.close()
+
+        inbound_raw = ai_out.get("inbound") if isinstance(ai_out.get("inbound"), dict) else old_draft
+        if not inbound_raw.get("date"):
+            inbound_raw["date"] = old_draft.get("date") or date.today().isoformat()
+        context_text = (todo.summary or "") + "\n" + hint
+        new_draft = _build_draft_for_warehouse(wh_key, inbound_raw, context_text)
+
+        # 若 AI 返回了新的图片有效性判断则同步更新，否则保留原勾选
+        if isinstance(ai_out.get("valid_images"), list) and old_atts:
+            valid_set = set()
+            for idx in ai_out.get("valid_images") or []:
+                try:
+                    valid_set.add(int(idx))
+                except (TypeError, ValueError):
+                    pass
+            notes = ai_out.get("image_notes") if isinstance(ai_out.get("image_notes"), dict) else {}
+            for i, a in enumerate(old_atts):
+                a["valid"] = i in valid_set
+                if str(i) in notes:
+                    a["reason"] = str(notes[str(i)])
+
+        todo.warehouse_key = wh_key
+        todo.warehouse_reason = wh_reason
+        if str(ai_out.get("title") or "").strip():
+            todo.title = str(ai_out["title"]).strip()[:250]
+        new_reason = str(ai_out.get("reason") or "").strip()
+        todo.ai_reason = (f"已按补充「{hint[:40]}」修正：{new_reason}" if new_reason else f"已按补充「{hint[:60]}」重新识别")[:500]
+        todo.draft_json = json.dumps(new_draft, ensure_ascii=False)
+        todo.attachments_json = json.dumps(old_atts, ensure_ascii=False)
+        todo.updated_at = datetime.now()
+        db.commit()
+
+        return {
+            "ok": True,
+            "todo": _todo_to_dict(todo, wh_map),
+            "memory": mem_info,
+        }
+    finally:
+        db.close()
+
+
+@router.post("/todos/{todo_id}/correct")
+async def correct_todo(
+    todo_id: int,
+    body: CorrectTodoIn,
+    user: User = Depends(get_current_user),
+):
+    """用户对微信待办补充说明或对上一轮 AI 识别进行纠错，重新调用带工具的 AI 修正草稿。"""
+    hint = (body.hint or "").strip()
+    if not hint:
+        raise HTTPException(400, "请先输入补充说明或纠错内容")
+    return await asyncio.to_thread(_correct_todo_sync, todo_id, hint)
 
 
 @router.post("/batches/{batch_id}/retry")
