@@ -35,6 +35,7 @@ function settleRestore() {
 }
 /** 关联结算行归到哪一类（与后端 services.pack_settle_cat 口径一致） */
 function packSettleCat(tr) {
+  if (tr?.dataset?.labor === "1") return "labor";
   const m = packRowProduct(tr);
   const cat = (m?.category || "").trim();
   const name = (m?.name || "").trim();
@@ -244,15 +245,17 @@ function renderPackPreview(r) {
     const isExpress = pl.express_carrier_id != null || !!(m && m.category === "快递");
     const isAutoExpress = pl.express_weight != null;   // 按整单毛重自动算的那行 → 可以切快递公司
     const isManual = !!pl.manual;   // 手动挑选的关联物品（后端已按 FIFO 算好成本一起返回）
+    const isInlineLabor = !!pl.is_inline_labor;   // 订单商品自带的按单人工打包（统计名「商品名+打包」）
+    const isLaborLine = isInlineLabor || !!pl.is_labor || !!(m && m.category === "人工");
     // 快递公司绑定就在这一行上改：换一家立刻按它的规则重算本单快递费
     const carrierPick = isAutoExpress
       ? `<div style="margin-top:4px;"><select class="pl-carrier" style="max-width:140px;" onchange="expressCarrierPick(this)" title="这单按哪家快递公司的规则计费（在「快递费」页维护规则）">${expressCarrierOptions(pl.express_carrier_id)}</select></div>`
       : "";
-    return `<tr data-idx="${i}" data-pid="${pl.product_id}" data-unit="${esc(pl.unit)}" data-up="${pl.unit_price}" data-weight="${pl.express_weight != null ? pl.express_weight : ""}"${isManual ? ' data-manual="1"' : ""}${isExpress ? ' data-express="1"' : ""}>
+    return `<tr data-idx="${i}" data-pid="${pl.product_id}" data-unit="${esc(pl.unit)}" data-up="${pl.unit_price}" data-weight="${pl.express_weight != null ? pl.express_weight : ""}"${isManual ? ' data-manual="1"' : ""}${isExpress ? ' data-express="1"' : ""}${isInlineLabor ? ' data-labor="1"' : ""}${pl.sale_product_id != null ? ` data-spid="${pl.sale_product_id}"` : ""}>
       <td><b>${esc(pl.product_name)}</b>${isManual ? ' <span class="badge" style="background:var(--primary-light);color:var(--primary);">手动</span>' : ""}${carrierPick}</td>
-      <td><select class="searchable pl-unit" onchange="packLineUnitChanged(this)">${m ? unitOptions(m, pl.unit) : `<option>${pl.unit}</option>`}</select></td>
+      <td><select class="searchable pl-unit" onchange="packLineUnitChanged(this)">${isInlineLabor ? `<option value="单" selected>单</option>` : (m ? unitOptions(m, pl.unit) : `<option>${pl.unit}</option>`)}</select></td>
       <td><input class="pl-qty" type="number" step="any" value="${pl.quantity}" oninput="packLineChanged(this)" style="width:90px;" /></td>
-      <td><span class="badge pack">${isExpress ? "快递费" : (isManual && m && m.category === "人工" ? "人工" : "包装消耗")}</span></td>
+      <td><span class="badge pack">${isExpress ? "快递费" : (isLaborLine ? "人工打包" : "包装消耗")}</span></td>
       ${isExpress
         ? `<td class="num mono" data-auto-fee="${pl.auto_express_fee != null ? pl.auto_express_fee : pl.unit_price}"><input class="pl-up" type="number" step="any" min="0" value="${OUT_EXPRESS_MANUAL != null ? OUT_EXPRESS_MANUAL : pl.unit_price}" oninput="expressFeeChanged(this)" style="width:100px;" title="按${pl.express_carrier ? `「${esc(pl.express_carrier)}」` : ""}整单毛重${pl.express_weight != null ? ` ${pl.express_weight}kg` : ""}自动算：¥${fmtNum(pl.auto_express_fee != null ? pl.auto_express_fee : pl.unit_price)}/单；不对可手填本单实际快递费" /> /单${OUT_EXPRESS_MANUAL != null ? ` · <a class="pl-exp-reset" href="javascript:;" onclick="outExpressReset()">恢复自动</a>` : ""}</td>`
         : `<td class="num mono">¥${fmtNum(pl.unit_price)}/${esc(pl.unit)}</td>`}
@@ -412,7 +415,12 @@ function collectPackLines() {
     const unit = tr.querySelector(".pl-unit")?.value;
     const qty = parseFloat(tr.querySelector(".pl-qty")?.value);
     const m = packRowProduct(tr);
-    if (m && unit && qty > 0) lines.push({ product_id: m.id, unit, quantity: qty });
+    if (m && unit && qty > 0) {
+      const item = { product_id: m.id, unit, quantity: qty };
+      if (tr.dataset.labor === "1") item.is_labor = true;
+      if (tr.dataset.spid) item.sale_product_id = +tr.dataset.spid;
+      lines.push(item);
+    }
   });
   return lines;
 }
@@ -1376,7 +1384,12 @@ function outAggBy(rows, pool) {
         unit = l.unit;
       } else {
         const own = packOwner(o, l, saleLines, ruleName);
-        k = own.key; name = own.name; sub = own.sub; unit = l.unit;
+        k = own.key;
+        name = (pool === "labor" && own.name && !own.name.endsWith("打包") && own.name !== "人工打包费")
+          ? `${own.name}打包`
+          : own.name;
+        sub = own.sub;
+        unit = l.unit;
       }
       if (!map.has(k)) {
         map.set(k, {
@@ -1716,6 +1729,7 @@ function openBatchProductModal() {
       <div class="field"><label>状态</label><select id="bpActive"><option value="">保持不变</option><option value="1">启用</option><option value="0">停用</option></select></div>
       <div class="field"><label>参考成本（元/基础单位）</label><input id="bpCost" type="number" step="any" placeholder="留空不改" /><div class="field-hint">批量改价只能按基础单位算（重量类 = 元/克，计数类 = 元/个）；单个商品的价建议在商品编辑页按默认单位填</div></div>
       <div class="field"><label>默认售价（元/基础单位）</label><input id="bpPrice" type="number" step="any" placeholder="留空不改" /></div>
+      <div class="field"><label>人工打包（元/单，仅订单商品生效）</label><input id="bpLaborCost" type="number" step="any" min="0" placeholder="留空不改" /></div>
       <div class="field"><label>打包费（元/单）</label><input id="bpFee" type="number" step="any" placeholder="留空不改" /></div>
     </div>
     <div class="modal-foot">
@@ -1732,9 +1746,11 @@ async function submitBatchProduct() {
   const cost = parseFloat($("bpCost").value);
   const price = parseFloat($("bpPrice").value);
   const fee = parseFloat($("bpFee").value);
+  const laborCost = parseFloat($("bpLaborCost")?.value);
   if (!isNaN(cost)) payload.unit_cost = cost;
   if (!isNaN(price)) payload.sale_price = price;
   if (!isNaN(fee)) payload.pack_fee = fee;
+  if (!isNaN(laborCost)) payload.labor_cost = laborCost;
   if (Object.keys(payload).length <= 1) { toast("请至少填写一项要修改的属性"); return; }
   try {
     const r = await api("/api/products/batch-update", "POST", payload);

@@ -64,6 +64,8 @@ class Product(Base):
     # 销售关联商品/包装清单：[{product_id, quantity, unit}]
     pack_items: Mapped[list] = mapped_column(JSON, default=list)
     pack_fee: Mapped[float] = mapped_column(Float, default=0.0)  # 每单固定人工/包装费
+    # 订单商品自带的按单人工打包费（元/单，默认单位「单」；>0 时出库自动生成「商品名+打包」人工费并计工作量）
+    labor_cost: Mapped[float] = mapped_column(Float, default=0.0)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 
     # 订单商品 → 库存商品 的关联（解耦）
@@ -216,6 +218,8 @@ class OutboundLine(Base):
     cogs: Mapped[float] = mapped_column(Float, default=0.0)  # 该行成本
     gross_sales: Mapped[float] = mapped_column(Float, default=0.0)  # 扣点前销售金额（原始金额，未扣店铺扣点）
     pack_fee: Mapped[float] = mapped_column(Float, default=0.0)  # 该行固定费用(sale 行)
+    # True = 订单商品自带的按单人工打包结算行（product_id 指向该订单商品，统计名「商品名+打包」，计工作量与人工费）
+    is_labor: Mapped[bool] = mapped_column(Boolean, default=False)
     # 代发（订单商品未关联库存大类）：不扣任何库存，只记代发数量与代发成本
     is_dropship: Mapped[bool] = mapped_column(Boolean, default=False)
     # 退货行专用：指向被冲减的原销售行 id（累计已退数量按它校验，见 services.create_sales_return）

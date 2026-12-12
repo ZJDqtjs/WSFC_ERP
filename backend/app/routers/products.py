@@ -79,6 +79,8 @@ class ProductIn(BaseModel):
     conversions: dict[str, float] = {}
     pack_items: list[PackItem] = []
     pack_fee: float = 0.0
+    # 订单商品自带的按单人工打包费（元/单，默认单位「单」；None = 未传，更新时保留原值）
+    labor_cost: float | None = None
     stock_product_id: int | None = None  # 订单商品关联的库存商品（单关联，兼容旧客户端；多关联请看 stock_links）
     multiplier: float = 1.0  # 1单订单商品 = multiplier × 库存商品默认单位
     # 订单商品可关联多个扣减库存商品：[{product_id, multiplier}]；None = 未提供（回退单关联字段）
@@ -207,6 +209,7 @@ def _to_dict(p: Product, db: Session | None = None, last_in: dict[int, dict] | N
         "conversions": p.conversions or {},
         "pack_items": p.pack_items or [],
         "pack_fee": p.pack_fee,
+        "labor_cost": float(getattr(p, "labor_cost", 0.0) or 0.0),
         "stock_product_id": p.stock_product_id,
         "stock_product_name": sp_name,
         "multiplier": p.multiplier,
@@ -522,6 +525,7 @@ def create_product(data: ProductIn, db: Session = Depends(get_db), user: User = 
         conversions=conversions,
         pack_items=[item.model_dump() for item in data.pack_items],
         pack_fee=data.pack_fee,
+        labor_cost=max(float(data.labor_cost or 0.0), 0.0) if data.product_type == "order" else 0.0,
         stock_product_id=first["product_id"] if first else None,
         multiplier=first["multiplier"] if first else 1.0,
         stock_links=stock_links,
@@ -651,6 +655,8 @@ def update_product(pid: int, data: ProductIn, db: Session = Depends(get_db), use
     p.conversions = data.conversions or default_conversions(data.base_unit)
     p.pack_items = [item.model_dump() for item in data.pack_items]
     p.pack_fee = data.pack_fee
+    if data.labor_cost is not None:
+        p.labor_cost = max(float(data.labor_cost or 0.0), 0.0) if data.product_type == "order" else 0.0
     p.stock_product_id = first["product_id"] if first else None
     p.multiplier = first["multiplier"] if first else 1.0
     p.stock_links = stock_links
@@ -696,6 +702,7 @@ class BatchProductUpdate(BaseModel):
     sale_price: float | None = None
     unit_cost: float | None = None
     pack_fee: float | None = None
+    labor_cost: float | None = None
     free_shipping: bool | None = None
 
 
@@ -858,6 +865,8 @@ def batch_update_products(data: BatchProductUpdate, db: Session = Depends(get_db
             p.unit_cost = data.unit_cost
         if data.pack_fee is not None:
             p.pack_fee = data.pack_fee
+        if data.labor_cost is not None and p.product_type == "order":
+            p.labor_cost = max(float(data.labor_cost or 0.0), 0.0)
         if data.free_shipping is not None:
             p.free_shipping = data.free_shipping
         updated += 1
@@ -1135,6 +1144,7 @@ def copy_products_to_warehouse(
                 conversions=dict(src.conversions or default_conversions(src.base_unit)),
                 pack_items=pack_items,
                 pack_fee=src.pack_fee or 0.0,
+                labor_cost=float(getattr(src, "labor_cost", 0.0) or 0.0),
                 stock_product_id=first["product_id"] if first else None,
                 multiplier=float(first["multiplier"]) if first else 1.0,
                 stock_links=stock_links,

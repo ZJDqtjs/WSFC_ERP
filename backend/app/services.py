@@ -591,12 +591,19 @@ def recompute_product(db: Session, product_id: int) -> Product:
     product = db.get(Product, product_id)
     db.flush()  # 确保本事务中新写入的流水在重算前可见
     moves = _movement_rows(db, product_id)
-    stock, value, _layers, base, out_costs = _fifo_replay(moves, fallback=product.unit_cost or 0.0)
+    # 订单商品自带的按单人工打包流水（move_type="work"）只统计工作量，不参与 FIFO 库存/均价计算
+    if product.product_type == "order":
+        work_moves = [m for m in moves if m.move_type == "work"]
+        fifo_moves = [m for m in moves if m.move_type != "work"]
+    else:
+        work_moves = []
+        fifo_moves = moves
+    stock, value, _layers, base, out_costs = _fifo_replay(fifo_moves, fallback=product.unit_cost or 0.0)
     # 出库/包装消耗行回写 FIFO 结转成本（库存流水是成本的源数据），并同步出库单行成本与总成本。
     # 只同步「成本确实发生变化」的那几单（通常是超卖回补涉及的少数单），避免批量导入时 O(N²) 全量重写。
     changed: list[tuple[int, float]] = []
     affected_outbounds: set[int] = set()
-    for m in moves:
+    for m in fifo_moves:
         if m.id not in out_costs:
             continue
         new_amount = out_costs[m.id]
@@ -625,6 +632,8 @@ def recompute_product(db: Session, product_id: int) -> Product:
         product.workload = round(sum(abs(m.quantity_base) for m in moves), 6)
         product.stock = 0.0
         product.stock_value = 0.0
+    elif product.product_type == "order":
+        product.workload = round(sum(abs(m.quantity_base) for m in work_moves), 6)
     db.flush()
     return product
 
@@ -2081,6 +2090,7 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
     pack_specs = list(pack_lines)
     if not pack_specs and not brush:   # 刷单不生成任何关联结算行（包材/人工/快递）
         agg: dict[tuple[int, int], dict] = {}
+        labor_agg: dict[int, float] = {}
         for ln in lines:
             if hasattr(ln, "product_id"):  # Pydantic 对象
                 pid, quantity = ln.product_id, ln.quantity
@@ -2099,6 +2109,9 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
                     {"quantity": 0.0, "unit": item.get("unit", "个"), "sale_product_id": pid},
                 )
                 d["quantity"] += q
+            # 关联结算(订单商品)自带的按单人工打包：默认以「单」为单位，统计名「关联结算名+打包」
+            if p.product_type == "order" and float(getattr(p, "labor_cost", 0.0) or 0.0) > 0:
+                labor_agg[pid] = labor_agg.get(pid, 0.0) + float(quantity)
         pack_specs = [
             {
                 "product_id": mid,
@@ -2108,6 +2121,18 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
             }
             for (pid, mid), d in agg.items()
         ]
+        for pid, lqty in labor_agg.items():
+            p = db.get(Product, pid)
+            rate = float(getattr(p, "labor_cost", 0.0) or 0.0) if p else 0.0
+            if rate > 0 and lqty > 0:
+                pack_specs.append({
+                    "product_id": pid,
+                    "unit": "单",
+                    "quantity": lqty,
+                    "sale_product_id": pid,
+                    "is_labor": True,
+                    "cogs": round(rate * lqty, 2),
+                })
 
     # 手动挑选的关联出库物品：追加在自动带出的后面（不替换），标 manual 供前端显示「手动」
     for extra in (extra_pack_lines or []):
@@ -2119,6 +2144,30 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
         m = db.get(Product, spec["product_id"])
         if not m:
             raise ValueError(f"关联商品ID {spec['product_id']} 不存在")
+        is_inline_labor = bool(spec.get("is_labor") and m.product_type == "order")
+        if is_inline_labor:
+            qty_base = float(spec["quantity"])
+            if spec.get("cogs") is not None:
+                cogs = round(float(spec["cogs"]), 2)
+            else:
+                cogs = round(float(getattr(m, "labor_cost", 0.0) or 0.0) * qty_base, 2)
+            unit_price = round(cogs / qty_base, 6) if qty_base else 0.0
+            disp_name = m.name if (m.name or "").endswith("打包") else f"{m.name}打包"
+            pack_rows.append(
+                {
+                    "product_id": m.id, "product_name": disp_name, "base_unit": "单",
+                    "unit": spec.get("unit") or "单", "quantity": spec["quantity"], "quantity_base": qty_base,
+                    "unit_price": unit_price, "amount": cogs, "cogs": cogs, "pack_fee": 0,
+                    "line_type": "pack",
+                    "sale_product_id": spec.get("sale_product_id") or m.id,
+                    "is_labor": True,
+                    "is_inline_labor": True,
+                    "manual": bool(spec.get("manual")),
+                    "settle_cat": "labor",
+                }
+            )
+            total_cogs += cogs
+            continue
         qty_base = unit_to_base(m, spec["unit"], spec["quantity"])
         # 关联材料成本：优先用显式指定成本（人工行），否则库存平均成本，未入库时用参考成本
         if spec.get("cogs") is not None:
@@ -2136,6 +2185,8 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
                 "unit_price": unit_price, "amount": cogs, "cogs": cogs, "pack_fee": 0,
                 "line_type": "pack",
                 "sale_product_id": spec.get("sale_product_id"),
+                "is_labor": bool(m.category == "人工" or (m.name or "").strip().endswith("打包")),
+                "is_inline_labor": False,
                 "manual": bool(spec.get("manual")),   # 手动挑选的关联物品（前端标「手动」、重新预览时继续带上）
                 # 归属「实收」的类别（客户承担的那部分要计入实收金额）：包材 / 人工 / 快递费
                 "settle_cat": pack_settle_cat(m.category, m.name),
@@ -2185,6 +2236,8 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
                 continue   # 代发不扣库存，无需预警
             checks = [(d["product_id"], d["deduction_base"], d.get("product_name") or "") for d in (r.get("deductions") or [])]
         else:
+            if r.get("is_inline_labor"):
+                continue   # 订单商品自带的按单人工打包：服务型工作量，不校验库存
             checks = [(r["product_id"], r["quantity_base"], "")]
         for pid, need, sp_name in checks:
             p = db.get(Product, pid)
@@ -2335,6 +2388,7 @@ def create_outbound(db: Session, payload: dict, operator: str = "", import_group
             cogs=r["cogs"],
             gross_sales=r.get("gross_sales", 0) or 0,
             pack_fee=r["pack_fee"],
+            is_labor=bool(not is_sale and r.get("is_inline_labor")),
             is_dropship=dropship,
         )
         db.add(line)
@@ -2366,9 +2420,10 @@ def create_outbound(db: Session, payload: dict, operator: str = "", import_group
                     )
                     affected.add(move_pid)
             else:
-                # 人工 / 快递等服务类记为正向工作量（不扣库存）；包材等仍为负向包装消耗
+                # 人工 / 快递等服务类（含关联结算自带的按单人工打包）记为正向工作量（不扣库存）；包材等仍为负向包装消耗
                 pack_p = db.get(Product, r["product_id"])
-                is_service = bool(pack_p and pack_p.category in ("人工", "快递"))
+                is_inline_lab = bool(r.get("is_inline_labor"))
+                is_service = bool(is_inline_lab or (pack_p and pack_p.category in ("人工", "快递")))
                 move_qty = r["quantity_base"] if is_service else -r["quantity_base"]
                 move_type = "work" if is_service else "pack_out"
                 db.add(
@@ -2382,7 +2437,7 @@ def create_outbound(db: Session, payload: dict, operator: str = "", import_group
                         line_id=line.id,
                         date=date,
                         operator=op,
-                        remark=f"包装消耗 {rec.code}",
+                        remark=(f"人工打包 {rec.code}" if is_inline_lab else f"包装消耗 {rec.code}"),
                     )
                 )
                 affected.add(r["product_id"])

@@ -51,6 +51,9 @@ class PackLine(BaseModel):
     # 显式指定这一项的成本（不填=按该商品先进先出成本算）。
     # AI 识别出的「运费」与结算表里的金额可能不等于按重量自动算的值，这里按识别金额记账。
     cogs: float | None = None
+    # 订单商品自带的按单人工打包行标记与归属销售商品 ID（手动出库预览→提交原样透传）
+    is_labor: bool = False
+    sale_product_id: int | None = None
 
 
 class PreviewIn(BaseModel):
@@ -203,7 +206,11 @@ def _to_dict(o: Outbound) -> dict:
         "lines": [
             {
                 "product_id": l.product_id,
-                "product_name": l.product.name if l.product else "",
+                "product_name": (
+                    (l.product.name if (l.product.name or "").endswith("打包") else f"{l.product.name}打包")
+                    if (getattr(l, "is_labor", False) and l.product)
+                    else (l.product.name if l.product else "")
+                ),
                 "line_type": l.line_type,
                 "sale_product_id": l.sale_product_id,
                 "sale_product_name": sale_names.get(l.sale_product_id, ""),
@@ -217,8 +224,11 @@ def _to_dict(o: Outbound) -> dict:
                 "cogs": l.cogs,
                 "gross_sales": l.gross_sales or 0,
                 "pack_fee": l.pack_fee,
-                "category": l.product.category if l.product else "",
-                "is_labor": bool(l.product and (l.product.category == "人工" or (l.product.name or "").strip().endswith("打包"))),
+                "category": "人工" if getattr(l, "is_labor", False) else (l.product.category if l.product else ""),
+                "is_labor": bool(
+                    getattr(l, "is_labor", False)
+                    or (l.product and (l.product.category == "人工" or (l.product.name or "").strip().endswith("打包")))
+                ),
                 # 退货行：指向被冲减的原销售行（列表里把「已退」算在原来那一行上）
                 "src_line_id": getattr(l, "src_line_id", None),
             }
@@ -556,8 +566,9 @@ def update_outbound(oid: int, data: OutboundUpdate, db: Session = Depends(get_db
         rec.settle_cats = ",".join(cats)
         amount = sum(
             float(l.cogs or 0.0) for l in rec.lines
-            if l.line_type == "pack" and pack_settle_cat(
-                l.product.category if l.product else "", l.product.name if l.product else ""
+            if l.line_type == "pack" and (
+                "labor" if getattr(l, "is_labor", False)
+                else pack_settle_cat(l.product.category if l.product else "", l.product.name if l.product else "")
             ) in cats
         )
         if "fee" in cats:   # 固定成本（工时/胶带这类按金额记的）也由客户承担

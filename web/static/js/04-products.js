@@ -376,8 +376,10 @@ async function renderProducts() {
   if (ttl) ttl.textContent = isOrderPage ? "关联结算管理" : (forced ? forced + "管理" : "商品管理");
   const ph = $("prodPageHint");
   if (ph) ph.textContent = isOrderPage
-    ? "仅显示订单商品，可在此维护库存扣减与关联结算清单"
-    : (forced ? `仅显示「${forced}」分类，可在此新增 / 编辑 / 批量操作` : "已按分类独立管理 包材 / 人工 / 快递 / 关联结算");
+    ? "仅显示订单商品，可在此维护库存扣减、包材关联与按单人工打包（统计名自动为「商品名+打包」）"
+    : (forced === "人工"
+      ? "按单人工打包已整合至「关联结算」页面配置；本入口保留用于按计时打包或其他特殊计费方式的人工项目"
+      : (forced ? `仅显示「${forced}」分类，可在此新增 / 编辑 / 批量操作` : "已按分类独立管理 包材 / 人工 / 快递 / 关联结算"));
   const catSel = $("prodCategory");
   if (catSel) {
     catSel.style.display = forced ? "none" : "";
@@ -439,7 +441,7 @@ async function renderProducts() {
   const t = $("prodTable");
   // 「参考成本」和「库存」这两格显示的不是商品原始字段（参考成本可能是均价回退到参考成本，
   // 库存对订单商品显示的是它关联的库存商品），排序时按显示值换算，否则点表头会看不出升/降序。
-  t._sortVal = (p, k) => (k === "avg_cost" ? refCostValue(p) : k === "stock" ? stockSortValue(p) : undefined);
+  t._sortVal = (p, k) => (k === "avg_cost" ? refCostValue(p) : k === "stock" ? (p.product_type === "order" && (Number(p.workload) || 0) > 0 ? Number(p.workload) : stockSortValue(p)) : undefined);
   // 独立页默认按名称、商品页默认按库存升序排序（用户手动点击表头后保持其排序）
   if (!t._sort) t._sort = isOrderPage ? { key: "name", dir: 1 } : { key: "stock", dir: 1 };
   rows = applyTableSort(t, rows);
@@ -453,8 +455,10 @@ async function renderProducts() {
     <th data-key="category">类型${sortArrow("prodTable", "category")}</th>
     <th>关联结算清单</th>
     <th data-key="avg_cost" class="num">参考成本(默认单位)${sortArrow("prodTable", "avg_cost")}</th>
-    <th data-key="pack_fee" class="num">打包费/单${sortArrow("prodTable", "pack_fee")}</th>
-    <th data-key="stock" class="num">库存(默认单位)${sortArrow("prodTable", "stock")}</th>
+    ${isOrderPage
+      ? `<th data-key="labor_cost" class="num">人工打包/单${sortArrow("prodTable", "labor_cost")}</th>`
+      : `<th data-key="pack_fee" class="num">打包费/单${sortArrow("prodTable", "pack_fee")}</th>`}
+    <th data-key="stock" class="num">${isOrderPage ? "工作量 / 库存" : "库存(默认单位)"}${sortArrow("prodTable", "stock")}</th>
     <th>状态</th><th>操作</th></tr></thead><tbody>` +
     rows.map((p) => {
       const packs = (p.pack_items || []).map((it) => {
@@ -474,12 +478,21 @@ async function renderProducts() {
           : '<span class="badge income">代发</span> <span class="muted">不扣库存，只统计代发数量/成本</span>')
         : esc(p.spec || "");
       const isLabor = p.category === "人工";
-      // 订单商品：配了扣减方案（关联了库存商品）就不在这里重复显示库存，标「经库存商品」
-      const stockShown = p.product_type === "order" && schemes.length
-        ? `<span class="muted">经库存商品</span>`
+      const orderLabor = p.product_type === "order" ? (Number(p.labor_cost) || 0) : 0;
+      const orderWl = p.product_type === "order" ? (Number(p.workload) || 0) : 0;
+      // 订单商品：配置了人工打包或有工作量时直接展示工作量徽章；否则配了扣减方案标「经库存商品」
+      const stockShown = p.product_type === "order"
+        ? ((orderLabor > 0 || orderWl > 0)
+          ? `<span class="badge income">工作量 ${fmtNum(orderWl)} 单</span>${schemes.length ? '<div class="muted" style="font-size:11px;">经库存商品</div>' : ""}`
+          : (schemes.length ? `<span class="muted">经库存商品</span>` : fmtStock(p)))
         : isLabor
           ? `<span class="badge income">工作量 ${fmtNum(p.workload)} 单</span>`
           : fmtStock(p);
+      const feeCell = isOrderPage
+        ? (orderLabor > 0
+          ? `${fmtMoney(orderLabor)}/单${(Number(p.pack_fee) || 0) > 0 ? `<div class="muted" style="font-size:11px;">+固定费 ${fmtMoney(p.pack_fee)}</div>` : ""}`
+          : ((Number(p.pack_fee) || 0) > 0 ? `<span class="muted">固定费 ${fmtMoney(p.pack_fee)}</span>` : '<span class="muted">—</span>'))
+        : fmtMoney(p.pack_fee);
       return `<tr>
         <td class="cb-col"><input type="checkbox" value="${p.id}" ${prodSel.has(p.id) ? "checked" : ""} onchange="toggleSel('prod',${p.id},this.checked)" /></td>
         <td class="muted mono">${codeCellHtml(p)}</td>
@@ -488,7 +501,7 @@ async function renderProducts() {
         <td>${esc(p.category) ? `<span class="badge adjust">${esc(p.category)}</span>` : "—"}</td>
         <td class="muted" style="max-width:170px;">${esc(packs) || "—"}</td>
         <td class="num mono" title="${esc(refCostTitle(p))}">${refCostHtml(p)}</td>
-        <td class="num">${fmtMoney(p.pack_fee)}</td>
+        <td class="num">${feeCell}</td>
         <td class="num mono">${stockShown}</td>
         <td>${p.is_active ? '<span class="badge in">启用</span>' : '<span class="badge off">停用</span>'}</td>
         <td class="line-actions">
@@ -642,7 +655,7 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
   if (!EXPRESS_CARRIER_LIST.length) await loadExpressCarrierList();   // 快递公司下拉要选项
   // draft：点「复制」时带进来的商品信息（字段与保存 payload 同构），按「新增商品」打开并预填
   const p = draft || (pid ? PRODUCTS.find((x) => x.id === pid) : null);
-  const ptype = p ? p.product_type : "stock";
+  const ptype = p ? p.product_type : (prodForceType || "stock");
   const curUnit = p ? (p.default_unit || p.base_unit) : "斤";
   const curCat = p ? p.category : (prodForceCat || ""); // 独立分类页新增时自动带上分类
   const curName = p?.name || prefillName || "";
@@ -730,6 +743,10 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
       </div>
       <div id="packRows">${packRowsHtml(p?.pack_items)}</div>
       <div class="pm-grid-3" style="margin-top:12px;align-items:end;">
+        <div class="field" id="pLaborCostBox" style="display:${ptype === "order" ? "" : "none"};">
+          <label>人工打包（元/单）<button type="button" class="help-btn" data-help="默认以「单」为单位的人工打包费。大于 0 时出库自动生成「关联结算名+打包」人工费并单独统计工作量，无需再到「人工」页维护；填 0 表示不计按单人工。">?</button></label>
+          <input id="pLaborCost" type="number" step="any" min="0" value="${p?.labor_cost || 0}" placeholder="0 = 不计人工" />
+        </div>
         <div class="field"><label>固定费用（元/单）</label><input id="pPackFee" type="number" step="any" value="${p?.pack_fee || 0}" /></div>
         <div class="field"><label>快递公司 <button type="button" class="help-btn" data-help="出库默认按此快递计费，选「默认快递」跟随快递费页默认设置；勾选包邮则不计快递费。">?</button></label><select id="pExpressCarrier">${carrierOpts}</select></div>
         <div class="toolbar" style="margin-bottom:6px;gap:14px;">
@@ -886,6 +903,7 @@ function pTypeChanged() {
   $("pStockBox").style.display = t === "order" ? "" : "none";
   // 多端商品（多店铺多编码）只对订单商品有意义（平台 SKU 是卖出商品的编码）
   if ($("pMultiBox")) $("pMultiBox").style.display = t === "order" ? "" : "none";
+  if ($("pLaborCostBox")) $("pLaborCostBox").style.display = t === "order" ? "" : "none";
   initProductUnitSelect(t, $("pUnit").value);
   // 切换类型会改变默认单位（订单商品固定「单」），必须同步换算系数与价格标签，
   // 否则 PM_UNIT_F 还停留在旧单位（如 斤=500），保存时售价/参考成本会被按旧单位折回基础单位（除以 500）。
@@ -1111,6 +1129,7 @@ function collectProductPayload(opts) {
     conversions: unitPayload.conversions,
     pack_items: collectPacks(),
     pack_fee: +$("pPackFee").value || 0,
+    labor_cost: ptype === "order" ? (+($("pLaborCost")?.value || 0)) : 0,
     stock_product_id: stockLinks.length ? stockLinks[0].product_id : null,
     multiplier: stockLinks.length ? stockLinks[0].multiplier : 1,
     stock_links: stockLinks,

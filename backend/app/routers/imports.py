@@ -1002,7 +1002,12 @@ def _wh_product_candidates(pool: WhPool, ext_name: str, warehouse: str | None) -
             "product_name": p.name,
             "unit": p.default_unit or p.base_unit,
             "type": p.product_type or "stock",
-            "has_settle": bool((p.pack_items or []) or (p.stock_links or []) or p.stock_product_id),
+            "has_settle": bool(
+                (p.pack_items or [])
+                or float(getattr(p, "labor_cost", 0.0) or 0.0) > 0
+                or (p.stock_links or [])
+                or p.stock_product_id
+            ),
             "current": key == pool.current,
         })
     return out

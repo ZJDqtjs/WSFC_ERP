@@ -4,7 +4,7 @@ import re
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..auth import get_current_user
@@ -171,14 +171,21 @@ def list_movements(
     rows = []
     for m in db.execute(q).scalars():
         p = m.product
-        # 默认展示/出库单位下的数量，供表格与柱状图直接展示（如 公斤/个）
-        du = (p.default_unit or p.base_unit) if p else ""
-        f = ((p.conversions or {}).get(du, 1) or 1) if p else 1
+        # 订单商品自带的按单人工打包工作量：统计与流水名均按「关联结算名+打包」、单位「单」展示
+        is_order_work = bool(p and p.product_type == "order" and m.move_type == "work")
+        if is_order_work:
+            disp_name = p.name if (p.name or "").endswith("打包") else f"{p.name}打包"
+            du, f = "单", 1.0
+        else:
+            disp_name = p.name if p else ""
+            # 默认展示/出库单位下的数量，供表格与柱状图直接展示（如 公斤/个）
+            du = (p.default_unit or p.base_unit) if p else ""
+            f = ((p.conversions or {}).get(du, 1) or 1) if p else 1
         rows.append(
             {
                 "id": m.id,
                 "product_id": m.product_id,
-                "product_name": p.name if p else "",
+                "product_name": disp_name,
                 "move_type": m.move_type,
                 "ref_type": m.ref_type,   # transfer = 分仓转移，前端据此显示「转移」而不是「盘点」
                 "quantity_base": m.quantity_base,
@@ -741,14 +748,22 @@ def workload_report(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """人工工作量统计：按 人工 商品与日期聚合完成的工作量（单，正数）。"""
+    """人工工作量统计：按人工工种（含关联结算自带的「关联结算名+打包」）与日期聚合完成的工作量（单，正数）。"""
     rows = db.execute(
         select(StockMovement)
+        .options(selectinload(StockMovement.product))
         .join(Product, StockMovement.product_id == Product.id)
-        .where(Product.category == "人工")
+        .where(
+            or_(
+                Product.category == "人工",
+                and_(Product.product_type == "order", StockMovement.move_type == "work"),
+            )
+        )
         .order_by(StockMovement.date)
     ).scalars()
-    per_prod: dict[int, float] = defaultdict(float)
+    # 按「统计名 + 单位」聚合：历史独立人工项（如「七彩土豆3斤打包」）与新迁移的关联结算人工打包
+    # （同样叫「七彩土豆3斤打包」）在同一统计区间里自动无缝合并，不会拆成两行。
+    per_key: dict[tuple[str, str], dict] = {}
     per_date: dict[str, float] = defaultdict(float)
     total = 0.0
     for m in rows:
@@ -759,26 +774,46 @@ def workload_report(
         w = abs(m.quantity_base or 0)
         if not w:
             continue
-        per_prod[m.product_id] += w
+        p = m.product
+        if not p:
+            continue
+        if p.product_type == "order":
+            disp_name = p.name if (p.name or "").endswith("打包") else f"{p.name}打包"
+            unit = "单"
+            rate = float(getattr(p, "labor_cost", 0.0) or 0.0)
+            amt = float(m.amount or 0.0) if (m.amount or 0.0) > 0 else round(w * rate, 2)
+        else:
+            disp_name = p.name
+            unit = p.base_unit or "单"
+            # 人工单价以「参考成本」为准（人工没有真实库存，不存在 FIFO 均价；
+            # 历史流水均价只作没填参考成本时的兜底，否则手改单价会被历史流水盖住）
+            rate = float(p.unit_cost or p.avg_cost or 0.0)
+            amt = float(m.amount or 0.0) if (m.amount or 0.0) > 0 else round(w * rate, 2)
+        k = (disp_name, unit)
+        g = per_key.get(k)
+        if g is None:
+            g = per_key[k] = {"id": p.id, "name": disp_name, "unit": unit, "workload": 0.0, "cost": 0.0, "rate": rate}
+        elif rate > 0 and p.product_type == "order":
+            # 同名合并时优先展示关联结算当前的按单单价
+            g["id"] = p.id
+            g["rate"] = rate
+        g["workload"] += w
+        g["cost"] += amt
         per_date[m.date] += w
         total += w
 
     by_product = []
-    for pid, w in per_prod.items():
-        p = db.get(Product, pid)
-        if not p:
-            continue
-        # 人工单价以「参考成本」为准（人工没有真实库存，不存在 FIFO 均价；
-        # 历史流水均价只作没填参考成本时的兜底，否则手改单价会被历史流水盖住）
-        rate = p.unit_cost or p.avg_cost or 0
+    for g in per_key.values():
+        w = g["workload"]
+        rate = g["rate"] or (g["cost"] / w if w else 0.0)
         by_product.append(
             {
-                "id": p.id,
-                "name": p.name,
+                "id": g["id"],
+                "name": g["name"],
                 "workload": round(w, 2),
-                "unit": p.base_unit or "单",
+                "unit": g["unit"],
                 "rate": round(rate, 4),
-                "cost": round(w * rate, 2),
+                "cost": round(g["cost"], 2),
             }
         )
     by_product.sort(key=lambda x: -x["workload"])

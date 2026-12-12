@@ -261,6 +261,8 @@ def _pack_cost_category_of(cat: str | None, name: str | None) -> str:
 
 def _pack_cost_category(p: Product | None, line: OutboundLine) -> str:
     """判断一条关联结算行属于哪类费用（人工打包费 / 包材耗材 / 快递运费）。"""
+    if getattr(line, "is_labor", False):
+        return "人工打包费"
     if not p:
         return "其他关联结算"
     return _pack_cost_category_of(p.category, p.name)
@@ -344,15 +346,16 @@ def dashboard(db: Session = Depends(get_db), user: User = Depends(get_current_us
         ).scalar() or 0.0), 2)
 
         packs: dict[str, float] = {}
-        for cat, name, amt in db.execute(
-            select(Product.category, Product.name, func.coalesce(func.sum(OutboundLine.cogs), 0))
+        is_lab_expr = func.coalesce(OutboundLine.is_labor, 0)
+        for is_lab, cat, name, amt in db.execute(
+            select(is_lab_expr, Product.category, Product.name, func.coalesce(func.sum(OutboundLine.cogs), 0))
             .select_from(OutboundLine)
             .join(Outbound, Outbound.id == OutboundLine.outbound_id)
             .join(Product, Product.id == OutboundLine.product_id, isouter=True)
             .where(OutboundLine.line_type == "pack", Outbound.date >= f, Outbound.date <= t, paid_o)
-            .group_by(Product.category, Product.name)
+            .group_by(is_lab_expr, Product.category, Product.name)
         ):
-            key = _pack_cost_category_of(cat, name)
+            key = "人工打包费" if is_lab else _pack_cost_category_of(cat, name)
             packs[key] = round(packs.get(key, 0.0) + float(amt or 0.0), 2)
 
         fee = round(manual_expense + other_fee, 2)  # 期间费用含「其他收支」（与报表口径一致）
@@ -1416,6 +1419,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     pk = aliased(Product)
     # 关联结算行的费用类别（人工/包材/快递/其他）→ 成本字段；口径同 _pack_cost_category_of
     field_expr = case(
+        (func.coalesce(OutboundLine.is_labor, 0) == 1, "labor_cogs"),
         *[(func.trim(func.coalesce(pk.category, "")) == c, f) for c, f in PACK_FIELD_OF_CATNAME.items()],
         (func.trim(func.coalesce(pk.name, "")).like("%打包"), "labor_cogs"),
         else_="other_cogs",
@@ -1973,17 +1977,18 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             x["freight_fee"] = v
 
     # 关联结算成本拆分（包材/人工/快递）——已含在 cogs 内，单独列出供分析。
-    # 按「商品分类 + 名称」分组聚合即可（与 _pack_cost_category_of 同口径），不必逐行累加。
+    # 按「是否内置人工 + 商品分类 + 名称」分组聚合即可（与 _pack_cost_category_of 同口径），不必逐行累加。
     pack_costs: dict[str, float] = {}
-    for pcat, pname, amt in db.execute(
-        select(Product.category, Product.name, func.coalesce(func.sum(OutboundLine.cogs), 0))
+    is_lab_expr2 = func.coalesce(OutboundLine.is_labor, 0)
+    for is_lab, pcat, pname, amt in db.execute(
+        select(is_lab_expr2, Product.category, Product.name, func.coalesce(func.sum(OutboundLine.cogs), 0))
         .select_from(OutboundLine).join(Outbound, Outbound.id == OutboundLine.outbound_id)
         .join(Product, Product.id == OutboundLine.product_id, isouter=True)
         .where(OutboundLine.line_type == "pack", *line_conds,
                func.coalesce(Outbound.pay_status, PAID) != "unpaid")
-        .group_by(Product.category, Product.name)
+        .group_by(is_lab_expr2, Product.category, Product.name)
     ):
-        cat_key = _pack_cost_category_of(pcat, pname)   # 注意别用 key：那是分仓标识参数
+        cat_key = "人工打包费" if is_lab else _pack_cost_category_of(pcat, pname)   # 注意别用 key：那是分仓标识参数
         pack_costs[cat_key] = round(pack_costs.get(cat_key, 0.0) + float(amt or 0.0), 2)
     pack_total = round(sum(pack_costs.values()), 2)
     # 商品本身成本 = 总成本 − 出库关联结算成本 − 入仓运费/随货包材/固定成本

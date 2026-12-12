@@ -97,6 +97,7 @@ def _product_dict(p: Product, db) -> dict:
         "conversions": p.conversions or {},
         "pack_items": pack_items,
         "pack_fee": p.pack_fee,
+        "labor_cost": float(getattr(p, "labor_cost", 0.0) or 0.0),
         "stock_product": sp_name,  # 订单商品关联的库存商品名称（单关联，兼容旧数据）
         "multiplier": p.multiplier,
         "stock_links": stock_links,  # [{product, multiplier}] 多扣减关联（按名称）
@@ -265,6 +266,8 @@ def _import_products(db, items, default_type: str) -> dict:
         p.conversions = it.get("conversions") or default_conversions(base)
         p.multiplier = float(it.get("multiplier", p.multiplier) or 1)
         p.pack_fee = float(it.get("pack_fee", p.pack_fee) or 0)
+        if "labor_cost" in it:
+            p.labor_cost = max(float(it.get("labor_cost") or 0), 0.0) if p.product_type == "order" else 0.0
         p.is_active = bool(it.get("is_active", True))
         # 关联库存商品（按名称）：优先读多扣减清单 stock_links，缺失时回退旧的单关联字段
         raw_links = it.get("stock_links")

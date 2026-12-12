@@ -546,7 +546,8 @@ _EXTRA_COLUMNS = {
     ),
     # 出库行：代发标记（订单商品未关联库存大类 → 不扣库存，只记代发数量/成本）
     # src_line_id：退货行指向被冲减的原销售行（累计退货数量按它校验）
-    "outbound_lines": (("is_dropship", "BOOLEAN DEFAULT 0"), ("src_line_id", "INTEGER")),
+    # is_labor：True = 订单商品自带的按单人工打包结算行（统计名「商品名+打包」）
+    "outbound_lines": (("is_dropship", "BOOLEAN DEFAULT 0"), ("src_line_id", "INTEGER"), ("is_labor", "BOOLEAN DEFAULT 0")),
     # 商品：关联的库存商品清单（订单商品关联多个库存商品扣减 / 成本回写用）
     # ⚠️ 新增列必须登记在这里：非默认分仓启动时只跑 ensure_schema（即本表），不跑 migrate()。
     #    这两列当初只加在 migrate() 里，导致 wh01 等分仓缺列，/api/products 等接口 500（表现为"数据全没了"）。
@@ -557,7 +558,9 @@ _EXTRA_COLUMNS = {
                  # 多端商品：多店铺多编码。multi_code 开关 + codes=[{code, shop}]（主编码仍在 code）
                  ("multi_code", "BOOLEAN DEFAULT 0"), ("codes", "JSON"),
                  # 仓储方：聚水潭出库单的「仓储方」列，用于区分同名但不同渠道的商品（空=不限）
-                 ("warehouse_party", "VARCHAR(128) DEFAULT ''")),
+                 ("warehouse_party", "VARCHAR(128) DEFAULT ''"),
+                 # 订单商品自带的按单人工打包费（元/单，默认单位「单」）
+                 ("labor_cost", "FLOAT DEFAULT 0")),
     # 库存流水：出库行 id（一单多货时一行出库明细对应多条流水）；
     # cost_locked：指定批次成本（货款回收按本次入库批次结转，FIFO 重放时优先消耗最新批次）
     "stock_movements": (("line_id", "INTEGER"), ("cost_locked", "BOOLEAN DEFAULT 0")),
@@ -642,6 +645,7 @@ def init_warehouse(key: str, copy_users_from: str | None = None, seed_catalog: b
     _fifo_recompute_once(maker, key)
     _migrate_warehouse_bag_weight(maker, key)
     _link_fee_only_inbounds_once(maker, key)
+    _migrate_order_labor_once(maker, key)
 
 
 # 历史「数量 0 只记运费」入库单 → 并入同商品最近一张有数量入库单一事，只跑一次。
@@ -747,6 +751,89 @@ def _link_fee_only_inbounds_once(maker: sessionmaker, key: str) -> None:
             pass
     except Exception as e:  # 回填失败不影响启动；下次启动重试（已挂靠的行会跳过）
         print("[迁移] 历史仅开支运费并入批次失败:", e)
+        db.rollback()
+    finally:
+        db.close()
+
+
+_ORDER_LABOR_MIGRATE_VERSION = "v1"
+
+
+def migrate_order_labor(db: Session) -> dict:
+    """把存量「关联结算(订单商品)」pack_items 里引用的人工打包规则自动迁入 Product.labor_cost（元/单）。
+
+    - 仅迁移 product_type='order' 的关联结算商品；
+    - 把 pack_items 中 category='人工' 的项折算成每单人工费写入 labor_cost，并从 pack_items 移除（保留纸箱等包材）；
+    - 已迁移的按单人工商品停用（is_active=False），保留历史单据与工作量溯源；
+      「人工打包费」（一单多货规则专用）保持启用不动。
+    """
+    labor_prods = {
+        p.id: p
+        for p in db.execute(select(Product).where(Product.category == "人工")).scalars()
+    }
+    if not labor_prods:
+        return {"migrated_orders": 0, "deactivated_labors": 0}
+
+    migrated_orders = 0
+    migrated_labor_ids: set[int] = set()
+    for p in db.execute(select(Product).where(Product.product_type == "order")).scalars():
+        items = list(p.pack_items or [])
+        if not items:
+            continue
+        labor_items = [it for it in items if isinstance(it, dict) and it.get("product_id") in labor_prods]
+        if not labor_items:
+            continue
+        other_items = [it for it in items if not (isinstance(it, dict) and it.get("product_id") in labor_prods)]
+        total_cost = 0.0
+        for it in labor_items:
+            lid = it["product_id"]
+            lp = labor_prods[lid]
+            rate = float(lp.unit_cost or lp.avg_cost or 0.0)
+            qty = float(it.get("quantity") or 1.0)
+            total_cost += rate * qty
+            migrated_labor_ids.add(lid)
+        if not float(getattr(p, "labor_cost", 0.0) or 0.0) and total_cost > 0:
+            p.labor_cost = round(total_cost, 4)
+        p.pack_items = other_items
+        migrated_orders += 1
+
+    deactivated = 0
+    for lid in migrated_labor_ids:
+        lp = labor_prods.get(lid)
+        if not lp or (lp.name or "").strip() == "人工打包费":
+            continue
+        if lp.is_active:
+            lp.is_active = False
+            deactivated += 1
+
+    db.flush()
+    return {"migrated_orders": migrated_orders, "deactivated_labors": deactivated}
+
+
+def _migrate_order_labor_once(maker: sessionmaker, key: str) -> None:
+    """按分仓执行一次：将人工页面的按单打包规则自动维护进关联结算（幂等）。"""
+    marker = DATA_DIR / f".migrate_order_labor_{_ORDER_LABOR_MIGRATE_VERSION}_{key or 'default'}"
+    if marker.exists():
+        return
+    db = maker()
+    try:
+        has_products = db.execute(select(Product.id).limit(1)).first() is not None
+        if not has_products:
+            # 空仓不落标记：避免空库提前落标后，后续恢复真实数据时跳过迁移
+            return
+        res = migrate_order_labor(db)
+        db.commit()
+        if res["migrated_orders"] or res["deactivated_labors"]:
+            print(
+                f"[迁移][{key or 'default'}] 人工规则已自动维护进关联结算："
+                f"更新 {res['migrated_orders']} 个关联结算，停用 {res['deactivated_labors']} 个旧按单人工项"
+            )
+        try:
+            marker.write_text("done\n", encoding="utf-8")
+        except OSError:
+            pass
+    except Exception as e:  # 迁移失败不影响启动，下次启动重试
+        print("[迁移] 关联结算人工规则迁移失败:", e)
         db.rollback()
     finally:
         db.close()
