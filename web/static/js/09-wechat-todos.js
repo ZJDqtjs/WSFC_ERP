@@ -114,32 +114,110 @@ function wxOpenTodo(id) {
 const WX_CAT_OPTS = ["包材", "库存商品", "订单商品", "人工"];
 const wxCatLabel = (c) => ({ pack: "包材", packaging: "包材", stock: "库存商品", order: "订单商品", labor: "人工" }[c] || c || "包材");
 
-function wxProdOpts(prods, selectedPid) {
-  const opts = [`<option value="0" ${!selectedPid ? "selected" : ""}>🆕 新建商品（按名称）</option>`];
-  (prods || []).forEach((p) => {
-    opts.push(`<option value="${p.id}" ${Number(p.id) === Number(selectedPid) ? "selected" : ""}>${esc(p.name)}（${esc(p.base_unit || "个")}）</option>`);
-  });
-  return opts.join("");
+let WX_RID = 0;
+function wxProdList(prods) {
+  return (prods || []).map((p) => `<option value="${esc(p.name)}">${esc(p.base_unit || "个")}</option>`).join("");
 }
 
 function wxLineRow(ln, prods, readonly, fallbackDate) {
   const dis = readonly ? "disabled" : "";
+  const pid = Number(ln.product_id || 0);
+  const matched = pid ? (prods || []).find((p) => Number(p.id) === pid) : null;
+  const name = matched ? matched.name : (ln.product_name || ln.raw_name || "");
+  const qty = ln.quantity ?? "";
+  const price = ln.unit_price ?? 0;
+  const rid = ++WX_RID;
   return `
-    <tr class="wx-line-row">
-      <td><select class="wx-ln-pid" ${dis}>${wxProdOpts(prods, ln.product_id || 0)}</select></td>
-      <td><input class="wx-ln-name" value="${esc(ln.product_name || ln.raw_name || "")}" placeholder="商品名称" ${dis} /></td>
-      <td><select class="wx-ln-cat" ${dis}>${WX_CAT_OPTS.map((c) => `<option value="${c}" ${wxCatLabel(ln.category) === c ? "selected" : ""}>${c}</option>`).join("")}</select></td>
-      <td><input type="number" step="any" class="wx-ln-qty" value="${ln.quantity ?? ""}" ${dis} /></td>
-      <td><input class="wx-ln-unit" value="${esc(ln.unit || "个")}" ${dis} /></td>
-      <td>
-        <input type="number" step="any" class="wx-ln-price" value="${ln.unit_price ?? 0}" ${dis} />
-        ${ln.price_from_history ? '<span class="wx-hint">历史价</span>' : ""}
+    <tr class="wx-line-row" data-rid="${rid}" data-raw="${esc(ln.raw_name || "")}" data-hist="${ln.price_from_history ? 1 : 0}">
+      <td class="wx-c-name">
+        <div class="wx-name-wrap">
+          <span class="wx-tag ${pid ? "m" : "n"}">${pid ? "已匹配" : "新建"}</span>
+          <input class="wx-ln-name" list="wxProdList" value="${esc(name)}" placeholder="输入商品名；选已有商品则自动匹配" oninput="wxNameInput(this)" ${dis} />
+        </div>
+        <input type="hidden" class="wx-ln-pid" value="${pid}" />
+        <input type="hidden" class="wx-ln-cat" value="${esc(wxCatLabel(ln.category))}" />
+        <input type="hidden" class="wx-ln-unit" value="${esc(ln.unit || "个")}" />
+        <input type="hidden" class="wx-ln-date" value="${esc(ln.date || fallbackDate || "")}" />
+        <div class="wx-ln-sum"></div>
       </td>
-      <td><input type="date" class="wx-ln-date" value="${esc(ln.date || fallbackDate || "")}" ${dis} /></td>
-      <td>${readonly ? "" : `<button class="wx-x" title="删除此行" onclick="this.closest('tr').remove()">✕</button>`}</td>
+      <td class="wx-c-num"><input type="number" step="any" class="wx-ln-qty" value="${qty}" oninput="wxCalc(this)" ${dis} /></td>
+      <td class="wx-c-num"><input type="number" step="any" class="wx-ln-price" value="${price}" oninput="wxCalc(this)" ${dis} /></td>
+      <td class="wx-c-amt"><span class="wx-ln-amt">0.00</span></td>
+      <td class="wx-c-op">
+        <button class="wx-more" title="更多信息 / 编辑" onclick="wxLineDetail(${rid})">详情</button>
+        ${readonly ? "" : `<button class="wx-x" title="删除此行" onclick="this.closest('tr').remove()">✕</button>`}
+      </td>
     </tr>`;
 }
 
+function wxRefreshRow(tr) {
+  const q = (c) => tr.querySelector(c);
+  const qty = Number(q(".wx-ln-qty").value || 0), price = Number(q(".wx-ln-price").value || 0);
+  q(".wx-ln-amt").textContent = (qty * price).toFixed(2);
+  const d = q(".wx-ln-date").value;
+  q(".wx-ln-sum").textContent = [q(".wx-ln-cat").value, q(".wx-ln-unit").value, d ? d.replace(/-/g, "/") : ""].filter(Boolean).join(" · ")
+    + (tr.dataset.hist === "1" ? " · 历史价" : "");
+}
+function wxCalc(el) { wxRefreshRow(el.closest("tr")); }
+function wxRefreshAllRows() { document.querySelectorAll("#wxLinesBody .wx-line-row").forEach(wxRefreshRow); }
+
+function wxNameInput(el) {
+  const tr = el.closest("tr");
+  const prods = WX_WH_PRODUCTS_CACHE[$("wxWhKey")?.value] || [];
+  const m = prods.find((p) => p.name === el.value.trim());
+  tr.querySelector(".wx-ln-pid").value = m ? m.id : 0;
+  const tag = tr.querySelector(".wx-tag");
+  tag.className = "wx-tag " + (m ? "m" : "n");
+  tag.textContent = m ? "已匹配" : "新建";
+  if (m && m.base_unit) tr.querySelector(".wx-ln-unit").value = m.base_unit;
+  wxRefreshRow(tr);
+}
+
+function wxLineDetail(rid) {
+  const tr = document.querySelector(`#wxLinesBody tr[data-rid="${rid}"]`);
+  if (!tr) return;
+  const q = (c) => tr.querySelector(c);
+  const readonly = q(".wx-ln-name").disabled;
+  const dis = readonly ? "disabled" : "";
+  const isNew = !Number(q(".wx-ln-pid").value);
+  const qty = Number(q(".wx-ln-qty").value || 0), price = Number(q(".wx-ln-price").value || 0);
+  openModal(`
+    <h3><span>明细详情 <span class="wx-tag ${isNew ? "n" : "m"}" style="margin-left:8px">${isNew ? "新建商品" : "已匹配本仓商品"}</span></span><button class="close" onclick="closeModal()">✕</button></h3>
+    ${tr.dataset.raw ? `<div class="wx-insight" style="margin-bottom:12px"><b>群内原始名称</b>${esc(tr.dataset.raw)}</div>` : ""}
+    <div class="wx-form" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+      <div class="field wide"><label>商品名称</label><input id="wxMdName" value="${esc(q(".wx-ln-name").value)}" ${dis} /></div>
+      <div class="field"><label>分类</label><select id="wxMdCat" ${dis}>${WX_CAT_OPTS.map((c) => `<option ${q(".wx-ln-cat").value === c ? "selected" : ""}>${c}</option>`).join("")}</select></div>
+      <div class="field"><label>入库日期</label><input type="date" id="wxMdDate" value="${esc(q(".wx-ln-date").value)}" ${dis} /></div>
+      <div class="field"><label>数量</label><input type="number" step="any" id="wxMdQty" value="${qty}" ${dis} /></div>
+      <div class="field"><label>单位</label><input id="wxMdUnit" value="${esc(q(".wx-ln-unit").value)}" ${dis} /></div>
+      <div class="field"><label>单价（元）${tr.dataset.hist === "1" ? '<span class="wx-hint">· 取自历史价</span>' : ""}</label><input type="number" step="any" id="wxMdPrice" value="${price}" ${dis} /></div>
+      <div class="field"><label>金额（元）</label><input id="wxMdAmt" value="${(qty * price).toFixed(2)}" disabled /></div>
+    </div>
+    <div class="modal-foot">
+      ${readonly ? "" : `<button class="btn danger" onclick="document.querySelector('#wxLinesBody tr[data-rid=\\'${rid}\\']').remove();closeModal()">删除此行</button>`}
+      <button class="btn secondary" onclick="closeModal()">${readonly ? "关闭" : "取消"}</button>
+      ${readonly ? "" : `<button class="btn green" onclick="wxLineDetailSave(${rid})">保存</button>`}
+    </div>`);
+  ["wxMdQty", "wxMdPrice"].forEach((id) => $(id).addEventListener("input", () => {
+    $("wxMdAmt").value = (Number($("wxMdQty").value || 0) * Number($("wxMdPrice").value || 0)).toFixed(2);
+  }));
+}
+
+function wxLineDetailSave(rid) {
+  const tr = document.querySelector(`#wxLinesBody tr[data-rid="${rid}"]`);
+  if (!tr) return closeModal();
+  const nameEl = tr.querySelector(".wx-ln-name");
+  nameEl.value = $("wxMdName").value;
+  wxNameInput(nameEl);
+  tr.querySelector(".wx-ln-cat").value = $("wxMdCat").value;
+  tr.querySelector(".wx-ln-date").value = $("wxMdDate").value;
+  tr.querySelector(".wx-ln-qty").value = $("wxMdQty").value;
+  tr.querySelector(".wx-ln-unit").value = $("wxMdUnit").value || "个";
+  tr.querySelector(".wx-ln-price").value = $("wxMdPrice").value;
+  tr.dataset.hist = "0";
+  wxRefreshRow(tr);
+  closeModal();
+}
 // 将 "[09:21] 作者：内容" 的聊天摘要解析成气泡
 function wxChatHtml(summary) {
   const lines = String(summary || "").split(/\r?\n/).filter((s) => s.trim());
@@ -222,6 +300,7 @@ async function renderWxTodos() {
       </section></div>`;
   }
 
+  wxRefreshAllRows();
   if (batchBox) {
     if (!WX_BATCHES.length) {
       batchBox.innerHTML = `<div class="muted">暂无推送记录</div>`;
@@ -325,9 +404,10 @@ function wxRenderDetail(t, prods) {
       <div class="wx-sec-title">📦 入库明细 <small>${lines.length} 项</small></div>
       <div class="wx-lines">
         <table>
-          <thead><tr><th>匹配本仓商品</th><th>商品名（新建时用）</th><th>分类</th><th>数量</th><th>单位</th><th>单价(元)</th><th>日期</th><th></th></tr></thead>
+          <thead><tr><th>商品</th><th>数量</th><th>单价(元)</th><th>金额</th><th></th></tr></thead>
           <tbody id="wxLinesBody">${lines.map((ln) => wxLineRow(ln, prods, readonly, d.date)).join("")}</tbody>
         </table>
+        <datalist id="wxProdList">${wxProdList(prods)}</datalist>
       </div>
     </div>
 
@@ -341,6 +421,7 @@ async function wxAddEmptyLine(todoId) {
   const tbody = $("wxLinesBody");
   if (!tbody) return;
   tbody.insertAdjacentHTML("beforeend", wxLineRow({ quantity: 1, unit: "个", unit_price: 0 }, prods, false, $("wxDate")?.value || ""));
+  wxRefreshRow(tbody.lastElementChild);
 }
 
 
