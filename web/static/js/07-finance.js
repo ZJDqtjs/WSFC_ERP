@@ -2759,31 +2759,46 @@ async function dsExportExcel() {
 /* ---------- 代发账单核对：上传供应商单据（图片/Excel）→ 与代发成本逐日逐商品比对 ---------- */
 function dsReconcileOpen() {
   openModal(`<h3>代发单据核对 <button class="close" onclick="closeModal()">✕</button></h3>
-    <div class="field"><label>单据文件（图片 / Excel）</label>
-      <input id="rcFile" type="file" accept="image/*,.xlsx,.xlsm,.csv" />
-      <div class="field-hint">支持 PNG/JPG 图片，或含「单据日期 / 商品名称 / 数量 / 单价 / 价税合计」列的 Excel。</div>
+    <div class="rc-form">
+      <div class="rc-drop" id="rcDrop">
+        <label for="rcFile" class="rc-drop-label">
+          <span class="rc-drop-ico">📄</span>
+          <span><b id="rcFileName">点击选择 / 拖入供应商单据</b>
+          <span class="rc-hint">PNG/JPG 图片，或含「单据日期 / 商品名称 / 数量 / 单价 / 价税合计」列的 Excel</span></span>
+        </label>
+        <input id="rcFile" type="file" accept="image/*,.xlsx,.xlsm,.csv" hidden
+          onchange="$('rcFileName').textContent = this.files[0] ? this.files[0].name : '点击选择 / 拖入供应商单据'; $('rcDrop').classList.toggle('has-file', !!this.files[0]);" />
+      </div>
+      <div class="rc-grid">
+        <div class="field"><label>日期范围（可选，留空按单据自动取）</label>
+          <span class="date-range">
+            <span class="date-pick"><input id="rcFrom" type="date" /><span class="date-ph">开始</span></span>
+            <span class="muted">至</span>
+            <span class="date-pick"><input id="rcTo" type="date" /><span class="date-ph">结束</span></span>
+          </span>
+        </div>
+        <div class="field"><label>商品别名（可选，单据商品名 → 系统商品）</label>
+          <textarea id="rcText" rows="2" placeholder="如：电商果是老味道番茄，牧心果是牧心番茄"></textarea>
+        </div>
+      </div>
+      <label class="rc-check"><input id="rcAllSys" type="checkbox" /> 同时列出系统内其他代发商品（仅系统）<span class="rc-hint">　默认只看单据涉及的商品</span></label>
     </div>
-    <div class="field"><label>日期范围（可选）</label>
-      <span class="date-range">
-        <span class="date-pick"><input id="rcFrom" type="date" /><span class="date-ph">开始</span></span>
-        <span class="muted">至</span>
-        <span class="date-pick"><input id="rcTo" type="date" /><span class="date-ph">结束</span></span>
-      </span>
-      <div class="field-hint">留空则按单据里的日期自动取范围。</div>
-    </div>
-    <div class="field"><label>商品别名（可选，把单据商品名对应到系统商品）</label>
-      <textarea id="rcText" rows="2" placeholder="如：电商果是老味道番茄，牧心果是牧心番茄"></textarea>
-    </div>
-    <div class="field"><label>显示范围</label>
-      <label style="font-weight:400;display:flex;gap:6px;align-items:center;"><input id="rcAllSys" type="checkbox" /> 同时列出系统内其他代发商品（仅系统）</label>
-      <div class="field-hint">默认只看单据涉及的商品；勾选后会把同日系统里其它代发商品也列出来。</div>
-    </div>
-    <div id="rcResult" style="margin-top:8px;"></div>
+    <div id="rcResult" style="margin-top:10px;"></div>
     <div class="modal-foot">
       <button class="btn secondary" onclick="closeModal()">取消</button>
       <button class="btn green" id="rcRun" onclick="dsReconcileRun()">开始核对</button>
     </div>`);
+  $("modalBox").classList.add("wide", "ai-table-wide");
   datePhSync(["rcFrom", "rcTo"]);
+  const drop = $("rcDrop");
+  ["dragover", "dragenter"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("drag"); }));
+  ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("drag"); }));
+  drop.addEventListener("drop", (e) => {
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+      $("rcFile").files = e.dataTransfer.files;
+      $("rcFile").dispatchEvent(new Event("change"));
+    }
+  });
 }
 
 async function dsReconcileRun() {
@@ -2818,58 +2833,73 @@ async function dsReconcileRun() {
   }
 }
 
-function dsRenderReconcile(d) {
+let RC_DATA = null;
+let RC_FILTER = "all";
+
+function dsRcSetFilter(k) { RC_FILTER = k; dsRenderReconcile(RC_DATA, true); }
+
+function dsRenderReconcile(d, keepFilter) {
+  RC_DATA = d;
+  if (!keepFilter) RC_FILTER = "all";
   const s = d.summary || {};
+  const okC = "var(--green,#059669)", badC = "var(--red,#dc2626)";
   const matchedDiff = s.matched_diff || 0;
   const diffOk = Math.abs(matchedDiff) <= 0.02;
   const matchedQtyDiff = s.matched_qty_diff || 0;
   const qtyOk = Math.abs(matchedQtyDiff) <= 1e-6;
-  const statusStyle = {
-    "一致": "background:#e8f5e9;color:#1b7f3b;",
-    "金额差异": "background:#fde2e0;color:#b3261e;",
-    "仅单据": "background:#fff3cd;color:#8a6d00;",
-    "仅系统": "background:#e8eefc;color:#2b4a9b;",
-  };
-  const rows = (d.rows || []).map((r) => {
+  const allRows = d.rows || [];
+  const cls = { "一致": "ok", "金额差异": "diff", "仅单据": "doc", "仅系统": "sys" };
+  const cnt = (st) => allRows.filter((r) => r.status === st).length;
+  const rows = allRows.filter((r) => RC_FILTER === "all" || r.status === RC_FILTER).map((r) => {
     const rowOk = Math.abs(r.amount_diff) <= 0.02;
     const qtyRowOk = Math.abs(r.qty_diff || 0) <= 1e-6;
     const unitNote = (r.doc_unit && r.system_unit && !r.qty_unit_same)
       ? '<span class="muted" title="单据单位与系统单位不同（箱/件 vs 单），按 1箱≈1单 比较">*</span>' : "";
-    return `<tr>
-      <td class="num mono">${esc(r.date || "")}</td>
-      <td><span class="badge" style="${statusStyle[r.status] || ""}">${esc(r.status)}</span></td>
-      <td>${esc((r.doc_names || []).join("、")) || '<span class="muted">—</span>'}</td>
-      <td class="num mono">${esc(r.doc_unit || "")}</td>
-      <td class="num mono">${fmtNum(r.doc_quantity)}</td>
-      <td class="num mono">${fmtMoney(r.doc_amount)}</td>
-      <td>${esc(r.system_name || "")}${r.system_spec ? `<span class="muted"> · ${esc(r.system_spec)}</span>` : ""}</td>
-      <td class="num mono">${esc(r.system_unit || "")}</td>
-      <td class="num mono">${fmtNum(r.system_quantity)}</td>
-      <td class="num mono">${fmtMoney(r.system_amount)}</td>
-      <td class="num mono"><b style="color:${qtyRowOk ? "var(--green,#16a34a)" : "var(--danger,#dc2626)"};">${fmtNum(r.qty_diff)}</b>${unitNote}</td>
-      <td class="num mono"><b style="color:${rowOk ? "var(--green,#16a34a)" : "var(--danger,#dc2626)"};">${fmtMoney(r.amount_diff)}</b></td>
+    const docName = esc((r.doc_names || []).join("、")) || '<span class="muted">—</span>';
+    const hasDoc = r.status !== "仅系统", hasSys = r.status !== "仅单据";
+    return `<tr class="rc-row rc-${cls[r.status] || "ok"}">
+      <td class="mono rc-date">${esc(r.date || "")}</td>
+      <td><span class="rc-badge rc-b-${cls[r.status] || "ok"}">${esc(r.status)}</span></td>
+      <td class="rc-name">${docName}</td>
+      <td class="num mono rc-qty">${hasDoc ? fmtNum(r.doc_quantity) + '<small>' + esc(r.doc_unit || "") + '</small>' : "—"}</td>
+      <td class="num mono rc-amt rc-sep">${hasDoc ? fmtMoney(r.doc_amount) : "—"}</td>
+      <td class="rc-name">${hasSys ? esc(r.system_name || "") + (r.system_spec ? `<div class="rc-spec" title="${esc(r.system_spec)}">${esc(r.system_spec)}</div>` : "") : '<span class="muted">—</span>'}</td>
+      <td class="num mono rc-qty">${hasSys ? fmtNum(r.system_quantity) + '<small>' + esc(r.system_unit || "") + '</small>' : "—"}</td>
+      <td class="num mono rc-amt rc-sep">${hasSys ? fmtMoney(r.system_amount) : "—"}</td>
+      <td class="num mono rc-sep"><b style="color:${qtyRowOk ? okC : badC};">${qtyRowOk ? "0" : (r.qty_diff > 0 ? "+" : "") + fmtNum(r.qty_diff)}</b>${unitNote}</td>
+      <td class="num mono"><b style="color:${rowOk ? okC : badC};">${rowOk ? "0.00" : (r.amount_diff > 0 ? "+" : "") + fmtMoney(r.amount_diff)}</b></td>
     </tr>`;
   }).join("");
   const aliasTxt = (d.aliases || []).map((a) => `${esc(a.from)} → ${esc(a.to)}`).join("；");
+  const verdict = (diffOk && qtyOk && !s.only_doc && !s.diff_groups)
+    ? `<div class="rc-verdict ok">✔ 已匹配部分的单量与金额完全一致</div>`
+    : `<div class="rc-verdict bad">⚠ 发现差异：${s.diff_groups || 0} 组金额差异，${s.only_doc || 0} 组仅单据，${s.only_system || 0} 组仅系统</div>`;
+  const kpi = (label, val, color, sub) => `<div class="rc-kpi"><div class="rc-kpi-l">${label}</div><div class="rc-kpi-v mono" ${color ? `style="color:${color}"` : ""}>${val}</div>${sub ? `<div class="rc-kpi-s">${sub}</div>` : ""}</div>`;
+  const chip = (k, label, n) => `<button type="button" class="rc-chip ${RC_FILTER === k ? "active" : ""} ${k !== "all" ? "rc-c-" + cls[k] : ""}" onclick="dsRcSetFilter('${k}')">${label} <b>${n}</b></button>`;
   $("rcResult").innerHTML = `
-    <div class="pay-sum" style="margin-top:6px;">
-      <span>单据 <b>${s.doc_rows || 0}</b> 行 / 金额 <b class="mono">${fmtMoney(s.doc_total)}</b></span>
-      <span>系统代发成本（单据涉及商品） <b class="mono">${fmtMoney(s.system_total)}</b></span>
-      <span>已匹配单量差异 <b class="mono" style="color:${qtyOk ? "var(--green,#16a34a)" : "var(--danger,#dc2626)"};">${fmtNum(matchedQtyDiff)}</b></span>
-      <span>已匹配金额差异 <b class="mono" style="color:${diffOk ? "var(--green,#16a34a)" : "var(--danger,#dc2626)"};">${fmtMoney(matchedDiff)}</b></span>
-      <span>未归类商品单量 <b class="mono">${fmtNum(s.unmatched_doc_qty_goods)}</b><span class="muted">（含包材另 ${fmtNum(s.unmatched_doc_qty_pack)}）</span></span>
-      <span>未归类单据金额 <b class="mono">${fmtMoney(s.unmatched_doc_total)}</b></span>
-      <span class="muted">差异 ${s.diff_groups || 0} · 仅单据 ${s.only_doc || 0} · 仅系统 ${s.only_system || 0} · 一致 ${s.same || 0}</span>
+    ${verdict}
+    <div class="rc-kpis">
+      ${kpi("单据合计", fmtMoney(s.doc_total), "", `${s.doc_rows || 0} 行`)}
+      ${kpi("系统代发成本", fmtMoney(s.system_total), "", "单据涉及商品")}
+      ${kpi("金额差异", fmtMoney(matchedDiff), diffOk ? okC : badC, "已匹配部分")}
+      ${kpi("单量差异", fmtNum(matchedQtyDiff), qtyOk ? okC : badC, "已匹配部分")}
+      ${kpi("未归类金额", fmtMoney(s.unmatched_doc_total), Math.abs(s.unmatched_doc_total || 0) > 0.02 ? "var(--amber,#d97706)" : "", `商品 ${fmtNum(s.unmatched_doc_qty_goods)} 单 · 包材 ${fmtNum(s.unmatched_doc_qty_pack)}`)}
     </div>
-    <div class="muted" style="font-size:12px;margin:4px 0;">日期 ${esc(d.date_from || "-")} ~ ${esc(d.date_to || "-")}${aliasTxt ? "；别名：" + aliasTxt : ""}</div>
-    <div class="table-wrap" style="max-height:52vh;overflow:auto;"><table>
-      <thead><tr>
-        <th style="width:92px;">日期</th><th style="width:86px;">状态</th>
-        <th>单据商品</th><th style="width:54px;">单位</th><th style="width:76px;">数量</th><th style="width:92px;">金额</th>
-        <th>系统商品 / 规格</th><th style="width:54px;">单位</th><th style="width:76px;">数量</th><th style="width:92px;">成本</th>
-        <th style="width:82px;">单量差异</th><th style="width:92px;">金额差异</th>
-      </tr></thead>
-      <tbody>${rows || '<tr><td colspan="12" class="empty">没有可核对的数据</td></tr>'}</tbody>
+    <div class="rc-meta">日期 ${esc(d.date_from || "-")} ~ ${esc(d.date_to || "-")}${aliasTxt ? "　别名：" + aliasTxt : ""}</div>
+    <div class="rc-chips">
+      ${chip("all", "全部", allRows.length)}${chip("金额差异", "金额差异", cnt("金额差异"))}${chip("仅单据", "仅单据", cnt("仅单据"))}${chip("仅系统", "仅系统", cnt("仅系统"))}${chip("一致", "一致", cnt("一致"))}
+    </div>
+    <div class="table-wrap rc-table"><table>
+      <thead>
+        <tr class="rc-grp"><th colspan="2"></th><th colspan="3" class="rc-g-doc">供应商单据</th><th colspan="3" class="rc-g-sys rc-sep">系统代发</th><th colspan="2" class="rc-g-diff rc-sep">差异（单据 − 系统）</th></tr>
+        <tr>
+          <th style="width:92px;">日期</th><th style="width:78px;">状态</th>
+          <th>商品</th><th class="num" style="width:78px;">数量</th><th class="num rc-sep" style="width:92px;">金额</th>
+          <th>商品 / 规格</th><th class="num" style="width:78px;">数量</th><th class="num rc-sep" style="width:92px;">成本</th>
+          <th class="num rc-sep" style="width:70px;">单量</th><th class="num" style="width:92px;">金额</th>
+        </tr>
+      </thead>
+      <tbody>${rows || '<tr><td colspan="10" class="empty">没有可核对的数据</td></tr>'}</tbody>
     </table></div>`;
 }
 
