@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 
 from ..auth import get_current_user
 from ..database import get_db
-from ..models import DropshipBill, Product, User
+from ..models import AiMemory, DropshipBill, Product, User
 from .ai import (
     _alias_ok,
     _alias_side,
@@ -36,7 +36,9 @@ from .ai import (
     _image_data_uri,
     _llm_config,
     _make_client,
+    _memory_block,
     _parse_aliases,
+    _remember_note,
 )
 
 router = APIRouter(prefix="/api/reconcile", tags=["reconcile"])
@@ -641,16 +643,19 @@ def _run_job(wh_key: str, job_id: int) -> None:
             data = Path(job.file_path).read_bytes()
             name = job.filename or ""
             if re.search(r"\.(png|jpg|jpeg|gif|webp|bmp)$", name.lower()):
-                doc_rows = _read_image(data, name, params.get("text", ""))
+                doc_rows = _read_image(data, name, params.get("text", "") + _memory_block(db, params.get("text", "")))
             else:
                 doc_rows = _read_excel(data, name)
             if not doc_rows:
                 raise ValueError("未从文件中提取到商品明细，请检查表头或图片清晰度")
             job.doc_rows_json = _json.dumps(doc_rows, ensure_ascii=False)
             db.commit()
+        # AI 记忆里的别名/换算规则一并参与商品归类（本次填写的别名放最前，冲突时以本次为准）
+        mem_lines = [m.text for m in db.query(AiMemory).filter(AiMemory.is_active.is_(True)).order_by(AiMemory.id.desc()).limit(120)]
+        alias_text = "\n".join([params.get("text", "")] + mem_lines)
         # 始终带上「仅系统」行，由前端开关决定是否显示
         result = _build_reconciliation(
-            doc_rows, params.get("text", ""), db,
+            doc_rows, alias_text, db,
             params.get("date_from", ""), params.get("date_to", ""), include_only_system=True,
         )
         job.result_json = _json.dumps(result, ensure_ascii=False)
@@ -689,6 +694,7 @@ async def create_job(
     )
     db.add(job)
     db.commit()
+    _remember_note(db, text, "reconcile")   # 规则型补充说明记入 AI 记忆，之后的识别/核对都沿用
     _RC_DIR.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^\w.\-\u4e00-\u9fff]", "_", filename)[-80:]
     path = _RC_DIR / f"{get_current_key()}_{job.id}_{safe}"
