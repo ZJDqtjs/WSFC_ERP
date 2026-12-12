@@ -36,7 +36,6 @@ from .ai import (
     _image_data_uri,
     _llm_config,
     _make_client,
-    _memory_block,
     _parse_aliases,
     _remember_note,
 )
@@ -250,21 +249,38 @@ _ALIAS_TAIL = "果类蔬品 "
 
 
 def _reconcile_aliases(text: str) -> list[tuple[str, str]]:
+    """逐行解析别名：避免跨行误匹配，并保证排在前面的规则（如本次手填）优先于历史记忆。"""
     out: list[tuple[str, str]] = []
-    for pair in _parse_aliases(text):
-        if pair not in out:
-            out.append(pair)
-    for seg in _RC_SPLIT.split(str(text or "")):
-        seg = seg.strip()
-        if not seg or len(seg) > 48:
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line:
             continue
-        m = _RC_CONNECT.match(seg)
-        if not m:
-            continue
-        src, dst = _alias_side(m.group(1)), _alias_side(m.group(2))
-        if _alias_ok(src, dst) and (src, dst) not in out:
-            out.append((src, dst))
+        for pair in _parse_aliases(line):
+            if pair not in out:
+                out.append(pair)
+        for seg in _RC_SPLIT.split(line):
+            seg = seg.strip()
+            if not seg or len(seg) > 48:
+                continue
+            m = _RC_CONNECT.match(seg)
+            if not m:
+                continue
+            src, dst = _alias_side(m.group(1)), _alias_side(m.group(2))
+            if _alias_ok(src, dst) and (src, dst) not in out:
+                out.append((src, dst))
     return out
+
+
+def _memory_alias_lines(db: Session) -> list[str]:
+    """读取本仓启用中的「商品别名」类 AI 记忆（排除装箱换算规则，避免污染商品名映射）。"""
+    rows = (
+        db.query(AiMemory)
+        .filter(AiMemory.is_active.is_(True), AiMemory.kind != "unit")
+        .order_by(AiMemory.id.desc())
+        .limit(120)
+        .all()
+    )
+    return [m.text for m in rows if (m.text or "").strip()]
 
 
 def _map_alias(name: str, aliases: list[tuple[str, str]]) -> tuple[str, str | None]:
@@ -584,7 +600,8 @@ async def reconcile_dropship(
     if not doc_rows:
         raise HTTPException(400, "未从文件中提取到商品明细，请检查表头或图片清晰度")
     include_sys = str(include_only_system).strip().lower() in ("1", "true", "yes", "on")
-    return _build_reconciliation(doc_rows, text, db, date_from, date_to, include_only_system=include_sys)
+    alias_text = "\n".join([text] + _memory_alias_lines(db))
+    return _build_reconciliation(doc_rows, alias_text, db, date_from, date_to, include_only_system=include_sys)
 
 
 # ---------------------------------------------------------------------------
@@ -643,16 +660,16 @@ def _run_job(wh_key: str, job_id: int) -> None:
             data = Path(job.file_path).read_bytes()
             name = job.filename or ""
             if re.search(r"\.(png|jpg|jpeg|gif|webp|bmp)$", name.lower()):
-                doc_rows = _read_image(data, name, params.get("text", "") + _memory_block(db, params.get("text", "")))
+                # 图片只做原文提取，不注入 AI 记忆改写口径（否则模型会把单据商品名改写乱掉，导致同商品拆散）
+                doc_rows = _read_image(data, name, params.get("text", ""))
             else:
                 doc_rows = _read_excel(data, name)
             if not doc_rows:
                 raise ValueError("未从文件中提取到商品明细，请检查表头或图片清晰度")
             job.doc_rows_json = _json.dumps(doc_rows, ensure_ascii=False)
             db.commit()
-        # AI 记忆里的别名/换算规则一并参与商品归类（本次填写的别名放最前，冲突时以本次为准）
-        mem_lines = [m.text for m in db.query(AiMemory).filter(AiMemory.is_active.is_(True)).order_by(AiMemory.id.desc()).limit(120)]
-        alias_text = "\n".join([params.get("text", "")] + mem_lines)
+        # AI 记忆里的商品别名一并参与归类（本次填写的放最前，冲突时以本次为准）
+        alias_text = "\n".join([params.get("text", "")] + _memory_alias_lines(db))
         # 始终带上「仅系统」行，由前端开关决定是否显示
         result = _build_reconciliation(
             doc_rows, alias_text, db,
