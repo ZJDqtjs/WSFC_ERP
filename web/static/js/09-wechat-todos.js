@@ -99,34 +99,93 @@ function wxOpenTodo(id) {
   renderWxTodos();
 }
 
+const WX_CAT_OPTS = ["包材", "库存商品", "订单商品", "人工"];
+const wxCatLabel = (c) => ({ pack: "包材", packaging: "包材", stock: "库存商品", order: "订单商品", labor: "人工" }[c] || c || "包材");
+
+function wxProdOpts(prods, selectedPid) {
+  const opts = [`<option value="0" ${!selectedPid ? "selected" : ""}>🆕 新建商品（按名称）</option>`];
+  (prods || []).forEach((p) => {
+    opts.push(`<option value="${p.id}" ${Number(p.id) === Number(selectedPid) ? "selected" : ""}>${esc(p.name)}（${esc(p.base_unit || "个")}）</option>`);
+  });
+  return opts.join("");
+}
+
+function wxLineRow(ln, prods, readonly, fallbackDate) {
+  const dis = readonly ? "disabled" : "";
+  return `
+    <tr class="wx-line-row">
+      <td><select class="wx-ln-pid" ${dis}>${wxProdOpts(prods, ln.product_id || 0)}</select></td>
+      <td><input class="wx-ln-name" value="${esc(ln.product_name || ln.raw_name || "")}" placeholder="商品名称" ${dis} /></td>
+      <td><select class="wx-ln-cat" ${dis}>${WX_CAT_OPTS.map((c) => `<option value="${c}" ${wxCatLabel(ln.category) === c ? "selected" : ""}>${c}</option>`).join("")}</select></td>
+      <td><input type="number" step="any" class="wx-ln-qty" value="${ln.quantity ?? ""}" ${dis} /></td>
+      <td><input class="wx-ln-unit" value="${esc(ln.unit || "个")}" ${dis} /></td>
+      <td>
+        <input type="number" step="any" class="wx-ln-price" value="${ln.unit_price ?? 0}" ${dis} />
+        ${ln.price_from_history ? '<span class="wx-hint">历史价</span>' : ""}
+      </td>
+      <td><input type="date" class="wx-ln-date" value="${esc(ln.date || fallbackDate || "")}" ${dis} /></td>
+      <td>${readonly ? "" : `<button class="wx-x" title="删除此行" onclick="this.closest('tr').remove()">✕</button>`}</td>
+    </tr>`;
+}
+
+// 将 "[09:21] 作者：内容" 的聊天摘要解析成气泡
+function wxChatHtml(summary) {
+  const lines = String(summary || "").split(/\r?\n/).filter((s) => s.trim());
+  if (!lines.length) return "";
+  const items = lines.map((raw) => {
+    const m = raw.match(/^\s*\[([^\]]+)\]\s*(?:([^：:]{1,20})[：:])?\s*(.*)$/);
+    if (!m) return `<div class="wx-msg"><div class="wx-msg-body">${esc(raw)}</div></div>`;
+    const who = m[2] || "";
+    return `<div class="wx-msg">
+      <div class="wx-avatar">${esc((who || "群").slice(0, 1))}</div>
+      <div class="wx-msg-main">
+        <div class="wx-msg-meta">${esc(who)}<span>${esc(m[1])}</span></div>
+        <div class="wx-msg-body">${esc(m[3])}</div>
+      </div></div>`;
+  }).join("");
+  return `<div class="wx-sec"><div class="wx-sec-title">💬 群聊原文</div><div class="wx-chat">${items}</div></div>`;
+}
+
+function wxTimeShort(s) {
+  return String(s || "").replace(/^\d{4}-/, "").slice(0, 11);
+}
+
 async function renderWxTodos() {
   const box = $("evaWxList");
   const batchBox = $("evaWxBatches");
   if (!box) return;
 
+  // 状态分段上的数量角标
+  const pendSeg = document.querySelector('#wxStatusSeg [data-status="pending"]');
+  if (pendSeg) pendSeg.innerHTML = `待处理${WX_PENDING_N ? `<span class="wx-count">${WX_PENDING_N}</span>` : ""}`;
+
   if (!WX_TODOS.length) {
     const emptyMap = {
-      pending: "暂无待处理的微信群入库待办 🎉　群里出现送货/到货/票据信息后会自动出现在这里。",
-      confirmed: "暂无已入库的微信群待办记录。",
-      ignored: "暂无已忽略的微信群待办记录。",
+      pending: ["🎉", "全部处理完啦", "群里出现送货 / 到货 / 票据信息后，会自动识别并出现在这里。"],
+      confirmed: ["📦", "暂无已入库记录", "确认入库的待办会归档在这里。"],
+      ignored: ["🗂️", "暂无已忽略记录", "被忽略的待办可在这里恢复。"],
     };
-    box.innerHTML = `<div class="empty">${emptyMap[WX_STATUS_FILTER] || "暂无记录"}</div>`;
+    const e = emptyMap[WX_STATUS_FILTER] || ["📭", "暂无记录", ""];
+    box.innerHTML = `<div class="wx-empty"><div class="wx-empty-ic">${e[0]}</div><div class="wx-empty-t">${e[1]}</div><div class="wx-empty-s">${e[2]}</div></div>`;
   } else {
-    let active = WX_TODOS.find((t) => t.id === WX_ACTIVE_ID) || WX_TODOS[0];
+    const active = WX_TODOS.find((t) => t.id === WX_ACTIVE_ID) || WX_TODOS[0];
     WX_ACTIVE_ID = active.id;
     const prods = await wxEnsureProducts(active.warehouse_key);
 
-    const btns = WX_TODOS.map((t) => {
-      const isAct = t.id === active.id;
+    const cards = WX_TODOS.map((t) => {
       const linesN = (t.draft?.lines || []).length;
       const attN = (t.attachments || []).filter((a) => a.valid).length;
-      const label = `[${t.warehouse_name || t.warehouse_key}] ${t.title || t.group_name} (${linesN}项${attN ? `·${attN}图` : ""})`;
-      return `<button class="btn sm ${isAct ? "" : "secondary"}" onclick="wxOpenTodo(${t.id})">${esc(label)}</button>`;
+      return `<button class="wx-card ${t.id === active.id ? "active" : ""}" onclick="wxOpenTodo(${t.id})">
+        <div class="wx-card-top">
+          <span class="wx-wh">${esc(t.warehouse_name || t.warehouse_key || "未分仓")}</span>
+          <span class="wx-card-time">${esc(wxTimeShort(t.created_at))}</span>
+        </div>
+        <div class="wx-card-title">${esc(t.title || t.group_name || "未命名")}</div>
+        <div class="wx-card-meta"><span>📋 ${linesN} 项</span>${attN ? `<span>🖼 ${attN} 图</span>` : ""}<span class="wx-card-grp">${esc(t.group_name || "")}</span></div>
+      </button>`;
     }).join("");
 
-    box.innerHTML =
-      `<div class="eva-btn-row" style="margin-bottom:12px;">${btns}</div>` +
-      wxRenderDetail(active, prods);
+    box.innerHTML = `<div class="wx-layout"><aside class="wx-list">${cards}</aside><section class="wx-detail">${wxRenderDetail(active, prods)}</section></div>`;
   }
 
   if (batchBox) {
@@ -134,11 +193,11 @@ async function renderWxTodos() {
       batchBox.innerHTML = `<div class="muted">暂无推送记录</div>`;
     } else {
       const stMap = {
-        todo_created: '<span class="badge" style="background:var(--primary-light);color:var(--primary);">已建待办</span>',
-        ignored: '<span class="badge">已忽略</span>',
-        processing: '<span class="badge">识别中</span>',
-        queued: '<span class="badge">排队中</span>',
-        error: '<span class="badge" style="background:#fee2e2;color:#b91c1c;">失败</span>',
+        todo_created: '<span class="wx-pill ok">已建待办</span>',
+        ignored: '<span class="wx-pill">已忽略</span>',
+        processing: '<span class="wx-pill info">识别中</span>',
+        queued: '<span class="wx-pill info">排队中</span>',
+        error: '<span class="wx-pill err">失败</span>',
       };
       batchBox.innerHTML = `<div class="table-wrap"><table class="table">
         <thead><tr><th>时间</th><th>群名</th><th>消息/图片</th><th>状态</th><th>AI 说明</th><th>操作</th></tr></thead>
@@ -159,121 +218,86 @@ function wxRenderDetail(t, prods) {
   const lines = Array.isArray(d.lines) ? d.lines : [];
   const atts = Array.isArray(t.attachments) ? t.attachments : [];
   const readonly = t.status === "confirmed";
+  const dis = readonly ? "disabled" : "";
+  const dateVal = d.date || new Date().toISOString().slice(0, 10);
 
   const whOpts = (WX_WAREHOUSES || []).map((w) =>
     `<option value="${esc(w.key)}" ${w.key === t.warehouse_key ? "selected" : ""}>${esc(w.name)}</option>`
   ).join("");
 
-  const prodOptsHtml = (selectedPid) => {
-    const opts = [`<option value="0" ${!selectedPid ? "selected" : ""}>🆕 新建商品（按右侧名称）</option>`];
-    (prods || []).forEach((p) => {
-      opts.push(`<option value="${p.id}" ${Number(p.id) === Number(selectedPid) ? "selected" : ""}>${esc(p.name)}（${esc(p.base_unit || "个")}）</option>`);
-    });
-    return opts.join("");
-  };
-
   const attHtml = atts.length ? `
-    <div style="margin:12px 0;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-soft,rgba(0,0,0,0.02));">
-      <div style="font-weight:600;margin-bottom:8px;">📎 群内图片（已由 AI 自动勾选有效票据作为入库附件，点击图片可放大）</div>
-      <div style="display:flex;flex-wrap:wrap;gap:12px;">
+    <div class="wx-sec">
+      <div class="wx-sec-title">📎 群内图片 <small>AI 已自动勾选有效票据作为入库附件，点击图片放大</small></div>
+      <div class="wx-atts">
         ${atts.map((a, idx) => `
-          <div style="width:150px;border:1px solid ${a.valid ? "var(--primary,#2563eb)" : "var(--border)"};border-radius:8px;padding:6px;background:var(--card,#fff);">
-            <img src="${esc(routePath(a.url))}" alt="群图片" style="width:100%;height:96px;object-fit:cover;border-radius:4px;cursor:zoom-in;"
-              onclick="wxPreviewAtt(${t.id}, ${idx})" />
-            <label style="display:flex;align-items:center;gap:4px;margin-top:6px;font-size:12px;cursor:pointer;">
-              <input type="checkbox" class="wx-att-chk" data-url="${esc(a.url)}" ${a.valid ? "checked" : ""} ${readonly ? "disabled" : ""} />
-              <span>${a.valid ? "✅ 有效票据" : "⚪ 非票据"}</span>
-            </label>
-            <div class="muted" style="font-size:11px;line-height:1.3;margin-top:2px;">${esc(a.reason || "")}</div>
-          </div>
-        `).join("")}
+          <label class="wx-att ${a.valid ? "valid" : ""}">
+            <img src="${esc(routePath(a.url))}" alt="群图片" onclick="event.preventDefault();wxPreviewAtt(${t.id}, ${idx})" />
+            <div class="wx-att-foot">
+              <input type="checkbox" class="wx-att-chk" data-url="${esc(a.url)}" ${a.valid ? "checked" : ""} ${dis} />
+              <span>${a.valid ? "有效票据" : "非票据"}</span>
+            </div>
+            ${a.reason ? `<div class="wx-att-reason">${esc(a.reason)}</div>` : ""}
+          </label>`).join("")}
       </div>
     </div>` : "";
 
-  const catLabel = (c) => ({ pack: "包材", packaging: "包材", stock: "库存商品", order: "订单商品", labor: "人工" }[c] || c || "包材");
-  const linesHtml = lines.map((ln, idx) => `
-    <tr class="wx-line-row">
-      <td>
-        <select class="wx-ln-pid" style="min-width:160px;" ${readonly ? "disabled" : ""}>${prodOptsHtml(ln.product_id || 0)}</select>
-      </td>
-      <td>
-        <input class="wx-ln-name" value="${esc(ln.product_name || ln.raw_name || "")}" placeholder="商品名称" style="width:140px;" ${readonly ? "disabled" : ""} />
-      </td>
-      <td>
-        <select class="wx-ln-cat" style="width:90px;" ${readonly ? "disabled" : ""}>
-          ${["包材", "库存商品", "订单商品", "人工"].map((c) => `<option value="${c}" ${catLabel(ln.category) === c ? "selected" : ""}>${c}</option>`).join("")}
-        </select>
-      </td>
-      <td><input type="number" step="any" class="wx-ln-qty" value="${ln.quantity ?? ""}" style="width:86px;" ${readonly ? "disabled" : ""} /></td>
-      <td><input class="wx-ln-unit" value="${esc(ln.unit || "个")}" style="width:62px;" ${readonly ? "disabled" : ""} /></td>
-      <td>
-        <input type="number" step="any" class="wx-ln-price" value="${ln.unit_price ?? 0}" style="width:86px;" ${readonly ? "disabled" : ""} />
-        ${ln.price_from_history ? '<div class="muted" style="font-size:11px;">历史价</div>' : ""}
-      </td>
-      <td><input type="date" class="wx-ln-date" value="${esc(ln.date || d.date || "")}" style="width:130px;" ${readonly ? "disabled" : ""} /></td>
-      <td>${readonly ? "" : `<button class="btn sm ghost" onclick="this.closest('tr').remove()">✕</button>`}</td>
-    </tr>
-  `).join("");
+  const insights = [
+    t.warehouse_reason ? `<div class="wx-insight"><b>自动分仓</b>${esc(t.warehouse_reason)}</div>` : "",
+    t.ai_reason ? `<div class="wx-insight"><b>AI 判断</b>${esc(t.ai_reason)}</div>` : "",
+  ].join("");
+
+  const footer = readonly
+    ? `<span class="wx-pill ok">✓ 已确认入库 · 单号 ${(t.confirmed_inbound_ids || []).join(", ")} · ${esc(t.confirmed_by || "")} · ${esc(t.confirmed_at || "")}</span>`
+    : `
+      <button class="btn sm secondary" onclick="wxAddEmptyLine(${t.id})">＋ 新增一行</button>
+      <div class="grow"></div>
+      ${t.status === "ignored"
+        ? `<button class="btn secondary" onclick="wxReopenTodo(${t.id})">恢复为待处理</button>`
+        : `<button class="btn ghost" onclick="wxIgnoreTodo(${t.id})">忽略</button>`}
+      <button class="btn green" onclick="wxConfirmTodo(${t.id})"><svg class="ic"><use href="#i-check"/></svg> 确认入库到所选分仓</button>`;
 
   return `
-    <div style="border:1px solid var(--border);border-radius:10px;padding:14px;">
-      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:10px;">
-        <span class="badge" style="background:var(--primary-light);color:var(--primary);">群：${esc(t.group_name)}</span>
-        <span class="muted">识别时间：${esc(t.created_at || "")}</span>
-        ${t.warehouse_reason ? `<span class="muted">· 自动分仓依据：${esc(t.warehouse_reason)}</span>` : ""}
-        ${t.ai_reason ? `<span class="muted">· AI 判断：${esc(t.ai_reason)}</span>` : ""}
+    <header class="wx-head">
+      <div class="wx-head-main">
+        <h4>${esc(t.title || t.group_name || "微信群待办")}</h4>
+        <div class="wx-head-sub"><span class="wx-wh">${esc(t.warehouse_name || t.warehouse_key || "")}</span>
+          <span>群：${esc(t.group_name || "")}</span><span>识别于 ${esc(t.created_at || "")}</span></div>
       </div>
+    </header>
+    ${insights ? `<div class="wx-insights">${insights}</div>` : ""}
+    ${wxChatHtml(t.summary)}
 
-      ${t.summary ? `<pre style="margin:0 0 12px;padding:8px 10px;border-radius:6px;background:var(--bg-soft,rgba(0,0,0,0.03));font-size:12px;white-space:pre-wrap;max-height:140px;overflow:auto;">${esc(t.summary)}</pre>` : ""}
-
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:10px;">
-        <div class="field"><label>入库分仓（自动分仓，可改）</label>
-          <select id="wxWhKey" onchange="wxChangeWarehouse(${t.id}, this.value)" ${readonly ? "disabled" : ""}>${whOpts}</select>
-        </div>
-        <div class="field"><label>入库日期</label>
-          <input type="date" id="wxDate" value="${esc(d.date || new Date().toISOString().slice(0, 10))}" ${readonly ? "disabled" : ""} />
-        </div>
-        <div class="field"><label>供应商</label>
-          <input id="wxSupplier" value="${esc(d.supplier || "")}" placeholder="如：颜岩" ${readonly ? "disabled" : ""} />
-        </div>
+    <div class="wx-sec">
+      <div class="wx-sec-title">🧾 入库信息</div>
+      <div class="wx-form">
+        <div class="field"><label>入库分仓（可改）</label>
+          <select id="wxWhKey" onchange="wxChangeWarehouse(${t.id}, this.value)" ${dis}>${whOpts}</select></div>
+        <div class="field"><label>入库日期</label><input type="date" id="wxDate" value="${esc(dateVal)}" ${dis} /></div>
+        <div class="field"><label>供应商</label><input id="wxSupplier" value="${esc(d.supplier || "")}" placeholder="如：颜岩" ${dis} /></div>
         <div class="field"><label>付款状态</label>
-          <select id="wxPayStatus" ${readonly ? "disabled" : ""}>
+          <select id="wxPayStatus" ${dis}>
             <option value="paid" ${(d.pay_status || "paid") === "paid" ? "selected" : ""}>已付款</option>
             <option value="unpaid" ${d.pay_status === "unpaid" ? "selected" : ""}>待付款（赊欠/月结）</option>
             <option value="partial" ${d.pay_status === "partial" ? "selected" : ""}>部分付款</option>
-          </select>
-        </div>
-        <div class="field"><label>运费</label>
-          <input type="number" step="any" id="wxFreight" value="${d.freight || 0}" ${readonly ? "disabled" : ""} />
-        </div>
-        <div class="field"><label>备注</label>
-          <input id="wxRemark" value="${esc(d.remark || "")}" placeholder="选填，确认时会自动附上勾选的票据图片" ${readonly ? "disabled" : ""} />
-        </div>
-      </div>
-
-      ${attHtml}
-
-      <div class="table-wrap" style="margin-top:8px;">
-        <table class="table">
-          <thead><tr><th>匹配本仓商品</th><th>商品名（新建时用）</th><th>分类</th><th>数量</th><th>单位</th><th>单价(元)</th><th>日期</th><th></th></tr></thead>
-          <tbody id="wxLinesBody">${linesHtml}</tbody>
-        </table>
-      </div>
-
-      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center;">
-        ${readonly ? `
-          <span class="badge" style="background:#dcfce7;color:#166534;">已确认入库（单号 ID: ${(t.confirmed_inbound_ids || []).join(", ")} · ${esc(t.confirmed_by || "")} · ${esc(t.confirmed_at || "")}）</span>
-        ` : `
-          <button class="btn sm secondary" onclick="wxAddEmptyLine(${t.id})">＋ 新增一行</button>
-          <div class="grow"></div>
-          ${t.status === "ignored"
-            ? `<button class="btn sm secondary" onclick="wxReopenTodo(${t.id})">恢复为待处理</button>`
-            : `<button class="btn sm ghost" onclick="wxIgnoreTodo(${t.id})">忽略这条</button>`}
-          <button class="btn green" onclick="wxConfirmTodo(${t.id})"><svg class="ic"><use href="#i-check"/></svg> 确认入库到所选分仓</button>
-        `}
+          </select></div>
+        <div class="field"><label>运费（元）</label><input type="number" step="any" id="wxFreight" value="${d.freight || 0}" ${dis} /></div>
+        <div class="field wide"><label>备注</label><input id="wxRemark" value="${esc(d.remark || "")}" placeholder="选填，确认时会自动附上勾选的票据图片" ${dis} /></div>
       </div>
     </div>
-  `;
+
+    ${attHtml}
+
+    <div class="wx-sec">
+      <div class="wx-sec-title">📦 入库明细 <small>${lines.length} 项</small></div>
+      <div class="wx-lines">
+        <table>
+          <thead><tr><th>匹配本仓商品</th><th>商品名（新建时用）</th><th>分类</th><th>数量</th><th>单位</th><th>单价(元)</th><th>日期</th><th></th></tr></thead>
+          <tbody id="wxLinesBody">${lines.map((ln) => wxLineRow(ln, prods, readonly, d.date)).join("")}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <footer class="wx-foot">${footer}</footer>`;
 }
 
 async function wxAddEmptyLine(todoId) {
@@ -282,22 +306,9 @@ async function wxAddEmptyLine(todoId) {
   const prods = await wxEnsureProducts(t.warehouse_key);
   const tbody = $("wxLinesBody");
   if (!tbody) return;
-  const opts = [`<option value="0" selected>🆕 新建商品（按右侧名称）</option>`]
-    .concat(prods.map((p) => `<option value="${p.id}">${esc(p.name)}（${esc(p.base_unit || "个")}）</option>`))
-    .join("");
-  const tr = document.createElement("tr");
-  tr.className = "wx-line-row";
-  tr.innerHTML = `
-    <td><select class="wx-ln-pid" style="min-width:160px;">${opts}</select></td>
-    <td><input class="wx-ln-name" value="" placeholder="商品名称" style="width:140px;" /></td>
-    <td><select class="wx-ln-cat" style="width:90px;"><option value="包材" selected>包材</option><option value="库存商品">库存商品</option><option value="订单商品">订单商品</option><option value="人工">人工</option></select></td>
-    <td><input type="number" step="any" class="wx-ln-qty" value="1" style="width:86px;" /></td>
-    <td><input class="wx-ln-unit" value="个" style="width:62px;" /></td>
-    <td><input type="number" step="any" class="wx-ln-price" value="0" style="width:86px;" /></td>
-    <td><input type="date" class="wx-ln-date" value="${esc($("wxDate")?.value || "")}" style="width:130px;" /></td>
-    <td><button class="btn sm ghost" onclick="this.closest('tr').remove()">✕</button></td>`;
-  tbody.appendChild(tr);
+  tbody.insertAdjacentHTML("beforeend", wxLineRow({ quantity: 1, unit: "个", unit_price: 0 }, prods, false, $("wxDate")?.value || ""));
 }
+
 
 async function wxChangeWarehouse(todoId, newWhKey) {
   try {
