@@ -1602,3 +1602,41 @@ tr.draft-off { opacity: 0.45; }
 .wx-empty-ic { font-size:40px; margin-bottom:8px; }
 .wx-empty-t { font-size:15px; font-weight:600; }
 .wx-empty-s { font-size:12.5px; color:var(--muted); margin-top:4px; }
+
+.wx-list { gap:10px; }
+.wx-group { border:1px solid var(--border); border-radius:var(--radius-lg); background:var(--bg-soft); overflow:hidden; }
+.wx-group-head { width:100%; display:flex; align-items:center; gap:8px; padding:9px 12px; border:0; background:transparent; cursor:pointer; font:inherit; color:var(--text); text-align:left; }
+.wx-group-head:hover { background:var(--bg-subtle); }
+.wx-group-arrow { font-size:11px; color:var(--muted); transition:transform var(--transition); }
+.wx-group.open .wx-group-arrow { transform:rotate(90deg); }
+.wx-group-name { flex:1; min-width:0; font-size:13px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.wx-group-n { min-width:20px; height:20px; padding:0 6px; border-radius:10px; background:var(--primary); color:#fff; font-size:11.5px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; }
+.wx-group-sub { padding:0 12px 8px 31px; font-size:11.5px; color:var(--text-muted); }
+.wx-group-body { display:flex; flex-direction:column; gap:6px; padding:0 8px; }
+.wx-group.open .wx-group-body { padding-bottom:8px; }
+.wx-grp-chip { padding:2px 10px; border-radius:999px; background:var(--indigo); color:#fff; font-weight:600; }
+.wx-msg-body { max-width:100%; overflow:hidden; display:-webkit-box; -webkit-line-clamp:4; -webkit-box-orient:vertical; }
+/* —— 微信式会话列表 —— */
+.wx-layout { grid-template-columns: 290px minmax(0,1fr); }
+.wx-list { gap:0; padding:0; background:var(--card); border:1px solid var(--border); border-radius:var(--radius-lg); overflow:auto; }
+.wx-chat-item { display:flex; gap:11px; width:100%; padding:11px 12px; border:0; border-bottom:1px solid var(--border-light); background:transparent; cursor:pointer; text-align:left; font:inherit; color:var(--text); transition:var(--transition); }
+.wx-chat-item:hover { background:var(--bg-soft); }
+.wx-chat-item.active { background:var(--primary-light); box-shadow:inset 3px 0 0 var(--primary); }
+.wx-gav { flex:none; width:42px; height:42px; border-radius:10px; color:#fff; display:flex; align-items:center; justify-content:center; font-size:18px; font-weight:600; }
+.wx-gav.lg { width:40px; height:40px; }
+.wx-chat-main { flex:1; min-width:0; display:flex; flex-direction:column; gap:3px; }
+.wx-chat-row { display:flex; align-items:center; gap:8px; justify-content:space-between; min-width:0; }
+.wx-chat-name { font-size:14px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.wx-chat-prev { font-size:12.5px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+.wx-chat-wh { font-size:11px; color:var(--text-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.wx-unread { flex:none; min-width:18px; height:18px; padding:0 5px; border-radius:9px; background:var(--red); color:#fff; font-size:11px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; }
+.wx-chat-cnt { flex:none; font-size:11.5px; color:var(--text-muted); }
+.wx-conv-head { display:flex; align-items:center; gap:12px; padding:12px 20px; border-bottom:1px solid var(--border); background:var(--card); }
+.wx-conv-name { font-size:15px; font-weight:700; }
+.wx-conv-sub { font-size:12px; color:var(--muted); margin-top:2px; }
+.wx-tabs { display:flex; gap:8px; padding:10px 20px; overflow-x:auto; border-bottom:1px solid var(--border-light); background:var(--bg-soft); }
+.wx-tab { flex:none; display:flex; align-items:center; gap:8px; max-width:300px; padding:6px 11px; border:1px solid var(--border); border-radius:999px; background:var(--card); cursor:pointer; font:inherit; font-size:12.5px; color:var(--text); }
+.wx-tab:hover { border-color:var(--primary); }
+.wx-tab.active { border-color:var(--primary); background:var(--primary-light); font-weight:600; }
+.wx-tab-t { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.wx-tab-n { color:var(--muted); font-size:11.5px; }

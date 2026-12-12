@@ -94,6 +94,18 @@ async function refreshWxTodos(forceRender, silent) {
   }
 }
 
+const WX_COLLAPSED = new Set();
+function wxToggleGroup(g) {
+  if (WX_COLLAPSED.has(g)) WX_COLLAPSED.delete(g); else WX_COLLAPSED.add(g);
+  renderWxTodos();
+}
+
+function wxOpenGroup(g) {
+  const t = WX_TODOS.find((x) => (x.group_name || "未知群聊") === g);
+  if (t) WX_ACTIVE_ID = t.id;
+  renderWxTodos();
+}
+
 function wxOpenTodo(id) {
   WX_ACTIVE_ID = Number(id) || 0;
   renderWxTodos();
@@ -168,24 +180,46 @@ async function renderWxTodos() {
     const e = emptyMap[WX_STATUS_FILTER] || ["📭", "暂无记录", ""];
     box.innerHTML = `<div class="wx-empty"><div class="wx-empty-ic">${e[0]}</div><div class="wx-empty-t">${e[1]}</div><div class="wx-empty-s">${e[2]}</div></div>`;
   } else {
-    const active = WX_TODOS.find((t) => t.id === WX_ACTIVE_ID) || WX_TODOS[0];
+    let active = WX_TODOS.find((t) => t.id === WX_ACTIVE_ID) || WX_TODOS[0];
     WX_ACTIVE_ID = active.id;
     const prods = await wxEnsureProducts(active.warehouse_key);
 
-    const cards = WX_TODOS.map((t) => {
-      const linesN = (t.draft?.lines || []).length;
-      const attN = (t.attachments || []).filter((a) => a.valid).length;
-      return `<button class="wx-card ${t.id === active.id ? "active" : ""}" onclick="wxOpenTodo(${t.id})">
-        <div class="wx-card-top">
-          <span class="wx-wh">${esc(t.warehouse_name || t.warehouse_key || "未分仓")}</span>
-          <span class="wx-card-time">${esc(wxTimeShort(t.created_at))}</span>
+    // 按群聊分组（会话列表）
+    const groups = new Map();
+    WX_TODOS.forEach((t) => {
+      const g = t.group_name || "未知群聊";
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(t);
+    });
+    const activeGroup = active.group_name || "未知群聊";
+    const hue = (s) => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
+    const avatar = (g, cls = "") => `<div class="wx-gav ${cls}" style="background:hsl(${hue(g)},55%,52%)">${esc(Array.from(g)[0] || "群")}</div>`;
+
+    const chats = Array.from(groups.entries()).map(([g, items]) => {
+      const latest = items.slice().sort((x, y) => String(y.created_at).localeCompare(String(x.created_at)))[0];
+      const whs = Array.from(new Set(items.map((t) => t.warehouse_name || t.warehouse_key).filter(Boolean)));
+      return `<button class="wx-chat-item ${g === activeGroup ? "active" : ""}" onclick="wxOpenGroup(decodeURIComponent('${encodeURIComponent(g)}'))">
+        ${avatar(g)}
+        <div class="wx-chat-main">
+          <div class="wx-chat-row"><span class="wx-chat-name" title="${esc(g)}">${esc(g)}</span><span class="wx-card-time">${esc(wxTimeShort(latest.created_at))}</span></div>
+          <div class="wx-chat-row"><span class="wx-chat-prev">${esc(latest.title || "")}</span>${WX_STATUS_FILTER === "pending" ? `<span class="wx-unread">${items.length}</span>` : `<span class="wx-chat-cnt">${items.length}条</span>`}</div>
+          ${whs.length ? `<div class="wx-chat-wh">${esc(whs.join(" · "))}</div>` : ""}
         </div>
-        <div class="wx-card-title">${esc(t.title || t.group_name || "未命名")}</div>
-        <div class="wx-card-meta"><span>📋 ${linesN} 项</span>${attN ? `<span>🖼 ${attN} 图</span>` : ""}<span class="wx-card-grp">${esc(t.group_name || "")}</span></div>
       </button>`;
     }).join("");
 
-    box.innerHTML = `<div class="wx-layout"><aside class="wx-list">${cards}</aside><section class="wx-detail">${wxRenderDetail(active, prods)}</section></div>`;
+    const groupTodos = groups.get(activeGroup) || [active];
+    const tabs = groupTodos.length > 1 ? `<div class="wx-tabs">${groupTodos.map((t) => {
+      const n = (t.draft?.lines || []).length;
+      return `<button class="wx-tab ${t.id === active.id ? "active" : ""}" onclick="wxOpenTodo(${t.id})"><span class="wx-wh">${esc(t.warehouse_name || t.warehouse_key || "未分仓")}</span><span class="wx-tab-t">${esc(t.title || "未命名")}</span><span class="wx-tab-n">${n}项</span></button>`;
+    }).join("")}</div>` : "";
+
+    box.innerHTML = `<div class="wx-layout"><aside class="wx-list">${chats}</aside>
+      <section class="wx-detail">
+        <div class="wx-conv-head">${avatar(activeGroup, "lg")}<div><div class="wx-conv-name">${esc(activeGroup)}</div><div class="wx-conv-sub">${groupTodos.length} 条${WX_STATUS_FILTER === "pending" ? "待处理" : ""}待办</div></div></div>
+        ${tabs}
+        ${wxRenderDetail(active, prods)}
+      </section></div>`;
   }
 
   if (batchBox) {
@@ -261,7 +295,7 @@ function wxRenderDetail(t, prods) {
       <div class="wx-head-main">
         <h4>${esc(t.title || t.group_name || "微信群待办")}</h4>
         <div class="wx-head-sub"><span class="wx-wh">${esc(t.warehouse_name || t.warehouse_key || "")}</span>
-          <span>群：${esc(t.group_name || "")}</span><span>识别于 ${esc(t.created_at || "")}</span></div>
+          <span>识别于 ${esc(t.created_at || "")}</span></div>
       </div>
     </header>
     ${insights ? `<div class="wx-insights">${insights}</div>` : ""}
