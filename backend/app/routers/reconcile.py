@@ -583,3 +583,179 @@ async def reconcile_dropship(
         raise HTTPException(400, "未从文件中提取到商品明细，请检查表头或图片清晰度")
     include_sys = str(include_only_system).strip().lower() in ("1", "true", "yes", "on")
     return _build_reconciliation(doc_rows, text, db, date_from, date_to, include_only_system=include_sys)
+
+
+# ---------------------------------------------------------------------------
+# 后台任务：上传后立即返回，提取 + 比对放线程里跑，结果落库，页面可随时回来查看
+# ---------------------------------------------------------------------------
+import json as _json
+import threading
+from pathlib import Path
+
+from fastapi.responses import FileResponse
+
+from ..database import DATA_DIR, get_current_key, get_sessionmaker
+from ..models import ReconcileJob
+
+_RC_DIR = DATA_DIR / "reconcile"
+_STALE_MINUTES = 15  # 处理中超过这个时间视为中断（服务重启等）
+
+
+def _job_brief(j: ReconcileJob) -> dict:
+    try:
+        summary = _json.loads(j.summary_json) if j.summary_json else {}
+    except Exception:
+        summary = {}
+    try:
+        params = _json.loads(j.params_json or "{}")
+    except Exception:
+        params = {}
+    return {
+        "id": j.id,
+        "filename": j.filename,
+        "status": j.status,
+        "error": j.error or "",
+        "created_by": j.created_by,
+        "created_at": j.created_at.strftime("%Y-%m-%d %H:%M:%S") if j.created_at else "",
+        "finished_at": j.finished_at.strftime("%Y-%m-%d %H:%M:%S") if j.finished_at else "",
+        "summary": summary,
+        "date_from": params.get("date_from", ""),
+        "date_to": params.get("date_to", ""),
+    }
+
+
+def _run_job(wh_key: str, job_id: int) -> None:
+    """线程入口：提取单据（已有 doc_rows 则复用）→ 比对 → 落库。"""
+    db = get_sessionmaker(wh_key)()
+    try:
+        job = db.get(ReconcileJob, job_id)
+        if not job:
+            return
+        job.status = "processing"
+        job.error = ""
+        db.commit()
+        params = _json.loads(job.params_json or "{}")
+        if job.doc_rows_json:
+            doc_rows = _json.loads(job.doc_rows_json)
+        else:
+            data = Path(job.file_path).read_bytes()
+            name = job.filename or ""
+            if re.search(r"\.(png|jpg|jpeg|gif|webp|bmp)$", name.lower()):
+                doc_rows = _read_image(data, name, params.get("text", ""))
+            else:
+                doc_rows = _read_excel(data, name)
+            if not doc_rows:
+                raise ValueError("未从文件中提取到商品明细，请检查表头或图片清晰度")
+            job.doc_rows_json = _json.dumps(doc_rows, ensure_ascii=False)
+            db.commit()
+        # 始终带上「仅系统」行，由前端开关决定是否显示
+        result = _build_reconciliation(
+            doc_rows, params.get("text", ""), db,
+            params.get("date_from", ""), params.get("date_to", ""), include_only_system=True,
+        )
+        job.result_json = _json.dumps(result, ensure_ascii=False)
+        job.summary_json = _json.dumps(result["summary"], ensure_ascii=False)
+        job.status = "done"
+        job.finished_at = datetime.now()
+        db.commit()
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        job = db.get(ReconcileJob, job_id)
+        if job:
+            job.status = "failed"
+            job.error = (getattr(e, "detail", None) or str(e) or "核对失败")[:500]
+            job.finished_at = datetime.now()
+            db.commit()
+    finally:
+        db.close()
+
+
+@router.post("/dropship/jobs")
+async def create_job(
+    file: UploadFile = File(...),
+    text: str = Form(""),
+    date_from: str = Form(""),
+    date_to: str = Form(""),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "未读取到文件内容")
+    filename = file.filename or "单据"
+    job = ReconcileJob(
+        filename=filename, status="pending", created_by=user.name or user.username,
+        params_json=_json.dumps({"text": text, "date_from": date_from, "date_to": date_to}, ensure_ascii=False),
+    )
+    db.add(job)
+    db.commit()
+    _RC_DIR.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^\w.\-\u4e00-\u9fff]", "_", filename)[-80:]
+    path = _RC_DIR / f"{get_current_key()}_{job.id}_{safe}"
+    path.write_bytes(data)
+    job.file_path = str(path)
+    db.commit()
+    threading.Thread(target=_run_job, args=(get_current_key(), job.id), daemon=True).start()
+    return {"ok": True, "id": job.id}
+
+
+@router.get("/dropship/jobs")
+def list_jobs(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    jobs = list(db.execute(select(ReconcileJob).order_by(ReconcileJob.id.desc()).limit(50)).scalars())
+    now = datetime.now()
+    dirty = False
+    for j in jobs:
+        if j.status in ("pending", "processing") and j.created_at and now - j.created_at > timedelta(minutes=_STALE_MINUTES):
+            j.status, j.error, j.finished_at = "failed", "任务中断（服务重启或超时），请点「重新核对」", now
+            dirty = True
+    if dirty:
+        db.commit()
+    return {"jobs": [_job_brief(j) for j in jobs]}
+
+
+@router.get("/dropship/jobs/{job_id}")
+def get_job(job_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    j = db.get(ReconcileJob, job_id)
+    if not j:
+        raise HTTPException(404, "任务不存在")
+    out = _job_brief(j)
+    out["result"] = _json.loads(j.result_json) if j.result_json else None
+    return out
+
+
+@router.post("/dropship/jobs/{job_id}/rerun")
+def rerun_job(job_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """重新核对：复用已提取的单据明细（不再调 AI），按最新的系统代发账单重算。"""
+    j = db.get(ReconcileJob, job_id)
+    if not j:
+        raise HTTPException(404, "任务不存在")
+    if j.status in ("pending", "processing"):
+        raise HTTPException(400, "任务仍在处理中")
+    j.status = "pending"
+    j.created_at = datetime.now()
+    db.commit()
+    threading.Thread(target=_run_job, args=(get_current_key(), j.id), daemon=True).start()
+    return {"ok": True}
+
+
+@router.get("/dropship/jobs/{job_id}/file")
+def job_file(job_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    j = db.get(ReconcileJob, job_id)
+    if not j or not j.file_path or not Path(j.file_path).exists():
+        raise HTTPException(404, "原始单据不存在")
+    return FileResponse(j.file_path, filename=j.filename)
+
+
+@router.delete("/dropship/jobs/{job_id}")
+def delete_job(job_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    j = db.get(ReconcileJob, job_id)
+    if not j:
+        return {"ok": True}
+    try:
+        if j.file_path:
+            Path(j.file_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+    db.delete(j)
+    db.commit()
+    return {"ok": True}
