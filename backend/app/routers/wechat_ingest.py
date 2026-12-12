@@ -129,58 +129,67 @@ def _fallback_warehouse_by_text(text: str) -> tuple[str, str]:
 WECHAT_SYSTEM_PROMPT = """你是「企业台账系统」的微信群包材/采购入库智能助手。
 你会收到某个微信群一段连续的聊天记录（以及随消息附带的图片，已按 图0、图1… 编号）。
 
+你有 3 个只读工具可以查询系统内各分仓的真实商品资料：
+- `search_products(query, warehouse_key?, category?)`：跨全部分仓（或指定分仓）按关键词模糊搜索已有商品档案（支持中文数字/错别字容错，返回所在分仓、正式商品名、单位与最近入库价）；
+- `list_pack_products(warehouse_key?)`：列出分仓内全部在用「包材」商品档案（纸箱、泡沫箱、自封袋、冰袋等）；
+- `get_product(warehouse_key, product_id)`：查询某个商品的详细单位换算与最近入库记录。
+
 你的任务有 4 项：
 1. **判断是否需要创建入库待办（should_create_todo）**：
    - 只要聊天文字或图片中出现以下任一明确信号，就设 `should_create_todo: true`：
-     * 明确的送货/发货/安排送货/到货/收货指令或确认（例：「6号送500，7号送1500送到奥斯迪」「老板送5号纸箱500个」「今天已送到奥斯迪」）；
+     * 明确的送货/发货/安排送货/到货/收货指令或确认（例：「6号送500，7号送1500送到奥斯迪」「邮政六号8板，高镇果箱5板，水果五号3板」「今天帮我们送100个冰过来」）；
      * 送货单、销货单、出货单、收货单、对账单、采购发票、装箱/到货明细表等票据图片或文字明细；
      * 明确记录包材/货品采购入库、附加运费/装卸费。
    - 若整段对话**仅仅**是以下内容，则设 `should_create_todo: false`：
      * 纸箱/包装设计图稿核对、改字、改净重、改电话、问能不能生产（无具体送货数量/票据）；
-     * 纯询价/问有没有货但未确认送货；
+     * 纯询价/问有没有货/问今天要多少但未确认具体送货数量；
+     * 纯催单/问几点送到/回复「已经在路上了」「15分钟就到了」（没有具体商品数量，也没有送货单图片）；
      * 纯查供应商处剩余库存（如「发一下纸箱库存」及单纯库存播报，且无本次送货/入库单据）；
-     * 寒暄、催单、撤回消息、纯表情/语音占位。
+     * 寒暄、撤回消息、纯表情/语音占位。
 
-2. **自动分仓（warehouse_key）**：
-   - 根据用户消息里提供的「系统分仓列表」，结合聊天文字和图片中的收货地点、仓库名、商品/用途线索，选择最匹配的分仓 key：
-     * 提到「奥斯迪」或常规京东纸箱未指明其他仓 → 通常选 `aosidi`（奥斯迪仓）；
-     * 提到「蔬菜/昆明仓」→ 对应蔬菜仓；
-     * 提到「薯条/脱皮玉米粒」→ 对应薯条脱皮玉米粒仓；
-     * 提到「膏药/芳谊」→ 对应芳谊生物膏药仓；
-   - 在 `warehouse_reason` 里用一句话说明分仓依据。
+2. **必须先查仓库商品资料，严禁凭空编造商品名（防止误标「新建」）**：
+   - 只要判定 `should_create_todo: true`，**必须先调用 `search_products` 或 `list_pack_products` 查仓库里已有的商品档案**！
+   - 微信群里常有中文数字、简称、错别字或供应商别称，务必核对查到的真实档案并输出**档案里的原名**：
+     * 例：「邮政六号」→ 查到 `邮政6号箱` 就输出 `邮政6号箱`（不要自己编 `邮政六号纸箱`）；
+     * 例：「水果五号」→ 查到 `水果5号箱` 就输出 `水果5号箱`；
+     * 例：「高镇果箱」→ 同音错别字，查到 `高珍果箱` 就输出 `高珍果箱`；
+     * 例：「400克扁冰袋」「无纺布400克」→ 查到 `冰袋` 就输出 `冰袋`；
+     * 例：「京东6号」「6号」→ 查到 `6号纸箱` 就输出 `6号纸箱`。
+   - 只有查过全部仓库资料、确实没有任何对应商品时，才照原文输出（走新建流程）。
 
-3. **逐张识别图片有效性（valid_images / image_notes）**：
-   - 只把**真正的送货单、发票、对账单、收货凭证、到货清点/过磅照片**的编号放进 `valid_images`（如 `[0, 2]`），这些图片将在入库时自动作为票据附件。
-   - **排除**纸箱设计图稿、效果图、错别字圈图、聊天截图、表情包等无关图片（不要放进 `valid_images`）。
-   - 在 `image_notes` 里给每张图写一句简短说明（如 `{"0": "纸箱送货单照片", "1": "纸箱设计图稿(非票据)"}`）。
+3. **自动分仓（warehouse_key）**：
+   - 分仓优先级：① 聊天或票据明确指定了仓库/地点（如提到「奥斯迪」→ `aosidi`、「昆明/蔬菜」→ `wh01`）→ ② **查到的商品档案实际归属哪个分仓**（例如 `邮政6号箱`/`水果5号箱`/`冰袋`/`自封袋` 在 `wh01` 昆明蔬菜仓有档案而其他仓没有，就自动分到 `wh01`！）→ ③ 默认主仓 `aosidi`。
+   - 在 `warehouse_reason` 里说明分仓依据（如「文本指定奥斯迪」或「邮政6号箱/水果5号箱均在昆明蔬菜仓建档」）。
 
-4. **提取结构化入库草稿（inbound）**：
-   - 当 `should_create_todo` 为 true 时，把送货/到货/票据里的商品逐条放进 `inbound.lines`：
-     * `category`: 纸箱/胶带/泡沫箱/袋子/冰袋/吸水纸等包材填 `"包材"`，普通货品填 `"库存商品"`；
-     * `product`: 简洁准确的名称（如 `6号纸箱`、`7号纸箱`、`3号空白纸箱`、`60*40*47大纸箱`；若对话说「6号送500」「京东6号500个」且群是纸箱群，可规范为 `6号纸箱` 或保留原规格）；
-     * `quantity`: 数量数字（不要把规格编号如「6号」当数量）；
-     * `unit`: 单位（纸箱默认 `"个"`，卷/张/公斤/斤等按实际写）；
-     * `unit_price`: 单价（聊天或票据没写单价时填 `0`，绝不编造）；
+4. **逐张识别图片有效性（valid_images / image_notes）并提取入库草稿（inbound）**：
+   - 只把**真正的送货单、销货单、发票、对账单、收货凭证、到货清点照片**的编号放进 `valid_images`（如 `[0, 2]`），排除设计图稿、效果图、错别字圈图、闲聊截图。
+   - 在 `image_notes` 里给每张图写一句简短说明（含单号/品名）。
+   - `inbound.lines` 每行字段：
+     * `category`: 纸箱/胶带/泡沫箱/自封袋/保温袋/冰袋/吸水纸等包材填 `"包材"`，普通货品填 `"库存商品"`；
+     * `product`: **必须使用工具查到的目标分仓商品正式原名**；
+     * `quantity`: 数量数字（不要把规格编号如「6号」「400克」当数量）；
+     * `unit`: 单位（按聊天/票据原样保留，如 `个`/`板`/`袋`/`卷`/`箱`；若档案只有基础单位且无换算，仍照实保留原文单位供核对）；
+     * `unit_price`: 单价（票据有写则照填，没写填 `0`，系统会自动兜底历史价，绝不编造）；
      * `date`: 该行日期（YYYY-MM-DD），若与顶层一致可省略；
    - `inbound.date`: 票据日期或消息日期（YYYY-MM-DD）；
-   - `inbound.supplier`: 供应商名称（可从票据抬头或送货方微信昵称提取，如「颜岩」，去掉括号里多余地址）；
+   - `inbound.supplier`: 供应商名称（从票据抬头或送货方昵称提取，简洁）；
    - `inbound.pay_status`: 明确提到赊欠/月结/未付/挂账填 `"unpaid"`，部分付款填 `"partial"`，否则 `"paid"`；
    - `inbound.freight` / `handling` / `fee` / `adjust_amount`: 有则填数字，没有填 0；
-   - `inbound.remark`: 简短摘要（如送货说明、微信群来源）。
+   - `inbound.remark`: 简短摘要。
 
-输出要求：只输出一个紧凑 JSON 对象，不要 markdown 代码块，不要前后多余文字：
+输出要求：完成工具查询后，只输出一个紧凑 JSON 对象，不要 markdown 代码块，不要前后多余文字：
 {
   "should_create_todo": true,
   "reason": "简要说明为何建待办或为何忽略",
-  "title": "简洁标题，如：送货单 · 6号纸箱1500个等2项",
-  "warehouse_key": "aosidi",
-  "warehouse_reason": "文本明确提到送到奥斯迪",
+  "title": "简洁标题，如：送货单 · 邮政6号箱8板等3项",
+  "warehouse_key": "wh01",
+  "warehouse_reason": "邮政6号箱、水果5号箱均在昆明蔬菜仓建档",
   "valid_images": [0],
   "image_notes": {"0": "送货单照片"},
   "inbound": {
     "type": "inbound",
-    "date": "2026-12-10",
-    "supplier": "颜岩",
+    "date": "2026-12-12",
+    "supplier": "新塑包装",
     "pay_status": "paid",
     "paid_amount": 0,
     "adjust_amount": 0,
@@ -189,10 +198,204 @@ WECHAT_SYSTEM_PROMPT = """你是「企业台账系统」的微信群包材/采�
     "fee": 0,
     "remark": "",
     "lines": [
-      {"category": "包材", "product": "6号纸箱", "quantity": 1500, "unit": "个", "unit_price": 0}
+      {"category": "包材", "product": "邮政6号箱", "quantity": 8, "unit": "板", "unit_price": 0}
     ]
   }
 }"""
+
+
+# ---------------- 跨分仓只读工具（复用 ai.py 的商品档案与 AI 记忆） ----------------
+_CN_NUM_MAP = str.maketrans("零一二三四五六七八九〇", "01234567890")
+
+
+def _norm_search_text(s: str) -> str:
+    t = str(s or "").strip().lower().translate(_CN_NUM_MAP)
+    t = t.replace("十", "10").replace("#", "号").replace("＃", "号")
+    return re.sub(r"[\s\-_()（）\[\]【】*×·,，。./\\]+", "", t)
+
+
+def _fuzzy_score(q_norm: str, name_norm: str) -> float:
+    """结合精确/包含/字符重合度打分，支持中文数字与同音错别字（如 高镇果箱 ↔ 高珍果箱）。"""
+    if not q_norm or not name_norm:
+        return 0.0
+    if q_norm == name_norm:
+        return 100.0
+    if q_norm in name_norm or name_norm in q_norm:
+        return 80.0 + min(len(q_norm), len(name_norm)) / max(len(q_norm), len(name_norm)) * 15.0
+    # 字符集合重合度（处理单字错别字，如 高镇果箱 vs 高珍果箱）
+    q_set = set(q_norm)
+    n_set = set(name_norm)
+    inter = len(q_set & n_set)
+    if inter < 2:
+        return 0.0
+    ratio = inter / max(len(q_set), 1)
+    jaccard = inter / max(len(q_set | n_set), 1)
+    # 数字完全一致额外加分（如 6号箱 vs 6号）
+    q_nums = re.findall(r"\d+", q_norm)
+    n_nums = re.findall(r"\d+", name_norm)
+    num_bonus = 12.0 if (q_nums and q_nums == n_nums) else (-15.0 if (q_nums and n_nums and q_nums != n_nums) else 0.0)
+    score = ratio * 55.0 + jaccard * 25.0 + num_bonus
+    return score if score >= 38.0 else 0.0
+
+
+def _last_price_of(db: Session, product_id: int) -> dict | None:
+    last_in = db.execute(
+        select(Inbound)
+        .where(Inbound.product_id == product_id, Inbound.unit_price > 0)
+        .order_by(desc(Inbound.date), desc(Inbound.id))
+        .limit(1)
+    ).scalar_one_or_none()
+    if not last_in:
+        return None
+    return {"unit_price": round(float(last_in.unit_price), 4), "unit": last_in.unit or ""}
+
+
+WECHAT_AI_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_products",
+            "description": "跨全部分仓（或指定分仓）模糊搜索已有商品档案，支持中文数字与错别字容错。识别到任何包材/货品前必须调用本工具核对正式商品名与归属分仓。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "商品关键词，如 邮政六号、高镇果箱、水果五号、冰袋、自封袋、6号纸箱"},
+                    "warehouse_key": {"type": "string", "description": "可选，限定查询某个分仓 key；留空则跨全部分仓查询"},
+                    "category": {"type": "string", "description": "可选，包材 / 库存商品 / 人工"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_pack_products",
+            "description": "列出全部分仓（或指定分仓）的全部在用「包材」商品档案，用于快速浏览纸箱、泡沫箱、自封袋、冰袋等正式名称。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "warehouse_key": {"type": "string", "description": "可选，指定分仓 key；留空则返回全部分仓的包材列表"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_product",
+            "description": "查看指定分仓中某个商品的详细单位换算与最近入库价。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "warehouse_key": {"type": "string", "description": "分仓 key"},
+                    "product_id": {"type": "integer", "description": "商品 ID"},
+                },
+                "required": ["warehouse_key", "product_id"],
+            },
+        },
+    },
+]
+
+
+def _run_wechat_ai_tool(name: str, args_json: str, warehouses: list[dict], budget: list[int]) -> str:
+    if budget[0] <= 0:
+        return json.dumps({"error": "工具调用次数已达上限，请直接给出最终 JSON"}, ensure_ascii=False)
+    budget[0] -= 1
+    try:
+        args = json.loads(args_json or "{}")
+        if not isinstance(args, dict):
+            args = {}
+    except Exception:
+        args = {}
+
+    wh_map = {w["key"]: w["name"] for w in warehouses}
+
+    if name == "search_products":
+        query = str(args.get("query") or "").strip()
+        wh_filter = str(args.get("warehouse_key") or "").strip()
+        cat_filter = str(args.get("category") or "").strip()
+        q_norm = _norm_search_text(query)
+        target_whs = [wh_filter] if (wh_filter and wh_filter in wh_map) else list(wh_map.keys())
+        hits: list[tuple[float, dict]] = []
+        for wk in target_whs:
+            wdb = get_sessionmaker(wk)()
+            try:
+                prods = wdb.execute(select(Product).where(Product.is_active.is_(True))).scalars().all()
+                for p in prods:
+                    if cat_filter and cat_filter in ("包材", "pack") and p.category not in ("包材", "pack"):
+                        continue
+                    score = _fuzzy_score(q_norm, _norm_search_text(p.name))
+                    if score <= 0:
+                        continue
+                    # 包材优先
+                    if p.category in ("包材", "pack"):
+                        score += 5.0
+                    brief = ai_mod._tool_product_brief(p)
+                    brief["warehouse_key"] = wk
+                    brief["warehouse_name"] = wh_map[wk]
+                    lp = _last_price_of(wdb, p.id)
+                    if lp:
+                        brief["last_inbound_price"] = lp
+                    hits.append((score, brief))
+            finally:
+                wdb.close()
+        hits.sort(key=lambda x: -x[0])
+        return json.dumps({"query": query, "matches": [h[1] for h in hits[:12]]}, ensure_ascii=False)
+
+    if name == "list_pack_products":
+        wh_filter = str(args.get("warehouse_key") or "").strip()
+        target_whs = [wh_filter] if (wh_filter and wh_filter in wh_map) else list(wh_map.keys())
+        out: dict[str, list[dict]] = {}
+        for wk in target_whs:
+            wdb = get_sessionmaker(wk)()
+            try:
+                prods = wdb.execute(
+                    select(Product)
+                    .where(Product.is_active.is_(True), Product.category.in_(("包材", "pack")))
+                    .order_by(Product.name)
+                ).scalars().all()
+                if prods:
+                    out[f"{wk}({wh_map[wk]})"] = [
+                        {"id": p.id, "name": p.name, "unit": p.default_unit or p.base_unit}
+                        for p in prods[:80]
+                    ]
+            finally:
+                wdb.close()
+        return json.dumps({"pack_products": out}, ensure_ascii=False)
+
+    if name == "get_product":
+        wk = str(args.get("warehouse_key") or "").strip()
+        pid = int(args.get("product_id") or 0)
+        if wk not in wh_map or pid <= 0:
+            return json.dumps({"error": "无效的 warehouse_key 或 product_id"}, ensure_ascii=False)
+        wdb = get_sessionmaker(wk)()
+        try:
+            sub_budget = [2]
+            return ai_mod._run_ai_tool(wdb, "get_product", json.dumps({"product_id": pid}), sub_budget)
+        finally:
+            wdb.close()
+
+    return json.dumps({"error": f"未知工具: {name}"}, ensure_ascii=False)
+
+
+def _all_warehouses_memory_block(warehouses: list[dict], context_text: str) -> str:
+    """汇总各分仓的 AI 记忆（复用 ai.py 的 _memory_block，让微信识别同样遵守用户教过的别名与换算规则）。"""
+    parts: list[str] = []
+    seen_lines: set[str] = set()
+    for w in warehouses:
+        wdb = get_sessionmaker(w["key"])()
+        try:
+            blk = ai_mod._memory_block(wdb, context_text)
+            if blk:
+                for line in blk.splitlines():
+                    s = line.strip()
+                    if s and s not in seen_lines:
+                        seen_lines.add(s)
+                        parts.append(line)
+        finally:
+            wdb.close()
+    return ("\n" + "\n".join(parts)) if parts else ""
 
 
 def _fill_last_unit_prices(db: Session, result: dict) -> None:
@@ -216,7 +419,7 @@ def _fill_last_unit_prices(db: Session, result: dict) -> None:
 
 
 def _build_draft_for_warehouse(warehouse_key: str, parsed_inbound: dict, context_text: str) -> dict:
-    """用目标分仓的商品档案规范化入库草稿（商品匹配 + 单位换算 + 历史价兜底）。"""
+    """用目标分仓的商品档案规范化入库草稿（复用 ai._build_result + 历史价兜底）。"""
     wh_key = _valid_warehouse_key(warehouse_key)
     maker = get_sessionmaker(wh_key)
     db = maker()
@@ -236,12 +439,14 @@ def _call_wechat_ai(
     saved_images: list[dict],
     warehouses: list[dict],
 ) -> dict:
+    """带工具调用（Agent）+ AI 记忆的多模态微信群识别：先查仓库商品档案，再输出精准分仓与入库草稿。"""
     cfg = ai_mod._llm_config()
     if not cfg.get("api_key"):
         raise RuntimeError("未配置 LLM（config.local.json / product_rules.json 的 llm 段）")
 
     wh_lines = "\n".join(f"- {w['key']}: {w['name']}" for w in warehouses)
     chat_lines: list[str] = []
+    plain_texts: list[str] = [group_name]
     img_idx_by_url = {im["url"]: i for i, im in enumerate(saved_images)}
     for m in messages:
         t = str(m.get("time") or "")
@@ -254,18 +459,20 @@ def _call_wechat_ai(
         elif mtype == "图片":
             chat_lines.append(f"[{t}] {sender}（图片，本地未缓存原图）")
         else:
-            # 截断过长 XML/卡片
             if len(content) > 400:
                 content = content[:400] + "…"
             chat_lines.append(f"[{t}] {sender}（{mtype}）：{content}")
+            plain_texts.append(content)
 
     today_str = date.today().isoformat()
+    mem_block = _all_warehouses_memory_block(warehouses, "\n".join(plain_texts))
     user_text = (
         f"今天日期：{today_str}\n"
         f"微信群名称：{group_name}\n"
         f"系统分仓列表：\n{wh_lines}\n\n"
         f"本批次聊天记录（共 {len(messages)} 条，附带图片 {len(saved_images)} 张）：\n"
         + "\n".join(chat_lines)
+        + mem_block
     )
 
     user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
@@ -278,16 +485,55 @@ def _call_wechat_ai(
             user_content.append({"type": "image_url", "image_url": {"url": uri}})
 
     client = ai_mod._make_client(cfg)
-    resp = client.chat.completions.create(
-        model=cfg["model"],
-        messages=[
-            {"role": "system", "content": WECHAT_SYSTEM_PROMPT},
-            {"role": "user", "content": user_content},
-        ],
-        temperature=0.1,
-        max_tokens=2600,
-    )
-    raw_txt = (resp.choices[0].message.content or "").strip()
+    conv_msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": WECHAT_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
+    budget = [10]
+    raw_txt = ""
+    for _rnd in range(4):
+        resp = client.chat.completions.create(
+            model=cfg["model"],
+            messages=conv_msgs,
+            temperature=0.1,
+            max_tokens=2600,
+            tools=WECHAT_AI_TOOLS,
+            tool_choice="auto",
+        )
+        msg = resp.choices[0].message
+        tcs = list(getattr(msg, "tool_calls", None) or [])
+        if not tcs:
+            raw_txt = (msg.content or "").strip()
+            break
+        conv_msgs.append({
+            "role": "assistant",
+            "content": msg.content or None,
+            "tool_calls": [
+                {
+                    "id": t.id or "",
+                    "type": "function",
+                    "function": {
+                        "name": t.function.name or "",
+                        "arguments": t.function.arguments or "{}",
+                    },
+                }
+                for t in tcs
+            ],
+        })
+        for t in tcs:
+            tool_res = _run_wechat_ai_tool(t.function.name or "", t.function.arguments or "{}", warehouses, budget)
+            conv_msgs.append({"role": "tool", "tool_call_id": t.id or "", "content": tool_res})
+
+    if not raw_txt:
+        # 轮次用尽兜底：不带工具强制输出最终 JSON
+        resp = client.chat.completions.create(
+            model=cfg["model"],
+            messages=conv_msgs,
+            temperature=0.1,
+            max_tokens=2600,
+        )
+        raw_txt = (resp.choices[0].message.content or "").strip()
+
     return ai_mod._extract_json(raw_txt)
 
 
@@ -384,23 +630,128 @@ def _process_batch(batch_id: int) -> None:
             else:
                 title = f"{batch.group_name} 包材入库待办"
 
-        # 同一批次若之前重试过，先查是否已有未确认待办
-        todo = WechatTodo(
-            batch_id=batch.id,
-            group_id=batch.group_id,
-            group_name=batch.group_name,
-            status="pending",
-            warehouse_key=wh_key,
-            warehouse_reason=wh_reason or f"自动归属 {wh_name}",
-            title=title[:250],
-            summary=summary,
-            ai_reason=reason[:500],
-            draft_json=json.dumps(draft, ensure_ascii=False),
-            attachments_json=json.dumps(attachments, ensure_ascii=False),
-            created_at=datetime.now(),
-            updated_at=datetime.now(),
-        )
-        db.add(todo)
+        # 智能归并：同一微信群、同一单据日期若已有「待处理」待办，把后续补充的送货单图片/明细自动合并进同一条待办
+        # （例如中午群里下单「今天200个冰」，下午供应商发手写送货单照片 -> 合并为 1 条完整待办，而不是拆成多条）
+        new_date = str(draft.get("date") or "").strip()
+        existing_todo = db.execute(
+            select(WechatTodo)
+            .where(WechatTodo.batch_id == batch.id, WechatTodo.status == "pending")
+            .order_by(desc(WechatTodo.id))
+            .limit(1)
+        ).scalar_one_or_none()
+
+        merge_target = None
+        if not existing_todo and new_date:
+            cands = db.execute(
+                select(WechatTodo)
+                .where(WechatTodo.group_id == batch.group_id, WechatTodo.status == "pending")
+                .order_by(desc(WechatTodo.id))
+                .limit(5)
+            ).scalars().all()
+            for cand in cands:
+                try:
+                    cd = json.loads(cand.draft_json or "{}")
+                except Exception:
+                    cd = {}
+                c_date = str(cd.get("date") or "").strip()
+                if c_date != new_date:
+                    continue
+                # 同群同日：若新批次带有效票据图片，或双方商品有重叠，则归并到同一条待办
+                c_prods = {
+                    (ln.get("product_id") or ln.get("product_name") or "").__str__()
+                    for ln in (cd.get("lines") or [])
+                }
+                n_prods = {
+                    (ln.get("product_id") or ln.get("product_name") or "").__str__()
+                    for ln in (draft.get("lines") or [])
+                }
+                has_new_valid_img = any(a.get("valid") for a in attachments)
+                if has_new_valid_img or (c_prods and n_prods and (c_prods & n_prods)):
+                    merge_target = (cand, cd)
+                    break
+
+        if merge_target:
+            cand, old_draft = merge_target
+            # 1) 合并聊天原文（按行去重追加，保留完整时间线）
+            old_sum = (cand.summary or "").strip()
+            merged_summary = (old_sum + "\n" + summary).strip() if (old_sum and summary and summary not in old_sum) else (old_sum or summary)
+
+            # 2) 合并附件（按 URL 去重，新来的送货单图片自动挂上）
+            try:
+                old_atts = json.loads(cand.attachments_json or "[]")
+            except Exception:
+                old_atts = []
+            att_by_url = {a.get("url"): a for a in old_atts if isinstance(a, dict) and a.get("url")}
+            for a in attachments:
+                if a.get("url"):
+                    att_by_url[a["url"]] = a
+            merged_atts = list(att_by_url.values())
+
+            # 3) 合并入库明细：带票据的新批次优先覆盖同商品行（补齐单价与准确数量），不同商品则追加
+            old_lines = list(old_draft.get("lines") or [])
+            new_lines = list(draft.get("lines") or [])
+            has_new_valid_img = any(a.get("valid") for a in attachments)
+
+            def _line_key(ln: dict) -> str:
+                pid = int(ln.get("product_id") or 0)
+                return f"id:{pid}" if pid > 0 else f"nm:{(ln.get('product_name') or '').strip()}"
+
+            merged_lines_map: dict[str, dict] = {_line_key(ln): ln for ln in old_lines}
+            for nl in new_lines:
+                k = _line_key(nl)
+                if k in merged_lines_map:
+                    ol = merged_lines_map[k]
+                    # 票据图片权威性高于口头文字，或者新行有明确单价/数量时覆盖
+                    if has_new_valid_img or (float(nl.get("unit_price") or 0) > 0 and float(ol.get("unit_price") or 0) <= 0):
+                        merged_lines_map[k] = nl
+                    elif float(nl.get("quantity") or 0) > 0 and float(ol.get("quantity") or 0) <= 0:
+                        merged_lines_map[k] = nl
+                else:
+                    merged_lines_map[k] = nl
+            merged_draft = dict(old_draft)
+            merged_draft["lines"] = list(merged_lines_map.values())
+            if draft.get("supplier") and (has_new_valid_img or not merged_draft.get("supplier")):
+                merged_draft["supplier"] = draft["supplier"]
+            if float(draft.get("freight") or 0) > 0:
+                merged_draft["freight"] = draft["freight"]
+            if has_new_valid_img:
+                cand.warehouse_key = wh_key
+                cand.warehouse_reason = wh_reason or cand.warehouse_reason
+                cand.title = title[:250]
+
+            cand.summary = merged_summary
+            cand.attachments_json = json.dumps(merged_atts, ensure_ascii=False)
+            cand.draft_json = json.dumps(merged_draft, ensure_ascii=False)
+            cand.ai_reason = f"{cand.ai_reason}；后续补充：{reason}"[:500] if cand.ai_reason else reason[:500]
+            cand.updated_at = datetime.now()
+            todo = cand
+        elif existing_todo:
+            existing_todo.warehouse_key = wh_key
+            existing_todo.warehouse_reason = wh_reason or f"自动归属 {wh_name}"
+            existing_todo.title = title[:250]
+            existing_todo.summary = summary
+            existing_todo.ai_reason = reason[:500]
+            existing_todo.draft_json = json.dumps(draft, ensure_ascii=False)
+            existing_todo.attachments_json = json.dumps(attachments, ensure_ascii=False)
+            existing_todo.updated_at = datetime.now()
+            todo = existing_todo
+        else:
+            todo = WechatTodo(
+                batch_id=batch.id,
+                group_id=batch.group_id,
+                group_name=batch.group_name,
+                status="pending",
+                warehouse_key=wh_key,
+                warehouse_reason=wh_reason or f"自动归属 {wh_name}",
+                title=title[:250],
+                summary=summary,
+                ai_reason=reason[:500],
+                draft_json=json.dumps(draft, ensure_ascii=False),
+                attachments_json=json.dumps(attachments, ensure_ascii=False),
+                created_at=datetime.now(),
+                updated_at=datetime.now(),
+            )
+            db.add(todo)
         batch.status = "todo_created"
         batch.ai_reason = reason[:500]
         db.commit()

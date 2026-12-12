@@ -1,25 +1,68 @@
-/* ==================== 微信群自动入库待办（待办中心 → 微信群） ==================== */
+/* ==================== 微信群自动入库待办（按天切换 + 类微信分栏审核工作台） ==================== */
 let WX_PENDING_N = 0;
 let WX_PENDING_LIST = [];
 let WX_TODOS = [];
 let WX_WAREHOUSES = [];
 let WX_BATCHES = [];
 let WX_STATUS_FILTER = "pending";
+let WX_DATE_FILTER = "all"; // "all" 或 "YYYY-MM-DD"
 let WX_ACTIVE_ID = 0;
 let WX_LOADED = false;
 let WX_FETCHING = false;
 const WX_WH_PRODUCTS_CACHE = {};
 
+const WX_CAT_OPTS = ["包材", "库存商品", "订单商品", "人工"];
+const wxCatLabel = (c) => ({ pack: "包材", packaging: "包材", stock: "库存商品", order: "订单商品", labor: "人工" }[c] || c || "包材");
+let WX_RID = 0;
+
+function wxTodoDate(t) {
+  const d = String((t && t.draft && t.draft.date) || "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(d)) return d;
+  return String((t && t.created_at) || "").slice(0, 10) || "未知日期";
+}
+
+function wxTodoEstAmount(t) {
+  const lines = (t && t.draft && Array.isArray(t.draft.lines)) ? t.draft.lines : [];
+  const sub = lines.reduce((s, ln) => s + Number(ln.quantity || 0) * Number(ln.unit_price || 0), 0);
+  return sub + Number((t && t.draft && t.draft.freight) || 0);
+}
+
+function wxFormatDayLabel(ymd) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd;
+  const now = new Date();
+  const toYmd = (dt) => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+  const today = toYmd(now);
+  const yest = toYmd(new Date(now.getTime() - 86400000));
+  const mmdd = ymd.slice(5).replace("-", "/");
+  if (ymd === today) return `今天 · ${mmdd}`;
+  if (ymd === yest) return `昨天 · ${mmdd}`;
+  const wk = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][new Date(ymd + "T00:00:00").getDay()] || "";
+  return `${mmdd} ${wk}`;
+}
+
 function wxOnTabOpen() {
   const box = $("evaWxList");
   if (WX_LOADED) {
     renderWxTodos();
-    // 后台静默刷新最新状态，不阻塞当前界面
     refreshWxTodos(true, true);
   } else {
-    if (box) box.innerHTML = `<div class="empty">正在加载微信群待办…</div>`;
+    if (box) box.innerHTML = `<div class="wx-empty"><div class="wx-empty-ic">⏳</div><div class="wx-empty-t">正在加载微信群待办…</div></div>`;
     refreshWxTodos(true);
   }
+}
+
+function wxFilterStatus(status) {
+  WX_STATUS_FILTER = status || "pending";
+  WX_DATE_FILTER = "all";
+  document.querySelectorAll("#wxStatusSeg .seg-item").forEach((b) => {
+    b.classList.toggle("active", b.dataset.status === WX_STATUS_FILTER);
+  });
+  refreshWxTodos(true);
+}
+
+function wxSelectDate(day) {
+  WX_DATE_FILTER = day || "all";
+  renderWxTodos();
 }
 
 function wxPreviewAtt(todoId, idx) {
@@ -35,14 +78,6 @@ function wxPreviewAtt(todoId, idx) {
   } else {
     window.open(routePath(gallery[k].url), "_blank");
   }
-}
-
-function wxFilterStatus(status) {
-  WX_STATUS_FILTER = status || "pending";
-  document.querySelectorAll("#wxStatusSeg .seg-item").forEach((b) => {
-    b.classList.toggle("active", b.dataset.status === WX_STATUS_FILTER);
-  });
-  refreshWxTodos(true);
 }
 
 async function wxEnsureProducts(whKey) {
@@ -61,7 +96,7 @@ async function refreshWxTodos(forceRender, silent) {
   if (WX_FETCHING && silent) return;
   WX_FETCHING = true;
   try {
-    const d = await api(`/api/wechat/todos?status=${encodeURIComponent(WX_STATUS_FILTER)}&limit=60`);
+    const d = await api(`/api/wechat/todos?status=${encodeURIComponent(WX_STATUS_FILTER)}&limit=80`);
     WX_LOADED = true;
     WX_PENDING_N = Number(d.pending_count || 0);
     WX_TODOS = Array.isArray(d.todos) ? d.todos : [];
@@ -88,20 +123,15 @@ async function refreshWxTodos(forceRender, silent) {
       await renderWxTodos();
     }
   } catch (e) {
-    // 未登录或网络波动时不弹窗打扰
+    // 静默忽略未登录或网络抖动
   } finally {
     WX_FETCHING = false;
   }
 }
 
-const WX_COLLAPSED = new Set();
-function wxToggleGroup(g) {
-  if (WX_COLLAPSED.has(g)) WX_COLLAPSED.delete(g); else WX_COLLAPSED.add(g);
-  renderWxTodos();
-}
-
-function wxOpenGroup(g) {
-  const t = WX_TODOS.find((x) => (x.group_name || "未知群聊") === g);
+function wxOpenGroup(gname) {
+  const scoped = wxScopedTodos();
+  const t = scoped.find((x) => (x.group_name || "未知群聊") === gname);
   if (t) WX_ACTIVE_ID = t.id;
   renderWxTodos();
 }
@@ -111,55 +141,137 @@ function wxOpenTodo(id) {
   renderWxTodos();
 }
 
-const WX_CAT_OPTS = ["包材", "库存商品", "订单商品", "人工"];
-const wxCatLabel = (c) => ({ pack: "包材", packaging: "包材", stock: "库存商品", order: "订单商品", labor: "人工" }[c] || c || "包材");
-
-let WX_RID = 0;
-function wxProdList(prods) {
-  return (prods || []).map((p) => `<option value="${esc(p.name)}">${esc(p.base_unit || "个")}</option>`).join("");
+function wxScopedTodos() {
+  if (WX_DATE_FILTER === "all") return WX_TODOS;
+  return WX_TODOS.filter((t) => wxTodoDate(t) === WX_DATE_FILTER);
 }
 
-function wxLineRow(ln, prods, readonly, fallbackDate) {
-  const dis = readonly ? "disabled" : "";
-  const pid = Number(ln.product_id || 0);
-  const matched = pid ? (prods || []).find((p) => Number(p.id) === pid) : null;
-  const name = matched ? matched.name : (ln.product_name || ln.raw_name || "");
-  const qty = ln.quantity ?? "";
-  const price = ln.unit_price ?? 0;
-  const rid = ++WX_RID;
-  return `
-    <tr class="wx-line-row" data-rid="${rid}" data-raw="${esc(ln.raw_name || "")}" data-hist="${ln.price_from_history ? 1 : 0}">
-      <td class="wx-c-name">
-        <div class="wx-name-wrap">
-          <span class="wx-tag ${pid ? "m" : "n"}">${pid ? "已匹配" : "新建"}</span>
-          <input class="wx-ln-name" list="wxProdList" value="${esc(name)}" placeholder="输入商品名；选已有商品则自动匹配" oninput="wxNameInput(this)" ${dis} />
-        </div>
-        <input type="hidden" class="wx-ln-pid" value="${pid}" />
-        <input type="hidden" class="wx-ln-cat" value="${esc(wxCatLabel(ln.category))}" />
-        <input type="hidden" class="wx-ln-unit" value="${esc(ln.unit || "个")}" />
-        <input type="hidden" class="wx-ln-date" value="${esc(ln.date || fallbackDate || "")}" />
-        <div class="wx-ln-sum"></div>
-      </td>
-      <td class="wx-c-num"><input type="number" step="any" class="wx-ln-qty" value="${qty}" oninput="wxCalc(this)" ${dis} /></td>
-      <td class="wx-c-num"><input type="number" step="any" class="wx-ln-price" value="${price}" oninput="wxCalc(this)" ${dis} /></td>
-      <td class="wx-c-amt"><span class="wx-ln-amt">0.00</span></td>
-      <td class="wx-c-op">
-        <button class="wx-more" title="更多信息 / 编辑" onclick="wxLineDetail(${rid})">详情</button>
-        ${readonly ? "" : `<button class="wx-x" title="删除此行" onclick="this.closest('tr').remove()">✕</button>`}
-      </td>
-    </tr>`;
+/* ==================== 即时搜索商品下拉（支持跨分仓一键切换提醒） ==================== */
+let __wxProdDD = null;
+let __wxProdDDTimer = null;
+let __wxAllWhPreloaded = false;
+
+function wxPreloadOtherWarehouses() {
+  if (__wxAllWhPreloaded) return;
+  __wxAllWhPreloaded = true;
+  (WX_WAREHOUSES || []).forEach((w) => {
+    if (w && w.key && !WX_WH_PRODUCTS_CACHE[w.key]) wxEnsureProducts(w.key);
+  });
 }
 
-function wxRefreshRow(tr) {
-  const q = (c) => tr.querySelector(c);
-  const qty = Number(q(".wx-ln-qty").value || 0), price = Number(q(".wx-ln-price").value || 0);
-  q(".wx-ln-amt").textContent = (qty * price).toFixed(2);
-  const d = q(".wx-ln-date").value;
-  q(".wx-ln-sum").textContent = [q(".wx-ln-cat").value, q(".wx-ln-unit").value, d ? d.replace(/-/g, "/") : ""].filter(Boolean).join(" · ")
-    + (tr.dataset.hist === "1" ? " · 历史价" : "");
+function wxNormKey(s) {
+  const cn = { 零: "0", 一: "1", 二: "2", 三: "3", 四: "4", 五: "5", 六: "6", 七: "7", 八: "8", 九: "9", 十: "10", 〇: "0" };
+  return String(s || "").trim().toLowerCase().replace(/[零一二三四五六七八九十〇]/g, (c) => cn[c] || c).replace(/[#＃\s\-_]+/g, "");
 }
-function wxCalc(el) { wxRefreshRow(el.closest("tr")); }
-function wxRefreshAllRows() { document.querySelectorAll("#wxLinesBody .wx-line-row").forEach(wxRefreshRow); }
+
+function wxCloseProdDD() {
+  if (__wxProdDD) { __wxProdDD.remove(); __wxProdDD = null; }
+}
+function wxCloseProdDDDelay() {
+  clearTimeout(__wxProdDDTimer);
+  __wxProdDDTimer = setTimeout(wxCloseProdDD, 160);
+}
+
+function wxPickProd(inputEl, prod) {
+  clearTimeout(__wxProdDDTimer);
+  inputEl.value = prod.name;
+  const tr = inputEl.closest("tr");
+  if (tr) {
+    tr.querySelector(".wx-ln-pid").value = prod.id;
+    const tag = tr.querySelector(".wx-tag");
+    if (tag) { tag.className = "wx-tag m"; tag.textContent = "已匹配"; }
+    if (prod.base_unit) tr.querySelector(".wx-ln-unit").value = prod.base_unit;
+    if (prod.category) tr.querySelector(".wx-ln-cat").value = wxCatLabel(prod.category);
+    wxRefreshRow(tr);
+  } else if (inputEl.id === "wxMdName") {
+    inputEl.dataset.pickedPid = String(prod.id);
+    if ($("wxMdUnit") && prod.base_unit) $("wxMdUnit").value = prod.base_unit;
+    if ($("wxMdCat") && prod.category) $("wxMdCat").value = wxCatLabel(prod.category);
+  }
+  wxCloseProdDD();
+}
+
+function wxOpenProdDD(inputEl) {
+  if (!inputEl || inputEl.disabled) return;
+  clearTimeout(__wxProdDDTimer);
+  wxPreloadOtherWarehouses();
+  const whKey = $("wxWhKey")?.value || "";
+  const whName = (WX_WAREHOUSES.find((w) => w.key === whKey) || {}).name || whKey || "当前分仓";
+  const prods = WX_WH_PRODUCTS_CACHE[whKey] || [];
+  const rawQ = (inputEl.value || "").trim();
+  const q = wxNormKey(rawQ);
+
+  const scored = [];
+  for (const p of prods) {
+    const pn = wxNormKey(p.name);
+    const isPack = p.category === "包材" || p.category === "pack";
+    if (!q) {
+      scored.push({ p, s: isPack ? 20 : 10 });
+    } else if (pn === q) {
+      scored.push({ p, s: 100 + (isPack ? 5 : 0) });
+    } else if (pn.includes(q) || q.includes(pn)) {
+      scored.push({ p, s: 70 + (isPack ? 5 : 0) });
+    } else {
+      let hit = 0;
+      for (const ch of new Set(q)) if (pn.includes(ch)) hit++;
+      if (hit >= Math.min(2, q.length)) scored.push({ p, s: (hit / Math.max(q.length, 1)) * 50 + (isPack ? 5 : 0) });
+    }
+  }
+  scored.sort((a, b) => b.s - a.s || a.p.name.localeCompare(b.p.name, "zh-CN"));
+  const top = scored.slice(0, 25).map((x) => x.p);
+
+  const crossHits = [];
+  if (q && top.length === 0) {
+    for (const w of (WX_WAREHOUSES || [])) {
+      if (w.key === whKey) continue;
+      const otherProds = WX_WH_PRODUCTS_CACHE[w.key] || [];
+      const found = otherProds.find((p) => {
+        const pn = wxNormKey(p.name);
+        return pn === q || pn.includes(q) || q.includes(pn);
+      });
+      if (found) crossHits.push({ whKey: w.key, whName: w.name, prod: found });
+    }
+  }
+
+  wxCloseProdDD();
+  const dd = document.createElement("div");
+  dd.className = "wx-prod-dd";
+  const rect = inputEl.getBoundingClientRect();
+  const ddW = Math.max(rect.width, 280);
+  dd.style.width = `${ddW}px`;
+  dd.style.left = `${Math.min(rect.left, window.innerWidth - ddW - 12)}px`;
+  const spaceBelow = window.innerHeight - rect.bottom - 12;
+  if (spaceBelow >= 180) dd.style.top = `${rect.bottom + 4}px`;
+  else dd.style.bottom = `${window.innerHeight - rect.top + 4}px`;
+
+  if (top.length) {
+    top.forEach((p) => {
+      const row = document.createElement("div");
+      row.className = "wx-prod-opt" + (p.name === rawQ ? " active" : "");
+      row.innerHTML = `<span class="wx-prod-opt-name">${esc(p.name)}</span><span class="wx-prod-opt-meta">${esc(wxCatLabel(p.category))} · ${esc(p.base_unit || "个")}</span>`;
+      row.addEventListener("mousedown", (ev) => { ev.preventDefault(); wxPickProd(inputEl, p); });
+      dd.appendChild(row);
+    });
+  } else {
+    const emp = document.createElement("div");
+    emp.className = "wx-prod-empty";
+    emp.innerHTML = `当前分仓「<b>${esc(whName)}</b>」中未找到「${esc(rawQ)}」（保留即按新建商品入库）`;
+    dd.appendChild(emp);
+    crossHits.forEach((ch) => {
+      const btn = document.createElement("div");
+      btn.className = "wx-prod-cross";
+      btn.innerHTML = `<span>💡 「<b>${esc(ch.whName)}</b>」有已有商品「<b>${esc(ch.prod.name)}</b>」</span><span>切过去 →</span>`;
+      btn.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        wxCloseProdDD();
+        if (WX_ACTIVE_ID) wxChangeWarehouse(WX_ACTIVE_ID, ch.whKey);
+      });
+      dd.appendChild(btn);
+    });
+  }
+  document.body.appendChild(dd);
+  __wxProdDD = dd;
+}
 
 function wxNameInput(el) {
   const tr = el.closest("tr");
@@ -173,6 +285,64 @@ function wxNameInput(el) {
   wxRefreshRow(tr);
 }
 
+/* ==================== 明细行与汇总计算 ==================== */
+function wxLineRow(ln, prods, readonly, fallbackDate) {
+  const dis = readonly ? "disabled" : "";
+  const pid = Number(ln.product_id || 0);
+  const matched = pid ? (prods || []).find((p) => Number(p.id) === pid) : null;
+  const name = matched ? matched.name : (ln.product_name || ln.raw_name || "");
+  const qty = ln.quantity ?? "";
+  const price = ln.unit_price ?? 0;
+  const rid = ++WX_RID;
+  return `
+    <tr class="wx-line-row" data-rid="${rid}" data-raw="${esc(ln.raw_name || "")}" data-hist="${ln.price_from_history ? 1 : 0}">
+      <td class="wx-c-name">
+        <div class="wx-name-wrap">
+          <span class="wx-tag ${pid ? "m" : "n"}">${pid ? "已匹配" : "新建"}</span>
+          <input class="wx-ln-name" value="${esc(name)}" placeholder="点击搜索本仓已有商品，或输入新商品名" autocomplete="off" onfocus="wxOpenProdDD(this)" oninput="wxNameInput(this);wxOpenProdDD(this)" onblur="wxCloseProdDDDelay()" ${dis} />
+        </div>
+        <input type="hidden" class="wx-ln-pid" value="${pid}" />
+        <input type="hidden" class="wx-ln-cat" value="${esc(wxCatLabel(ln.category))}" />
+        <input type="hidden" class="wx-ln-unit" value="${esc(ln.unit || "个")}" />
+        <input type="hidden" class="wx-ln-date" value="${esc(ln.date || fallbackDate || "")}" />
+        <div class="wx-ln-sum"></div>
+      </td>
+      <td class="wx-c-num"><input type="number" step="any" class="wx-ln-qty" value="${qty}" oninput="wxCalc(this)" ${dis} /></td>
+      <td class="wx-c-num"><input type="number" step="any" class="wx-ln-price" value="${price}" oninput="wxCalc(this)" ${dis} /></td>
+      <td class="wx-c-amt"><span class="wx-ln-amt">0.00</span></td>
+      <td class="wx-c-op">
+        <button class="wx-more" title="更多信息 / 编辑" onclick="wxLineDetail(${rid})">详情</button>
+        ${readonly ? "" : `<button class="wx-x" title="删除此行" onclick="this.closest('tr').remove();wxUpdateFootSummary()">✕</button>`}
+      </td>
+    </tr>`;
+}
+
+function wxRefreshRow(tr) {
+  const q = (c) => tr.querySelector(c);
+  const qty = Number(q(".wx-ln-qty").value || 0), price = Number(q(".wx-ln-price").value || 0);
+  q(".wx-ln-amt").textContent = (qty * price).toFixed(2);
+  const d = q(".wx-ln-date").value;
+  q(".wx-ln-sum").textContent = [q(".wx-ln-cat").value, q(".wx-ln-unit").value, d ? d.replace(/-/g, "/") : ""].filter(Boolean).join(" · ")
+    + (tr.dataset.hist === "1" ? " · 历史价" : "");
+  wxUpdateFootSummary();
+}
+function wxCalc(el) { wxRefreshRow(el.closest("tr")); }
+function wxRefreshAllRows() {
+  document.querySelectorAll("#wxLinesBody .wx-line-row").forEach(wxRefreshRow);
+  wxUpdateFootSummary();
+}
+
+function wxUpdateFootSummary() {
+  const el = $("wxFootSum");
+  if (!el) return;
+  const rows = Array.from(document.querySelectorAll("#wxLinesBody .wx-line-row"));
+  const sub = rows.reduce((s, tr) => s + Number(tr.querySelector(".wx-ln-qty")?.value || 0) * Number(tr.querySelector(".wx-ln-price")?.value || 0), 0);
+  const freight = Number($("wxFreight")?.value || 0);
+  const total = sub + freight;
+  const attN = document.querySelectorAll(".wx-att-chk:checked").length;
+  el.innerHTML = `<span>共 <b>${rows.length}</b> 项</span><span>合计 <b>¥${total.toFixed(2)}</b></span>${attN ? `<span>📎 附 <b>${attN}</b> 张票据</span>` : ""}`;
+}
+
 function wxLineDetail(rid) {
   const tr = document.querySelector(`#wxLinesBody tr[data-rid="${rid}"]`);
   if (!tr) return;
@@ -183,9 +353,9 @@ function wxLineDetail(rid) {
   const qty = Number(q(".wx-ln-qty").value || 0), price = Number(q(".wx-ln-price").value || 0);
   openModal(`
     <h3><span>明细详情 <span class="wx-tag ${isNew ? "n" : "m"}" style="margin-left:8px">${isNew ? "新建商品" : "已匹配本仓商品"}</span></span><button class="close" onclick="closeModal()">✕</button></h3>
-    ${tr.dataset.raw ? `<div class="wx-insight" style="margin-bottom:12px"><b>群内原始名称</b>${esc(tr.dataset.raw)}</div>` : ""}
+    ${tr.dataset.raw ? `<div class="wx-ai-note" style="margin-bottom:12px"><b>群内原始名称：</b>${esc(tr.dataset.raw)}</div>` : ""}
     <div class="wx-form" style="grid-template-columns:repeat(2,minmax(0,1fr))">
-      <div class="field wide"><label>商品名称</label><input id="wxMdName" value="${esc(q(".wx-ln-name").value)}" ${dis} /></div>
+      <div class="field wide"><label>商品名称（可搜索本仓已有商品）</label><input id="wxMdName" value="${esc(q(".wx-ln-name").value)}" autocomplete="off" onfocus="wxOpenProdDD(this)" oninput="wxOpenProdDD(this)" onblur="wxCloseProdDDDelay()" ${dis} /></div>
       <div class="field"><label>分类</label><select id="wxMdCat" ${dis}>${WX_CAT_OPTS.map((c) => `<option ${q(".wx-ln-cat").value === c ? "selected" : ""}>${c}</option>`).join("")}</select></div>
       <div class="field"><label>入库日期</label><input type="date" id="wxMdDate" value="${esc(q(".wx-ln-date").value)}" ${dis} /></div>
       <div class="field"><label>数量</label><input type="number" step="any" id="wxMdQty" value="${qty}" ${dis} /></div>
@@ -194,7 +364,7 @@ function wxLineDetail(rid) {
       <div class="field"><label>金额（元）</label><input id="wxMdAmt" value="${(qty * price).toFixed(2)}" disabled /></div>
     </div>
     <div class="modal-foot">
-      ${readonly ? "" : `<button class="btn danger" onclick="document.querySelector('#wxLinesBody tr[data-rid=\\'${rid}\\']').remove();closeModal()">删除此行</button>`}
+      ${readonly ? "" : `<button class="btn danger" onclick="document.querySelector('#wxLinesBody tr[data-rid=\\'${rid}\\']').remove();wxUpdateFootSummary();closeModal()">删除此行</button>`}
       <button class="btn secondary" onclick="closeModal()">${readonly ? "关闭" : "取消"}</button>
       ${readonly ? "" : `<button class="btn green" onclick="wxLineDetailSave(${rid})">保存</button>`}
     </div>`);
@@ -218,53 +388,96 @@ function wxLineDetailSave(rid) {
   wxRefreshRow(tr);
   closeModal();
 }
-// 将 "[09:21] 作者：内容" 的聊天摘要解析成气泡
-function wxChatHtml(summary) {
-  const lines = String(summary || "").split(/\r?\n/).filter((s) => s.trim());
+
+/* ==================== 群聊气泡渲染（内联真实图片缩略图！） ==================== */
+function wxChatHtml(t) {
+  const lines = String(t.summary || "").split(/\r?\n/).filter((s) => s.trim());
   if (!lines.length) return "";
+  const atts = Array.isArray(t.attachments) ? t.attachments : [];
+  let imgCursor = 0;
+
   const items = lines.map((raw) => {
-    const m = raw.match(/^\s*\[([^\]]+)\]\s*(?:([^：:]{1,20})[：:])?\s*(.*)$/);
+    const m = raw.match(/^\s*\[([^\]]+)\]\s*(?:([^：:]{1,24})[：:])?\s*(.*)$/);
     if (!m) return `<div class="wx-msg"><div class="wx-msg-body">${esc(raw)}</div></div>`;
+    const timeTxt = m[1] || "";
     const who = m[2] || "";
+    const body = (m[3] || "").trim();
+
+    let bodyHtml = `<div class="wx-msg-body">${esc(body)}</div>`;
+    if (body === "[图片]" && imgCursor < atts.length) {
+      const attIdx = imgCursor++;
+      const a = atts[attIdx];
+      bodyHtml = `
+        <div class="wx-msg-img" onclick="wxPreviewAtt(${t.id}, ${attIdx})" title="点击放大查看票据原图">
+          <img src="${esc(routePath(a.url))}" alt="群图片" loading="lazy" />
+          <span class="wx-msg-img-badge">${a.valid ? "✓ 有效票据 · 点击放大" : "图片 · 点击放大"}</span>
+        </div>`;
+    }
     return `<div class="wx-msg">
       <div class="wx-avatar">${esc((who || "群").slice(0, 1))}</div>
       <div class="wx-msg-main">
-        <div class="wx-msg-meta">${esc(who)}<span>${esc(m[1])}</span></div>
-        <div class="wx-msg-body">${esc(m[3])}</div>
+        <div class="wx-msg-meta">${esc(who)}<span>${esc(timeTxt)}</span></div>
+        ${bodyHtml}
       </div></div>`;
   }).join("");
-  return `<div class="wx-sec"><div class="wx-sec-title">💬 群聊原文</div><div class="wx-chat">${items}</div></div>`;
+  return `<div><div class="wx-sec-title">💬 群聊原文 <small>点击图片可直接放大切换</small></div><div class="wx-chat">${items}</div></div>`;
 }
 
 function wxTimeShort(s) {
   return String(s || "").replace(/^\d{4}-/, "").slice(0, 11);
 }
 
+/* ==================== 主渲染：按天工具条 + 左侧类微信群聊 + 右侧双栏审核 ==================== */
 async function renderWxTodos() {
   const box = $("evaWxList");
   const batchBox = $("evaWxBatches");
   if (!box) return;
 
-  // 状态分段上的数量角标
   const pendSeg = document.querySelector('#wxStatusSeg [data-status="pending"]');
   if (pendSeg) pendSeg.innerHTML = `待处理${WX_PENDING_N ? `<span class="wx-count">${WX_PENDING_N}</span>` : ""}`;
 
   if (!WX_TODOS.length) {
     const emptyMap = {
-      pending: ["🎉", "全部处理完啦", "群里出现送货 / 到货 / 票据信息后，会自动识别并出现在这里。"],
+      pending: ["🎉", "全部审核完啦", "群里出现送货 / 到货 / 票据信息后，会自动识别并出现在这里。"],
       confirmed: ["📦", "暂无已入库记录", "确认入库的待办会归档在这里。"],
       ignored: ["🗂️", "暂无已忽略记录", "被忽略的待办可在这里恢复。"],
     };
     const e = emptyMap[WX_STATUS_FILTER] || ["📭", "暂无记录", ""];
     box.innerHTML = `<div class="wx-empty"><div class="wx-empty-ic">${e[0]}</div><div class="wx-empty-t">${e[1]}</div><div class="wx-empty-s">${e[2]}</div></div>`;
   } else {
-    let active = WX_TODOS.find((t) => t.id === WX_ACTIVE_ID) || WX_TODOS[0];
+    // 1) 汇总所有日期（按业务单据日期倒序）
+    const dayCounts = new Map();
+    WX_TODOS.forEach((t) => {
+      const d = wxTodoDate(t);
+      dayCounts.set(d, (dayCounts.get(d) || 0) + 1);
+    });
+    const days = Array.from(dayCounts.keys()).sort((a, b) => b.localeCompare(a));
+    if (WX_DATE_FILTER !== "all" && !dayCounts.has(WX_DATE_FILTER)) WX_DATE_FILTER = "all";
+
+    const scoped = wxScopedTodos();
+    const scopedEst = scoped.reduce((s, t) => s + wxTodoEstAmount(t), 0);
+    const dayBarHtml = `
+      <div class="wx-daybar">
+        <span class="wx-daybar-lbl">📅 按天查看</span>
+        <div class="wx-daypills">
+          <button class="wx-daypill ${WX_DATE_FILTER === "all" ? "active" : ""}" onclick="wxSelectDate('all')">
+            全部日期<span class="wx-daypill-n">${WX_TODOS.length}</span>
+          </button>
+          ${days.map((d) => `
+            <button class="wx-daypill ${WX_DATE_FILTER === d ? "active" : ""}" onclick="wxSelectDate('${esc(d)}')">
+              ${esc(wxFormatDayLabel(d))}<span class="wx-daypill-n">${dayCounts.get(d)}</span>
+            </button>`).join("")}
+        </div>
+        <div class="wx-daybar-stat">当前 <b>${scoped.length}</b> 笔 · 预估 <b>¥${scopedEst.toFixed(2)}</b></div>
+      </div>`;
+
+    let active = scoped.find((t) => t.id === WX_ACTIVE_ID) || scoped[0];
     WX_ACTIVE_ID = active.id;
     const prods = await wxEnsureProducts(active.warehouse_key);
 
-    // 按群聊分组（会话列表）
+    // 2) 左侧类微信群聊列表（受当前日期筛选联动）
     const groups = new Map();
-    WX_TODOS.forEach((t) => {
+    scoped.forEach((t) => {
       const g = t.group_name || "未知群聊";
       if (!groups.has(g)) groups.set(g, []);
       groups.get(g).push(t);
@@ -274,27 +487,42 @@ async function renderWxTodos() {
     const avatar = (g, cls = "") => `<div class="wx-gav ${cls}" style="background:hsl(${hue(g)},55%,52%)">${esc(Array.from(g)[0] || "群")}</div>`;
 
     const chats = Array.from(groups.entries()).map(([g, items]) => {
-      const latest = items.slice().sort((x, y) => String(y.created_at).localeCompare(String(x.created_at)))[0];
+      const sorted = items.slice().sort((x, y) => wxTodoDate(y).localeCompare(wxTodoDate(x)) || (y.id - x.id));
+      const latest = sorted[0];
       const whs = Array.from(new Set(items.map((t) => t.warehouse_name || t.warehouse_key).filter(Boolean)));
       return `<button class="wx-chat-item ${g === activeGroup ? "active" : ""}" onclick="wxOpenGroup(decodeURIComponent('${encodeURIComponent(g)}'))">
         ${avatar(g)}
         <div class="wx-chat-main">
-          <div class="wx-chat-row"><span class="wx-chat-name" title="${esc(g)}">${esc(g)}</span><span class="wx-card-time">${esc(wxTimeShort(latest.created_at))}</span></div>
+          <div class="wx-chat-row"><span class="wx-chat-name" title="${esc(g)}">${esc(g)}</span><span class="wx-card-time">${esc(wxTodoDate(latest).slice(5))}</span></div>
           <div class="wx-chat-row"><span class="wx-chat-prev">${esc(latest.title || "")}</span>${WX_STATUS_FILTER === "pending" ? `<span class="wx-unread">${items.length}</span>` : `<span class="wx-chat-cnt">${items.length}条</span>`}</div>
           ${whs.length ? `<div class="wx-chat-wh">${esc(whs.join(" · "))}</div>` : ""}
         </div>
       </button>`;
     }).join("");
 
-    const groupTodos = groups.get(activeGroup) || [active];
+    // 3) 同群多条待办切换条（带日期标签）
+    const groupTodos = (groups.get(activeGroup) || [active]).slice()
+      .sort((x, y) => wxTodoDate(y).localeCompare(wxTodoDate(x)) || (y.id - x.id));
     const tabs = groupTodos.length > 1 ? `<div class="wx-tabs">${groupTodos.map((t) => {
       const n = (t.draft?.lines || []).length;
-      return `<button class="wx-tab ${t.id === active.id ? "active" : ""}" onclick="wxOpenTodo(${t.id})"><span class="wx-wh">${esc(t.warehouse_name || t.warehouse_key || "未分仓")}</span><span class="wx-tab-t">${esc(t.title || "未命名")}</span><span class="wx-tab-n">${n}项</span></button>`;
+      const dShort = wxTodoDate(t).slice(5);
+      return `<button class="wx-tab ${t.id === active.id ? "active" : ""}" onclick="wxOpenTodo(${t.id})">
+        <span class="wx-date-tag">${esc(dShort)}</span>
+        <span class="wx-tab-t">${esc(t.title || "未命名")}</span>
+        <span class="wx-tab-n">${n}项</span>
+      </button>`;
     }).join("")}</div>` : "";
 
-    box.innerHTML = `<div class="wx-layout"><aside class="wx-list">${chats}</aside>
+    box.innerHTML = dayBarHtml + `<div class="wx-layout">
+      <aside class="wx-list">${chats}</aside>
       <section class="wx-detail">
-        <div class="wx-conv-head">${avatar(activeGroup, "lg")}<div><div class="wx-conv-name">${esc(activeGroup)}</div><div class="wx-conv-sub">${groupTodos.length} 条${WX_STATUS_FILTER === "pending" ? "待处理" : ""}待办</div></div></div>
+        <div class="wx-conv-head">
+          ${avatar(activeGroup, "sm")}
+          <div class="wx-conv-title">
+            <div class="wx-conv-name">${esc(active.title || activeGroup)} <span class="wx-wh">${esc(active.warehouse_name || active.warehouse_key || "")}</span></div>
+            <div class="wx-conv-sub"><span>群：${esc(activeGroup)}</span><span>· 单据日期 ${esc(wxTodoDate(active))}</span><span>· 识别于 ${esc(wxTimeShort(active.created_at))}</span></div>
+          </div>
+        </div>
         ${tabs}
         ${wxRenderDetail(active, prods)}
       </section></div>`;
@@ -333,84 +561,88 @@ function wxRenderDetail(t, prods) {
   const readonly = t.status === "confirmed";
   const dis = readonly ? "disabled" : "";
   const dateVal = d.date || new Date().toISOString().slice(0, 10);
+  const whName = t.warehouse_name || t.warehouse_key || "所选分仓";
 
   const whOpts = (WX_WAREHOUSES || []).map((w) =>
     `<option value="${esc(w.key)}" ${w.key === t.warehouse_key ? "selected" : ""}>${esc(w.name)}</option>`
   ).join("");
 
   const attHtml = atts.length ? `
-    <div class="wx-sec">
-      <div class="wx-sec-title">📎 群内图片 <small>AI 已自动勾选有效票据作为入库附件，点击图片放大</small></div>
+    <div>
+      <div class="wx-sec-title">📎 票据附件勾选 <small>勾选的图片入库时自动挂载</small></div>
       <div class="wx-atts">
         ${atts.map((a, idx) => `
           <label class="wx-att ${a.valid ? "valid" : ""}">
             <img src="${esc(routePath(a.url))}" alt="群图片" onclick="event.preventDefault();wxPreviewAtt(${t.id}, ${idx})" />
             <div class="wx-att-foot">
-              <input type="checkbox" class="wx-att-chk" data-url="${esc(a.url)}" ${a.valid ? "checked" : ""} ${dis} />
+              <input type="checkbox" class="wx-att-chk" data-url="${esc(a.url)}" ${a.valid ? "checked" : ""} onchange="this.closest('.wx-att').classList.toggle('valid', this.checked);wxUpdateFootSummary()" ${dis} />
               <span>${a.valid ? "有效票据" : "非票据"}</span>
             </div>
-            ${a.reason ? `<div class="wx-att-reason">${esc(a.reason)}</div>` : ""}
+            ${a.reason ? `<div class="wx-att-reason" title="${esc(a.reason)}">${esc(a.reason)}</div>` : ""}
           </label>`).join("")}
       </div>
     </div>` : "";
 
-  const insights = [
-    t.warehouse_reason ? `<div class="wx-insight"><b>自动分仓</b>${esc(t.warehouse_reason)}</div>` : "",
-    t.ai_reason ? `<div class="wx-insight"><b>AI 判断</b>${esc(t.ai_reason)}</div>` : "",
-  ].join("");
+  const aiNoteHtml = (t.warehouse_reason || t.ai_reason) ? `
+    <details class="wx-ai-note">
+      <summary>🤖 AI 识别与分仓依据</summary>
+      <div class="wx-ai-note-body">
+        ${t.warehouse_reason ? `<div class="wx-ai-note-row"><b>自动分仓</b>${esc(t.warehouse_reason)}</div>` : ""}
+        ${t.ai_reason ? `<div class="wx-ai-note-row"><b>识别判断</b>${esc(t.ai_reason)}</div>` : ""}
+      </div>
+    </details>` : "";
 
   const footer = readonly
     ? `<span class="wx-pill ok">✓ 已确认入库 · 单号 ${(t.confirmed_inbound_ids || []).join(", ")} · ${esc(t.confirmed_by || "")} · ${esc(t.confirmed_at || "")}</span>`
     : `
-      <button class="btn sm secondary" onclick="wxAddEmptyLine(${t.id})">＋ 新增一行</button>
+      <div class="wx-foot-sum" id="wxFootSum"></div>
       <div class="grow"></div>
       ${t.status === "ignored"
         ? `<button class="btn secondary" onclick="wxReopenTodo(${t.id})">恢复为待处理</button>`
         : `<button class="btn ghost" onclick="wxIgnoreTodo(${t.id})">忽略</button>`}
-      <button class="btn green" onclick="wxConfirmTodo(${t.id})"><svg class="ic"><use href="#i-check"/></svg> 确认入库到所选分仓</button>`;
+      <button class="btn green" id="wxConfirmBtn" onclick="wxConfirmTodo(${t.id})"><svg class="ic"><use href="#i-check"/></svg> 确认入库到【${esc(whName)}】</button>`;
 
   return `
-    <header class="wx-head">
-      <div class="wx-head-main">
-        <h4>${esc(t.title || t.group_name || "微信群待办")}</h4>
-        <div class="wx-head-sub"><span class="wx-wh">${esc(t.warehouse_name || t.warehouse_key || "")}</span>
-          <span>识别于 ${esc(t.created_at || "")}</span></div>
+    <div class="wx-split">
+      <div class="wx-pane-src">
+        ${wxChatHtml(t)}
+        ${attHtml}
+        ${aiNoteHtml}
       </div>
-    </header>
-    ${insights ? `<div class="wx-insights">${insights}</div>` : ""}
-    ${wxChatHtml(t.summary)}
+      <div class="wx-pane-form">
+        <div>
+          <div class="wx-sec-title">🧾 入库信息</div>
+          <div class="wx-form">
+            <div class="field"><label>入库分仓（可改）</label>
+              <select id="wxWhKey" onchange="wxChangeWarehouse(${t.id}, this.value)" ${dis}>${whOpts}</select></div>
+            <div class="field"><label>入库日期</label><input type="date" id="wxDate" value="${esc(dateVal)}" ${dis} /></div>
+            <div class="field"><label>供应商</label><input id="wxSupplier" value="${esc(d.supplier || "")}" placeholder="如：颜岩" ${dis} /></div>
+            <div class="field"><label>付款状态</label>
+              <select id="wxPayStatus" ${dis}>
+                <option value="paid" ${(d.pay_status || "paid") === "paid" ? "selected" : ""}>已付款</option>
+                <option value="unpaid" ${d.pay_status === "unpaid" ? "selected" : ""}>待付款（赊欠/月结）</option>
+                <option value="partial" ${d.pay_status === "partial" ? "selected" : ""}>部分付款</option>
+              </select></div>
+            <div class="field"><label>运费（元）</label><input type="number" step="any" id="wxFreight" value="${d.freight || 0}" oninput="wxUpdateFootSummary()" ${dis} /></div>
+            <div class="field"><label>备注</label><input id="wxRemark" value="${esc(d.remark || "")}" placeholder="选填，自动附勾选票据" ${dis} /></div>
+          </div>
+        </div>
 
-    <div class="wx-sec">
-      <div class="wx-sec-title">🧾 入库信息</div>
-      <div class="wx-form">
-        <div class="field"><label>入库分仓（可改）</label>
-          <select id="wxWhKey" onchange="wxChangeWarehouse(${t.id}, this.value)" ${dis}>${whOpts}</select></div>
-        <div class="field"><label>入库日期</label><input type="date" id="wxDate" value="${esc(dateVal)}" ${dis} /></div>
-        <div class="field"><label>供应商</label><input id="wxSupplier" value="${esc(d.supplier || "")}" placeholder="如：颜岩" ${dis} /></div>
-        <div class="field"><label>付款状态</label>
-          <select id="wxPayStatus" ${dis}>
-            <option value="paid" ${(d.pay_status || "paid") === "paid" ? "selected" : ""}>已付款</option>
-            <option value="unpaid" ${d.pay_status === "unpaid" ? "selected" : ""}>待付款（赊欠/月结）</option>
-            <option value="partial" ${d.pay_status === "partial" ? "selected" : ""}>部分付款</option>
-          </select></div>
-        <div class="field"><label>运费（元）</label><input type="number" step="any" id="wxFreight" value="${d.freight || 0}" ${dis} /></div>
-        <div class="field wide"><label>备注</label><input id="wxRemark" value="${esc(d.remark || "")}" placeholder="选填，确认时会自动附上勾选的票据图片" ${dis} /></div>
+        <div>
+          <div class="wx-sec-title">
+            <span>📦 入库明细 <small>${lines.length} 项 · 点击商品名可搜索本仓档案</small></span>
+            <div class="grow"></div>
+            ${readonly ? "" : `<button class="btn sm secondary" onclick="wxAddEmptyLine(${t.id})">＋ 新增一行</button>`}
+          </div>
+          <div class="wx-lines">
+            <table>
+              <thead><tr><th>商品</th><th>数量</th><th>单价(元)</th><th>金额</th><th></th></tr></thead>
+              <tbody id="wxLinesBody">${lines.map((ln) => wxLineRow(ln, prods, readonly, d.date)).join("")}</tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </div>
-
-    ${attHtml}
-
-    <div class="wx-sec">
-      <div class="wx-sec-title">📦 入库明细 <small>${lines.length} 项</small></div>
-      <div class="wx-lines">
-        <table>
-          <thead><tr><th>商品</th><th>数量</th><th>单价(元)</th><th>金额</th><th></th></tr></thead>
-          <tbody id="wxLinesBody">${lines.map((ln) => wxLineRow(ln, prods, readonly, d.date)).join("")}</tbody>
-        </table>
-        <datalist id="wxProdList">${wxProdList(prods)}</datalist>
-      </div>
-    </div>
-
     <footer class="wx-foot">${footer}</footer>`;
 }
 
@@ -420,10 +652,13 @@ async function wxAddEmptyLine(todoId) {
   const prods = await wxEnsureProducts(t.warehouse_key);
   const tbody = $("wxLinesBody");
   if (!tbody) return;
-  tbody.insertAdjacentHTML("beforeend", wxLineRow({ quantity: 1, unit: "个", unit_price: 0 }, prods, false, $("wxDate")?.value || ""));
-  wxRefreshRow(tbody.lastElementChild);
+  const tmp = document.createElement("tbody");
+  tmp.innerHTML = wxLineRow({ product_id: 0, product_name: "", category: "包材", quantity: 1, unit: "个", unit_price: 0, date: $("wxDate")?.value || "" }, prods, false, $("wxDate")?.value || "");
+  const tr = tmp.firstElementChild;
+  tbody.appendChild(tr);
+  wxRefreshRow(tr);
+  tr.querySelector(".wx-ln-name")?.focus();
 }
-
 
 async function wxChangeWarehouse(todoId, newWhKey) {
   try {
