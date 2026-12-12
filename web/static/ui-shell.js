@@ -231,6 +231,7 @@
     adprofit: "广告利润",
     otherexp: "其他收支",
     payables: "待付款账单",
+    dsrecon: "代发单据核对",
     fresh: "鲜货现采",
     "fresh-in": "鲜货入库",
     deduction: "扣点设置",

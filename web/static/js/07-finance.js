@@ -2757,126 +2757,218 @@ async function dsExportExcel() {
 }
 
 /* ---------- 代发账单核对：上传供应商单据（图片/Excel）→ 与代发成本逐日逐商品比对 ---------- */
-function dsReconcileOpen() {
-  openModal(`<h3>代发单据核对 <button class="close" onclick="closeModal()">✕</button></h3>
-    <div class="rc-form">
-      <div class="rc-drop" id="rcDrop">
-        <label for="rcFile" class="rc-drop-label">
-          <span class="rc-drop-ico">📄</span>
-          <span><b id="rcFileName">点击选择 / 拖入供应商单据</b>
-          <span class="rc-hint">PNG/JPG 图片，或含「单据日期 / 商品名称 / 数量 / 单价 / 价税合计」列的 Excel</span></span>
-        </label>
-        <input id="rcFile" type="file" accept="image/*,.xlsx,.xlsm,.csv" hidden
-          onchange="$('rcFileName').textContent = this.files[0] ? this.files[0].name : '点击选择 / 拖入供应商单据'; $('rcDrop').classList.toggle('has-file', !!this.files[0]);" />
-      </div>
-      <div class="rc-grid">
-        <div class="field"><label>日期范围（可选，留空按单据自动取）</label>
-          <span class="date-range">
-            <span class="date-pick"><input id="rcFrom" type="date" /><span class="date-ph">开始</span></span>
-            <span class="muted">至</span>
-            <span class="date-pick"><input id="rcTo" type="date" /><span class="date-ph">结束</span></span>
-          </span>
-        </div>
-        <div class="field"><label>商品别名（可选，单据商品名 → 系统商品）</label>
-          <textarea id="rcText" rows="2" placeholder="如：电商果是老味道番茄，牧心果是牧心番茄"></textarea>
-        </div>
-      </div>
-      <label class="rc-check"><input id="rcAllSys" type="checkbox" /> 同时列出系统内其他代发商品（仅系统）<span class="rc-hint">　默认只看单据涉及的商品</span></label>
-    </div>
-    <div id="rcResult" style="margin-top:10px;"></div>
-    <div class="modal-foot">
-      <button class="btn secondary" onclick="closeModal()">取消</button>
-      <button class="btn green" id="rcRun" onclick="dsReconcileRun()">开始核对</button>
-    </div>`);
-  $("modalBox").classList.add("wide", "ai-table-wide");
-  datePhSync(["rcFrom", "rcTo"]);
-  const drop = $("rcDrop");
-  ["dragover", "dragenter"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("drag"); }));
-  ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("drag"); }));
-  drop.addEventListener("drop", (e) => {
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      $("rcFile").files = e.dataTransfer.files;
-      $("rcFile").dispatchEvent(new Event("change"));
-    }
-  });
+/* ---------- 代发单据核对（独立页面 + 后台任务）----------
+   上传后立即返回任务；后端线程提取 + 比对，结果落库。用户可离开页面，完成时全局弹提示，回来在「核对记录」里查看。 */
+let RC_JOBS = [];
+let RC_SEL = 0;          // 当前查看的任务 id
+let RC_DATA = null;      // 当前任务详情（含 result）
+let RC_FILTER = "all";
+let RC_SHOW_SYS = false; // 是否显示「仅系统」行（别家供应商的商品，默认隐藏）
+let RC_Q = "";
+let RC_TIMER = null;
+let RC_ACTIVE = new Set();
+
+function dsReconcileOpen() { goPage("dsrecon"); }
+
+function loadDsReconPage() {
+  if ($("rcDrop") && !$("rcDrop").dataset.bound) {
+    const drop = $("rcDrop");
+    drop.dataset.bound = "1";
+    ["dragover", "dragenter"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("drag"); }));
+    ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("drag"); }));
+    drop.addEventListener("drop", (e) => {
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) { $("rcFile").files = e.dataTransfer.files; rcFilePicked(); }
+    });
+    datePhSync(["rcFrom", "rcTo"]);
+  }
+  rcRefreshList(true);
 }
 
-async function dsReconcileRun() {
-  const f = $("rcFile") && $("rcFile").files[0];
+function rcFilePicked() {
+  const f = $("rcFile").files[0];
+  $("rcFileName").textContent = f ? f.name : "点击选择 / 拖入供应商单据";
+  $("rcDrop").classList.toggle("has-file", !!f);
+}
+
+async function rcSubmit() {
+  const f = $("rcFile").files[0];
   if (!f) { toast("请先选择单据文件"); return; }
   const btn = $("rcRun");
-  const out = $("rcResult");
-  const old = btn.textContent;
   btn.disabled = true;
-  btn.textContent = "核对中…";
-  out.innerHTML = `<div class="muted">正在提取单据并与代发账单比对，请稍候…</div>`;
   try {
     const fd = new FormData();
     fd.append("file", f);
-    fd.append("text", $("rcText") ? $("rcText").value : "");
-    fd.append("date_from", $("rcFrom") ? $("rcFrom").value : "");
-    fd.append("date_to", $("rcTo") ? $("rcTo").value : "");
-    fd.append("include_only_system", $("rcAllSys") && $("rcAllSys").checked ? "1" : "0");
-    const res = await fetch(routePath("/api/reconcile/dropship"), { method: "POST", body: fd });
+    fd.append("text", $("rcText").value);
+    fd.append("date_from", $("rcFrom").value);
+    fd.append("date_to", $("rcTo").value);
+    const res = await fetch(routePath("/api/reconcile/dropship/jobs"), { method: "POST", body: fd });
     if (res.status === 401) { showLogin(); throw new Error("请先登录"); }
-    if (!res.ok) {
-      let msg = "核对失败";
-      try { const j = await res.json(); msg = j.detail || msg; } catch (e) {}
-      throw new Error(msg);
-    }
-    dsRenderReconcile(await res.json());
+    if (!res.ok) { let m = "提交失败"; try { m = (await res.json()).detail || m; } catch (e) {} throw new Error(m); }
+    const j = await res.json();
+    toast("已提交，后台核对中，可以先去忙别的");
+    $("rcFile").value = ""; rcFilePicked();
+    RC_SEL = j.id;
+    await rcRefreshList();
   } catch (e) {
-    out.innerHTML = `<div class="alert warn">核对失败：${esc(e.message)}</div>`;
+    toast("提交失败：" + e.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = old;
   }
 }
 
-let RC_DATA = null;
-let RC_FILTER = "all";
+/** 拉任务列表；有进行中的任务就每 3 秒轮询（不限于本页，离开页面也会提示完成） */
+async function rcRefreshList(autoPick) {
+  try {
+    const d = await api("/api/reconcile/dropship/jobs");
+    RC_JOBS = d.jobs || [];
+  } catch (e) { return; }
+  const nowActive = new Set(RC_JOBS.filter((j) => j.status === "pending" || j.status === "processing").map((j) => j.id));
+  RC_ACTIVE.forEach((id) => {
+    if (nowActive.has(id)) return;
+    const j = RC_JOBS.find((x) => x.id === id);
+    if (!j) return;
+    toast(j.status === "done" ? `代发核对完成：${j.filename}` : `代发核对失败：${j.filename}`);
+  });
+  const finishedSel = RC_SEL && RC_ACTIVE.has(RC_SEL) && !nowActive.has(RC_SEL);
+  RC_ACTIVE = nowActive;
+  if (!RC_SEL && autoPick && RC_JOBS.length) RC_SEL = RC_JOBS[0].id;
+  rcRenderList();
+  if (RC_SEL && (finishedSel || !RC_DATA || RC_DATA.id !== RC_SEL)) rcOpenJob(RC_SEL);
+  else if (!RC_SEL) rcRenderDetail();
+  clearTimeout(RC_TIMER);
+  RC_TIMER = nowActive.size ? setTimeout(rcRefreshList, 3000) : null;
+}
 
-function dsRcSetFilter(k) { RC_FILTER = k; dsRenderReconcile(RC_DATA, true); }
+function rcRenderList() {
+  const box = $("rcJobList");
+  if (!box) return;
+  const st = { pending: ["排队中", "pend"], processing: ["核对中…", "run"], done: ["已完成", "done"], failed: ["失败", "fail"] };
+  box.innerHTML = RC_JOBS.length ? RC_JOBS.map((j) => {
+    const s = j.summary || {};
+    const [label, c] = st[j.status] || ["", ""];
+    let tail = "";
+    if (j.status === "done") {
+      const bad = (s.diff_groups || 0) + (s.only_doc || 0);
+      tail = bad ? `<span class="rc-badge rc-b-diff">${bad} 项待查</span>` : `<span class="rc-badge rc-b-ok">全部一致</span>`;
+      tail += ` <span class="muted mono">${fmtMoney(s.doc_total)}</span>`;
+    } else if (j.status === "failed") tail = `<span class="rc-err" title="${esc(j.error)}">${esc(j.error)}</span>`;
+    return `<div class="rcp-job ${j.id === RC_SEL ? "active" : ""}" onclick="rcSelect(${j.id})">
+      <div class="rcp-job-top"><span class="rcp-dot ${c}"></span><b class="rcp-job-name" title="${esc(j.filename)}">${esc(j.filename)}</b><span class="muted rcp-st">${label}</span></div>
+      <div class="rcp-job-sub"><span class="muted">${esc(j.created_at.slice(5, 16))} · ${esc(j.created_by)}</span><span>${tail}</span></div>
+    </div>`;
+  }).join("") : '<div class="empty" style="padding:18px 0;">还没有核对记录</div>';
+}
 
-function dsRenderReconcile(d, keepFilter) {
-  RC_DATA = d;
-  if (!keepFilter) RC_FILTER = "all";
+function rcSelect(id) { RC_SEL = id; RC_FILTER = "all"; RC_Q = ""; rcRenderList(); rcOpenJob(id); }
+
+async function rcOpenJob(id) {
+  try {
+    RC_DATA = await api(`/api/reconcile/dropship/jobs/${id}`);
+  } catch (e) { RC_DATA = null; }
+  rcRenderDetail();
+}
+
+async function rcRerun(id) {
+  try { await api(`/api/reconcile/dropship/jobs/${id}/rerun`, "POST"); toast("已重新提交，按最新系统数据核对"); RC_DATA = null; await rcRefreshList(); }
+  catch (e) { toast(e.message); }
+}
+async function rcDelete(id) {
+  if (!(await uiConfirm("确认删除这条核对记录？"))) return;
+  try { await api(`/api/reconcile/dropship/jobs/${id}`, "DELETE"); } catch (e) { toast(e.message); return; }
+  if (RC_SEL === id) { RC_SEL = 0; RC_DATA = null; }
+  await rcRefreshList(true);
+}
+function rcOpenFile(id) { window.open(routePath(`/api/reconcile/dropship/jobs/${id}/file`), "_blank"); }
+
+function rcSetFilter(k) { RC_FILTER = k; rcRenderDetail(true); }
+function rcToggleSys(on) { RC_SHOW_SYS = !!on; if (!RC_SHOW_SYS && RC_FILTER === "仅系统") RC_FILTER = "all"; rcRenderDetail(true); }
+function rcSearch(v) { RC_Q = v.trim().toLowerCase(); rcRenderDetail(true); }
+
+function rcExport() {
+  const d = RC_DATA && RC_DATA.result;
+  if (!d) return;
+  const head = ["日期", "状态", "单据商品", "单据单位", "单据数量", "单据金额", "系统商品", "系统规格", "系统单位", "系统数量", "系统成本", "单量差异", "金额差异"];
+  const q = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
+  const lines = [head.map(q).join(",")].concat((d.rows || []).map((r) => [
+    r.date, r.status, (r.doc_names || []).join("、"), r.doc_unit, r.doc_quantity, r.doc_amount,
+    r.system_name, r.system_spec, r.system_unit, r.system_quantity, r.system_amount, r.qty_diff, r.amount_diff,
+  ].map(q).join(",")));
+  const blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `代发核对_${RC_DATA.filename.replace(/\.[^.]+$/, "")}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function rcRenderDetail(keepFocus) {
+  const box = $("rcDetail");
+  if (!box) return;
+  const j = RC_DATA;
+  if (!j) {
+    box.innerHTML = `<div class="rcp-blank"><div style="font-size:42px;">🧾</div><b>上传供应商单据开始核对</b><div class="muted">左侧提交后在后台运行，你可以离开此页；完成后会弹出提示，结果保存在「核对记录」。</div></div>`;
+    return;
+  }
+  const head = `<div class="rcp-head">
+    <div><h3 style="margin:0;">${esc(j.filename)}</h3>
+      <div class="muted" style="font-size:12px;margin-top:2px;">${esc(j.created_at)} · ${esc(j.created_by)}${j.date_from ? ` · 范围 ${esc(j.date_from)} ~ ${esc(j.date_to)}` : ""}</div></div>
+    <div class="grow"></div>
+    <button class="btn sm ghost" onclick="rcOpenFile(${j.id})">查看原单据</button>
+    ${j.status === "done" ? `<button class="btn sm ghost" onclick="rcExport()">导出 CSV</button>` : ""}
+    ${j.status !== "pending" && j.status !== "processing" ? `<button class="btn sm secondary" onclick="rcRerun(${j.id})">重新核对</button>` : ""}
+    <button class="btn sm ghost danger" onclick="rcDelete(${j.id})">删除</button>
+  </div>`;
+  if (j.status === "pending" || j.status === "processing") {
+    box.innerHTML = head + `<div class="rcp-blank"><div class="rcp-spin"></div><b>正在提取单据并与代发账单比对…</b><div class="muted">图片识别约需十几秒到一分钟。你可以离开此页，完成后会提示。</div></div>`;
+    return;
+  }
+  if (j.status === "failed" || !j.result) {
+    box.innerHTML = head + `<div class="alert warn" style="margin-top:12px;">核对失败：${esc(j.error || "未知错误")}</div>`;
+    return;
+  }
+  const prevQ = keepFocus && document.activeElement && document.activeElement.id === "rcQ";
+  box.innerHTML = head + rcResultHtml(j.result);
+  if (prevQ) { const el = $("rcQ"); el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+}
+
+function rcResultHtml(d) {
   const s = d.summary || {};
   const okC = "var(--green,#059669)", badC = "var(--red,#dc2626)";
   const matchedDiff = s.matched_diff || 0;
   const diffOk = Math.abs(matchedDiff) <= 0.02;
   const matchedQtyDiff = s.matched_qty_diff || 0;
   const qtyOk = Math.abs(matchedQtyDiff) <= 1e-6;
-  const allRows = d.rows || [];
   const cls = { "一致": "ok", "金额差异": "diff", "仅单据": "doc", "仅系统": "sys" };
-  const cnt = (st) => allRows.filter((r) => r.status === st).length;
-  const rows = allRows.filter((r) => RC_FILTER === "all" || r.status === RC_FILTER).map((r) => {
-    const rowOk = Math.abs(r.amount_diff) <= 0.02;
-    const qtyRowOk = Math.abs(r.qty_diff || 0) <= 1e-6;
-    const unitNote = (r.doc_unit && r.system_unit && !r.qty_unit_same)
-      ? '<span class="muted" title="单据单位与系统单位不同（箱/件 vs 单），按 1箱≈1单 比较">*</span>' : "";
-    const docName = esc((r.doc_names || []).join("、")) || '<span class="muted">—</span>';
-    const hasDoc = r.status !== "仅系统", hasSys = r.status !== "仅单据";
-    return `<tr class="rc-row rc-${cls[r.status] || "ok"}">
-      <td class="mono rc-date">${esc(r.date || "")}</td>
-      <td><span class="rc-badge rc-b-${cls[r.status] || "ok"}">${esc(r.status)}</span></td>
-      <td class="rc-name">${docName}</td>
-      <td class="num mono rc-qty">${hasDoc ? fmtNum(r.doc_quantity) + '<small>' + esc(r.doc_unit || "") + '</small>' : "—"}</td>
-      <td class="num mono rc-amt rc-sep">${hasDoc ? fmtMoney(r.doc_amount) : "—"}</td>
-      <td class="rc-name">${hasSys ? esc(r.system_name || "") + (r.system_spec ? `<div class="rc-spec" title="${esc(r.system_spec)}">${esc(r.system_spec)}</div>` : "") : '<span class="muted">—</span>'}</td>
-      <td class="num mono rc-qty">${hasSys ? fmtNum(r.system_quantity) + '<small>' + esc(r.system_unit || "") + '</small>' : "—"}</td>
-      <td class="num mono rc-amt rc-sep">${hasSys ? fmtMoney(r.system_amount) : "—"}</td>
-      <td class="num mono rc-sep"><b style="color:${qtyRowOk ? okC : badC};">${qtyRowOk ? "0" : (r.qty_diff > 0 ? "+" : "") + fmtNum(r.qty_diff)}</b>${unitNote}</td>
-      <td class="num mono"><b style="color:${rowOk ? okC : badC};">${rowOk ? "0.00" : (r.amount_diff > 0 ? "+" : "") + fmtMoney(r.amount_diff)}</b></td>
-    </tr>`;
-  }).join("");
+  const base = (d.rows || []).filter((r) => RC_SHOW_SYS || r.status !== "仅系统");
+  const cnt = (st) => base.filter((r) => r.status === st).length;
+  const rows = base.filter((r) => (RC_FILTER === "all" || r.status === RC_FILTER) &&
+    (!RC_Q || ((r.doc_names || []).join(" ") + " " + (r.system_name || "") + " " + (r.family || "") + " " + (r.date || "")).toLowerCase().includes(RC_Q)))
+    .map((r) => {
+      const rowOk = Math.abs(r.amount_diff) <= 0.02;
+      const qtyRowOk = Math.abs(r.qty_diff || 0) <= 1e-6;
+      const unitNote = (r.doc_unit && r.system_unit && !r.qty_unit_same)
+        ? '<span class="muted" title="单据单位与系统单位不同（箱/件 vs 单），按 1箱≈1单 比较">*</span>' : "";
+      const hasDoc = r.status !== "仅系统", hasSys = r.status !== "仅单据";
+      return `<tr class="rc-row rc-${cls[r.status] || "ok"}">
+        <td class="mono rc-date">${esc(r.date || "")}</td>
+        <td><span class="rc-badge rc-b-${cls[r.status] || "ok"}">${esc(r.status)}</span></td>
+        <td class="rc-name">${esc((r.doc_names || []).join("、")) || '<span class="muted">—</span>'}</td>
+        <td class="num mono rc-qty">${hasDoc ? fmtNum(r.doc_quantity) + "<small>" + esc(r.doc_unit || "") + "</small>" : "—"}</td>
+        <td class="num mono rc-amt rc-sep">${hasDoc ? fmtMoney(r.doc_amount) : "—"}</td>
+        <td class="rc-name">${hasSys ? esc(r.system_name || "") + (r.system_spec ? `<div class="rc-spec" title="${esc(r.system_spec)}">${esc(r.system_spec)}</div>` : "") : '<span class="muted">—</span>'}</td>
+        <td class="num mono rc-qty">${hasSys ? fmtNum(r.system_quantity) + "<small>" + esc(r.system_unit || "") + "</small>" : "—"}</td>
+        <td class="num mono rc-amt rc-sep">${hasSys ? fmtMoney(r.system_amount) : "—"}</td>
+        <td class="num mono rc-sep"><b style="color:${qtyRowOk ? okC : badC};">${qtyRowOk ? "0" : (r.qty_diff > 0 ? "+" : "") + fmtNum(r.qty_diff)}</b>${unitNote}</td>
+        <td class="num mono"><b style="color:${rowOk ? okC : badC};">${rowOk ? "0.00" : (r.amount_diff > 0 ? "+" : "") + fmtMoney(r.amount_diff)}</b></td>
+      </tr>`;
+    }).join("");
   const aliasTxt = (d.aliases || []).map((a) => `${esc(a.from)} → ${esc(a.to)}`).join("；");
   const verdict = (diffOk && qtyOk && !s.only_doc && !s.diff_groups)
     ? `<div class="rc-verdict ok">✔ 已匹配部分的单量与金额完全一致</div>`
-    : `<div class="rc-verdict bad">⚠ 发现差异：${s.diff_groups || 0} 组金额差异，${s.only_doc || 0} 组仅单据，${s.only_system || 0} 组仅系统</div>`;
+    : `<div class="rc-verdict bad">⚠ 发现差异：${s.diff_groups || 0} 组金额差异，${s.only_doc || 0} 组仅单据（系统缺记）${s.only_system ? `，${s.only_system} 组仅系统` : ""}</div>`;
   const kpi = (label, val, color, sub) => `<div class="rc-kpi"><div class="rc-kpi-l">${label}</div><div class="rc-kpi-v mono" ${color ? `style="color:${color}"` : ""}>${val}</div>${sub ? `<div class="rc-kpi-s">${sub}</div>` : ""}</div>`;
-  const chip = (k, label, n) => `<button type="button" class="rc-chip ${RC_FILTER === k ? "active" : ""} ${k !== "all" ? "rc-c-" + cls[k] : ""}" onclick="dsRcSetFilter('${k}')">${label} <b>${n}</b></button>`;
-  $("rcResult").innerHTML = `
+  const chip = (k, label, n) => `<button type="button" class="rc-chip ${RC_FILTER === k ? "active" : ""}" onclick="rcSetFilter('${k}')">${label} <b>${n}</b></button>`;
+  return `
     ${verdict}
     <div class="rc-kpis">
       ${kpi("单据合计", fmtMoney(s.doc_total), "", `${s.doc_rows || 0} 行`)}
@@ -2886,8 +2978,13 @@ function dsRenderReconcile(d, keepFilter) {
       ${kpi("未归类金额", fmtMoney(s.unmatched_doc_total), Math.abs(s.unmatched_doc_total || 0) > 0.02 ? "var(--amber,#d97706)" : "", `商品 ${fmtNum(s.unmatched_doc_qty_goods)} 单 · 包材 ${fmtNum(s.unmatched_doc_qty_pack)}`)}
     </div>
     <div class="rc-meta">日期 ${esc(d.date_from || "-")} ~ ${esc(d.date_to || "-")}${aliasTxt ? "　别名：" + aliasTxt : ""}</div>
-    <div class="rc-chips">
-      ${chip("all", "全部", allRows.length)}${chip("金额差异", "金额差异", cnt("金额差异"))}${chip("仅单据", "仅单据", cnt("仅单据"))}${chip("仅系统", "仅系统", cnt("仅系统"))}${chip("一致", "一致", cnt("一致"))}
+    <div class="rc-toolbar">
+      <div class="rc-chips" style="margin:0;">
+        ${chip("all", "全部", base.length)}${chip("金额差异", "金额差异", cnt("金额差异"))}${chip("仅单据", "仅单据", cnt("仅单据"))}${RC_SHOW_SYS ? chip("仅系统", "仅系统", cnt("仅系统")) : ""}${chip("一致", "一致", cnt("一致"))}
+      </div>
+      <div class="grow"></div>
+      <label class="rc-check"><input type="checkbox" ${RC_SHOW_SYS ? "checked" : ""} onchange="rcToggleSys(this.checked)" /> 显示仅系统</label>
+      <input id="rcQ" class="rc-search" placeholder="搜索商品 / 日期" value="${esc(RC_Q)}" oninput="rcSearch(this.value)" />
     </div>
     <div class="table-wrap rc-table"><table>
       <thead>
@@ -2899,10 +2996,9 @@ function dsRenderReconcile(d, keepFilter) {
           <th class="num rc-sep" style="width:70px;">单量</th><th class="num" style="width:92px;">金额</th>
         </tr>
       </thead>
-      <tbody>${rows || '<tr><td colspan="10" class="empty">没有可核对的数据</td></tr>'}</tbody>
+      <tbody>${rows || '<tr><td colspan="10" class="empty">没有符合条件的数据</td></tr>'}</tbody>
     </table></div>`;
 }
-
 
 /** 勾选的行 → 它们名下所有出库单的代发账单行 id（跨单合并后一行对应多张单） */
 function dsPickedBillIds() {
