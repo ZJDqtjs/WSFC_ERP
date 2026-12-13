@@ -587,8 +587,8 @@ function wxRenderDetail(t, prods) {
     </details>` : "";
 
   const aiNoteHtml = `
-    <details class="wx-ai-note" open>
-      <summary>🤖 AI 识别与分仓依据</summary>
+    <details class="wx-ai-note">
+      <summary>🤖 AI 识别与分仓依据（点击展开 / 纠错补充）</summary>
       <div class="wx-ai-note-body">
         ${t.warehouse_reason ? `<div class="wx-ai-note-row"><b>自动分仓</b>${esc(t.warehouse_reason)}</div>` : ""}
         ${t.ai_reason ? `<div class="wx-ai-note-row"><b>识别判断</b>${esc(t.ai_reason)}</div>` : ""}
