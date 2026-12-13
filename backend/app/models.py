@@ -583,3 +583,22 @@ class WechatTodo(Base):
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class ReconcileJob(Base):
+    """代发单据核对任务：上传后在后台提取 + 比对，结果落库，用户可离开页面稍后回来查看。"""
+
+    __tablename__ = "reconcile_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    file_path: Mapped[str] = mapped_column(String(512), default="")
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)  # pending/processing/done/failed
+    params_json: Mapped[str] = mapped_column(Text, default="{}")  # text/date_from/date_to
+    doc_rows_json: Mapped[str] = mapped_column(Text, default="")  # 提取出的单据明细（重新核对不再调 AI）
+    result_json: Mapped[str] = mapped_column(Text, default="")
+    summary_json: Mapped[str] = mapped_column(Text, default="")  # 列表用的小摘要
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

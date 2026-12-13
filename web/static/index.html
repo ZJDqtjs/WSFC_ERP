@@ -1764,6 +1764,43 @@
           </div>
         </section>
 
+        <!-- ==================== 代发单据核对（二级页） ==================== -->
+        <section id="page-dsrecon" class="page">
+          <div class="rcp">
+            <aside class="rcp-side">
+              <div class="card rcp-new">
+                <div class="card-head compact"><h3>新建核对</h3><div class="grow"></div>
+                  <button class="btn sm ghost" onclick="goPage('payables')">← 返回账单</button></div>
+                <div class="rc-drop" id="rcDrop">
+                  <label for="rcFile" class="rc-drop-label">
+                    <span class="rc-drop-ico">📄</span>
+                    <span><b id="rcFileName">点击选择 / 拖入供应商单据</b>
+                    <span class="rc-hint">图片或 Excel（含单据日期/商品名称/数量/单价/价税合计）</span></span>
+                  </label>
+                  <input id="rcFile" type="file" accept="image/*,.xlsx,.xlsm,.csv" hidden onchange="rcFilePicked()" />
+                </div>
+                <div class="field" style="margin-top:10px;"><label>日期范围（可选，留空按单据自动取）</label>
+                  <span class="date-range">
+                    <span class="date-pick"><input id="rcFrom" type="date" /><span class="date-ph">开始</span></span>
+                    <span class="muted">至</span>
+                    <span class="date-pick"><input id="rcTo" type="date" /><span class="date-ph">结束</span></span>
+                  </span>
+                </div>
+                <div class="field"><label>商品别名（可选）</label>
+                  <textarea id="rcText" rows="2" placeholder="如：电商果是老味道番茄，牧心果是牧心番茄"></textarea>
+                </div>
+                <button class="btn green" id="rcRun" style="width:100%;" onclick="rcSubmit()">提交核对（后台运行）</button>
+                <div class="rc-hint" style="margin-top:6px;">提交后可离开页面，完成后会提示，结果保存在下方记录里。</div>
+              </div>
+              <div class="card rcp-hist">
+                <div class="card-head compact"><h3>核对记录</h3><div class="grow"></div>
+                  <button class="btn sm ghost" onclick="rcRefreshList()">刷新</button></div>
+                <div id="rcJobList"></div>
+              </div>
+            </aside>
+            <main class="rcp-main card" id="rcDetail"></main>
+          </div>
+        </section>
         <!-- ==================== 鲜货入库（二级页） ==================== -->
         <section id="page-fresh-in" class="page">
           <div class="card">

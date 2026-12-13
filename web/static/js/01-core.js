@@ -509,7 +509,7 @@ function daysAgo(n) {
 const PAGE_TITLES = {
   home: "工作台", stock: "库存管理",   inbound: "入库", outbound: "出库 / 销售",
   "warehouse-in": "入仓", "wingroup": "入仓批次明细", eva: "待办中心",
-  products: "商品", report: "财务报表", adprofit: "广告利润", otherexp: "其他收支", payables: "待付款账单",
+  products: "商品", report: "财务报表", adprofit: "广告利润", otherexp: "其他收支", payables: "待付款账单", dsrecon: "代发单据核对",
   import: "批量导入", jushuitan: "聚水潭关联",
   backup: "备份与恢复",
 };
@@ -547,7 +547,7 @@ function goPage(name) {
     backup: loadBackupPage, fresh: loadFresh, packrules: loadPackRules, pdata: loadPdataPage,
     "fresh-in": loadFreshInbound,   // 鲜货入库（二级页，从出库/销售页进入，也可用 #/fresh-in 深链）
     deduction: loadDeductionPage, express: loadExpressPage, settings: loadSettingsPage,
-    otherexp: loadOtherExpensePage, payables: loadPayablesPage,
+    otherexp: loadOtherExpensePage, payables: loadPayablesPage, dsrecon: loadDsReconPage,
     eva: loadEva,   // 待办中心：全部 / AI 识别 / 聚水潭 / 京东 POP 的唯一入口，也可用 #/eva 深链
     adprofit: loadAdProfit,   // 广告利润（财务报表口径 + 挂载服务 CPS/京准通花费）
   };
