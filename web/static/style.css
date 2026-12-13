@@ -1430,9 +1430,11 @@ tr.draft-off { opacity: 0.45; }
 .attach-preview-btn { border: 1px solid rgba(255,255,255,0.25); background: rgba(255,255,255,0.1); color: #fff; border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; line-height: 1.4; }
 .attach-preview-btn:hover { background: rgba(255,255,255,0.22); }
 .attach-preview-stage { position: relative; flex: 1; width: 100%; display: flex; align-items: center; justify-content: center; overflow: hidden; margin: 10px 0; }
-.attach-preview-img { max-width: 88vw; max-height: 74vh; border-radius: 6px; background: #fff; cursor: grab; transition: transform 0.12s ease-out; transform-origin: center center; box-shadow: 0 12px 36px rgba(0,0,0,0.45); }
+.attach-preview-stage.long { display: block; overflow: auto; padding: 4px 0 12px; }
+.attach-preview-img { width: auto; height: auto; max-width: 88vw; max-height: 74vh; object-fit: contain; border-radius: 6px; background: #fff; cursor: grab; transition: transform 0.12s ease-out; transform-origin: center center; box-shadow: 0 12px 36px rgba(0,0,0,0.45); }
+.attach-preview-stage.long .attach-preview-img { display: block; margin: 0 auto; max-width: none; max-height: none; cursor: default; transform: none !important; }
 .attach-preview-img.dragging { cursor: grabbing; transition: none; }
-.attach-nav-btn { position: absolute; top: 50%; transform: translateY(-50%); width: 42px; height: 42px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.28); background: rgba(15,23,42,0.62); color: #fff; font-size: 24px; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; z-index: 3; }
+.attach-nav-btn { position: fixed; top: 50%; transform: translateY(-50%); width: 42px; height: 42px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.28); background: rgba(15,23,42,0.62); color: #fff; font-size: 24px; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; z-index: 3; }
 .attach-nav-btn:hover { background: rgba(37,99,235,0.85); }
 .attach-nav-prev { left: 14px; }
 .attach-nav-next { right: 14px; }

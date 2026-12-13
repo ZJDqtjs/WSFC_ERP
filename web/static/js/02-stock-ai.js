@@ -3808,8 +3808,15 @@ function closeAttachmentPreview() {
 
 function __prevApplyTransform() {
   if (!__prevState) return;
-  const { img, zoomLbl, scale, tx, ty } = __prevState;
-  img.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+  const { img, zoomLbl, scale, tx, ty, isLong, baseW } = __prevState;
+  if (isLong && baseW) {
+    // 长图模式通过调整实际宽度缩放，原生滚动条始终与图片尺寸一致，不裁切、不压扁
+    img.style.width = `${Math.round(baseW * scale)}px`;
+    img.style.height = "auto";
+    img.style.transform = "";
+  } else {
+    img.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+  }
   if (zoomLbl) zoomLbl.textContent = `${Math.round(scale * 100)}%`;
 }
 
@@ -3844,7 +3851,17 @@ function __prevShowIndex(i) {
   __prevState.scale = 1;
   __prevState.tx = 0;
   __prevState.ty = 0;
+  __prevState.isLong = false;
+  __prevState.baseW = 0;
+  if (__prevState.stage) {
+    __prevState.stage.classList.remove("long");
+    __prevState.stage.scrollTop = 0;
+    __prevState.stage.scrollLeft = 0;
+  }
   __prevState.img.style.width = "";
+  __prevState.img.style.height = "";
+  __prevState.img.style.transform = "";
+  if (__prevState.capEl) __prevState.capEl.textContent = "滚轮可放大/缩小 · 点击空白处或按 Esc 关闭";
   __prevState.img.src = u;
   __prevState.img.alt = item.name || "附件";
   __prevState.titleEl.textContent = item.name || "票据凭证";
@@ -3916,24 +3933,44 @@ function openAttachmentPreview(url, name, gallery, startIdx) {
   img.draggable = false;
   img.addEventListener("click", (ev) => ev.stopPropagation());
   img.addEventListener("load", () => {
-    // 若图片原始分辨率较小（如微信缩略图），默认放大到清晰可读尺寸
-    if (img.naturalWidth > 0 && img.naturalWidth < 460 && __prevState && __prevState.scale === 1) {
-      const targetW = Math.min(window.innerWidth * 0.72, Math.max(img.naturalWidth * 2.4, 520));
-      img.style.width = `${Math.round(targetW)}px`;
+    if (!__prevState || !img.naturalWidth || !img.naturalHeight) return;
+    const nw = img.naturalWidth;
+    const nh = img.naturalHeight;
+    const ratio = nh / nw;
+    // 竖长截图（如手机订单/聊天长图）：按合适宽度等比展示 + 上下滚动，避免被 max-height 压扁或缩成细条
+    if (ratio >= 1.8) {
+      __prevState.isLong = true;
+      const targetW = Math.min(window.innerWidth * 0.84, Math.max(Math.min(nw, 760), 540));
+      __prevState.baseW = Math.round(targetW);
+      stage.classList.add("long");
+      stage.scrollTop = 0;
+      if (__prevState.capEl) __prevState.capEl.textContent = "长图模式：滚轮上下浏览 · Ctrl+滚轮或右上角缩放 · 点击空白处或按 Esc 关闭";
+      __prevApplyTransform();
+      return;
+    }
+    // 普通小图（如微信缩略图）：按宽高比安全放大，绝不超过视口高度造成拉伸变形
+    if (nw < 460 && __prevState.scale === 1) {
+      const maxWByH = (window.innerHeight * 0.74) * (nw / nh);
+      const targetW = Math.min(window.innerWidth * 0.72, maxWByH, Math.max(nw * 2.4, 520));
+      if (targetW > nw) {
+        img.style.width = `${Math.round(targetW)}px`;
+        img.style.height = "auto";
+      }
     }
   });
   img.addEventListener("error", () => {
     if (__prevState) __prevState.titleEl.textContent = "图片加载失败：" + (items[__prevState.idx]?.name || "");
   });
-  // 滚轮缩放
+  // 滚轮：普通图直接缩放；长图默认上下滚动浏览，按住 Ctrl+滚轮缩放
   stage.addEventListener("wheel", (ev) => {
+    if (__prevState && __prevState.isLong && !ev.ctrlKey) return;
     ev.preventDefault();
     __prevZoom(ev.deltaY < 0 ? 0.2 : -0.2);
   }, { passive: false });
-  // 拖拽平移
+  // 拖拽平移（普通图放大后使用）
   let dragStart = null;
   img.addEventListener("mousedown", (ev) => {
-    if (!__prevState || __prevState.scale <= 1) return;
+    if (!__prevState || __prevState.isLong || __prevState.scale <= 1) return;
     ev.preventDefault();
     dragStart = { x: ev.clientX - __prevState.tx, y: ev.clientY - __prevState.ty };
     img.classList.add("dragging");
@@ -3992,12 +4029,13 @@ function openAttachmentPreview(url, name, gallery, startIdx) {
 
   lay.appendChild(bar);
   lay.appendChild(stage);
+  let capEl = null;
   if (thumbsBar) lay.appendChild(thumbsBar);
   else {
-    const cap = document.createElement("div");
-    cap.className = "attach-preview-cap";
-    cap.textContent = "滚轮可放大/缩小 · 点击空白处或按 Esc 关闭";
-    lay.appendChild(cap);
+    capEl = document.createElement("div");
+    capEl.className = "attach-preview-cap";
+    capEl.textContent = "滚轮可放大/缩小 · 点击空白处或按 Esc 关闭";
+    lay.appendChild(capEl);
   }
 
   // 点击空白遮罩即可关闭
@@ -4008,7 +4046,7 @@ function openAttachmentPreview(url, name, gallery, startIdx) {
   document.body.appendChild(lay);
   document.addEventListener("keydown", __prevKeydown);
   __prevLayer = lay;
-  __prevState = { items, idx: initIdx, img, titleEl, countEl, zoomLbl, openBtn, thumbEls, scale: 1, tx: 0, ty: 0 };
+  __prevState = { items, idx: initIdx, stage, img, titleEl, countEl, zoomLbl, openBtn, thumbEls, capEl, scale: 1, tx: 0, ty: 0, isLong: false, baseW: 0 };
   __prevShowIndex(initIdx);
 }
 
