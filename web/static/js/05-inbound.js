@@ -664,7 +664,7 @@ const RT_LINK_IDS = {
 };
 const RT_LINK = {};
 
-function rtLinkBegin(key) { RT_LINK[key] = { locked: false, last: null, prev: null }; }
+function rtLinkBegin(key) { RT_LINK[key] = { locked: false, last: null, prev: null, qtyTouched: false }; }
 function rtEl(key, field) { const ids = RT_LINK_IDS[key]; return ids ? $(ids[field]) : null; }
 function rtNum(key, field) { const el = rtEl(key, field); const v = el ? parseFloat(el.value) : NaN; return Number.isFinite(v) ? v : 0; }
 function rtRefresh(key) { const ids = RT_LINK_IDS[key]; const fn = ids && window[ids.recalc]; if (typeof fn === "function") fn(); }
@@ -676,6 +676,8 @@ function rtSyncTotal(key) {
   const tEl = rtEl(key, "total");
   if (!tEl || document.activeElement === tEl) return;
   const q = Math.max(rtNum(key, "qty"), 0), p = Math.max(rtNum(key, "price"), 0);
+  // 总额默认为空：只有用户填过数量（或总额已有值）时才自动回填，避免弹窗一打开就填上
+  if (!tEl.value && !(st && st.qtyTouched)) return;
   tEl.value = q > 0 && p > 0 ? +round2(q * p) : "";
 }
 
@@ -685,6 +687,7 @@ function rtLinkEdit(key, field) {
   if (!st) return;
   st.prev = st.last;
   st.last = field === "qty" ? "qty" : "price";
+  if (field === "qty") st.qtyTouched = true;
   rtRefresh(key);
 }
 
@@ -739,15 +742,15 @@ async function returnInbound(id) {
     </div>
     ${old}
     <div class="form-grid">
-      <div class="field"><label>退货总金额（元）</label>
-        <input id="inRtTotal" type="number" min="0" step="0.01" value="${round2((info.remaining || 0) * (info.unit_price || 0))}" oninput="rtLinkTotalInput('inRt')" onblur="rtTotalBlur('inRt')" />
-        <div class="field-hint">先填总额会自动换算数量；之后总额锁定，改数量 / 单价互相反算</div></div>
       <div class="field"><label>退货数量（${esc(info.unit)}）*</label>
         <input id="inRtQty" type="number" min="0" step="any" value="${info.remaining}" oninput="rtLinkEdit('inRt','qty')" />
         <div class="field-hint">还能退 ${fmtNum(info.remaining)}${esc(info.unit)}（原入库 ${fmtNum(info.quantity)}，已退 ${fmtNum(info.returned)}）</div></div>
       <div class="field"><label>退货单价（元/${esc(info.unit)}）</label>
         <input id="inRtPrice" type="number" min="0" step="any" value="${info.unit_price}" oninput="rtLinkEdit('inRt','price')" />
         <div class="field-hint">默认原进价；次货按约定折价退时改这里</div></div>
+      <div class="field"><label>退货总金额（元）</label>
+        <input id="inRtTotal" type="number" min="0" step="0.01" value="" placeholder="填数量后自动算出" oninput="rtLinkTotalInput('inRt')" onblur="rtTotalBlur('inRt')" />
+        <div class="field-hint">默认空；填数量后按 数量 × 单价 自动填入，也可手改总额反算数量 / 单价</div></div>
       <div class="field"><label>退货日期 *</label><input id="inRtDate" type="date" value="${today()}" /></div>
       <div class="field"><label>备注 / 原因</label><input id="inRtRemark" placeholder="如：次货 / 破损 / 规格不符" /></div>
     </div>
@@ -1202,14 +1205,14 @@ async function openCrossPurchaseReturn() {
           </select>
         </div>
         <div class="field"><label>退货日期 *</label><input id="cprDate" type="date" value="${today()}" /></div>
-        <div class="field"><label>退货总金额（元）</label>
-          <input id="cprTotal" type="number" step="0.01" min="0" placeholder="填总额自动算数量" oninput="rtLinkTotalInput('cpr')" />
-          <div class="field-hint">先填总额自动换算数量；之后改数量 / 单价互相反算</div></div>
         <div class="field"><label>退货数量 *</label><input id="cprQty" type="number" step="any" min="0.01" placeholder="如 100" oninput="rtLinkEdit('cpr','qty')" /></div>
         <div class="field">
           <label>供应商退款单价（元/单位）*</label>
           <input id="cprRefundPrice" type="number" step="any" min="0" placeholder="按原价或折价退" oninput="rtLinkEdit('cpr','price')" />
         </div>
+        <div class="field"><label>退货总金额（元）</label>
+          <input id="cprTotal" type="number" step="0.01" min="0" placeholder="填数量后自动算出" oninput="rtLinkTotalInput('cpr')" />
+          <div class="field-hint">默认空；填数量后按 数量 × 单价 自动填入，也可手改总额反算数量 / 单价</div></div>
         <div class="field"><label>单位 *</label><select id="cprUnit" onchange="cprUnitChanged()"></select></div>
         <div class="field"><label>供应商（选填）</label><input id="cprSupplier" placeholder="勾选入库批次可自动带出" /></div>
         <div class="field"><label>备注（选填）</label><input id="cprRemark" placeholder="如：挑出次货退回供应商" /></div>
