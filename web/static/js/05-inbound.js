@@ -1150,25 +1150,35 @@ function cprConvertDuPrice(pricePerDu) {
   return pricePerDu * (fCur / fDu);
 }
 
+function cprFillRefundPrice(avgDu) {
+  const el = $("cprRefundPrice");
+  if (!el) return;
+  const defP = cprConvertDuPrice(avgDu || 0);
+  el.value = defP > 0 ? +defP.toFixed(4) : "";
+}
+
 async function cprProdChanged() {
   const p = PRODUCTS.find((x) => x.id === +(($("cprProd") || {}).value || 0));
   const unit = p ? (p.default_unit || p.base_unit || "公斤") : "公斤";
   $("cprUnit").innerHTML = (p ? unitOptions(p, unit) : "") || `<option value="${esc(unit)}">${esc(unit)}</option>`;
   if ($("cprCustomCost")) $("cprCustomCost").value = "";
+  // 切商品必须清掉上一件商品的退款单价，否则会沿用别家的价格（如「10号纸箱 0.33 元/个」留在天麻上）
+  if ($("cprRefundPrice")) $("cprRefundPrice").value = "";
+  CPR_BATCH_DATA = null;
   if (!p) return;
+  const pid = p.id;
   try {
-    const d = await api(`/api/inbounds/batches?product_id=${p.id}`);
+    const d = await api(`/api/inbounds/batches?product_id=${pid}`);
+    if (+(($("cprProd") || {}).value || 0) !== pid) return; // 请求返回前又切了商品，丢弃旧响应
     CPR_BATCH_DATA = d;
     if ($("cprStockChip")) {
       $("cprStockChip").innerHTML = `当前库存 <b>${fmtNum(d.stock_du)} ${esc(d.default_unit)}</b> · 当前均价 <b>${fmtMoney(d.avg_cost_du)}/${esc(d.default_unit)}</b>`;
     }
-    const defP = cprConvertDuPrice(d.avg_cost_du || 0);
-    if ($("cprRefundPrice") && !$("cprRefundPrice").value && defP > 0) {
-      $("cprRefundPrice").value = +defP.toFixed(4);
-    }
+    cprFillRefundPrice(d.avg_cost_du || 0);
     if (CPR_COST_MODE === "batches") cprRenderBatches();
-    if (CPR_COST_MODE === "custom" && $("cprCustomCost") && !$("cprCustomCost").value && defP > 0) {
-      $("cprCustomCost").value = +defP.toFixed(4);
+    if (CPR_COST_MODE === "custom" && $("cprCustomCost")) {
+      const defP = cprConvertDuPrice(d.avg_cost_du || 0);
+      $("cprCustomCost").value = defP > 0 ? +defP.toFixed(4) : "";
     }
     cprCalc();
   } catch (e) {
@@ -1177,9 +1187,13 @@ async function cprProdChanged() {
 }
 
 function cprUnitChanged() {
-  if (CPR_BATCH_DATA && CPR_BATCH_DATA.avg_cost_du > 0) {
-    const defP = cprConvertDuPrice(CPR_BATCH_DATA.avg_cost_du);
-    if ($("cprCustomCost")) $("cprCustomCost").value = +defP.toFixed(4);
+  if (CPR_BATCH_DATA) {
+    if (CPR_BATCH_DATA.avg_cost_du > 0) {
+      const defP = cprConvertDuPrice(CPR_BATCH_DATA.avg_cost_du);
+      if ($("cprCustomCost")) $("cprCustomCost").value = +defP.toFixed(4);
+    }
+    // 单位变了要按新单位重算退款单价，避免 元/公斤 的价格被当成 元/斤
+    cprFillRefundPrice(CPR_BATCH_DATA.avg_cost_du || 0);
   }
   cprCalc();
 }
@@ -1303,6 +1317,13 @@ async function submitCrossPurchaseReturn() {
   if (!unit) { toast("请选择单位"); return; }
   if (qty <= 0) { toast("退货数量必须大于 0"); return; }
   if (isNaN(refundPrice) || refundPrice < 0) { toast("请填写供应商退款单价"); return; }
+
+  // 退款单价明显低于参考均价时二次确认，拦住沿用旧价/手误（如 36.98 变成 0.33）
+  const avgRef = CPR_BATCH_DATA ? cprConvertDuPrice(CPR_BATCH_DATA.avg_cost_du || 0) : 0;
+  if (avgRef > 0 && refundPrice < avgRef * 0.5) {
+    const pct = Math.round((refundPrice / avgRef) * 100);
+    if (!confirm(`退款单价 ${fmtMoney(refundPrice)}/${unit} 只有参考均价 ${fmtMoney(avgRef)}/${unit} 的 ${pct}%，确认按这个价格退货？`)) return;
+  }
 
   let costUnitPrice = null, extra = "";
   if (CPR_COST_MODE === "custom") {
