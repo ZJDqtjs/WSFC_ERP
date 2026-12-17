@@ -262,11 +262,14 @@ EXPRESS_BOX_WEIGHT_KG = 0.1      # 每个包裹在净重基础上统一加 0.1kg
 DEFAULT_EXPRESS_CARRIER = {
     "id": "jd",
     "name": "京东快递",
-    "mode": "tiered",   # tiered=首重+续重（1kg内首重价，每超1kg加收）；flat=每kg单价
-    "first_kg_fee": 3.6,   # 1kg 以内
-    "per_extra_kg": 1.0,   # 每超 1kg 加收
+    "mode": "tiered",      # tiered=首重+续重；steps=分段阶梯+续重；flat=每kg单价
+    "first_kg": 1.0,       # tiered 模式：首重重量（kg，支持 0.5 / 1 / 3 等任意正数）
+    "first_kg_fee": 3.6,   # tiered 模式：首重以内费用（元）
+    "extra_step_kg": 1.0,  # 续重步长（kg，支持 0.5 / 1 等，如每超 0.5kg 加收）
+    "per_extra_kg": 1.0,   # 每超 extra_step_kg kg 加收费用（元）
+    "tiers": [],           # steps 模式：[{max_kg: 0.5, fee: 2.5}, {max_kg: 1, fee: 3.0}, ...]
     "rate_per_kg": 3.6,    # flat 模式：每 1kg 单价
-    "round_up": True,      # 是否按整 kg 向上取整（续重按 ≥1kg 段计）
+    "round_up": True,      # 续重是否按 extra_step_kg 步长向上取整
     "note": "",            # 备注（渠道/时效说明，仅展示）
 }
 # 配置文件结构：{"default_carrier": "jd", "carriers": [ {一家快递公司}, ... ]}
@@ -274,7 +277,28 @@ DEFAULT_EXPRESS_CONFIG = {
     "default_carrier": DEFAULT_EXPRESS_CARRIER["id"],
     "carriers": [dict(DEFAULT_EXPRESS_CARRIER)],
 }
-EXPRESS_CARRIER_FIELDS = ("mode", "first_kg_fee", "per_extra_kg", "rate_per_kg", "round_up")
+EXPRESS_CARRIER_FIELDS = (
+    "mode", "first_kg", "first_kg_fee", "extra_step_kg", "per_extra_kg",
+    "tiers", "rate_per_kg", "round_up",
+)
+
+
+def _normalize_express_tiers(raw_tiers) -> list[dict]:
+    """规范化分段阶梯列表：按 max_kg 升序去重，过滤非法项。"""
+    if not isinstance(raw_tiers, list):
+        return []
+    by_kg: dict[float, float] = {}
+    for item in raw_tiers:
+        if not isinstance(item, dict):
+            continue
+        try:
+            mk = round(float(item.get("max_kg") or 0), 4)
+            fee = round(float(item.get("fee") or 0), 4)
+        except (TypeError, ValueError):
+            continue
+        if mk > 0 and fee >= 0:
+            by_kg[mk] = fee
+    return [{"max_kg": mk, "fee": by_kg[mk]} for mk in sorted(by_kg)]
 
 
 def normalize_express_carrier(raw: dict | None, index: int = 0) -> dict:
@@ -287,12 +311,20 @@ def normalize_express_carrier(raw: dict | None, index: int = 0) -> dict:
     for k in EXPRESS_CARRIER_FIELDS:
         if k in src and src[k] is not None:
             cfg[k] = src[k]
-    cfg["mode"] = "flat" if cfg.get("mode") == "flat" else "tiered"
+    mode = str(cfg.get("mode") or "tiered").strip()
+    cfg["mode"] = mode if mode in ("tiered", "steps", "flat") else "tiered"
     for k in ("first_kg_fee", "per_extra_kg", "rate_per_kg"):
         try:
             cfg[k] = float(cfg.get(k) or 0)
         except (TypeError, ValueError):
             cfg[k] = 0.0
+    for k in ("first_kg", "extra_step_kg"):
+        try:
+            v = float(cfg.get(k) or 0)
+            cfg[k] = v if v > 0 else 1.0
+        except (TypeError, ValueError):
+            cfg[k] = 1.0
+    cfg["tiers"] = _normalize_express_tiers(cfg.get("tiers"))
     cfg["round_up"] = bool(cfg.get("round_up", True))
     cfg["note"] = str(src.get("note") or "")
     return cfg
@@ -355,18 +387,45 @@ def express_carrier_cfg(cfg: dict | None = None, carrier_id: str | None = None) 
 def compute_express_fee(weight_kg: float, cfg: dict | None = None,
                         carrier_id: str | None = None) -> float:
     """快递费（按某家快递公司的规则）。
-    - tiered：1kg 内收 first_kg_fee；每超 1kg 加收 per_extra_kg（round_up 时按整 kg 向上取整）。
+    - tiered：first_kg 以内收 first_kg_fee；每超 extra_step_kg 加收 per_extra_kg（round_up 时按步长向上取整）。
+    - steps：按重量阶梯 tiers（[{max_kg, fee}]）命中对应档位；超过最高档后按 extra_step_kg/per_extra_kg 续重。
     - flat：weight × rate_per_kg。
     cfg 不传 → 读配置文件、用默认快递公司；carrier_id 指定用哪家快递公司计费。
     """
     cfg = express_carrier_cfg(cfg, carrier_id)
     w = max(0.0, float(weight_kg))
-    if cfg.get("mode") == "flat":
+    mode = cfg.get("mode") or "tiered"
+    if mode == "flat":
         return round(w * float(cfg.get("rate_per_kg") or 0.0), 2)
-    over = max(0.0, w - 1.0)
-    if cfg.get("round_up", True) and over > 0:
-        over = float(math.ceil(over))
-    return round(float(cfg.get("first_kg_fee") or 0.0) + over * float(cfg.get("per_extra_kg") or 0.0), 2)
+
+    step = float(cfg.get("extra_step_kg") or 1.0)
+    if step <= 0:
+        step = 1.0
+    per_extra = float(cfg.get("per_extra_kg") or 0.0)
+    round_up = bool(cfg.get("round_up", True))
+
+    if mode == "steps":
+        tiers = _normalize_express_tiers(cfg.get("tiers"))
+        if tiers:
+            for t in tiers:
+                if w <= t["max_kg"] + 1e-9:
+                    return round(t["fee"], 2)
+            last = tiers[-1]
+            over = max(0.0, w - last["max_kg"])
+            if over <= 1e-9:
+                return round(last["fee"], 2)
+            units = float(math.ceil(round(over / step, 9))) if round_up else (over / step)
+            return round(last["fee"] + units * per_extra, 2)
+
+    first_kg = float(cfg.get("first_kg") or 1.0)
+    if first_kg <= 0:
+        first_kg = 1.0
+    first_fee = float(cfg.get("first_kg_fee") or 0.0)
+    over = max(0.0, w - first_kg)
+    if over <= 1e-9:
+        return round(first_fee, 2)
+    units = float(math.ceil(round(over / step, 9))) if round_up else (over / step)
+    return round(first_fee + units * per_extra, 2)
 
 
 def deduction_net_weight_kg(target: Product | None, deduction_base: float) -> float:
