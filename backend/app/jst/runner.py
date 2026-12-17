@@ -70,6 +70,10 @@ _JOB_LOCK = threading.Lock()  # 同一时间只允许一轮自动出库
 # 原来抢不到锁就直接返回：既不排队、也不写执行记录，槽位却已标记完成 ——
 # 2026-11-28 昆明仓 19:30 那一轮就是这样被静默吞掉的（当天 2000+ 单没导进来）。
 SCHED_LOCK_WAIT = 30 * 60
+# 定时点错过后的补跑宽限（分钟）：服务重启、升级或正好在跑别的任务时，
+# 只要还在宽限期内，调度线程发现后会补跑一次并留执行记录——不再整天静默漏单。
+# 超过宽限仍没跑到的，次日 05:00 的「昨天全量回补」会兜底补齐。
+SCHED_CATCHUP_MINUTES = 120
 _STATE_LOCK = threading.Lock()
 STATE: dict[str, Any] = {
     "running": False,
@@ -1133,12 +1137,17 @@ def _tick(now: datetime) -> None:
                 target, offset = base, 0  # 浮动不跨天，否则去重用的 stamp 日期会对不上
             if now < target:
                 continue  # 还没到（浮动后的）触发时刻
-            if (now - target).total_seconds() >= 60:
-                continue  # 已错过这一分钟：与原来「只在那一分钟执行」一致，不补跑
+            late = (now - target).total_seconds()
+            if late >= SCHED_CATCHUP_MINUTES * 60:
+                continue  # 迟到超过宽限期：不再补跑（次日 05:00 的昨天全量回补会兜底）
             if not st.mark_slot(key, stamp, day):
-                continue  # 这一分钟内已经跑过（或服务刚重启但已记录）
-            log.info("到点触发自动出库：%s %s（浮动 %+ds → 实际 %s；区间规则 %s）",
-                     key, stamp, offset, f"{target:%H:%M:%S}", slot.window or wh.get("window"))
+                continue  # 这个定时点已经跑过（或服务刚重启但已记录）
+            if late >= 60:
+                log.warning("定时点 %s %s 已迟到 %.0f 分钟，宽限期内补跑一次（浮动 %+ds；区间规则 %s）",
+                            key, stamp, late / 60, offset, slot.window or wh.get("window"))
+            else:
+                log.info("到点触发自动出库：%s %s（浮动 %+ds → 实际 %s；区间规则 %s）",
+                         key, stamp, offset, f"{target:%H:%M:%S}", slot.window or wh.get("window"))
             threading.Thread(
                 target=run_once,
                 args=(key,),

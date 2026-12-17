@@ -89,6 +89,56 @@ function bindJstWhAutosave() {
   });
 }
 
+/* 补导入：聚水潭分仓多选（不选 = 全部已勾选分仓，避免误只补一个仓） */
+function renderJstBackfillTargets(saved) {
+  const sel = $("jstBackfillTargets");
+  if (!sel) return;
+  (saved || []).forEach((t) => { if (t && t.co_id && !JST_WH_OPTS.has(String(t.co_id))) JST_WH_OPTS.set(String(t.co_id), t.name || String(t.co_id)); });
+  const keep = new Set([...sel.selectedOptions].map((o) => o.value));
+  sel.innerHTML = [...JST_WH_OPTS.entries()].map(
+    ([co, name]) => `<option value="${esc(co)}"${keep.has(co) ? " selected" : ""}>${esc(name)}（${esc(co)}）</option>`
+  ).join("") || `<option value="" disabled>先点「拉取聚水潭分仓列表」</option>`;
+}
+
+function jstDTLocal(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/* 快捷填区间：days=1 → 昨天 00:00 ~ 今天 00:00；days=3 → 最近 3 个整天 */
+function jstBackfillQuick(days) {
+  const end = new Date();
+  end.setHours(0, 0, 0, 0);
+  const start = new Date(end);
+  start.setDate(start.getDate() - (Number(days) || 1));
+  if ($("jstBackfillFrom")) $("jstBackfillFrom").value = jstDTLocal(start);
+  if ($("jstBackfillTo")) $("jstBackfillTo").value = jstDTLocal(end);
+}
+
+async function runJstBackfill(dry) {
+  const from = $("jstBackfillFrom")?.value || "";
+  const to = $("jstBackfillTo")?.value || "";
+  if (!from || !to) { toast("请先填开始时间和结束时间"); return; }
+  if (from >= to) { toast("开始时间必须早于结束时间"); return; }
+  const sel = $("jstBackfillTargets");
+  const targets = [...(sel?.selectedOptions || [])].map((x) => x.value).filter(Boolean);
+  const range = `${from.replace("T", " ")} ~ ${to.replace("T", " ")}`;
+  const scope = targets.length ? `仅 ${targets.length} 个聚水潭分仓` : "全部已勾选分仓";
+  if (!(await uiConfirm(`${dry ? "只导出试跑" : "补导入"}：${range}，${scope}。\n已导入的单号会自动跳过，不会重复建单。继续？`))) return;
+  try {
+    const r = await api("/api/jst-auto/run", "POST", {
+      start: from.replace("T", " "),
+      end: to.replace("T", " "),
+      targets: targets.length ? targets : null,
+      do_import: !dry,
+    });
+    toast(r.message || "已开始执行");
+    renderJstStatus({ running: true, warehouse: r.warehouse, step: "已启动",
+      trigger: dry ? "补导试跑" : "补导入", started_at: new Date().toLocaleString() }, {});
+    startJstPoll();
+  } catch (e) { toast("启动失败：" + e.message); }
+}
+
 function renderJstNextRuns(wh) {
   const jit = Number((wh || {}).jitter_minutes || 0);
   jstSetText("jstNextRuns", (JST_AUTO.next_runs || []).length
@@ -190,6 +240,8 @@ function fillJstAuto(d) {
   if ($("jstNotifyUsers")) $("jstNotifyUsers").value = (g.notify_users || []).join(",");
   JST_PENDING_N = JST_AUTO.pending_count || 0;   // 状态区据此显示「去处理」按钮
   renderJstTargets(wh.targets || []);
+  renderJstBackfillTargets(wh.targets || []);
+  if (!($("jstBackfillFrom")?.value || "")) jstBackfillQuick(1);   // 默认填「昨天 00:00 ~ 今天 00:00」
   jstWindowChanged();
   renderJstNextRuns(wh);
   bindJstWhAutosave();
@@ -262,6 +314,7 @@ async function loadJstWarehouseOptions() {
     const cur = [...($("jstTargets")?.selectedOptions || [])].map((x) => ({ co_id: x.value, name: x.dataset.name || x.textContent }));
     (r.warehouses || []).forEach((w) => JST_WH_OPTS.set(String(w.co_id), w.name));
     renderJstTargets(cur);
+    renderJstBackfillTargets(cur);
     jstSetText("jstCheckResult", `✅ 拉到 ${(r.warehouses || []).length} 个聚水潭分仓；勾选后点「保存设置」`);
   } catch (e) { jstSetText("jstCheckResult", "❌ " + e.message); }
 }

@@ -1292,7 +1292,7 @@
                   <button class="seg-item active" data-view="unpaid" onclick="dsSwitchView(this)">待结清</button>
                   <button class="seg-item" data-view="all" onclick="dsSwitchView(this)">含已结清</button>
                 </div>
-                <input id="dsSearch" placeholder="搜索商品 / 规格 / 出库单…" title="多词筛选：「；」任一命中，「：」同时命中" style="flex:1 1 200px;min-width:180px;" oninput="renderDropshipBills()" />
+                <input id="dsSearch" placeholder="搜索店铺 / 商品 / 规格 / 出库单…" title="多词筛选：「；」任一命中，「：」同时命中" style="flex:1 1 200px;min-width:180px;" oninput="renderDropshipBills()" />
                 <span class="date-range">
                   <span class="date-pick"><input id="dsFrom" type="date" onchange="loadDropshipBills()" /><span class="date-ph">开始</span></span>
                   <span class="muted">至</span>
@@ -1553,6 +1553,29 @@
                       <span class="muted" id="jstWhSaveHint" style="font-size:11.5px;"></span>
                     </div>
                     <div id="jstRunStatus" class="muted" style="white-space:pre-wrap;margin-top:8px;"></div>
+                  </div>
+
+                  <div class="card">
+                    <div class="card-head">
+                      <h3>按日期补导入（回补漏单）</h3>
+                      <div class="grow"></div>
+                      <span class="muted" style="font-size:12px;">已导入的单号会自动跳过，不会重复建单</span>
+                    </div>
+                    <div class="form-grid compact-grid">
+                      <div class="field"><label>开始时间</label><input id="jstBackfillFrom" type="datetime-local" /></div>
+                      <div class="field"><label>结束时间</label><input id="jstBackfillTo" type="datetime-local" /></div>
+                      <div class="field" style="grid-row:span 2;">
+                        <label>聚水潭分仓（Ctrl 多选，不选 = 全部）</label>
+                        <select id="jstBackfillTargets" multiple size="5" style="height:auto;"></select>
+                      </div>
+                    </div>
+                    <div class="toolbar" style="margin-top:10px;">
+                      <button class="btn sm green" onclick="runJstBackfill(false)">开始补导入</button>
+                      <button class="btn sm secondary" onclick="runJstBackfill(true)">只导出试跑</button>
+                      <button class="btn sm ghost" onclick="jstBackfillQuick(1)">填昨天</button>
+                      <button class="btn sm ghost" onclick="jstBackfillQuick(3)">填最近3天</button>
+                      <span class="muted" id="jstBackfillHint" style="font-size:11.5px;">例：昨天 00:00 ~ 今天 00:00</span>
+                    </div>
                   </div>
 
                   <div class="card">

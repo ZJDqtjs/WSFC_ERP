@@ -495,7 +495,7 @@ def list_dropship_bills(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """代发应付明细（「待付款账单 → 代发」页签）：按「商品 + 规格 + 单位 + 出库日期」分行。
+    """代发应付明细（「待付款账单 → 代发」页签）：按「商品 + 规格 + 单位 + 出库日期 + 店铺」分行。
 
     金额 = 代发成本（出库行 cogs = 成本单价 × 基础数量）。它本来就已计入该单结转成本，
     这里只做「付给代发方」的付款核对，所以不影响报表口径；付款状态独立于出库单
@@ -504,27 +504,36 @@ def list_dropship_bills(
     说明：聚水潭出库单常一次导入多个日期，若只按「商品 + 规格」跨日期合并，日期列会显示成
     「2026-09-22 ~ 2026-10-04」这样的区间，看不出每天应付多少。这里把出库日期也并进分组键，
     同款规格按天分别成行，付款核对更清晰（每行仍可单独标记已付/撤销）。
+    店铺（出库单客户）也并入分组键：同一商品在聚水潭店和京东 POP 店各有一份代发货时，
+    分行显示、可直接按店铺筛选，不会只看到金额大的那一行。
     """
-    q = select(DropshipBill)
+    q = (
+        select(DropshipBill, func.coalesce(Outbound.customer, ""))
+        .join(Outbound, Outbound.id == DropshipBill.outbound_id)
+    )
     if date_from:
         q = q.where(DropshipBill.date >= date_from)
     if date_to:
         q = q.where(DropshipBill.date <= date_to)
     if not include_paid:
         q = q.where(func.coalesce(DropshipBill.pay_status, "unpaid") == "unpaid")
-    bills = list(db.execute(q.order_by(DropshipBill.date.desc(), DropshipBill.id.desc())).scalars())
+    rows = db.execute(
+        q.order_by(DropshipBill.date.desc(), DropshipBill.id.desc())
+    ).all()
 
     groups: dict[tuple, dict] = {}
-    for b in bills:
+    for b, customer in rows:
         spec = (b.spec or "").strip()
         unit = (b.unit or "").strip()
         day = (b.date or "").strip()   # 出库日期：并入分组键，按天分行（避免多日单据被合并成日期区间）
-        g = groups.setdefault((b.product_id, spec, unit, day), {
+        customer = (customer or "").strip()
+        g = groups.setdefault((b.product_id, spec, unit, day, customer), {
             "product_id": b.product_id,
             "product_name": b.product_name or "",
             "spec": spec,
             "unit": unit,
             "date": day,
+            "customer": customer,
             "base_unit": b.base_unit or "",
             "quantity": 0.0,
             "quantity_base": 0.0,
@@ -557,7 +566,7 @@ def list_dropship_bills(
 
     cat_map = product_category_map(db)
     out: list[dict] = []
-    for (pid, spec, unit, day), g in groups.items():
+    for (pid, spec, unit, day, customer), g in groups.items():
         qty = round(g["quantity"], 4)
         out.append({
             "product_id": pid,
@@ -566,6 +575,7 @@ def list_dropship_bills(
             "spec": spec,
             "unit": unit,
             "date": day,
+            "customer": customer,
             "base_unit": g["base_unit"],
             "quantity": qty,
             "quantity_base": round(g["quantity_base"], 4),

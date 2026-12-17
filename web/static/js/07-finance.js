@@ -2616,7 +2616,7 @@ function dsFilterGroups() {
   let groups = DS_GROUPS;
   if (kws.length) {
     groups = groups.filter((g) =>
-      searchHit([g.product_name, g.spec, g.unit, g.operator].join(" "), kws, prodCatsOf(g.product_id, g.product_name, g.category)));
+      searchHit([g.customer, g.product_name, g.spec, g.unit, g.operator].join(" "), kws, prodCatsOf(g.product_id, g.product_name, g.category)));
   }
   if (from || to) {
     groups = groups.filter((g) => {
@@ -2667,6 +2667,7 @@ function renderDropshipBills() {
     return `<tr${paid ? ' style="opacity:.55;"' : ""}>
       <td><input type="checkbox" class="ds-pick" value="${idx}" /></td>
       <td class="num mono">${esc(g.date || g.date_from || g.date_to || "")}</td>
+      <td><span class="badge adjust">${esc(g.customer || "—")}</span></td>
       <td><b>${esc(g.product_name || "代发商品")}</b>${specTxt}
         <div class="muted" style="font-size:11px;color:var(--danger);">代发成本 ${fmtMoney(g.amount)}</div></td>
       <td class="num mono">${fmtMoney(g.unit_price)}</td>
@@ -2681,6 +2682,7 @@ function renderDropshipBills() {
   t.innerHTML = `<thead><tr>
       <th style="width:34px;"><input type="checkbox" onchange="dsToggleAll(this)" /></th>
       <th class="num" style="width:110px;">日期</th>
+      <th style="width:120px;">店铺</th>
       <th>商品 / 规格</th>
       <th class="num" style="width:100px;">单价</th>
       <th class="num" style="width:110px;">单量</th>
@@ -2688,7 +2690,7 @@ function renderDropshipBills() {
       <th style="width:96px;"></th>
     </tr></thead><tbody>` +
     (rows.length ? rows.join("")
-      : `<tr><td colspan="7" class="empty">${active
+      : `<tr><td colspan="8" class="empty">${active
         ? "没有符合筛选条件的代发应付（可点「清空筛选」看全部）"
         : (DS_VIEW === "all" ? "还没有代发应付账单" : "没有待结清的代发应付")}</td></tr>`) +
     `</tbody>` +
@@ -2696,7 +2698,7 @@ function renderDropshipBills() {
       ? `<tfoot><tr>
           <td></td>
           <td><b>${active ? "筛选合计" : "列出合计"}</b></td>
-          <td class="muted" colspan="3">${groups.length} 行 · ${days} 天 · 待结清 ${pend.length} 行 · 单量合计 ${qtyText}</td>
+          <td class="muted" colspan="4">${groups.length} 行 · ${days} 天 · 待结清 ${pend.length} 行 · 单量合计 ${qtyText}</td>
           <td class="num mono"><b>应付 ${fmtMoney(sum)}</b></td>
           <td></td>
         </tr></tfoot>`
