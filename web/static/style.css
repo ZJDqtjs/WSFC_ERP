@@ -1036,6 +1036,19 @@ body.notice-on .sidebar { top: 36px; height: calc(100vh - 36px); }
 .expr-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 120px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-soft); }
 .expr-item .expr-w { font-size: 12px; color: var(--text-secondary); }
 .expr-item .expr-fee { font-size: 14px; font-weight: 700; color: var(--red); }
+.expr-row { cursor: pointer; transition: background .12s ease; }
+.expr-row:hover td { background: var(--bg-soft); }
+.expr-row.active td { background: var(--primary-light, #eff6ff); }
+.expr-row.active td:first-child { box-shadow: inset 3px 0 0 var(--primary, #2563eb); }
+.expr-subbox { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-soft); }
+.expr-subhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; font-size: 13px; font-weight: 600; color: var(--text); }
+.expr-tier-list { display: flex; flex-direction: column; gap: 6px; }
+.expr-tier-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.expr-tier-row input { width: 92px; padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm, 6px); background: var(--card); color: var(--text); font-size: 13px; }
+.expr-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.expr-calc-bar { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.expr-calc-bar input { width: 78px; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm, 6px); background: var(--card); color: var(--text); font-size: 12.5px; }
+.expr-calc-out { font-size: 12.5px; color: var(--red); }
 .shop-cat-row { display: flex; gap: 8px; align-items: center; }
 .shop-cat-row input { border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 10px; font-size: 13px; background: var(--card); color: var(--text); }
 

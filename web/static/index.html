@@ -1669,8 +1669,9 @@
               <div class="card-head">
                 <h3>
                   快递公司
-                  <button type="button" class="help-btn" data-help="出库按整单毛重（商品净重+0.1kg箱重）自动计快递费。默认使用「默认快递」。">?</button>
+                  <button type="button" class="help-btn" data-help="出库按整单毛重（商品净重+0.1kg箱重）自动计快递费。点击任意快递公司即可在右侧切换查看与编辑。">?</button>
                 </h3>
+                <span class="muted" style="font-size:12px;">点击行直接切换编辑</span>
                 <div class="grow"></div>
                 <button class="btn sm ghost" onclick="loadExpressPage()" title="刷新"><svg class="ic"><use href="#i-refresh"/></svg></button>
                 <button class="btn sm green" onclick="expressAddCarrier()"><svg class="ic"><use href="#i-plus"/></svg> 新增</button>
@@ -1682,31 +1683,95 @@
               <div class="card-head">
                 <h3 id="expCarrierTitle">编辑计费规则</h3>
                 <span class="hint" id="expCarrierHint" style="display:none;"></span>
+                <div class="grow"></div>
                 <span class="muted" id="expRateInfo" style="font-size:12px;"></span>
               </div>
               <div class="form-grid compact-grid">
                 <div class="field"><label>快递公司名称 *</label><input id="expName" placeholder="如 京东快递 / 中通" oninput="previewExpress()" /></div>
                 <div class="field"><label>计费方式</label>
-                  <select id="expMode" onchange="previewExpress()">
+                  <select id="expMode" onchange="expressModeChanged()">
                     <option value="tiered">首重 + 续重</option>
+                    <option value="steps">分段阶梯 + 续重</option>
                     <option value="flat">每 kg 单价</option>
                   </select>
                 </div>
-                <div class="field"><label>1kg 以内（元）</label><input id="expFirst" type="number" step="0.01" min="0" oninput="previewExpress()" /></div>
-                <div class="field"><label>每超 1kg（元）</label><input id="expExtra" type="number" step="0.01" min="0" oninput="previewExpress()" /></div>
-                <div class="field"><label>每 kg 单价（元）</label><input id="expRate" type="number" step="0.01" min="0" oninput="previewExpress()" /></div>
                 <div class="field"><label>备注</label><input id="expNote" placeholder="渠道 / 时效说明" /></div>
               </div>
-              <div class="toolbar" style="margin-top:10px;">
-                <label class="check-inline"><input id="expRoundUp" type="checkbox" onchange="previewExpress()" /> 续重按整 kg 向上取整</label>
+
+              <!-- 模式 1：首重 + 续重（可自定义首重重量，如 0.5kg / 1kg / 3kg） -->
+              <div id="expTieredBox" class="expr-subbox">
+                <div class="expr-subhead">
+                  <span>首重设置</span>
+                  <span class="muted" style="font-size:12px;">支持自定义首重公斤数，如 0.5kg / 1kg / 3kg</span>
+                </div>
+                <div class="form-grid compact-grid">
+                  <div class="field">
+                    <label>首重重量（kg）</label>
+                    <input id="expFirstKg" type="number" step="any" min="0.01" value="1" placeholder="如 0.5 / 1 / 3" oninput="previewExpress()" />
+                  </div>
+                  <div class="field">
+                    <label id="expFirstFeeLabel">1kg 以内（元）</label>
+                    <input id="expFirst" type="number" step="0.01" min="0" oninput="previewExpress()" />
+                  </div>
+                </div>
               </div>
-              <div class="toolbar">
+
+              <!-- 模式 2：分段阶梯（支持多档重量段，如 ≤0.5kg / ≤1kg / ≤3kg） -->
+              <div id="expStepsBox" class="expr-subbox" style="display:none;">
+                <div class="expr-subhead">
+                  <span>重量分段价格</span>
+                  <div style="display:flex;gap:6px;">
+                    <button class="btn sm ghost" type="button" onclick="expressApplyTierPreset()">常用模板</button>
+                    <button class="btn sm secondary" type="button" onclick="expressAddTierRow()">＋ 添加重量段</button>
+                  </div>
+                </div>
+                <div id="expTierRows" class="expr-tier-list"></div>
+                <div class="muted" style="font-size:11.5px;margin-top:6px;">按毛重从小到大匹配（如 ≤0.5kg、≤1kg、≤3kg）；超过最高段后按下方续重规则加收。</div>
+              </div>
+
+              <!-- 首重+续重 与 分段阶梯 共用的续重步长规则 -->
+              <div id="expExtraBox" class="expr-subbox">
+                <div class="expr-subhead">
+                  <span id="expExtraBoxTitle">续重规则</span>
+                  <span class="muted" style="font-size:12px;">可设为每超 0.5kg / 1kg / 2kg 等</span>
+                </div>
+                <div class="form-grid compact-grid">
+                  <div class="field">
+                    <label>续重步长（kg）</label>
+                    <input id="expStepKg" type="number" step="any" min="0.01" value="1" placeholder="如 0.5 / 1" oninput="previewExpress()" />
+                  </div>
+                  <div class="field">
+                    <label id="expExtraFeeLabel">每超 1kg 加收（元）</label>
+                    <input id="expExtra" type="number" step="0.01" min="0" oninput="previewExpress()" />
+                  </div>
+                </div>
+                <div class="toolbar" style="margin-top:8px;margin-bottom:0;">
+                  <label class="check-inline"><input id="expRoundUp" type="checkbox" onchange="previewExpress()" /> 续重按每 <span id="expRoundStepLbl">1</span>kg 向上取整</label>
+                </div>
+              </div>
+
+              <!-- 模式 3：每 kg 单价 -->
+              <div id="expFlatBox" class="expr-subbox" style="display:none;">
+                <div class="form-grid compact-grid">
+                  <div class="field"><label>每 kg 单价（元）</label><input id="expRate" type="number" step="0.01" min="0" oninput="previewExpress()" /></div>
+                </div>
+              </div>
+
+              <div class="toolbar" style="margin-top:12px;">
                 <button class="btn sm green" onclick="saveExpressRule()"><svg class="ic"><use href="#i-save"/></svg> 保存规则</button>
-                <button class="btn sm secondary" onclick="expressSetDefault()">设为默认</button>
-                <button class="btn sm danger" onclick="expressDeleteCarrier()">删除</button>
+                <button class="btn sm secondary" id="expSetDefBtn" onclick="expressSetDefault()">设为默认</button>
+                <button class="btn sm danger" id="expDelBtn" onclick="expressDeleteCarrier()">删除</button>
               </div>
               <hr />
-              <h4 class="block-title" style="margin-top:0;">计费预览（含 0.1kg 箱重）</h4>
+              <div class="expr-preview-head">
+                <h4 class="block-title" style="margin:0;">计费预览（按毛重）</h4>
+                <div class="expr-calc-bar">
+                  <span class="muted" style="font-size:12px;">试算净重</span>
+                  <input id="expCalcKg" type="number" step="any" min="0" placeholder="如 0.4" oninput="previewExpress()" />
+                  <span class="muted" style="font-size:12px;">kg</span>
+                  <span id="expCalcOut" class="expr-calc-out"></span>
+                </div>
+              </div>
               <div id="expPreview" class="expr-preview"></div>
             </div>
           </div>

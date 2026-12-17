@@ -675,70 +675,252 @@ function applyHashRoute() {
 }
 window.addEventListener("hashchange", applyHashRoute);
 /* =============== 快递费规则（多快递公司） =============== */
-let EXPRESS_CFG = null;        // {default_carrier, carriers:[{id,name,mode,first_kg_fee,per_extra_kg,rate_per_kg,round_up,note}]}
+let EXPRESS_CFG = null;        // {default_carrier, carriers:[{id,name,mode,first_kg,first_kg_fee,extra_step_kg,per_extra_kg,tiers,rate_per_kg,round_up,note}]}
 let EXPRESS_EDIT_ID = null;    // 正在编辑的快递公司 id（null=新增中）
 
+function expressNormTiers(raw) {
+  if (!Array.isArray(raw)) return [];
+  const map = new Map();
+  raw.forEach((t) => {
+    const mk = Math.round((parseFloat(t?.max_kg) || 0) * 10000) / 10000;
+    const fee = Math.round((parseFloat(t?.fee) || 0) * 10000) / 10000;
+    if (mk > 0 && isFinite(fee) && fee >= 0) map.set(mk, fee);
+  });
+  return [...map.entries()].sort((a, b) => a[0] - b[0]).map(([max_kg, fee]) => ({ max_kg, fee }));
+}
+function expressModeLabel(mode) {
+  if (mode === "flat") return "每 kg 单价";
+  if (mode === "steps") return "分段阶梯";
+  return "首重 + 续重";
+}
 function expressCarrierSummary(c) {
-  return c.mode === "flat"
-    ? `每 kg ¥${fmtNum(c.rate_per_kg)}`
-    : `1kg 内 ¥${fmtNum(c.first_kg_fee)} + 每超 1kg ¥${fmtNum(c.per_extra_kg)}${c.round_up ? "（续重向上取整）" : ""}`;
+  const mode = c.mode || "tiered";
+  if (mode === "flat") return `每 kg ¥${fmtNum(c.rate_per_kg)}`;
+  const step = Number(c.extra_step_kg) > 0 ? Number(c.extra_step_kg) : 1;
+  const extra = Number(c.per_extra_kg) || 0;
+  if (mode === "steps") {
+    const tiers = expressNormTiers(c.tiers);
+    if (tiers.length) {
+      const segs = tiers.map((t) => `≤${fmtNum(t.max_kg)}kg ¥${fmtNum(t.fee)}`).join(" / ");
+      const lastKg = tiers[tiers.length - 1].max_kg;
+      const tail = extra > 0
+        ? `；超 ${fmtNum(lastKg)}kg 每超 ${fmtNum(step)}kg ¥${fmtNum(extra)}${c.round_up ? "（向上取整）" : ""}`
+        : "";
+      return segs + tail;
+    }
+  }
+  const fk = Number(c.first_kg) > 0 ? Number(c.first_kg) : 1;
+  return `${fmtNum(fk)}kg 内 ¥${fmtNum(c.first_kg_fee)} + 每超 ${fmtNum(step)}kg ¥${fmtNum(extra)}${c.round_up ? "（续重向上取整）" : ""}`;
 }
 function renderExpressCarrierTable() {
   const t = $("exprCarrierTable");
   if (!t) return;
   const doc = EXPRESS_CFG || { default_carrier: "", carriers: [] };
-  const rows = (doc.carriers || []).map((c) => `<tr${c.id === EXPRESS_EDIT_ID ? ' style="background:var(--primary-light,#eff6ff);"' : ""}>
-      <td><b>${esc(c.name)}</b>${c.id === doc.default_carrier ? ' <span class="badge" style="background:var(--primary,#2563eb);color:#fff;">默认</span>' : ""}
-        ${c.note ? `<div class="muted" style="font-size:12px;">${esc(c.note)}</div>` : ""}</td>
+  const rows = (doc.carriers || []).map((c) => {
+    const isActive = c.id === EXPRESS_EDIT_ID;
+    const isDef = c.id === doc.default_carrier;
+    return `<tr class="expr-row${isActive ? " active" : ""}" onclick="expressEditCarrier('${esc(c.id)}')" title="点击切换查看/编辑「${esc(c.name)}」">
+      <td>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <b>${esc(c.name)}</b>
+          ${isDef ? '<span class="badge" style="background:var(--primary,#2563eb);color:#fff;">默认</span>' : ""}
+          ${isActive ? '<span class="badge in" style="font-size:11px;">编辑中</span>' : ""}
+        </div>
+        ${c.note ? `<div class="muted" style="font-size:12px;margin-top:2px;">${esc(c.note)}</div>` : ""}
+      </td>
       <td>${esc(expressCarrierSummary(c))}</td>
-      <td>${c.mode === "flat" ? "每 kg 单价" : "首重 + 续重"}</td>
-      <td class="line-actions">
-        <button class="btn sm secondary" onclick="expressEditCarrier('${esc(c.id)}')">编辑</button>
-        ${c.id === doc.default_carrier ? "" : `<button class="btn sm secondary" onclick="expressSetDefault('${esc(c.id)}')">设为默认</button>`}
-        <button class="btn sm danger" onclick="expressDeleteCarrier('${esc(c.id)}')">删除</button>
-      </td></tr>`).join("");
-  t.innerHTML = `<thead><tr><th style="width:30%;">快递公司</th><th>计费规则</th><th>计费方式</th><th>操作</th></tr></thead>
-    <tbody>${rows || `<tr><td colspan="4" class="empty">暂无快递规则，点「新增快递公司」添加（如 京东快递 / 中通 / 顺丰）</td></tr>`}</tbody>`;
+      <td style="white-space:nowrap;">${expressModeLabel(c.mode)}</td>
+      <td class="line-actions" onclick="event.stopPropagation()">
+        ${isDef ? "" : `<button class="btn sm secondary" onclick="event.stopPropagation();expressSetDefault('${esc(c.id)}')">设为默认</button>`}
+        <button class="btn sm danger" onclick="event.stopPropagation();expressDeleteCarrier('${esc(c.id)}')">删除</button>
+      </td></tr>`;
+  }).join("");
+  t.innerHTML = `<thead><tr><th style="width:28%;">快递公司</th><th>计费规则</th><th style="width:92px;">计费方式</th><th style="width:132px;">操作</th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="4" class="empty">暂无快递规则，点「新增」添加（如 京东快递 / 中通 / 顺丰）</td></tr>`}</tbody>`;
+}
+function expressTierRowHtml(maxKg = "", fee = "") {
+  return `<div class="expr-tier-row">
+    <span class="muted">重量 ≤</span>
+    <input class="exp-tier-kg" type="number" step="any" min="0.01" value="${maxKg === "" ? "" : maxKg}" placeholder="如 0.5" oninput="previewExpress()" />
+    <span class="muted">kg</span>
+    <span class="muted" style="margin:0 4px;">→</span>
+    <input class="exp-tier-fee" type="number" step="0.01" min="0" value="${fee === "" ? "" : fee}" placeholder="运费(元)" oninput="previewExpress()" />
+    <span class="muted">元</span>
+    <button class="btn sm danger" type="button" onclick="this.closest('.expr-tier-row').remove();previewExpress();">删</button>
+  </div>`;
+}
+function renderExpressTierRows(tiers) {
+  const box = $("expTierRows");
+  if (!box) return;
+  const list = Array.isArray(tiers) && tiers.length ? tiers : [];
+  box.innerHTML = list.map((t) => expressTierRowHtml(t.max_kg, t.fee)).join("");
+}
+function expressAddTierRow(maxKg, fee) {
+  const box = $("expTierRows");
+  if (!box) return;
+  let nextKg = maxKg;
+  if (nextKg === undefined) {
+    const existing = collectExpressTiers(true).map((t) => t.max_kg).filter((v) => v > 0);
+    const last = existing.length ? Math.max(...existing) : 0;
+    nextKg = last === 0 ? 0.5 : (last < 1 ? 1 : last + 1);
+  }
+  box.insertAdjacentHTML("beforeend", expressTierRowHtml(nextKg, fee === undefined ? "" : fee));
+  previewExpress();
+}
+function expressApplyTierPreset() {
+  renderExpressTierRows([
+    { max_kg: 0.5, fee: 2.5 },
+    { max_kg: 1, fee: 3 },
+    { max_kg: 2, fee: 4 },
+    { max_kg: 3, fee: 5 },
+  ]);
+  if ($("expStepKg") && !(parseFloat($("expStepKg").value) > 0)) $("expStepKg").value = 1;
+  previewExpress();
+}
+function collectExpressTiers(keepRaw = false) {
+  const box = $("expTierRows");
+  if (!box) return [];
+  const raw = [];
+  box.querySelectorAll(".expr-tier-row").forEach((row) => {
+    const kgStr = (row.querySelector(".exp-tier-kg")?.value || "").trim();
+    const feeStr = (row.querySelector(".exp-tier-fee")?.value || "").trim();
+    if (!kgStr && !feeStr) return;
+    raw.push({ max_kg: parseFloat(kgStr), fee: parseFloat(feeStr) });
+  });
+  return keepRaw ? raw : expressNormTiers(raw);
+}
+function syncExpressModeUI() {
+  const mode = $("expMode")?.value || "tiered";
+  if ($("expTieredBox")) $("expTieredBox").style.display = mode === "tiered" ? "" : "none";
+  if ($("expStepsBox")) $("expStepsBox").style.display = mode === "steps" ? "" : "none";
+  if ($("expExtraBox")) $("expExtraBox").style.display = (mode === "tiered" || mode === "steps") ? "" : "none";
+  if ($("expFlatBox")) $("expFlatBox").style.display = mode === "flat" ? "" : "none";
+  if ($("expExtraBoxTitle")) {
+    $("expExtraBoxTitle").textContent = mode === "steps" ? "超过最高段后续重规则" : "续重规则";
+  }
+}
+function expressModeChanged() {
+  const mode = $("expMode")?.value || "tiered";
+  if (mode === "steps" && $("expTierRows") && !$("expTierRows").children.length) {
+    const fk = parseFloat($("expFirstKg")?.value) || 1;
+    const ff = parseFloat($("expFirst")?.value) || 3.6;
+    const step = parseFloat($("expStepKg")?.value) || 1;
+    const ex = parseFloat($("expExtra")?.value) || 1;
+    const init = fk < 1
+      ? [{ max_kg: fk, fee: ff }, { max_kg: 1, fee: +(ff + ex).toFixed(2) }, { max_kg: 3, fee: +(ff + ex * 3).toFixed(2) }]
+      : [{ max_kg: fk, fee: ff }, { max_kg: +(fk + step).toFixed(2), fee: +(ff + ex).toFixed(2) }];
+    renderExpressTierRows(init);
+  }
+  syncExpressModeUI();
+  previewExpress();
 }
 function fillExpressForm(c) {
   EXPRESS_EDIT_ID = c ? c.id : null;
+  const mode = c && ["tiered", "steps", "flat"].includes(c.mode) ? c.mode : "tiered";
   $("expName").value = c ? c.name : "";
-  $("expMode").value = c && c.mode === "flat" ? "flat" : "tiered";
+  $("expMode").value = mode;
+  if ($("expFirstKg")) $("expFirstKg").value = c && Number(c.first_kg) > 0 ? c.first_kg : 1;
   $("expFirst").value = c ? c.first_kg_fee : 3.6;
+  if ($("expStepKg")) $("expStepKg").value = c && Number(c.extra_step_kg) > 0 ? c.extra_step_kg : 1;
   $("expExtra").value = c ? c.per_extra_kg : 1;
   $("expRate").value = c ? c.rate_per_kg : 3.6;
   $("expRoundUp").checked = c ? !!c.round_up : true;
   $("expNote").value = c ? (c.note || "") : "";
-  if ($("expCarrierTitle")) $("expCarrierTitle").textContent = c ? `编辑计费规则 · ${c.name}` : "编辑计费规则（新快递公司）";
+  renderExpressTierRows(c && Array.isArray(c.tiers) ? c.tiers : []);
+  if ($("expCarrierTitle")) {
+    const isDef = !!(c && EXPRESS_CFG && c.id === EXPRESS_CFG.default_carrier);
+    $("expCarrierTitle").innerHTML = c
+      ? `编辑计费规则 · ${esc(c.name)}${isDef ? ' <span class="badge" style="background:var(--primary,#2563eb);color:#fff;margin-left:4px;">默认</span>' : ""}`
+      : "新增快递公司 · 编辑计费规则";
+  }
+  const isDef = !!(c && EXPRESS_CFG && c.id === EXPRESS_CFG.default_carrier);
+  if ($("expSetDefBtn")) $("expSetDefBtn").style.display = (!c || isDef) ? "none" : "";
+  if ($("expDelBtn")) $("expDelBtn").style.display = c ? "" : "none";
+  syncExpressModeUI();
   renderExpressCarrierTable();
   previewExpress();
 }
 function currentExprCfg() {
+  const fk = parseFloat($("expFirstKg")?.value);
+  const step = parseFloat($("expStepKg")?.value);
   return {
     id: EXPRESS_EDIT_ID || "",
     name: ($("expName").value || "").trim(),
     note: ($("expNote").value || "").trim(),
-    mode: $("expMode").value,
+    mode: $("expMode").value || "tiered",
+    first_kg: isFinite(fk) && fk > 0 ? fk : 1,
     first_kg_fee: parseFloat($("expFirst").value) || 0,
+    extra_step_kg: isFinite(step) && step > 0 ? step : 1,
     per_extra_kg: parseFloat($("expExtra").value) || 0,
+    tiers: collectExpressTiers(false),
     rate_per_kg: parseFloat($("expRate").value) || 0,
     round_up: $("expRoundUp").checked,
   };
 }
 function exprFee(cfg, w) {
-  if (cfg.mode === "flat") return Math.round(w * cfg.rate_per_kg * 100) / 100;
-  let over = Math.max(0, w - 1);
-  if (cfg.round_up && over > 0) over = Math.ceil(over);
-  return Math.round((cfg.first_kg_fee + over * cfg.per_extra_kg) * 100) / 100;
+  const weight = Math.max(0, Number(w) || 0);
+  const mode = cfg.mode || "tiered";
+  if (mode === "flat") return Math.round(weight * (Number(cfg.rate_per_kg) || 0) * 100) / 100;
+  const step = Number(cfg.extra_step_kg) > 0 ? Number(cfg.extra_step_kg) : 1;
+  const extra = Number(cfg.per_extra_kg) || 0;
+  const roundUp = cfg.round_up !== false;
+  if (mode === "steps") {
+    const tiers = expressNormTiers(cfg.tiers);
+    if (tiers.length) {
+      for (const t of tiers) {
+        if (weight <= t.max_kg + 1e-9) return Math.round(t.fee * 100) / 100;
+      }
+      const last = tiers[tiers.length - 1];
+      const over = Math.max(0, weight - last.max_kg);
+      if (over <= 1e-9) return Math.round(last.fee * 100) / 100;
+      const units = roundUp ? Math.ceil(Math.round((over / step) * 1e9) / 1e9) : (over / step);
+      return Math.round((last.fee + units * extra) * 100) / 100;
+    }
+  }
+  const fk = Number(cfg.first_kg) > 0 ? Number(cfg.first_kg) : 1;
+  const firstFee = Number(cfg.first_kg_fee) || 0;
+  const over = Math.max(0, weight - fk);
+  if (over <= 1e-9) return Math.round(firstFee * 100) / 100;
+  const units = roundUp ? Math.ceil(Math.round((over / step) * 1e9) / 1e9) : (over / step);
+  return Math.round((firstFee + units * extra) * 100) / 100;
 }
 function previewExpress() {
+  const cfg = currentExprCfg();
+  // 动态刷新标签文案，直观显示当前设置的首重与续重公斤数
+  const fkTxt = fmtNum(cfg.first_kg);
+  const stepTxt = fmtNum(cfg.extra_step_kg);
+  if ($("expFirstFeeLabel")) $("expFirstFeeLabel").textContent = `${fkTxt}kg 以内（元）`;
+  if ($("expExtraFeeLabel")) $("expExtraFeeLabel").textContent = `每超 ${stepTxt}kg 加收（元）`;
+  if ($("expRoundStepLbl")) $("expRoundStepLbl").textContent = stepTxt;
+
+  // 自定义试算（输入商品净重 → 自动 +0.1kg 箱重 → 算出毛重与运费）
+  const calcOut = $("expCalcOut");
+  if (calcOut && $("expCalcKg")) {
+    const raw = ($("expCalcKg").value || "").trim();
+    const net = parseFloat(raw);
+    if (raw !== "" && isFinite(net) && net >= 0) {
+      const gross = Math.round((net + 0.1) * 1000) / 1000;
+      calcOut.innerHTML = `→ 毛重 <b>${fmtNum(gross)}kg</b>：<b>${fmtMoney(exprFee(cfg, gross))}</b>`;
+    } else {
+      calcOut.textContent = "";
+    }
+  }
+
   const el = $("expPreview");
   if (!el) return;
-  const cfg = currentExprCfg();
-  const weights = [1, 2, 3, 5, 10];
+  const wSet = new Set([0.5, 1, 1.5, 2, 3, 5, 10]);
+  if (cfg.mode === "tiered" && cfg.first_kg > 0) {
+    wSet.add(cfg.first_kg);
+    wSet.add(Math.round((cfg.first_kg + cfg.extra_step_kg) * 1000) / 1000);
+  } else if (cfg.mode === "steps" && cfg.tiers.length) {
+    cfg.tiers.forEach((t) => wSet.add(t.max_kg));
+    const last = cfg.tiers[cfg.tiers.length - 1].max_kg;
+    wSet.add(Math.round((last + cfg.extra_step_kg) * 1000) / 1000);
+  }
+  const weights = [...wSet].filter((v) => v > 0).sort((a, b) => a - b).slice(0, 8);
   const head = cfg.name ? `<div class="muted" style="width:100%;font-size:12px;">按「${esc(cfg.name)}」的规则：${esc(expressCarrierSummary(cfg))}</div>` : "";
   el.innerHTML = head + weights.map((w) =>
-    `<div class="expr-item"><span class="expr-w">毛重 ${w}kg</span><span class="expr-fee">${fmtMoney(exprFee(cfg, w))}</span></div>`
+    `<div class="expr-item"><span class="expr-w">毛重 ${fmtNum(w)}kg</span><span class="expr-fee">${fmtMoney(exprFee(cfg, w))}</span></div>`
   ).join("");
 }
 /** 已保存的快递公司列表（已存在的那家带上编辑区未保存的改动） */
@@ -771,14 +953,29 @@ async function loadExpressPage() {
       || EXPRESS_CFG.carriers[0] || null;
     fillExpressForm(cur);
     const defName = (EXPRESS_CFG.carriers.find((c) => c.id === EXPRESS_CFG.default_carrier) || {}).name || "—";
-    $("expRateInfo").textContent = `已加载 ${EXPRESS_CFG.carriers.length} 家快递公司，默认：${defName}`;
+    $("expRateInfo").textContent = `共 ${EXPRESS_CFG.carriers.length} 家，默认：${defName}`;
   } catch (e) { toast("加载规则失败：" + e.message); }
 }
 async function saveExpressRule() {
   const cfg = currentExprCfg();
   if (!cfg.name) { toast("请填写快递公司名称"); return; }
-  const bad = cfg.mode === "tiered" ? [cfg.first_kg_fee, cfg.per_extra_kg] : [cfg.rate_per_kg];
-  if (bad.some((v) => isNaN(v) || v < 0)) { toast("请填写正确的费用（≥0）"); return; }
+  if (cfg.mode === "tiered") {
+    const rawFk = parseFloat($("expFirstKg")?.value);
+    const rawStep = parseFloat($("expStepKg")?.value);
+    if (!(rawFk > 0) || !(rawStep > 0)) { toast("首重重量和续重步长必须大于 0"); return; }
+    if ([cfg.first_kg_fee, cfg.per_extra_kg].some((v) => isNaN(v) || v < 0)) { toast("请填写正确的费用（≥0）"); return; }
+  } else if (cfg.mode === "steps") {
+    const rawTiers = collectExpressTiers(true);
+    if (!rawTiers.length) { toast("分段阶梯模式至少需要添加一个重量段"); return; }
+    if (rawTiers.some((t) => !(t.max_kg > 0) || isNaN(t.fee) || t.fee < 0)) {
+      toast("请检查每个重量段：重量需大于 0，运费需 ≥ 0"); return;
+    }
+    const rawStep = parseFloat($("expStepKg")?.value);
+    if (!(rawStep > 0)) { toast("续重步长必须大于 0"); return; }
+    if (isNaN(cfg.per_extra_kg) || cfg.per_extra_kg < 0) { toast("续重加收费用需 ≥ 0"); return; }
+  } else if (isNaN(cfg.rate_per_kg) || cfg.rate_per_kg < 0) {
+    toast("请填写正确的每 kg 单价（≥0）"); return;
+  }
   const { doc, id } = expressDraftDoc();
   try {
     const saved = await api("/api/express/rule", "PUT", doc);
@@ -796,9 +993,10 @@ function expressAddCarrier() {
   $("expName").value = "";
   $("expName").placeholder = `如 ${["京东快递", "中通", "顺丰", "圆通"].find((n) => !names.includes(n)) || "快递公司"}`;
   $("expName").focus();
-  toast("填好名称与计费规则后点「保存计费规则」");
+  toast("填好名称与计费规则后点「保存规则」");
 }
 function expressEditCarrier(id) {
+  if (id === EXPRESS_EDIT_ID) return;
   const c = (EXPRESS_CFG?.carriers || []).find((x) => x.id === id);
   if (c) fillExpressForm(c);
 }
@@ -810,7 +1008,10 @@ async function expressSetDefault(id) {
   try {
     const saved = await api("/api/express/rule", "PUT", doc);
     EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
-    renderExpressCarrierTable();
+    const cur = EXPRESS_CFG.carriers.find((c) => c.id === EXPRESS_EDIT_ID)
+      || EXPRESS_CFG.carriers.find((c) => c.id === saved.default_carrier)
+      || EXPRESS_CFG.carriers[0] || null;
+    fillExpressForm(cur);
     $("expRateInfo").textContent = `已设默认快递：${(EXPRESS_CFG.carriers.find((c) => c.id === saved.default_carrier) || {}).name || ""}`;
     toast("已设为默认快递（出库默认按它计费）");
     loadExpressCarrierList();
