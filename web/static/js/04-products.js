@@ -650,14 +650,23 @@ function pFreeShipChanged() {
   sel.disabled = !!box.checked;
   sel.title = box.checked ? "该商品已勾「包邮」，出库不计快递费" : "";
 }
+/** 新增商品时的默认单位：普通商品=公斤，包材=个，人工/关联结算（订单商品）=单 */
+function defaultUnitForNewProduct(ptype, category) {
+  if (ptype === "order") return "单";
+  const c = (category || "").trim();
+  if (c === "包材") return "个";
+  if (c === "人工") return "单";
+  return "公斤";
+}
 async function openProductModal(pid = 0, prefillName = "", draft = null) {
   await ensureUnits();   // 先取最新单位表，否则刚新增的单位不会出现在「单位（默认单位）」下拉里
   if (!EXPRESS_CARRIER_LIST.length) await loadExpressCarrierList();   // 快递公司下拉要选项
   // draft：点「复制」时带进来的商品信息（字段与保存 payload 同构），按「新增商品」打开并预填
   const p = draft || (pid ? PRODUCTS.find((x) => x.id === pid) : null);
   const ptype = p ? p.product_type : (prodForceType || "stock");
-  const curUnit = p ? (p.default_unit || p.base_unit) : "斤";
   const curCat = p ? p.category : (prodForceCat || ""); // 独立分类页新增时自动带上分类
+  // 新增时按入口/分类预选单位（商品→公斤、包材→个、人工/关联结算→单），编辑时保留原单位
+  const curUnit = p ? (p.default_unit || p.base_unit) : defaultUnitForNewProduct(ptype, curCat);
   const curName = p?.name || prefillName || "";
   // 售价/成本一律按「默认单位」填（以前按基础单位，如 元/克，太反直觉）；
   // 内部仍按基础单位存库，这里只是显示与录入时做一次换算。
