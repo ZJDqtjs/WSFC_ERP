@@ -282,6 +282,12 @@ class StockMovement(Base):
     # 指定批次成本：True = 本次出库优先消耗「最新入库批次」，而不是先进先出。
     # 用于「货款回收」这种买这批、卖这批的场景，保证该单成本/净利与录入时的入库成本一致。
     cost_locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 盘点原因分类（仅 move_type='adjust' 有意义）：
+    # - real_loss       : 真实损耗 / 腐烂报废 / 次品转出（计入月度盘点损益结转）
+    # - book_correction : 账务纠错 / 漏入库 / 期初校正（仅修正库存数量，永不进利润表）
+    # - fresh_daily     : 鲜货现采自动日清盘点（盘亏计入真实损耗，盘盈视作漏入库纠错不进利润）
+    # - ""              : 历史未分类旧记录（默认不参与月度结转，避免漏入库历史盘盈污染利润）
+    adjust_reason: Mapped[str] = mapped_column(String(24), default="", index=True)
     date: Mapped[str] = mapped_column(String(10), index=True)
     operator: Mapped[str] = mapped_column(String(32), default="")
     remark: Mapped[str] = mapped_column(String(255), default="")
@@ -768,4 +774,28 @@ class AdWalletSnapshot(Base):
     spend: Mapped[float] = mapped_column(Float, default=0.0)
     balance: Mapped[float] = mapped_column(Float, default=0.0)
     source: Mapped[str] = mapped_column(String(24), default="jdfenxi_sync")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class SystemTodo(Base):
+    """通用系统/财务/库存待办（中央库）：供手动记待办及系统自动挂起核对项（如临时工资归类核对）。"""
+
+    __tablename__ = "system_todos"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    title: Mapped[str] = mapped_column(String(255), default="")
+    detail: Mapped[str] = mapped_column(Text, default="")
+    category: Mapped[str] = mapped_column(String(24), default="general", index=True)  # finance/stock/fresh/general
+    priority: Mapped[str] = mapped_column(String(16), default="normal", index=True)   # high/normal/low
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)    # pending/done/ignored
+    warehouse_key: Mapped[str] = mapped_column(String(64), default="hq", index=True)
+    due_date: Mapped[str] = mapped_column(String(10), default="")
+    link_page: Mapped[str] = mapped_column(String(64), default="")   # 快捷跳转页（如 ledger / fresh / stock）
+    meta_json: Mapped[str] = mapped_column(Text, default="{}")
+    source: Mapped[str] = mapped_column(String(24), default="manual", index=True)     # manual / system
+    dedupe_key: Mapped[str] = mapped_column(String(128), default="", index=True)
+    operator: Mapped[str] = mapped_column(String(32), default="")
+    resolved_by: Mapped[str] = mapped_column(String(32), default="")
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)

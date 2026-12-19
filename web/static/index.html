@@ -192,6 +192,7 @@
           <div class="page-subbar">
             <div class="seg eva-seg" id="evaSeg">
               <button class="seg-item active" data-group="all" onclick="evaTab('all')">全部待办<span class="badge" id="evaTabAll"></span></button>
+              <button class="seg-item" data-group="sys" onclick="evaTab('sys')">系统待办<span class="badge" id="evaTabSys"></span></button>
               <button class="seg-item" data-group="ai" onclick="evaTab(EVA_AI_LAST)">AI 识别<span class="badge" id="evaTabAi"></span></button>
               <button class="seg-item" data-group="jst" onclick="evaTab('jst')">聚水潭<span class="badge" id="evaTabJst"></span></button>
               <button class="seg-item" data-group="pop" onclick="evaTab('pop')">京东 POP<span class="badge" id="evaTabPop"></span></button>
@@ -209,6 +210,29 @@
               <div class="card-head"><h3><svg class="ic"><use href="#i-todo"/></svg> 需要你处理</h3><div class="grow"></div><span class="hint" id="evaAllHint"></span></div>
               <div id="evaAllList"></div>
             </div>
+          </div>
+
+          <!-- 系统待办：财务/库存核对项 + 手动记待办（跨分仓共享） -->
+          <div class="card eva-panel" id="evaPanelSys" style="display:none;">
+            <div class="card-head">
+              <h3><svg class="ic"><use href="#i-todo"/></svg> 系统与财务待办</h3>
+              <div class="grow"></div>
+              <select id="sysTodoCatFilter" onchange="refreshSysTodos(true)" style="width:120px;">
+                <option value="">全部分类</option>
+                <option value="finance">财务核对</option>
+                <option value="stock">库存盘点</option>
+                <option value="fresh">鲜货现采</option>
+                <option value="general">日常待办</option>
+              </select>
+              <div class="seg" id="sysTodoStatusSeg" style="margin:0;">
+                <button class="seg-item active" data-status="pending" onclick="sysTodoFilterStatus('pending')">待处理</button>
+                <button class="seg-item" data-status="done" onclick="sysTodoFilterStatus('done')">已完成</button>
+                <button class="seg-item" data-status="ignored" onclick="sysTodoFilterStatus('ignored')">已忽略</button>
+              </div>
+              <button class="btn sm primary" onclick="openSysTodoModal()">＋ 新建待办</button>
+              <button class="btn sm secondary" onclick="refreshSysTodos(true)"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
+            </div>
+            <div id="evaSysList"></div>
           </div>
 
           <!-- AI 识别：二级切换 队列 / 入库 / 出库 / 盘点 -->
@@ -1948,19 +1972,44 @@
         <!-- ==================== 鲜货现采 ==================== -->
         <section id="page-fresh" class="page">
           <div class="card">
-            <div class="card-head">
+            <div class="card-head" style="flex-wrap:wrap;gap:8px;">
               <h3>
                 鲜货现采
-                <button type="button" class="help-btn" data-help="展示鲜货库存，导入今日订单可预演算消耗需求（仅采购参考，不实际扣减库存）。">?</button>
+                <button type="button" class="help-btn" data-help="支持：① 导入聚水潭「销售出库单」自动生成订货单与 3-Sheet Excel；② 直接导入填好「库存/公斤」的采货表；③ 一键自动完成昨日库存盘点（留空默认清零，支持排除白名单保护）。">?</button>
               </h3>
               <div class="grow"></div>
+              <button class="btn green" onclick="$('freshFile').click()"><svg class="ic"><use href="#i-download"/></svg> 导入今日订单</button>
+              <input type="file" id="freshFile" accept=".xlsx" style="display:none;" onchange="freshImportOrders()" />
+              <button class="btn primary" onclick="$('freshSheetFile').click()">📥 导入采货表盘点</button>
+              <input type="file" id="freshSheetFile" accept=".xlsx" style="display:none;" onchange="freshImportSheet()" />
+              <button class="btn secondary" id="freshSyncBtn" onclick="openFreshStocktakePreview()" style="display:none;">✓ 同步昨日盘点</button>
+              <button class="btn secondary" id="freshExportBtn" onclick="freshExportExcel()" style="display:none;">📤 导出订货单 Excel</button>
+              <button class="btn sm secondary" onclick="openFreshSettingsModal()">🛡 排除白名单 & 映射</button>
               <button class="btn sm secondary" onclick="openFreshConfig()"><svg class="ic"><use href="#i-sliders"/></svg> 管理商品</button>
               <button class="btn sm ghost" onclick="loadFresh()" title="刷新"><svg class="ic"><use href="#i-refresh"/></svg></button>
-              <button class="btn green" onclick="$('freshFile').click()"><svg class="ic"><use href="#i-download"/></svg> 导入今日订单</button>
-              <input type="file" id="freshFile" accept=".xlsx" style="display:none;" onchange="freshPlan()" />
             </div>
             <div class="fresh-summary" id="freshSummary" style="display:none;"></div>
-            <div class="table-wrap"><table id="freshTable"></table></div>
+            <div class="seg" id="freshViewSeg" style="margin-bottom:10px;display:none;">
+              <button class="seg-item active" data-view="order" onclick="freshSwitchView('order')">订货单（可填库存）</button>
+              <button class="seg-item" data-view="spec" onclick="freshSwitchView('spec')">规格明细</button>
+              <button class="seg-item" data-view="void" onclick="freshSwitchView('void')">作废单<span class="badge" id="freshVoidBadge"></span></button>
+              <button class="seg-item" data-view="stock" onclick="freshSwitchView('stock')">鲜货库存总览</button>
+            </div>
+            <div id="freshOrderPane" style="display:none;">
+              <div class="muted" style="font-size:12px;margin-bottom:8px;">
+                提示：在「<b>库存/公斤</b>」中仅填写今日早上还有剩余的品（留空代表昨日已清零，点击「同步昨日盘点」时会先弹窗预览全部差异，排除白名单商品绝不会被清零）。
+              </div>
+              <div class="table-wrap"><table id="freshOrderTable"></table></div>
+            </div>
+            <div id="freshSpecPane" style="display:none;">
+              <div class="table-wrap"><table id="freshSpecTable"></table></div>
+            </div>
+            <div id="freshVoidPane" style="display:none;">
+              <div class="table-wrap"><table id="freshVoidTable"></table></div>
+            </div>
+            <div id="freshStockPane">
+              <div class="table-wrap"><table id="freshTable"></table></div>
+            </div>
           </div>
         </section>
 

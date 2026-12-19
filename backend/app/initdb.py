@@ -58,6 +58,9 @@ def migrate(engine: Engine, maker: sessionmaker, key: str = "") -> None:
         # 货款回收：出库按「本次入库批次」结转（指定批次），FIFO 重放时优先消耗最新批次
         if smcols and "cost_locked" not in smcols:
             conn.execute(text("ALTER TABLE stock_movements ADD COLUMN cost_locked BOOLEAN DEFAULT 0"))
+        # 盘点原因分类：real_loss / book_correction / fresh_daily / ""（历史未分类）
+        if smcols and "adjust_reason" not in smcols:
+            conn.execute(text("ALTER TABLE stock_movements ADD COLUMN adjust_reason VARCHAR(24) DEFAULT ''"))
         conn.commit()
 
     # 用户表：SSH 指纹认证所需字段

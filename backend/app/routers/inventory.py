@@ -15,12 +15,21 @@ from ..services import _fifo_replay, fmt_qty, product_category_map, recompute_pr
 router = APIRouter(prefix="/api", tags=["inventory"])
 
 
+ADJUST_REASON_LABELS = {
+    "real_loss": "真实损耗/报废",
+    "book_correction": "账务纠错/漏入库",
+    "fresh_daily": "鲜货日清盘点",
+    "": "历史未分类",
+}
+
+
 class AdjustIn(BaseModel):
     product_id: int
     quantity: str = ""  # 相对调整量：形如 +100 / -100（留空=不调整），按展示单位计
     unit: str = ""      # 调整单位（默认取商品展示/默认单位）
     avg_cost_adj: str = ""  # 平均成本相对调整：形如 +2 / -1（留空=不调整），按展示单位单价计（如 元/斤），在现有均价基础上升降
     unit_cost_adj: str = ""  # 成本单价(参考成本)相对调整：形如 +2 / -1（留空=不调整），按展示单位单价计，在现有成本单价基础上升降
+    adjust_reason: str = ""  # 盘点原因分类：real_loss / book_correction / fresh_daily（空时按盘盈=book_correction、盘亏=real_loss 兜底）
     remark: str = ""
     operator: str = ""
     date: str
@@ -464,6 +473,9 @@ def adjust_stock(data: AdjustIn, db: Session = Depends(get_db), user: User = Dep
             if avg_str:                   # 与均价重估流水同步：先重估再盘盈
                 A_eff += avg_delta_base
             amount = round(max(A_eff, 0.0) * delta_base, 2)
+        adj_reason = (data.adjust_reason or "").strip()
+        if adj_reason not in ("real_loss", "book_correction", "fresh_daily"):
+            adj_reason = "book_correction" if delta_base > 0 else "real_loss"
         movements.append(
             StockMovement(
                 product_id=p.id,
@@ -471,6 +483,7 @@ def adjust_stock(data: AdjustIn, db: Session = Depends(get_db), user: User = Dep
                 quantity_base=delta_base,
                 amount=amount,
                 ref_type="manual",
+                adjust_reason=adj_reason,
                 date=data.date,
                 operator=op,
                 remark=f"盘点调整：{reason}".strip() if reason else "",
@@ -609,6 +622,7 @@ def list_adjustments(
         uc_delta = (uc_move.amount * f) if uc_move else 0.0
         first = g["rows"][0]
         remark = (qty_move.remark if qty_move else uc_move.remark if uc_move else cost_move.remark) or ""
+        adj_reason = (getattr(qty_move, "adjust_reason", "") or "") if qty_move else ""
         result.append(
             {
                 "id": gid,
@@ -618,6 +632,8 @@ def list_adjustments(
                 "quantity": round(qty_disp, 4),
                 "avg_cost_delta": round(cost_delta, 4),
                 "unit_cost_delta": round(uc_delta, 4),
+                "adjust_reason": adj_reason,
+                "adjust_reason_label": ADJUST_REASON_LABELS.get(adj_reason, adj_reason or "历史未分类"),
                 "date": first.date,
                 "operator": first.operator,
                 "remark": remark,

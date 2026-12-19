@@ -433,21 +433,33 @@ async function lgLoadStockLossPreview() {
   if (!box) return;
   try {
     const d = await api(`/api/stock-loss/preview?month=${encodeURIComponent(ym)}`);
-    box.innerHTML = `<div class="table-wrap"><table class="table">
-      <thead><tr><th>分仓</th><th>盘盈价值</th><th>盘亏价值</th><th>盘点净损耗</th><th>残次品变现收入</th><th>对冲后净损耗</th><th>状态</th><th>操作</th></tr></thead>
-      <tbody>${(d.items || []).map((it) => `<tr>
-        <td><strong>${esc(it.warehouse_name)}</strong></td>
-        <td style="color:#16a34a;">+¥${it.gain_value.toFixed(2)} (${it.gain_lines}行)</td>
-        <td style="color:#dc2626;">-¥${it.loss_value.toFixed(2)} (${it.loss_lines}行)</td>
-        <td><strong>¥${it.net_loss.toFixed(2)}</strong></td>
-        <td style="color:#16a34a;">+¥${it.defect_recovery.toFixed(2)}</td>
-        <td><strong>¥${it.net_loss_after_recovery.toFixed(2)}</strong></td>
-        <td>${it.closed ? `<span style="color:#16a34a;">已结转入利润表</span>` : `<span class="muted">未结转</span>`}</td>
-        <td>
-          <button class="btn sm primary" onclick="lgCloseStockLoss('${esc(ym)}','${esc(it.warehouse_key)}')">${it.closed ? "更新结转" : "一键结转"}</button>
-          ${it.closed && it.closure_id ? `<button class="btn sm ghost" onclick="lgVoidStockLoss(${it.closure_id})">撤销</button>` : ""}
-        </td>
-      </tr>`).join("")}</tbody></table></div>`;
+    box.innerHTML = `
+      <div class="muted" style="font-size:12px;margin-bottom:8px;padding:8px 10px;background:#f8fafc;border-radius:6px;">
+        口径说明：默认仅结转标记为「<b>真实损耗/报废</b>」及「<b>鲜货日清盘亏</b>」的真实盘亏；所有「<b>账务纠错/漏入库</b>」、鲜货日清盘盈及历史未分类旧盘点均已自动屏蔽（仅备查，绝不污染利润表）。
+      </div>
+      <div class="table-wrap"><table class="table">
+      <thead><tr><th>分仓</th><th>真实盘亏（进利润）</th><th>残次品变现收入</th><th>对冲后净损耗</th><th>账务纠错/漏入库（已屏蔽）</th><th>历史未分类（已屏蔽）</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody>${(d.items || []).map((it) => {
+        const bookMemo = it.excluded_book_lines
+          ? `盈+¥${Number(it.excluded_book_gain || 0).toFixed(2)} / 亏-¥${Number(it.excluded_book_loss || 0).toFixed(2)} (${it.excluded_book_lines}行)`
+          : "—";
+        const legMemo = it.legacy_lines
+          ? `盈+¥${Number(it.legacy_gain || 0).toFixed(2)} / 亏-¥${Number(it.legacy_loss || 0).toFixed(2)} (${it.legacy_lines}行)`
+          : "—";
+        return `<tr>
+          <td><strong>${esc(it.warehouse_name)}</strong></td>
+          <td style="color:#dc2626;">-¥${Number(it.loss_value || 0).toFixed(2)} (${it.loss_lines || 0}行)</td>
+          <td style="color:#16a34a;">+¥${Number(it.defect_recovery || 0).toFixed(2)}</td>
+          <td><strong>¥${Number(it.net_loss_after_recovery || 0).toFixed(2)}</strong></td>
+          <td class="muted" style="font-size:12px;">${bookMemo}</td>
+          <td class="muted" style="font-size:12px;">${legMemo}</td>
+          <td>${it.closed ? `<span style="color:#16a34a;">已结转入利润表（¥${Number(it.closed_net_loss || 0).toFixed(2)}）</span>` : `<span class="muted">未结转</span>`}</td>
+          <td>
+            <button class="btn sm primary" onclick="lgCloseStockLoss('${esc(ym)}','${esc(it.warehouse_key)}')">${it.closed ? "更新结转" : "一键结转"}</button>
+            ${it.closed && it.closure_id ? `<button class="btn sm ghost" onclick="lgVoidStockLoss(${it.closure_id})">撤销</button>` : ""}
+          </td>
+        </tr>`;
+      }).join("")}</tbody></table></div>`;
   } catch (e) {
     box.innerHTML = `<div class="muted" style="color:#dc2626;">加载失败：${esc(e.message)}</div>`;
   }

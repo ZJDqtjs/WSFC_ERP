@@ -1165,41 +1165,103 @@ def express_sku_summary(
 class StockLossCloseIn(BaseModel):
     month: str
     warehouse_key: str
+    include_legacy: bool = False  # 默认不结转历史未分类盘点（防漏入库历史盘盈污染利润）
+    include_gain: bool = False    # 谨慎性原则：默认只结转真实盘亏，不把盘盈虚增为利润
     remark: str = ""
 
 
-def _compute_stocktake_diff(wh_key: str, month: str) -> dict:
-    """统计指定分仓在某月的盘点盈亏明细（StockMovement.move_type='adjust', ref_type='manual'）。"""
+def _compute_stocktake_diff(
+    wh_key: str,
+    month: str,
+    *,
+    include_legacy: bool = False,
+    include_gain: bool = False,
+) -> dict:
+    """统计指定分仓在某月的盘点盈亏明细（StockMovement.move_type='adjust', ref_type='manual'）。
+
+    原因分级规则：
+    - real_loss       : 盘亏计入真实损耗（loss_value）；盘盈仅在 include_gain=True 时冲减；
+    - fresh_daily     : 鲜货现采自动日清盘点，盘亏计入真实损耗，盘盈本质多为漏入库归入 book_correction 屏蔽；
+    - book_correction : 账务纠错 / 漏入库 / 期初校正，仅展示备查，永不进利润表；
+    - ""              : 历史未分类旧记录，默认屏蔽备查（include_legacy=True 时才纳入）。
+    """
     d_from, d_to = month_bounds(month)
-    gain = loss = 0.0
-    gain_n = loss_n = 0
+    real_gain = real_loss = 0.0
+    real_gain_n = real_loss_n = 0
+    book_gain = book_loss = 0.0
+    book_n = 0
+    legacy_gain = legacy_loss = 0.0
+    legacy_n = 0
+
     if wh_key and key_exists(wh_key):
         with get_sessionmaker(wh_key)() as wh_db:
             rows = wh_db.execute(
-                select(StockMovement.quantity_base, StockMovement.amount).where(
+                select(
+                    StockMovement.quantity_base,
+                    StockMovement.amount,
+                    StockMovement.adjust_reason,
+                ).where(
                     StockMovement.move_type == "adjust",
                     StockMovement.ref_type == "manual",
                     StockMovement.date >= d_from,
                     StockMovement.date <= d_to,
                 )
             ).all()
-            for qb, amt in rows:
+            for qb, amt, reason in rows:
+                q = float(qb or 0.0)
                 a = abs(float(amt or 0.0))
-                if float(qb or 0.0) >= 0:
-                    gain += a
-                    gain_n += 1
+                r = (reason or "").strip()
+                if r == "book_correction":
+                    book_n += 1
+                    if q >= 0:
+                        book_gain += a
+                    else:
+                        book_loss += a
+                elif r == "fresh_daily":
+                    if q < 0:
+                        real_loss += a
+                        real_loss_n += 1
+                    else:
+                        # 鲜货日清出现盘盈本质是漏录采购入库，自动归入账务纠错不进利润
+                        book_n += 1
+                        book_gain += a
+                elif r == "real_loss":
+                    if q < 0:
+                        real_loss += a
+                        real_loss_n += 1
+                    else:
+                        real_gain += a
+                        real_gain_n += 1
                 else:
-                    loss += a
-                    loss_n += 1
+                    legacy_n += 1
+                    if q >= 0:
+                        legacy_gain += a
+                    else:
+                        legacy_loss += a
+
+    eff_loss = real_loss + (legacy_loss if include_legacy else 0.0)
+    eff_gain = (real_gain if include_gain else 0.0) + (legacy_gain if (include_legacy and include_gain) else 0.0)
+    eff_loss_n = real_loss_n + (legacy_n if include_legacy else 0)
+    eff_gain_n = real_gain_n if include_gain else 0
+    net_loss = round(eff_loss - eff_gain, 2)
+
     return {
         "month": month,
         "warehouse_key": wh_key,
         "warehouse_name": current_warehouse_name(wh_key) if wh_key else "",
-        "gain_value": round(gain, 2),
-        "loss_value": round(loss, 2),
-        "net_loss": round(loss - gain, 2),
-        "gain_lines": gain_n,
-        "loss_lines": loss_n,
+        "gain_value": round(eff_gain, 2),
+        "loss_value": round(eff_loss, 2),
+        "net_loss": net_loss,
+        "gain_lines": eff_gain_n,
+        "loss_lines": eff_loss_n,
+        "real_gain_value": round(real_gain, 2),
+        "real_loss_value": round(real_loss, 2),
+        "excluded_book_gain": round(book_gain, 2),
+        "excluded_book_loss": round(book_loss, 2),
+        "excluded_book_lines": book_n,
+        "legacy_gain": round(legacy_gain, 2),
+        "legacy_loss": round(legacy_loss, 2),
+        "legacy_lines": legacy_n,
     }
 
 
@@ -1207,10 +1269,12 @@ def _compute_stocktake_diff(wh_key: str, month: str) -> dict:
 def stock_loss_preview(
     month: str = "",
     warehouse_key: str = "",
+    include_legacy: bool = False,
+    include_gain: bool = False,
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
-    """预览某月各仓的盘点盈亏、残次品变现收入与结转状态。"""
+    """预览某月各仓的真实盘点损耗、已屏蔽的账务纠错/历史未分类盘点、残次品变现收入与结转状态。"""
     ym = (month or "").strip() or _date.today().strftime("%Y-%m")
     if not MONTH_RE.match(ym):
         raise HTTPException(400, "月份格式应为 YYYY-MM")
@@ -1238,7 +1302,7 @@ def stock_loss_preview(
     items = []
     for w in whs:
         k = w["key"]
-        diff = _compute_stocktake_diff(k, ym)
+        diff = _compute_stocktake_diff(k, ym, include_legacy=include_legacy, include_gain=include_gain)
         cl = existing.get(k)
         rec = rec_by_wh.get(k, 0.0)
         items.append({
@@ -1251,7 +1315,7 @@ def stock_loss_preview(
             "closed_by": cl.operator if cl else "",
             "closed_at": cl.updated_at.isoformat(timespec="seconds") if cl and cl.updated_at else "",
         })
-    return {"month": ym, "items": items}
+    return {"month": ym, "include_legacy": include_legacy, "include_gain": include_gain, "items": items}
 
 
 @router.post("/stock-loss/close")
@@ -1260,7 +1324,7 @@ def close_stock_loss(
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
-    """把指定分仓该月的盘点盈亏净额一键结转入管理利润表（同月同仓重复点击自动更新快照）。"""
+    """把指定分仓该月的真实盘点净损耗一键结转入管理利润表（默认自动屏蔽漏入库纠错与历史未分类盘盈）。"""
     ym = (data.month or "").strip()
     if not MONTH_RE.match(ym):
         raise HTTPException(400, "月份格式应为 YYYY-MM")
@@ -1268,7 +1332,11 @@ def close_stock_loss(
     if not wh_key or not key_exists(wh_key):
         raise HTTPException(400, f"分仓不存在：{wh_key}")
 
-    diff = _compute_stocktake_diff(wh_key, ym)
+    diff = _compute_stocktake_diff(
+        wh_key, ym,
+        include_legacy=bool(data.include_legacy),
+        include_gain=bool(data.include_gain),
+    )
     cl = db.scalar(
         select(StockLossClosure)
         .where(
