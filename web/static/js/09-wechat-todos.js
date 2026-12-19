@@ -557,6 +557,9 @@ async function renderWxTodos() {
 }
 
 function wxRenderDetail(t, prods) {
+  if ((t.todo_kind || "inbound") === "ledger") {
+    return wxRenderLedgerDetail(t);
+  }
   const d = t.draft || {};
   const lines = Array.isArray(d.lines) ? d.lines : [];
   const atts = Array.isArray(t.attachments) ? t.attachments : [];
@@ -780,5 +783,90 @@ async function wxRetryBatch(batchId) {
     setTimeout(() => refreshWxTodos(true), 4000);
   } catch (e) {
     toast("重试失败：" + e.message);
+  }
+}
+
+/* ==================== 微信群「财务随手记」待办渲染与一键入账 ==================== */
+function wxRenderLedgerDetail(t) {
+  const d = t.draft || {};
+  const items = Array.isArray(d.items) ? d.items : [];
+  const readonly = t.status === "confirmed";
+  const dis = readonly ? "disabled" : "";
+  const natureLabels = {
+    period_expense: "当期期间费用",
+    amortize: "跨期待摊费用",
+    asset_transfer: "押金/预付/划转",
+    labor_settle: "打包人工核销",
+    express_settle: "快递月结核销",
+    defect_recovery: "残次品/其他收入",
+  };
+  const scopeOpts = (sel) => `<option value="hq"${sel === "hq" ? " selected" : ""}>公司总部</option>` +
+    (WX_WAREHOUSES || []).map((w) => `<option value="${esc(w.key)}"${w.key === sel ? " selected" : ""}>${esc(w.name)}</option>`).join("");
+  const natureOpts = (sel) => Object.entries(natureLabels).map(([k, lbl]) =>
+    `<option value="${k}"${k === sel ? " selected" : ""}>${lbl}</option>`
+  ).join("");
+
+  const rowsHtml = items.map((it, idx) => `
+    <div class="card" style="padding:10px;margin-bottom:8px;border-left:3px solid ${it.confidence === "red" ? "#dc2626" : (it.confidence === "yellow" ? "#d97706" : "#16a34a")};" data-wx-lg-idx="${idx}">
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+        <select class="wx-lg-nature" ${dis}>${natureOpts(it.nature || "period_expense")}</select>
+        <select class="wx-lg-wh" ${dis}>${scopeOpts(it.warehouse_key || "hq")}</select>
+        <input class="wx-lg-date" type="date" value="${esc(it.date || d.date || "")}" ${dis} style="width:130px;" />
+        <input class="wx-lg-cat" type="text" value="${esc(it.category || "")}" placeholder="类目" ${dis} style="width:130px;" />
+        <input class="wx-lg-amt" type="number" step="0.01" value="${Number(it.amount || 0)}" ${dis} style="width:100px;font-weight:700;" />
+        <input class="wx-lg-remark" type="text" value="${esc(it.remark || "")}" placeholder="备注" ${dis} style="flex:1;min-width:140px;" />
+      </div>
+      ${(it.warnings || []).map((w) => `<div style="font-size:12px;color:#92400e;margin-top:4px;">💡 ${esc(w)}</div>`).join("")}
+    </div>
+  `).join("");
+
+  return `<div style="padding:12px;">
+    <div class="muted" style="font-size:12px;margin-bottom:8px;">💰 微信群财务随手记待办 · 聊天原文：</div>
+    <pre style="white-space:pre-wrap;font-size:12px;background:#f8fafc;padding:8px 10px;border-radius:8px;margin-bottom:10px;">${esc(t.summary || "")}</pre>
+    <div id="wxLedgerRows">${rowsHtml || '<div class="muted">暂无财务草稿明细</div>'}</div>
+    ${readonly
+      ? `<div style="color:#16a34a;font-weight:600;margin-top:10px;">✅ 已确认入账到中央管理账（${esc(t.confirmed_by || "")} · ${esc(t.confirmed_at || "")}）</div>`
+      : `<div style="display:flex;gap:8px;align-items:center;margin-top:12px;">
+          <input id="wxLgRemember" type="text" placeholder="可选：记住归类规则写入 AI 记忆" style="flex:1;" />
+          <button class="btn primary" onclick="wxConfirmLedgerTodo(${t.id})">确认入账到管理账</button>
+          <button class="btn ghost" onclick="wxIgnoreTodo(${t.id})">忽略</button>
+        </div>`
+    }
+  </div>`;
+}
+
+async function wxConfirmLedgerTodo(todoId) {
+  const t = WX_TODOS.find((x) => x.id === Number(todoId));
+  const orig = (t && t.draft && Array.isArray(t.draft.items)) ? t.draft.items : [];
+  const cards = Array.from(document.querySelectorAll("#wxLedgerRows [data-wx-lg-idx]"));
+  const items = cards.map((card, i) => {
+    const base = orig[i] || {};
+    const nature = card.querySelector(".wx-lg-nature")?.value || base.nature || "period_expense";
+    const wh = card.querySelector(".wx-lg-wh")?.value || base.warehouse_key || "hq";
+    return {
+      date: card.querySelector(".wx-lg-date")?.value || base.date || new Date().toISOString().slice(0, 10),
+      direction: nature === "defect_recovery" ? "income" : (base.direction || "expense"),
+      nature,
+      category: (card.querySelector(".wx-lg-cat")?.value || base.category || "其他费用").trim(),
+      amount: Number(card.querySelector(".wx-lg-amt")?.value || 0),
+      fee: Number(base.fee || 0),
+      scope_type: wh === "hq" ? "hq" : "warehouse",
+      warehouse_key: wh,
+      amort_start_month: base.amort_start_month || "",
+      amort_end_month: base.amort_end_month || "",
+      settle_month: base.settle_month || "",
+      pay_status: base.pay_status || "paid",
+      ref_product_name: base.ref_product_name || "",
+      remark: (card.querySelector(".wx-lg-remark")?.value || "").trim(),
+      is_ad_spend: !!base.is_ad_spend,
+    };
+  });
+  const remember_rule = ($("wxLgRemember")?.value || "").trim();
+  try {
+    const r = await api(`/api/wechat/todos/${todoId}/confirm-ledger`, "POST", { items, remember_rule });
+    toast(`已确认入账 ${(r.created_ledger_ids || []).length} 笔财务记录`);
+    await refreshWxTodos(true);
+  } catch (e) {
+    toast("入账失败：" + e.message);
   }
 }

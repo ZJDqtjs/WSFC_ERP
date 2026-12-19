@@ -564,6 +564,11 @@ _EXTRA_COLUMNS = {
     # 库存流水：出库行 id（一单多货时一行出库明细对应多条流水）；
     # cost_locked：指定批次成本（货款回收按本次入库批次结转，FIFO 重放时优先消耗最新批次）
     "stock_movements": (("line_id", "INTEGER"), ("cost_locked", "BOOLEAN DEFAULT 0")),
+    # 微信群待办：支持入库 / 财务台账 / 混合待办
+    "wechat_todos": (
+        ("todo_kind", "VARCHAR(16) DEFAULT 'inbound'"),
+        ("confirmed_ledger_ids", "VARCHAR(255) DEFAULT ''"),
+    ),
 }
 
 
@@ -598,6 +603,18 @@ _EXTRA_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_stock_movements_date_prod ON stock_movements(date, product_id, id)",
     # 财务流水按日期筛选 + id 倒序分页
     "CREATE INDEX IF NOT EXISTS idx_finance_records_date_id ON finance_records(date, id)",
+    # 中央轻量管理账：按性质/分仓/日期/核销月查询
+    "CREATE INDEX IF NOT EXISTS idx_ledger_entries_nature_date ON ledger_entries(nature, date)",
+    "CREATE INDEX IF NOT EXISTS idx_ledger_entries_wh_month ON ledger_entries(warehouse_key, settle_month)",
+    "CREATE INDEX IF NOT EXISTS idx_ledger_entries_legacy ON ledger_entries(legacy_wh_key, legacy_oe_id)",
+    # 快递回冲明细：按月/批次/SKU/分仓聚合
+    "CREATE INDEX IF NOT EXISTS idx_express_bill_items_month_sku ON express_bill_items(settle_month, sku_code)",
+    "CREATE INDEX IF NOT EXISTS idx_express_bill_items_month_wh ON express_bill_items(settle_month, warehouse_key)",
+    # 本地广告日表：按日期/账号/渠道/SKU 聚合与幂等更新
+    "CREATE INDEX IF NOT EXISTS idx_ad_daily_spends_date_acc_ch ON ad_daily_spends(date, account_key, channel, sku_code)",
+    "CREATE INDEX IF NOT EXISTS idx_ad_wallet_snap_acc_date ON ad_wallet_snapshots(account_key, date)",
+    # 月度盘点损益结转
+    "CREATE INDEX IF NOT EXISTS idx_stock_loss_closures_month_wh ON stock_loss_closures(month, warehouse_key)",
 )
 
 

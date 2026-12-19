@@ -240,6 +240,15 @@ def get_db_default():
         db.close()
 
 
+def get_db_central():
+    """公司级中央库会话（存放在 DEFAULT_WAREHOUSE_KEY，与 users / wechat_todos 共用同一份在线备份）。"""
+    db = get_sessionmaker(DEFAULT_WAREHOUSE_KEY)()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
 def get_db_wh(wh: str = ""):
     """带 ?wh= 的分仓会话：用于报表「单仓总览」手动切换查看其他分仓。
 

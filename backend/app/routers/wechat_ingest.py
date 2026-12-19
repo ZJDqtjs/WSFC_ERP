@@ -139,7 +139,8 @@ WECHAT_SYSTEM_PROMPT = """你是「企业台账系统」的微信群包材/采�
    - 只要聊天文字或图片中出现以下任一明确信号，就设 `should_create_todo: true`：
      * 明确的送货/发货/安排送货/到货/收货指令或确认（例：「6号送500，7号送1500送到奥斯迪」「邮政六号8板，高镇果箱5板，水果五号3板」「今天帮我们送100个冰过来」）；
      * 送货单、销货单、出货单、收货单、对账单、采购发票、装箱/到货明细表等票据图片或文字明细；
-     * 明确记录包材/货品采购入库、附加运费/装卸费。
+     * 明确记录包材/货品采购入库、附加运费/装卸费 → 输出 `todo_kind: "inbound"`；
+     * **财务随手记 / 日常收支 / 转账凭证 / 房租押金 / 工资 / 月结快递 / 广告充值 / 残次品卖出收款**（例：「付了2个月农发房租9254.5」「卖了次品牛奶芋头收1000」「给京准通充2万广告费」「发了昆明仓11月打包工资16800」「转了水电费500」及转账/收据截图）→ 输出 `todo_kind: "ledger"` 并在 `ledger_items` 中逐笔列出！
    - 若整段对话**仅仅**是以下内容，则设 `should_create_todo: false`：
      * 纸箱/包装设计图稿核对、改字、改净重、改电话、问能不能生产（无具体送货数量/票据）；
      * 纯询价/问有没有货/问今天要多少但未确认具体送货数量；
@@ -180,12 +181,13 @@ WECHAT_SYSTEM_PROMPT = """你是「企业台账系统」的微信群包材/采�
 输出要求：完成工具查询后，只输出一个紧凑 JSON 对象，不要 markdown 代码块，不要前后多余文字：
 {
   "should_create_todo": true,
+  "todo_kind": "inbound" | "ledger",
   "reason": "简要说明为何建待办或为何忽略",
-  "title": "简洁标题，如：送货单 · 邮政6号箱8板等3项",
-  "warehouse_key": "wh01",
-  "warehouse_reason": "邮政6号箱、水果5号箱均在昆明蔬菜仓建档",
+  "title": "简洁标题，如：送货单 · 邮政6号箱8板等3项 或 财务随手记 · 农发房租9254.5",
+  "warehouse_key": "wh01 或 hq",
+  "warehouse_reason": "分仓或归属总部依据",
   "valid_images": [0],
-  "image_notes": {"0": "送货单照片"},
+  "image_notes": {"0": "送货单/转账凭证照片"},
   "inbound": {
     "type": "inbound",
     "date": "2026-12-12",
@@ -200,7 +202,24 @@ WECHAT_SYSTEM_PROMPT = """你是「企业台账系统」的微信群包材/采�
     "lines": [
       {"category": "包材", "product": "邮政6号箱", "quantity": 8, "unit": "板", "unit_price": 0}
     ]
-  }
+  },
+  "ledger_items": [
+    {
+      "date": "2026-12-12",
+      "direction": "expense" | "income",
+      "nature": "period_expense" | "amortize" | "asset_transfer" | "labor_settle" | "express_settle" | "defect_recovery",
+      "category": "房租",
+      "amount": 9254.5,
+      "fee": 0,
+      "warehouse_key": "wh01",
+      "amort_start_month": "2026-11",
+      "amort_end_month": "2026-12",
+      "settle_month": "",
+      "pay_status": "paid",
+      "ref_product_name": "",
+      "remark": ""
+    }
+  ]
 }"""
 
 
@@ -616,13 +635,42 @@ def _process_batch(batch_id: int) -> None:
                 "reason": str(img_notes.get(str(i)) or ("有效票据/凭证" if i in valid_indices else "非票据图片")),
             })
 
-        # 用目标分仓商品档案规范化草稿
-        inbound_raw = ai_out.get("inbound") if isinstance(ai_out.get("inbound"), dict) else {}
-        if not inbound_raw.get("date"):
-            # 取本批次最后一条消息日期或今天
-            last_t = next((str(m.get("time") or "")[:10] for m in reversed(messages) if len(str(m.get("time") or "")) >= 10), "")
-            inbound_raw["date"] = last_t if re.fullmatch(r"\d{4}-\d{2}-\d{2}", last_t) else date.today().isoformat()
-        draft = _build_draft_for_warehouse(wh_key, inbound_raw, all_text)
+        # 判断待办类型：财务随手记（ledger） vs 采购/包材入库（inbound）
+        raw_ledger_items = ai_out.get("ledger_items") if isinstance(ai_out.get("ledger_items"), list) else []
+        todo_kind = str(ai_out.get("todo_kind") or "").strip().lower()
+        if todo_kind == "ledger" or (raw_ledger_items and not (ai_out.get("inbound") or {}).get("lines")):
+            todo_kind = "ledger"
+        else:
+            todo_kind = "inbound"
+
+        last_t = next((str(m.get("time") or "")[:10] for m in reversed(messages) if len(str(m.get("time") or "")) >= 10), "")
+        fallback_day = last_t if re.fullmatch(r"\d{4}-\d{2}-\d{2}", last_t) else date.today().isoformat()
+
+        if todo_kind == "ledger":
+            from ..ledger_ai import normalize_and_guard_ledger_items
+
+            guarded = normalize_and_guard_ledger_items(
+                raw_ledger_items,
+                source_text=all_text,
+                default_date=fallback_day,
+                default_wh_key=wh_key if wh_key in wh_map else "hq",
+                central_db=db,
+            )
+            draft = {
+                "type": "ledger",
+                "date": fallback_day,
+                "items": guarded["items"],
+                "total_amount": guarded["total_amount"],
+                "warnings": guarded["warnings"],
+            }
+            if guarded["items"] and guarded["items"][0].get("warehouse_key") == "hq":
+                wh_key = "hq"
+        else:
+            # 用目标分仓商品档案规范化入库草稿
+            inbound_raw = ai_out.get("inbound") if isinstance(ai_out.get("inbound"), dict) else {}
+            if not inbound_raw.get("date"):
+                inbound_raw["date"] = fallback_day
+            draft = _build_draft_for_warehouse(wh_key, inbound_raw, all_text)
 
         # 生成摘要与标题
         summary_lines = []
@@ -658,7 +706,7 @@ def _process_batch(batch_id: int) -> None:
         ).scalar_one_or_none()
 
         merge_target = None
-        if not existing_todo and new_date:
+        if todo_kind == "inbound" and not existing_todo and new_date:
             cands = db.execute(
                 select(WechatTodo)
                 .where(WechatTodo.group_id == batch.group_id, WechatTodo.status == "pending")
@@ -743,6 +791,7 @@ def _process_batch(batch_id: int) -> None:
             cand.updated_at = datetime.now()
             todo = cand
         elif existing_todo:
+            existing_todo.todo_kind = todo_kind
             existing_todo.warehouse_key = wh_key
             existing_todo.warehouse_reason = wh_reason or f"自动归属 {wh_name}"
             existing_todo.title = title[:250]
@@ -758,6 +807,7 @@ def _process_batch(batch_id: int) -> None:
                 group_id=batch.group_id,
                 group_name=batch.group_name,
                 status="pending",
+                todo_kind=todo_kind,
                 warehouse_key=wh_key,
                 warehouse_reason=wh_reason or f"自动归属 {wh_name}",
                 title=title[:250],
@@ -903,8 +953,9 @@ def _todo_to_dict(t: WechatTodo, wh_map: dict[str, dict]) -> dict:
         "group_id": t.group_id,
         "group_name": t.group_name,
         "status": t.status,
+        "todo_kind": getattr(t, "todo_kind", "inbound") or "inbound",
         "warehouse_key": t.warehouse_key,
-        "warehouse_name": wh.get("name") or t.warehouse_key,
+        "warehouse_name": "公司总部" if t.warehouse_key == "hq" else (wh.get("name") or t.warehouse_key),
         "warehouse_reason": t.warehouse_reason,
         "title": t.title,
         "summary": t.summary,
@@ -912,6 +963,7 @@ def _todo_to_dict(t: WechatTodo, wh_map: dict[str, dict]) -> dict:
         "draft": draft,
         "attachments": attachments,
         "confirmed_inbound_ids": [int(x) for x in (t.confirmed_inbound_ids or "").split(",") if x.strip().isdigit()],
+        "confirmed_ledger_ids": [int(x) for x in (getattr(t, "confirmed_ledger_ids", "") or "").split(",") if x.strip().isdigit()],
         "confirmed_by": t.confirmed_by,
         "confirmed_at": t.confirmed_at.isoformat(timespec="seconds") if t.confirmed_at else "",
         "created_at": t.created_at.isoformat(timespec="seconds") if t.created_at else "",
@@ -1221,6 +1273,77 @@ def confirm_todo(
             "created_inbound_ids": created_ids,
             "created_products": created_products,
         }
+    finally:
+        cdb.close()
+
+
+@router.post("/todos/{todo_id}/confirm-ledger")
+def confirm_ledger_todo(
+    todo_id: int,
+    body: dict,
+    user: User = Depends(get_current_user),
+):
+    """确认微信群「财务随手记」待办：把草稿明细批量写入中央轻量管理账（ledger_entries）。"""
+    from .ledger import AiLedgerConfirmIn, AiLedgerConfirmItem, create_ledger_entry_row
+    from ..models import AdDailySpend
+
+    cdb = _central_session()
+    try:
+        todo = cdb.get(WechatTodo, todo_id)
+        if not todo:
+            raise HTTPException(404, "待办不存在")
+        if todo.status == "confirmed":
+            raise HTTPException(400, "该待办已经确认入账，请勿重复操作")
+
+        raw_items = body.get("items") if isinstance(body, dict) else None
+        if not raw_items:
+            draft = json.loads(todo.draft_json or "{}")
+            raw_items = draft.get("items") or []
+        if not raw_items:
+            raise HTTPException(400, "待办中没有可入账的财务明细")
+
+        atts = json.loads(todo.attachments_json or "[]")
+        valid_urls = [a["url"] for a in atts if isinstance(a, dict) and a.get("valid") and a.get("url")]
+
+        created_ids: list[int] = []
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            item = AiLedgerConfirmItem(
+                **{
+                    **raw,
+                    "attachments": raw.get("attachments") or valid_urls,
+                    "source": "wechat",
+                }
+            )
+            from .ledger import LedgerEntryIn
+            payload = LedgerEntryIn(**item.model_dump(exclude={"is_ad_spend"}))
+            row = create_ledger_entry_row(cdb, payload, user.name)
+            if item.is_ad_spend and row.direction == "expense" and row.nature == "period_expense":
+                row.nature = "asset_transfer"
+                row.remark = ((row.remark or "") + " [已转入广告花费日表，不重复计期间费用]").strip()
+                cdb.add(AdDailySpend(
+                    date=row.date, account_key="offline", account_label="线下/其他推广",
+                    platform="offline", channel="offline", warehouse_key=row.warehouse_key,
+                    sku_code="", sku_name=row.ref_product_name or "", spend=row.amount,
+                    source="ai", remark=f"{row.category} {row.remark}".strip()[:255], operator=user.name,
+                ))
+            created_ids.append(row.id)
+
+        rule = str((body or {}).get("remember_rule") or "").strip()
+        if rule:
+            try:
+                ai_mod._remember_note(cdb, rule, "manual")
+            except Exception:
+                pass
+
+        todo.status = "confirmed"
+        todo.confirmed_ledger_ids = ",".join(str(i) for i in created_ids)
+        todo.confirmed_by = user.name
+        todo.confirmed_at = datetime.now()
+        todo.updated_at = datetime.now()
+        cdb.commit()
+        return {"ok": True, "created_ledger_ids": created_ids}
     finally:
         cdb.close()
 

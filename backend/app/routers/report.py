@@ -3051,3 +3051,297 @@ def delete_finance(fid: int, db: Session = Depends(get_db), user: User = Depends
     db.delete(f)
     db.commit()
     return {"ok": True}
+
+
+# ---------------- 新版：公司级 & 分仓级月度管理利润表（轻量管理账口径） ----------------
+
+def _months_in_range(date_from: str, date_to: str) -> list[str]:
+    from .ledger import month_list
+
+    if not date_from or not date_to:
+        return []
+    return month_list(date_from[:7], date_to[:7])
+
+
+def compute_management_profit_statement(
+    central_db: Session,
+    wh_db: Session | None,
+    wh_key: str,
+    date_from: str,
+    date_to: str,
+    include_ads: bool = True,
+) -> dict:
+    """轻量管理账月度/区间利润表（零重复扣减、含跨期摊销、估实调差、总部费用与盘点损益闭环）。"""
+    from ..models import ExpressBillBatch, ExpressBillItem, LedgerEntry, StockLossClosure
+    from .ad_local import local_ad_spend_for_range
+    from .express_reconcile import express_reconciliation_for_month
+    from .ledger import (
+        HQ_KEY,
+        amortized_amount_in_range,
+        labor_reconciliation_for_month,
+    )
+
+    is_all = wh_key == ALL_WH
+    months = _months_in_range(date_from, date_to)
+
+    # 1) 业务毛利层：固定 exclude_other=True（彻底隔离旧 other_expenses，避免与中央台账双算）
+    if is_all:
+        base = _summary_all(date_from, date_to, exclude_other=True)
+    else:
+        sess = wh_db or get_sessionmaker(wh_key)()
+        try:
+            base = _summary_of(sess, date_from, date_to, wh_key, exclude_other=True)
+        finally:
+            if wh_db is None:
+                sess.close()
+
+    revenue = round(float(base.get("revenue") or 0.0), 2)
+    cogs = round(float(base.get("cogs") or 0.0), 2)
+    goods_cogs = round(float(base.get("goods_cogs") or 0.0), 2)
+    brush_cost = round(float(base.get("brush_cost") or 0.0), 2)
+    packs = base.get("pack_costs") or {}
+    est_labor_cogs = round(float(packs.get("人工打包费") or 0.0), 2)
+    est_material_cogs = round(float(packs.get("包材耗材") or 0.0), 2)
+    est_express_cogs = round(
+        float(packs.get("快递运费") or 0.0) + float(base.get("warehouse_in_freight") or 0.0), 2
+    )
+    gross_estimated = round(revenue - cogs - brush_cost, 2)
+
+    # 2) 中央轻量管理账读取（只含已付款 paid）
+    all_ledger = list(
+        central_db.execute(
+            select(LedgerEntry).where(func.coalesce(LedgerEntry.pay_status, "paid") != "unpaid")
+        ).scalars()
+    )
+
+    def _scope_match(e: LedgerEntry) -> bool:
+        if is_all:
+            return True
+        return e.warehouse_key == wh_key
+
+    period_by_cat: dict[str, float] = {}
+    period_hq = 0.0
+    period_wh = 0.0
+    period_items: list[dict] = []
+    amort_total = 0.0
+    amort_items: list[dict] = []
+    defect_income = 0.0
+    defect_items: list[dict] = []
+    asset_memo_total = 0.0
+    asset_memo_by_cat: dict[str, float] = {}
+
+    for e in all_ledger:
+        if not _scope_match(e):
+            continue
+        amt = round(float(e.amount or 0.0), 2)
+        in_date = (not date_from or e.date >= date_from) and (not date_to or e.date <= date_to)
+
+        if e.nature == "period_expense" and in_date:
+            period_by_cat[e.category] = round(period_by_cat.get(e.category, 0.0) + amt, 2)
+            if e.warehouse_key == HQ_KEY:
+                period_hq = round(period_hq + amt, 2)
+            else:
+                period_wh = round(period_wh + amt, 2)
+            period_items.append({
+                "id": e.id, "date": e.date, "category": e.category, "amount": amt,
+                "warehouse_key": e.warehouse_key,
+                "warehouse_name": "公司总部" if e.warehouse_key == HQ_KEY else current_warehouse_name(e.warehouse_key),
+                "remark": e.remark or "",
+            })
+        elif e.nature == "amortize":
+            share = amortized_amount_in_range(e, date_from, date_to)
+            if share > 0:
+                amort_total = round(amort_total + share, 2)
+                amort_items.append({
+                    "id": e.id, "date": e.date, "category": e.category,
+                    "original_amount": amt, "month_share": share,
+                    "amort_range": f"{e.amort_start_month}~{e.amort_end_month}",
+                    "warehouse_key": e.warehouse_key,
+                    "warehouse_name": "公司总部" if e.warehouse_key == HQ_KEY else current_warehouse_name(e.warehouse_key),
+                    "remark": e.remark or "",
+                })
+        elif e.nature == "defect_recovery" and in_date:
+            defect_income = round(defect_income + amt, 2)
+            defect_items.append({
+                "id": e.id, "date": e.date, "category": e.category, "amount": amt,
+                "ref_product_name": e.ref_product_name or "",
+                "warehouse_key": e.warehouse_key,
+                "warehouse_name": "公司总部" if e.warehouse_key == HQ_KEY else current_warehouse_name(e.warehouse_key),
+                "remark": e.remark or "",
+            })
+        elif e.nature == "asset_transfer" and in_date:
+            asset_memo_total = round(asset_memo_total + amt, 2)
+            asset_memo_by_cat[e.category] = round(asset_memo_by_cat.get(e.category, 0.0) + amt, 2)
+
+    period_total = round(period_hq + period_wh, 2)
+
+    # 3) 打包人工估实调差（按分仓 × 月份）
+    target_whs = [w["key"] for w in get_warehouses()] if is_all else [wh_key]
+    labor_details: list[dict] = []
+    labor_diff_total = 0.0
+    labor_actual_total = 0.0
+    for ym in months:
+        for wk in target_whs:
+            rec = labor_reconciliation_for_month(central_db, wk, ym)
+            if rec["has_settlement"]:
+                labor_details.append(rec)
+                labor_diff_total = round(labor_diff_total + rec["diff_amount"], 2)
+                labor_actual_total = round(labor_actual_total + rec["actual_labor"], 2)
+
+    # 4) 快递月结估实调差
+    express_details: list[dict] = []
+    express_diff_total = 0.0
+    express_actual_total = 0.0
+    if is_all:
+        for ym in months:
+            erec = express_reconciliation_for_month(central_db, ym)
+            if erec["has_settlement"]:
+                express_details.append(erec)
+                express_diff_total = round(express_diff_total + erec["diff_amount"], 2)
+                express_actual_total = round(express_actual_total + erec["actual_express"], 2)
+    else:
+        # 单仓视角：仅计入已通过运单号/SKU 精准归属到本仓的快递回冲差额
+        for ym in months:
+            batch = central_db.scalar(
+                select(ExpressBillBatch)
+                .where(ExpressBillBatch.settle_month == ym, ExpressBillBatch.status == "active")
+                .order_by(ExpressBillBatch.id.desc())
+                .limit(1)
+            )
+            if not batch:
+                continue
+            act_v, est_v, diff_v = central_db.execute(
+                select(
+                    func.coalesce(func.sum(ExpressBillItem.actual_fee), 0.0),
+                    func.coalesce(func.sum(ExpressBillItem.estimated_fee), 0.0),
+                    func.coalesce(func.sum(ExpressBillItem.diff_fee), 0.0),
+                ).where(
+                    ExpressBillItem.batch_id == batch.id,
+                    ExpressBillItem.warehouse_key == wh_key,
+                )
+            ).one()
+            if float(act_v or 0.0) > 0:
+                express_diff_total = round(express_diff_total + float(diff_v or 0.0), 2)
+                express_actual_total = round(express_actual_total + float(act_v or 0.0), 2)
+                express_details.append({
+                    "month": ym, "source": "express_bill_wh", "batch_id": batch.id,
+                    "has_settlement": True,
+                    "system_estimated": round(float(est_v or 0.0), 2),
+                    "actual_express": round(float(act_v or 0.0), 2),
+                    "diff_amount": round(float(diff_v or 0.0), 2),
+                })
+
+    gross_adjusted = round(gross_estimated - labor_diff_total - express_diff_total, 2)
+
+    # 5) 盘点损益月度结转（与残次品变现对冲）
+    closure_q = select(StockLossClosure).where(StockLossClosure.status == "closed")
+    if months:
+        closure_q = closure_q.where(StockLossClosure.month.in_(months))
+    if not is_all:
+        closure_q = closure_q.where(StockLossClosure.warehouse_key == wh_key)
+    closures = list(central_db.execute(closure_q).scalars())
+    stock_loss_closed = round(sum(float(c.net_loss or 0.0) for c in closures), 2)
+    stock_net_impact = round(defect_income - stock_loss_closed, 2)
+
+    # 6) 广告实际消耗（本地 ad_daily_spends，不含充值）
+    ad_info = local_ad_spend_for_range(
+        central_db, date_from, date_to, "" if is_all else wh_key
+    ) if include_ads else {"has_data": False, "total": 0.0, "by_channel": {}, "by_account": []}
+    ad_spend_total = round(float(ad_info.get("total") or 0.0), 2)
+
+    # 7) 最终管理净利润
+    net_profit = round(
+        gross_adjusted + stock_net_impact - ad_spend_total - period_total - amort_total, 2
+    )
+
+    return {
+        "ok": True,
+        "range": {"date_from": date_from, "date_to": date_to, "months": months},
+        "warehouse": {"key": wh_key, "name": "全公司合并（含总部）" if is_all else current_warehouse_name(wh_key)},
+        "is_all": is_all,
+        "operating": {
+            "revenue": revenue,
+            "cogs": cogs,
+            "goods_cogs": goods_cogs,
+            "material_cogs": est_material_cogs,
+            "estimated_express_cogs": est_express_cogs,
+            "estimated_labor_cogs": est_labor_cogs,
+            "brush_cost": brush_cost,
+            "gross_profit_estimated": gross_estimated,
+            "order_count": int(base.get("order_count") or 0),
+        },
+        "reconciliations": {
+            "labor_diff": labor_diff_total,
+            "labor_actual_settled": labor_actual_total,
+            "labor_details": labor_details,
+            "express_diff": express_diff_total,
+            "express_actual_settled": express_actual_total,
+            "express_details": express_details,
+            "gross_profit_adjusted": gross_adjusted,
+        },
+        "inventory_loss": {
+            "defect_recovery_income": defect_income,
+            "defect_items": defect_items,
+            "stock_loss_closed": stock_loss_closed,
+            "closures_count": len(closures),
+            "stock_net_impact": stock_net_impact,
+        },
+        "ads": {
+            "included": bool(include_ads),
+            "has_local_data": bool(ad_info.get("has_data")),
+            "spend_total": ad_spend_total,
+            "by_channel": ad_info.get("by_channel") or {},
+            "by_account": ad_info.get("by_account") or [],
+        },
+        "expenses": {
+            "period_total": period_total,
+            "period_hq": period_hq,
+            "period_wh": period_wh,
+            "period_by_category": [
+                {"category": k, "amount": v}
+                for k, v in sorted(period_by_cat.items(), key=lambda kv: -kv[1])
+            ],
+            "period_items": period_items,
+            "amortized_total": amort_total,
+            "amortized_items": amort_items,
+            "total_operating_expense": round(period_total + amort_total, 2),
+        },
+        "excluded_memo": {
+            "asset_transfer_total": asset_memo_total,
+            "by_category": [
+                {"category": k, "amount": v}
+                for k, v in sorted(asset_memo_by_cat.items(), key=lambda kv: -kv[1])
+            ],
+            "note": "押金、广告费充值、内部划转等资产项已自动排除，不扣减本期利润",
+        },
+        "net_profit": net_profit,
+        "net_margin": round(net_profit / revenue * 100, 2) if revenue else 0.0,
+    }
+
+
+@router.get("/report/profit-statement")
+def profit_statement(
+    month: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    wh: str = "",
+    include_ads: int = 1,
+    db: Session = Depends(get_db_wh),
+    user: User = Depends(get_current_user),
+):
+    """新版轻量管理账「月度/区间管理利润表」（支持单仓或 wh=all 全公司含总部合并）。"""
+    from datetime import date as _date
+    from ..database import DEFAULT_WAREHOUSE_KEY
+    from .ledger import MONTH_RE
+
+    if month and MONTH_RE.match(month):
+        d_from, d_to = f"{month}-01", f"{month}-31"
+    else:
+        today = _date.today()
+        d_from = (date_from or "").strip() or today.replace(day=1).isoformat()
+        d_to = (date_to or "").strip() or today.isoformat()
+    wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
+    with get_sessionmaker(DEFAULT_WAREHOUSE_KEY)() as central_db:
+        return compute_management_profit_statement(
+            central_db, None if wh_key == ALL_WH else db, wh_key, d_from, d_to, bool(include_ads)
+        )

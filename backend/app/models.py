@@ -571,6 +571,7 @@ class WechatTodo(Base):
     group_id: Mapped[str] = mapped_column(String(128), default="", index=True)
     group_name: Mapped[str] = mapped_column(String(128), default="")
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)  # pending/confirmed/ignored
+    todo_kind: Mapped[str] = mapped_column(String(16), default="inbound", index=True)  # inbound/ledger/mixed
     warehouse_key: Mapped[str] = mapped_column(String(64), default="aosidi")
     warehouse_reason: Mapped[str] = mapped_column(String(255), default="")
     title: Mapped[str] = mapped_column(String(255), default="")
@@ -579,6 +580,7 @@ class WechatTodo(Base):
     draft_json: Mapped[str] = mapped_column(Text, default="{}")
     attachments_json: Mapped[str] = mapped_column(Text, default="[]")
     confirmed_inbound_ids: Mapped[str] = mapped_column(String(255), default="")
+    confirmed_ledger_ids: Mapped[str] = mapped_column(String(255), default="")
     confirmed_by: Mapped[str] = mapped_column(String(32), default="")
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
@@ -602,3 +604,161 @@ class ReconcileJob(Base):
     created_by: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class LedgerEntry(Base):
+    """中央轻量管理账（存在默认中央库，跨分仓共享，含公司总部维度）。
+
+    6 种会计性质（nature），彻底取代靠字符串猜和用负数存收入：
+    - period_expense : 当期期间费用（直接进发生月利润表）
+    - amortize       : 跨期待摊费用（按 amort_start_month ~ amort_end_month 按月均摊进利润表）
+    - asset_transfer : 押金 / 预付 / 广告费充值 / 内部划转（绝不进利润表，只反映在余额/预付区）
+    - labor_settle   : 分仓打包人工实发核销（指定 warehouse_key + settle_month，仅 实发 - 预估 差额进利润）
+    - express_settle : 月结快递实付核销（指定 settle_month，与京东快递 SKU 回冲配合，仅 实付 - 预估 差额进利润）
+    - defect_recovery: 残次品/尾货变现及其他非销售收入（免填重量/单价，与盘点损耗对冲）
+    """
+
+    __tablename__ = "ledger_entries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    date: Mapped[str] = mapped_column(String(10), index=True)  # YYYY-MM-DD
+    direction: Mapped[str] = mapped_column(String(8), default="expense", index=True)  # expense / income
+    nature: Mapped[str] = mapped_column(String(24), default="period_expense", index=True)
+    category: Mapped[str] = mapped_column(String(64), default="", index=True)
+    amount: Mapped[float] = mapped_column(Float, default=0.0)  # 恒为正数（元）
+    fee: Mapped[float] = mapped_column(Float, default=0.0)  # 其中转账手续费（元，备查或单独统计）
+    scope_type: Mapped[str] = mapped_column(String(16), default="warehouse", index=True)  # warehouse / hq
+    warehouse_key: Mapped[str] = mapped_column(String(64), default="hq", index=True)  # 具体分仓 key 或 "hq"
+    amort_start_month: Mapped[str] = mapped_column(String(7), default="")  # YYYY-MM
+    amort_end_month: Mapped[str] = mapped_column(String(7), default="")  # YYYY-MM
+    settle_month: Mapped[str] = mapped_column(String(7), default="", index=True)  # YYYY-MM（核销归属月）
+    pay_status: Mapped[str] = mapped_column(String(8), default="paid", index=True)  # paid / unpaid
+    paid_at: Mapped[str] = mapped_column(String(10), default="")
+    ref_product_name: Mapped[str] = mapped_column(String(128), default="")  # 残次品/赔付关联品名备查
+    counterparty: Mapped[str] = mapped_column(String(128), default="")  # 收付款方/供应商/平台
+    remark: Mapped[str] = mapped_column(String(500), default="")
+    attachments_json: Mapped[str] = mapped_column(Text, default="[]")
+    source: Mapped[str] = mapped_column(String(24), default="manual", index=True)  # manual/ai_chat/wechat/migrated
+    legacy_wh_key: Mapped[str] = mapped_column(String(64), default="", index=True)
+    legacy_oe_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    operator: Mapped[str] = mapped_column(String(32), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ExpressBillBatch(Base):
+    """京东快递月结账单导入批次（中央库）：用于月底按运单号 / SKU 回冲快递费并算估实差额。"""
+
+    __tablename__ = "express_bill_batches"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    settle_month: Mapped[str] = mapped_column(String(7), index=True)  # YYYY-MM
+    carrier: Mapped[str] = mapped_column(String(64), default="京东快递")
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    row_count: Mapped[int] = mapped_column(Integer, default=0)
+    matched_count: Mapped[int] = mapped_column(Integer, default=0)
+    total_actual: Mapped[float] = mapped_column(Float, default=0.0)       # 账单实付合计
+    matched_actual: Mapped[float] = mapped_column(Float, default=0.0)     # 成功归属到 SKU/单据的实付
+    unmatched_actual: Mapped[float] = mapped_column(Float, default=0.0)   # 未归属余量（保价/拦截/漏单等，归总部）
+    system_estimated: Mapped[float] = mapped_column(Float, default=0.0)   # 系统该月全仓自动估算快递费合计
+    diff_amount: Mapped[float] = mapped_column(Float, default=0.0)        # 净调差 = total_actual - system_estimated
+    status: Mapped[str] = mapped_column(String(16), default="active", index=True)  # active / archived
+    remark: Mapped[str] = mapped_column(String(500), default="")
+    operator: Mapped[str] = mapped_column(String(32), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class ExpressBillItem(Base):
+    """快递月结账单明细行（回冲到运单/SKU/分仓）。"""
+
+    __tablename__ = "express_bill_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("express_bill_batches.id"), index=True)
+    settle_month: Mapped[str] = mapped_column(String(7), index=True)  # YYYY-MM
+    waybill_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    sku_code: Mapped[str] = mapped_column(String(128), default="", index=True)
+    product_name: Mapped[str] = mapped_column(String(128), default="")
+    warehouse_key: Mapped[str] = mapped_column(String(64), default="hq", index=True)  # 匹配到的分仓或 hq
+    outbound_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    outbound_code: Mapped[str] = mapped_column(String(32), default="")
+    actual_fee: Mapped[float] = mapped_column(Float, default=0.0)      # 账单实付运费（含附加费）
+    estimated_fee: Mapped[float] = mapped_column(Float, default=0.0)   # 对应系统估单快递费（按分摊）
+    diff_fee: Mapped[float] = mapped_column(Float, default=0.0)        # actual - estimated
+    match_method: Mapped[str] = mapped_column(String(24), default="unmatched")  # waybill / sku / unmatched
+    remark: Mapped[str] = mapped_column(String(255), default="")
+
+
+class StockLossClosure(Base):
+    """月度库存盘点损益结转单（中央库）：把盘盈/盘亏净额正式结转进该月管理利润表，与残次品变现收入闭环。"""
+
+    __tablename__ = "stock_loss_closures"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    month: Mapped[str] = mapped_column(String(7), index=True)  # YYYY-MM
+    warehouse_key: Mapped[str] = mapped_column(String(64), index=True)
+    gain_value: Mapped[float] = mapped_column(Float, default=0.0)   # 盘盈入账价值（正数）
+    loss_value: Mapped[float] = mapped_column(Float, default=0.0)   # 盘亏成本价值（正数）
+    net_loss: Mapped[float] = mapped_column(Float, default=0.0)     # 净损耗 = loss_value - gain_value（正=净亏）
+    gain_lines: Mapped[int] = mapped_column(Integer, default=0)
+    loss_lines: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="closed", index=True)  # closed / void
+    remark: Mapped[str] = mapped_column(String(255), default="")
+    operator: Mapped[str] = mapped_column(String(32), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AdAccountConfig(Base):
+    """店铺广告账号配置（中央库）：可视化维护账号→分仓归属，取代缺失的 ad_account_wh.json 与硬编码列表。"""
+
+    __tablename__ = "ad_account_configs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_key: Mapped[str] = mapped_column(String(64), unique=True, index=True)  # 如 main / b / acct3 / offline
+    label: Mapped[str] = mapped_column(String(128), default="")
+    platform: Mapped[str] = mapped_column(String(32), default="jd")  # jd / taobao / douyin / offline
+    warehouse_key: Mapped[str] = mapped_column(String(64), default="hq", index=True)  # 分仓 key 或 hq
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    remark: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AdDailySpend(Base):
+    """本地化按天广告消耗表（中央库）：统一承接 jdfenxi 同步（京准通/CPS）与手工/AI 录入的线下推广费。"""
+
+    __tablename__ = "ad_daily_spends"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    date: Mapped[str] = mapped_column(String(10), index=True)  # YYYY-MM-DD
+    account_key: Mapped[str] = mapped_column(String(64), default="", index=True)
+    account_label: Mapped[str] = mapped_column(String(128), default="")
+    platform: Mapped[str] = mapped_column(String(32), default="jd", index=True)
+    channel: Mapped[str] = mapped_column(String(24), default="jzt", index=True)  # jzt / cps / offline / other
+    warehouse_key: Mapped[str] = mapped_column(String(64), default="hq", index=True)
+    sku_code: Mapped[str] = mapped_column(String(128), default="", index=True)  # 空=店级/公共推广
+    sku_name: Mapped[str] = mapped_column(String(255), default="")
+    spend: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(24), default="jdfenxi_sync")  # jdfenxi_sync / manual / ai
+    remark: Mapped[str] = mapped_column(String(255), default="")
+    operator: Mapped[str] = mapped_column(String(32), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AdWalletSnapshot(Base):
+    """广告账号余额快照（中央库）：从 jdfenxi 同步的每日充值/消耗/可用余额，供余额表秒查。"""
+
+    __tablename__ = "ad_wallet_snapshots"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    date: Mapped[str] = mapped_column(String(10), index=True)  # YYYY-MM-DD
+    account_key: Mapped[str] = mapped_column(String(64), index=True)
+    account_label: Mapped[str] = mapped_column(String(128), default="")
+    warehouse_key: Mapped[str] = mapped_column(String(64), default="hq", index=True)
+    recharge: Mapped[float] = mapped_column(Float, default=0.0)
+    spend: Mapped[float] = mapped_column(Float, default=0.0)
+    balance: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(24), default="jdfenxi_sync")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
