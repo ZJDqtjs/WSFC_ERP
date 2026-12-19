@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -20,13 +20,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..auth import get_current_user
-from ..database import get_db
+from ..database import DATA_DIR, get_current_key, get_db
 from ..fresh_demand import (
     _ORDER_LAYOUT,
     build_demand_workbook,
     parse_procurement_sheet,
     parse_sales_outbound_excel,
 )
+from ..jst import runner as jst_runner
+from ..jst import settings as jst_st
+from ..jst.client import NotLoggedIn
+from ..jst.exporter import ExportError, Exporter, NoDataError
+from ..jst.login import CaptchaRequired, LoginError
 from ..models import Product, StockMovement, User
 from ..routers.imports import parse_jushuitan_draft
 from ..services import recompute_product, unit_to_base
@@ -82,6 +87,8 @@ def _load_full_config() -> dict[str, Any]:
         "exclude_stocktake_ids": [],
         "category_map": {},
         "yield_rates": {},
+        "jst_target_co_id": "",
+        "jst_target_name": "",
     }
     try:
         raw = json.loads(_config_file().read_text(encoding="utf-8"))
@@ -108,6 +115,8 @@ def _load_full_config() -> dict[str, Any]:
                     except (TypeError, ValueError):
                         pass
                 base["yield_rates"] = out_yr
+            base["jst_target_co_id"] = str(raw.get("jst_target_co_id") or "").strip()
+            base["jst_target_name"] = str(raw.get("jst_target_name") or "").strip()
     except Exception:
         pass
     return base
@@ -129,8 +138,94 @@ def _save_full_config(cfg: dict[str, Any]) -> None:
             for k, v in (cfg.get("yield_rates") or {}).items()
             if str(k).strip() and float(v or 0) > 0
         },
+        "jst_target_co_id": str(cfg.get("jst_target_co_id") or "").strip(),
+        "jst_target_name": str(cfg.get("jst_target_name") or "").strip(),
     }
     fp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _draft_file(date_str: str) -> Path:
+    """当日鲜货采货表工作草稿：backend/json/fresh_draft_{wh}_{date}.json。"""
+    ds = re.sub(r"[^0-9\-]", "", str(date_str or "").strip()) or date.today().isoformat()
+    return ROOT / "json" / f"fresh_draft_{get_current_key()}_{ds}.json"
+
+
+def _load_draft(date_str: str) -> dict[str, Any] | None:
+    fp = _draft_file(date_str)
+    if not fp.is_file():
+        return None
+    try:
+        d = json.loads(fp.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def _save_draft(date_str: str, payload: dict[str, Any]) -> None:
+    fp = _draft_file(date_str)
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _collect_jst_targets(wh_key: str) -> list[dict[str, str]]:
+    """收集「自动出库设置」中已配置的全部聚水潭分仓（当前分仓优先，按 co_id 去重）。"""
+    d = jst_st.load()
+    warehouses = d.get("warehouses") or {}
+    seen: set[str] = set()
+    out: list[dict[str, str]] = []
+
+    def add_list(lst: list[dict]) -> None:
+        for t in lst or []:
+            cid = str(t.get("co_id") or "").strip()
+            name = str(t.get("name") or cid).strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                out.append({"co_id": cid, "name": name})
+
+    add_list((warehouses.get(wh_key) or {}).get("targets") or [])
+    for k, w in warehouses.items():
+        if k != wh_key and isinstance(w, dict):
+            add_list(w.get("targets") or [])
+    return out
+
+
+def _resolve_jst_fresh_target(
+    wh_key: str,
+    cfg: dict[str, Any],
+    req_co_id: str = "",
+) -> tuple[str, str, list[dict[str, str]]]:
+    """解析鲜货现采要拉取的聚水潭分仓：(co_id, name, all_targets)。
+
+    优先级：
+    1) 请求显式传入的 co_id；
+    2) 鲜货配置中保存的 jst_target_co_id；
+    3) 自动命中名称含「芳谊昆明自持打单仓」（或同时含 芳谊+昆明+打单）的聚水潭分仓；
+    4) 当前 ERP 分仓配置的第一个聚水潭分仓。
+    """
+    all_targets = _collect_jst_targets(wh_key)
+    by_id = {t["co_id"]: t["name"] for t in all_targets}
+
+    want = (req_co_id or "").strip()
+    if want:
+        return want, by_id.get(want, want), all_targets
+
+    saved = str(cfg.get("jst_target_co_id") or "").strip()
+    if saved:
+        return saved, by_id.get(saved) or str(cfg.get("jst_target_name") or saved), all_targets
+
+    for t in all_targets:
+        nm = t["name"]
+        if "芳谊昆明自持打单仓" in nm or ("芳谊" in nm and "昆明" in nm and "打单" in nm):
+            return t["co_id"], nm, all_targets
+
+    for t in all_targets:
+        nm = t["name"]
+        if "昆明" in nm and "打单" in nm:
+            return t["co_id"], nm, all_targets
+
+    if all_targets:
+        return all_targets[0]["co_id"], all_targets[0]["name"], all_targets
+    return "", "", all_targets
 
 
 def _load_config() -> list[int]:
@@ -325,12 +420,16 @@ class FreshSettingsIn(BaseModel):
     exclude_stocktake_ids: list[int] | None = None
     category_map: dict[str, int] | None = None
     yield_rates: dict[str, float] | None = None
+    jst_target_co_id: str | None = None
+    jst_target_name: str | None = None
 
 
 @router.get("/settings")
 def get_fresh_settings(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """读取当前分仓的鲜货盘点排除白名单、品类↔库存商品映射及默认出品率。"""
+    """读取当前分仓的鲜货盘点排除白名单、品类↔库存商品映射、默认出品率及聚水潭同步仓。"""
     cfg = _load_full_config()
+    wh_key = get_current_key()
+    def_cid, def_name, jst_targets = _resolve_jst_fresh_target(wh_key, cfg)
     prods = _all_stock_products(db)
     by_id = {p.id: p for p in prods}
     by_norm = {_norm_cat(p.name): p for p in prods}
@@ -351,6 +450,9 @@ def get_fresh_settings(db: Session = Depends(get_db), user: User = Depends(get_c
         "exclude_stocktake_ids": cfg["exclude_stocktake_ids"],
         "category_map": cfg["category_map"],
         "yield_rates": cfg["yield_rates"],
+        "jst_target_co_id": def_cid,
+        "jst_target_name": def_name,
+        "jst_targets": jst_targets,
         "layout": default_layout,
         "products": [
             {
@@ -371,7 +473,7 @@ def save_fresh_settings(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """保存当前分仓的排除白名单 / 品类映射 / 自定义出品率（只更新传入的字段）。"""
+    """保存当前分仓的排除白名单 / 品类映射 / 自定义出品率 / 聚水潭拉单目标仓。"""
     cfg = _load_full_config()
     if data.exclude_stocktake_ids is not None:
         cfg["exclude_stocktake_ids"] = [int(x) for x in data.exclude_stocktake_ids if int(x) > 0]
@@ -387,8 +489,157 @@ def save_fresh_settings(
             for k, v in data.yield_rates.items()
             if str(k).strip() and float(v or 0) > 0
         }
+    if data.jst_target_co_id is not None:
+        cfg["jst_target_co_id"] = data.jst_target_co_id.strip()
+    if data.jst_target_name is not None:
+        cfg["jst_target_name"] = data.jst_target_name.strip()
     _save_full_config(cfg)
-    return {"ok": True, **{k: cfg[k] for k in ("exclude_stocktake_ids", "category_map", "yield_rates")}}
+    return {
+        "ok": True,
+        **{
+            k: cfg[k]
+            for k in ("exclude_stocktake_ids", "category_map", "yield_rates", "jst_target_co_id", "jst_target_name")
+        },
+    }
+
+
+class FreshSyncJstIn(BaseModel):
+    date: str = ""   # YYYY-MM-DD，留空默认今天
+    co_id: str = ""  # 可选覆盖聚水潭分仓 co_id，留空默认「芳谊昆明自持打单仓」
+
+
+@router.post("/sync-jst")
+def fresh_sync_from_jst(
+    data: FreshSyncJstIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """一键从聚水潭拉取指定仓库（默认：芳谊昆明自持打单仓）的当日销售出库单，直接生成早上采货表。
+
+    完全复用「自动出库设置」的聚水潭登录态、续登、Cookie 持久化与短信验证待办链路，
+    但只生成采购需求表与昨日盘点工作台，绝不自动建出库单或污染自动出库去重记录。
+    """
+    wh_key = get_current_key()
+    cfg = _load_full_config()
+    target_co_id, target_name, _ = _resolve_jst_fresh_target(wh_key, cfg, data.co_id)
+    if not target_co_id:
+        raise HTTPException(400, "尚未在「自动出库设置」中配置聚水潭分仓（如 芳谊昆明自持打单仓），请先配置")
+
+    target_date_str = (data.date or "").strip() or date.today().isoformat()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", target_date_str):
+        raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+    d0 = date.fromisoformat(target_date_str)
+    start_dt = datetime(d0.year, d0.month, d0.day, 0, 0, 0)
+    end_dt = start_dt + timedelta(days=1)
+
+    out_dir = DATA_DIR / "fresh_exports" / wh_key
+    jst_cfg = jst_runner._build_config(wh_key, target_co_id, out_dir)
+    if not jst_cfg.cookie and not jst_cfg.can_relogin:
+        raise HTTPException(400, "尚未配置聚水潭账号密码或 Cookie，请先到「设置 → 自动出库设置」配置")
+    jst_cfg.filename_template = "鲜货拉取_{start:%Y%m%d}_{authorize_co_id}.xlsx"
+
+    acquired = jst_runner._JOB_LOCK.acquire(timeout=15)
+    if not acquired:
+        raise HTTPException(409, "当前有另一轮聚水潭自动出库正在执行，请十几秒后重试")
+    try:
+        with Exporter(jst_cfg, on_cookie=jst_st.set_cookie) as exp:
+            xlsx_path = exp.export_with_retries(start_dt, end_dt)
+    except NoDataError:
+        raise HTTPException(400, f"聚水潭「{target_name}」在 {target_date_str} 暂无销售出库单")
+    except CaptchaRequired as e:
+        jst_runner._open_captcha_task(
+            wh_key,
+            f"鲜货现采拉单需要验证码：{e}",
+            [],
+            (start_dt, end_dt),
+            [{"co_id": target_co_id, "name": target_name}],
+            reason="captcha",
+            sms_auth=getattr(e, "auth_params", None),
+        )
+        raise HTTPException(400, f"聚水潭要求短信验证，已推送至「待办中心 → 聚水潭」，填完验证码后即可重试：{e}")
+    except NotLoggedIn as e:
+        jst_runner._open_captcha_task(
+            wh_key,
+            f"鲜货现采拉单登录失效：{e}",
+            [],
+            (start_dt, end_dt),
+            [{"co_id": target_co_id, "name": target_name}],
+            reason="not_logged_in",
+        )
+        raise HTTPException(400, f"聚水潭登录态失效，请到「待办中心 → 聚水潭」或「自动出库设置」更新 Cookie：{e}")
+    except (ExportError, LoginError) as e:
+        raise HTTPException(400, f"拉取聚水潭出库单失败：{e}")
+    finally:
+        jst_runner._JOB_LOCK.release()
+
+    try:
+        res = parse_sales_outbound_excel(xlsx_path.read_bytes(), yield_overrides=cfg.get("yield_rates"))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(400, f"解析聚水潭导出表失败：{e}")
+
+    # 若同一天之前已经填过部分「库存/公斤」或备注，重拉订单时自动保留已填库存不丢失
+    old_draft = _load_draft(res["date_str"])
+    old_by_cat: dict[str, dict] = {}
+    if old_draft and isinstance(old_draft.get("order_items"), list):
+        for oit in old_draft["order_items"]:
+            c = str(oit.get("category") or "").strip()
+            if c:
+                old_by_cat[c] = oit
+    for it in res.get("order_items") or []:
+        prev = old_by_cat.get(it["category"])
+        if prev:
+            if prev.get("stock_provided") and prev.get("stock_qty") is not None:
+                it["stock_qty"] = prev["stock_qty"]
+                it["stock_provided"] = True
+            if prev.get("remark") and not it.get("remark"):
+                it["remark"] = prev["remark"]
+
+    res["order_items"] = _enrich_order_items(db, res.get("order_items") or [], cfg)
+    res["ok"] = True
+    res["source"] = "jst_sync"
+    res["target_co_id"] = target_co_id
+    res["target_name"] = target_name
+    res["filename"] = xlsx_path.name
+    res["synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    _save_draft(res["date_str"], res)
+    return res
+
+
+@router.get("/draft")
+def get_fresh_draft(
+    date_str: str = "",
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """读取指定日期（默认今天）已保存的鲜货采货表草稿，并刷新最新 ERP 账面库存与白名单状态。"""
+    ds = (date_str or "").strip() or date.today().isoformat()
+    draft = _load_draft(ds)
+    if not draft:
+        return {"ok": True, "exists": False, "date_str": ds}
+    cfg = _load_full_config()
+    draft["order_items"] = _enrich_order_items(db, draft.get("order_items") or [], cfg)
+    return {"ok": True, "exists": True, "draft": draft}
+
+
+class FreshDraftSaveIn(BaseModel):
+    date_str: str = ""
+    draft: dict[str, Any]
+
+
+@router.post("/draft")
+def save_fresh_draft(
+    data: FreshDraftSaveIn,
+    user: User = Depends(get_current_user),
+):
+    """保存前端编辑中的鲜货采货表草稿（输入库存/出品率/备注自动持久化，刷新不丢）。"""
+    ds = (data.date_str or "").strip() or str((data.draft or {}).get("date_str") or "").strip() or date.today().isoformat()
+    payload = dict(data.draft or {})
+    payload["date_str"] = ds
+    payload["saved_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    _save_draft(ds, payload)
+    return {"ok": True, "date_str": ds}
 
 
 @router.post("/demand")
@@ -411,7 +662,9 @@ async def fresh_demand_from_orders(
 
     res["order_items"] = _enrich_order_items(db, res.get("order_items") or [], cfg)
     res["ok"] = True
+    res["source"] = "upload_orders"
     res["filename"] = file.filename or ""
+    _save_draft(res["date_str"], res)
     return res
 
 
@@ -436,7 +689,9 @@ async def fresh_import_procurement_sheet(
     enriched = _enrich_order_items(db, parsed.get("order_items") or [], cfg)
     parsed["order_items"] = enriched
     parsed["ok"] = True
+    parsed["source"] = "import_sheet"
     parsed["filename"] = file.filename or ""
+    _save_draft(parsed["date_str"], {k: v for k, v in parsed.items() if k != "stocktake_preview"})
     parsed["stocktake_preview"] = _build_stocktake_preview(
         db=db,
         sheet_date=parsed["date_str"],
@@ -814,6 +1069,12 @@ def fresh_stocktake_apply(
         })
 
     db.commit()
+    if sheet_date:
+        dr = _load_draft(sheet_date)
+        if dr:
+            dr["stocktake_synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            dr["stocktake_applied_count"] = len(created)
+            _save_draft(sheet_date, dr)
     return {
         "ok": True,
         "stocktake_date": st_date,

@@ -387,6 +387,93 @@ class TestFreshDemandAndAutoStocktake(unittest.TestCase):
             ext_res = parse_sales_outbound_excel(Path(ext_path).read_bytes())
             self.assertGreater(ext_res["order_count"], 0)
 
+    def test_fresh_sync_jst_and_draft_persistence(self):
+        import io
+        import openpyxl
+        from app.routers.fresh import (
+            FreshDraftSaveIn,
+            FreshSyncJstIn,
+            _resolve_jst_fresh_target,
+            fresh_sync_from_jst,
+            get_fresh_draft,
+            save_fresh_draft,
+        )
+
+        fake_jst_settings = {
+            "globals": {"cookie": "sid=test", "owner_co_id": "100"},
+            "warehouses": {
+                "wh01": {
+                    "targets": [
+                        {"co_id": "14618639", "name": "芳谊昆明自持打单仓"},
+                        {"co_id": "14643369", "name": "云南西红柿仓库"},
+                    ]
+                }
+            },
+        }
+        with patch("app.routers.fresh.jst_st.load", return_value=fake_jst_settings):
+            cid, cname, all_t = _resolve_jst_fresh_target("wh01", {})
+            self.assertEqual(cid, "14618639")
+            self.assertEqual(cname, "芳谊昆明自持打单仓")
+            self.assertEqual(len(all_t), 2)
+
+        # 生成模拟聚水潭导出 xlsx 文件
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["出仓单号", "店铺名称", "出库日期", "状态", "卖家备注", "商品信息", "买家账号"])
+        ws.append(["2001", "梓云茶蔬菜源头直发京东自营专区", "2026/12/19 09:00:00", "待出库", "", "1.黑紫土豆3斤*2,水果西芹2斤*1", "u1"])
+        fake_xlsx = Path(self.tmp.name) / "fake_jst.xlsx"
+        wb.save(fake_xlsx)
+
+        draft_path = Path(self.tmp.name) / "fresh_draft_test.json"
+
+        class _FakeExporter:
+            def __init__(self, cfg, on_cookie=None):
+                self.cfg = cfg
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return None
+
+            def export_with_retries(self, start, end):
+                return fake_xlsx
+
+        with patch("app.routers.fresh._config_file", return_value=self.cfg_path), \
+             patch("app.routers.fresh._draft_file", return_value=draft_path), \
+             patch("app.routers.fresh.get_current_key", return_value="wh01"), \
+             patch("app.routers.fresh.jst_st.load", return_value=fake_jst_settings), \
+             patch("app.routers.fresh.jst_runner._build_config") as mock_bcfg, \
+             patch("app.routers.fresh.Exporter", _FakeExporter):
+            from app.jst.config import JstConfig
+            mock_bcfg.return_value = JstConfig(cookie="sid=test", authorize_co_id="14618639", output_dir=Path(self.tmp.name))
+
+            # 首次同步聚水潭
+            res1 = fresh_sync_from_jst(FreshSyncJstIn(date="2026-12-19"), db=self.db, user=self.user)
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["target_co_id"], "14618639")
+            self.assertEqual(res1["order_count"], 1)
+            self.assertEqual(res1["stocktake_date"], "2026-12-18")
+            by_cat = {x["category"]: x for x in res1["order_items"]}
+            self.assertAlmostEqual(by_cat["黑紫土豆"]["order_qty"], 3.0, places=2)
+            self.assertEqual(by_cat["黑紫土豆"]["product_id"], self.p_potato.id)
+
+            # 用户在页面里填了 黑紫土豆=5 并保存草稿
+            by_cat["黑紫土豆"]["stock_qty"] = 5
+            by_cat["黑紫土豆"]["stock_provided"] = True
+            save_fresh_draft(FreshDraftSaveIn(date_str="2026-12-19", draft=res1), user=self.user)
+
+            dr = get_fresh_draft(date_str="2026-12-19", db=self.db, user=self.user)
+            self.assertTrue(dr["exists"])
+            dr_cat = {x["category"]: x for x in dr["draft"]["order_items"]}
+            self.assertEqual(dr_cat["黑紫土豆"]["stock_qty"], 5)
+
+            # 再次同步聚水潭：之前填的 黑紫土豆=5 应保留不丢
+            res2 = fresh_sync_from_jst(FreshSyncJstIn(date="2026-12-19"), db=self.db, user=self.user)
+            by_cat2 = {x["category"]: x for x in res2["order_items"]}
+            self.assertEqual(by_cat2["黑紫土豆"]["stock_qty"], 5)
+            self.assertTrue(by_cat2["黑紫土豆"]["stock_provided"])
+
 
 if __name__ == "__main__":
     unittest.main()
