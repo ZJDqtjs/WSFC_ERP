@@ -3200,15 +3200,15 @@ def compute_management_profit_statement(
                 express_diff_total = round(express_diff_total + erec["diff_amount"], 2)
                 express_actual_total = round(express_actual_total + erec["actual_express"], 2)
     else:
-        # 单仓视角：仅计入已通过运单号/SKU 精准归属到本仓的快递回冲差额
+        # 单仓视角：汇总该月全部 active 账单中已精准归属到本仓的快递/转运回冲差额
         for ym in months:
-            batch = central_db.scalar(
-                select(ExpressBillBatch)
-                .where(ExpressBillBatch.settle_month == ym, ExpressBillBatch.status == "active")
-                .order_by(ExpressBillBatch.id.desc())
-                .limit(1)
+            b_ids = list(
+                central_db.execute(
+                    select(ExpressBillBatch.id)
+                    .where(ExpressBillBatch.settle_month == ym, ExpressBillBatch.status == "active")
+                ).scalars()
             )
-            if not batch:
+            if not b_ids:
                 continue
             act_v, est_v, diff_v = central_db.execute(
                 select(
@@ -3216,7 +3216,7 @@ def compute_management_profit_statement(
                     func.coalesce(func.sum(ExpressBillItem.estimated_fee), 0.0),
                     func.coalesce(func.sum(ExpressBillItem.diff_fee), 0.0),
                 ).where(
-                    ExpressBillItem.batch_id == batch.id,
+                    ExpressBillItem.batch_id.in_(b_ids),
                     ExpressBillItem.warehouse_key == wh_key,
                 )
             ).one()
@@ -3224,7 +3224,7 @@ def compute_management_profit_statement(
                 express_diff_total = round(express_diff_total + float(diff_v or 0.0), 2)
                 express_actual_total = round(express_actual_total + float(act_v or 0.0), 2)
                 express_details.append({
-                    "month": ym, "source": "express_bill_wh", "batch_id": batch.id,
+                    "month": ym, "source": "express_bill_wh", "batch_ids": b_ids,
                     "has_settlement": True,
                     "system_estimated": round(float(est_v or 0.0), 2),
                     "actual_express": round(float(act_v or 0.0), 2),

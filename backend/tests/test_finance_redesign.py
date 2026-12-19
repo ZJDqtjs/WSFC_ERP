@@ -26,9 +26,15 @@ from app.models import (
     Product,
     StockLossClosure,
     StockMovement,
+    WarehouseIn,
+    WarehouseProduct,
 )
 from app.routers.ad_local import local_ad_spend_for_range, local_wallet_balances_as_of
-from app.routers.express_reconcile import _parse_express_table, reconcile_express_rows
+from app.routers.express_reconcile import (
+    _parse_express_table,
+    express_reconciliation_for_month,
+    reconcile_express_rows,
+)
 from app.routers.ledger import (
     LedgerEntryIn,
     _classify_legacy_other_expense,
@@ -51,8 +57,8 @@ class TestFinanceRedesign(unittest.TestCase):
         self.wh1_maker = _make_memory_sessionmaker()
         self.wh2_maker = _make_memory_sessionmaker()
         self.warehouses = [
-            {"key": "aosidi", "name": "奥斯迪仓"},
-            {"key": "wh01", "name": "昆明蔬菜仓"},
+            {"key": "aosidi", "name": "一号干货仓"},
+            {"key": "wh01", "name": "二号蔬菜仓"},
         ]
 
     def _maker_for(self, key: str):
@@ -67,17 +73,17 @@ class TestFinanceRedesign(unittest.TestCase):
             patch("app.routers.ledger.get_warehouses", return_value=self.warehouses),
             patch("app.routers.ledger.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
             patch("app.routers.ledger.get_sessionmaker", side_effect=self._maker_for),
-            patch("app.routers.ledger.current_warehouse_name", side_effect=lambda k: {"aosidi": "奥斯迪仓", "wh01": "昆明蔬菜仓"}.get(k, k)),
+            patch("app.routers.ledger.current_warehouse_name", side_effect=lambda k: {"aosidi": "一号干货仓", "wh01": "二号蔬菜仓"}.get(k, k)),
             patch("app.routers.express_reconcile.get_warehouses", return_value=self.warehouses),
             patch("app.routers.express_reconcile.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
             patch("app.routers.express_reconcile.get_sessionmaker", side_effect=self._maker_for),
-            patch("app.routers.express_reconcile.current_warehouse_name", side_effect=lambda k: {"aosidi": "奥斯迪仓", "wh01": "昆明蔬菜仓"}.get(k, k)),
+            patch("app.routers.express_reconcile.current_warehouse_name", side_effect=lambda k: {"aosidi": "一号干货仓", "wh01": "二号蔬菜仓"}.get(k, k)),
             patch("app.routers.report.get_warehouses", return_value=self.warehouses),
             patch("app.routers.report.get_sessionmaker", side_effect=self._maker_for),
-            patch("app.routers.report.current_warehouse_name", side_effect=lambda k: {"aosidi": "奥斯迪仓", "wh01": "昆明蔬菜仓"}.get(k, k)),
+            patch("app.routers.report.current_warehouse_name", side_effect=lambda k: {"aosidi": "一号干货仓", "wh01": "二号蔬菜仓"}.get(k, k)),
             patch("app.ledger_ai.get_warehouses", return_value=self.warehouses),
             patch("app.ledger_ai.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
-            patch("app.ledger_ai.current_warehouse_name", side_effect=lambda k: {"aosidi": "奥斯迪仓", "wh01": "昆明蔬菜仓"}.get(k, k)),
+            patch("app.ledger_ai.current_warehouse_name", side_effect=lambda k: {"aosidi": "一号干货仓", "wh01": "二号蔬菜仓"}.get(k, k)),
         )
 
     # ---------------- Phase 1: 跨期摊销 & 历史数据智能分类 ----------------
@@ -96,19 +102,19 @@ class TestFinanceRedesign(unittest.TestCase):
         self.assertEqual(amortized_amount_in_range(e, "2026-12-01", "2026-12-31"), 0.0)
 
     def test_legacy_other_expense_classifier_real_cases(self):
-        # 1) 奥斯迪房租 53070（6个月房租+1个月押金+水电费150）→ 精确拆成 3 条且总和=53070
+        # 1) 仓库房租 14150（6个月房租+1个月押金+水电费150）→ 精确拆成 3 条且总和=14150
         oe_rent = OtherExpense(
-            id=1, date="2026-09-15", category="奥斯迪房租", amount=53070.0,
+            id=1, date="2026-09-15", category="仓库房租", amount=14150.0,
             remark="6个月房租+1个月押金+水电费150", pay_status="paid",
         )
         items = _classify_legacy_other_expense("aosidi", oe_rent)
         self.assertEqual(len(items), 3)
-        self.assertAlmostEqual(sum(x["amount"] for x in items), 53070.0, places=2)
+        self.assertAlmostEqual(sum(x["amount"] for x in items), 14150.0, places=2)
         by_nat = {x["nature"]: x for x in items}
-        self.assertEqual(by_nat["amortize"]["amount"], 45360.0)
+        self.assertEqual(by_nat["amortize"]["amount"], 12000.0)
         self.assertEqual(by_nat["amortize"]["amort_start_month"], "2026-09")
         self.assertEqual(by_nat["amortize"]["amort_end_month"], "2027-02")
-        self.assertEqual(by_nat["asset_transfer"]["amount"], 7560.0)
+        self.assertEqual(by_nat["asset_transfer"]["amount"], 2000.0)
         self.assertEqual(by_nat["period_expense"]["amount"], 150.0)
 
         # 2) 广告费充值 → asset_transfer (hq)
@@ -117,29 +123,29 @@ class TestFinanceRedesign(unittest.TestCase):
         self.assertEqual(ad_items[0]["nature"], "asset_transfer")
         self.assertEqual(ad_items[0]["warehouse_key"], "hq")
 
-        # 3) 9月快递费 200596.82 → express_settle (hq, 2026-09)
-        oe_exp = OtherExpense(id=3, date="2026-09-30", category="9月快递费", amount=200596.82, remark="")
+        # 3) 9月快递费 88000 → express_settle (hq, 2026-09)
+        oe_exp = OtherExpense(id=3, date="2026-09-30", category="9月快递费", amount=88000.0, remark="")
         exp_items = _classify_legacy_other_expense("wh01", oe_exp)
         self.assertEqual(exp_items[0]["nature"], "express_settle")
         self.assertEqual(exp_items[0]["settle_month"], "2026-09")
         self.assertEqual(exp_items[0]["warehouse_key"], "hq")
 
         # 4) 源头直发工资 → labor_settle (wh01)
-        oe_lab = OtherExpense(id=4, date="2026-10-31", category="源头直发工资", amount=8436.0, remark="")
+        oe_lab = OtherExpense(id=4, date="2026-10-31", category="源头直发工资", amount=6500.0, remark="")
         lab_items = _classify_legacy_other_expense("wh01", oe_lab)
         self.assertEqual(lab_items[0]["nature"], "labor_settle")
         self.assertEqual(lab_items[0]["warehouse_key"], "wh01")
 
-        # 5) 历史负数收入（牛奶芋头 -1000）→ defect_recovery（正数 income，免重量单价）
-        oe_def = OtherExpense(id=5, date="2026-10-28", category="牛奶芋头", amount=-1000.0, remark="")
+        # 5) 历史负数收入（次品土豆 -1000）→ defect_recovery（正数 income，免重量单价）
+        oe_def = OtherExpense(id=5, date="2026-10-28", category="土豆", amount=-1000.0, remark="")
         def_items = _classify_legacy_other_expense("wh01", oe_def)
         self.assertEqual(def_items[0]["nature"], "defect_recovery")
         self.assertEqual(def_items[0]["direction"], "income")
         self.assertEqual(def_items[0]["amount"], 1000.0)
-        self.assertEqual(def_items[0]["ref_product_name"], "牛奶芋头")
+        self.assertEqual(def_items[0]["ref_product_name"], "土豆")
 
-        # 6) 跨月农发房租（10.21到12月20日）→ amortize
-        oe_nf = OtherExpense(id=6, date="2026-10-31", category="仓库房租", amount=9254.5, remark="10.21到12月20日农发房租")
+        # 6) 跨月仓库房租（10.21到12月20日）→ amortize
+        oe_nf = OtherExpense(id=6, date="2026-10-31", category="仓库房租", amount=6000.0, remark="10.21到12月20日仓库房租")
         nf_items = _classify_legacy_other_expense("wh01", oe_nf)
         self.assertEqual(nf_items[0]["nature"], "amortize")
         self.assertEqual(nf_items[0]["amort_start_month"], "2026-11")
@@ -165,8 +171,8 @@ class TestFinanceRedesign(unittest.TestCase):
             wh1.flush()
 
             ob = Outbound(
-                code="CK2026-10-10-001", date="2026-10-10", customer="京东自营",
-                remark="聚水潭导入 单1524392 京东快递JDVA48050070343",
+                code="CK2026-10-10-001", date="2026-10-10", customer="示例自营店",
+                remark="聚水潭导入 单1000001 京东快递JDVA00000000001",
                 total_amount=100.0, total_cogs=55.6, total_fee=0.0, pay_status="paid",
             )
             wh1.add(ob)
@@ -195,7 +201,7 @@ class TestFinanceRedesign(unittest.TestCase):
         # 构造京东快递月结账单 CSV（运单号命中 + 一条未匹配保价费）
         csv_bytes = (
             "运单号,SKU,商品名称,实付运费\n"
-            "JDVA48050070343,1008899,牛奶芋头5斤,5.00\n"
+            "JDVA00000000001,1008899,示例蔬菜5斤,5.00\n"
             "JDVA99999999999,,退件拦截费,10.00\n"
         ).encode("utf-8")
         parsed_rows = _parse_express_table("jd_202610.csv", csv_bytes)
@@ -279,8 +285,8 @@ class TestFinanceRedesign(unittest.TestCase):
                 res = normalize_and_guard_ledger_items(
                     [
                         {"date": "2026-10-15", "nature": "period_expense", "category": "广告费充值", "amount": 20000.0},
-                        {"date": "2026-09-30", "nature": "period_expense", "category": "9月快递费", "amount": 200596.82},
-                        {"date": "2026-10-28", "direction": "income", "nature": "defect_recovery", "category": "残次品变现", "amount": 1000.0, "ref_product_name": "牛奶芋头"},
+                        {"date": "2026-09-30", "nature": "period_expense", "category": "9月快递费", "amount": 88000.0},
+                        {"date": "2026-10-28", "direction": "income", "nature": "defect_recovery", "category": "残次品变现", "amount": 1000.0, "ref_product_name": "示例土豆"},
                     ],
                     default_wh_key="wh01",
                     central_db=cdb,
@@ -293,11 +299,11 @@ class TestFinanceRedesign(unittest.TestCase):
                 self.assertEqual(res["items"][2]["direction"], "income")
 
                 # 场景 B：规则引擎直接解析复合房租+押金+水电，且金额守恒
-                raw = quick_rule_parse_ledger_text("今天付了奥斯迪房租53070元，含6个月房租+1个月押金+水电费150", "2026-09-15", "aosidi")
-                guarded = normalize_and_guard_ledger_items(raw, source_text="今天付了奥斯迪房租53070元，含6个月房租+1个月押金+水电费150", expected_total=53070.0, central_db=cdb)
+                raw = quick_rule_parse_ledger_text("今天付了仓库房租14150元，含6个月房租+1个月押金+水电费150", "2026-09-15", "aosidi")
+                guarded = normalize_and_guard_ledger_items(raw, source_text="今天付了仓库房租14150元，含6个月房租+1个月押金+水电费150", expected_total=14150.0, central_db=cdb)
                 self.assertTrue(guarded["amount_balanced"])
                 self.assertEqual(len(guarded["items"]), 3)
-                self.assertAlmostEqual(guarded["total_amount"], 53070.0, places=2)
+                self.assertAlmostEqual(guarded["total_amount"], 14150.0, places=2)
 
                 # 场景 C：拆单总金额不等于原始总金额 → 触发红牌金额守恒预警
                 bad = normalize_and_guard_ledger_items(
@@ -307,6 +313,67 @@ class TestFinanceRedesign(unittest.TestCase):
                 )
                 self.assertFalse(bad["amount_balanced"])
                 self.assertEqual(bad["items"][0]["confidence"], "red")
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_jd_multi_bill_coexistence_and_purchase_no_match(self):
+        """验证同月多份京东物流账单（收派+入仓冷链TC+TC仓储）按结算单号并存、幂等重导及采购单号100%回冲。"""
+        with self.wh1_maker() as wh1:
+            wp = WarehouseProduct(name="脱皮玉米粒", sku="100112233", purchase_price=20.0, freight=1.0)
+            wh1.add(wp)
+            wh1.flush()
+            wh1.add(WarehouseIn(
+                code="RC2026-11-01-001", product_id=wp.id, product_name="脱皮玉米粒",
+                purchase_no="160000000000001", quantity=100, amount=2000.0,
+                freight=1.0, freight_total=100.0, freight_source="actual", date="2026-11-01", pay_status="paid",
+            ))
+            wh1.commit()
+
+        patches = self._patch_whs()
+        for p in patches:
+            p.start()
+        try:
+            with self.central_maker() as cdb:
+                # 1) 入仓冷链TC账单（同一采购单3行子费用：装卸+保价+转运费 = 100.0，与入仓 freight_total=100.0 刚好差额 0！）
+                b1 = reconcile_express_rows(
+                    cdb, "2026-11", "京东物流", "冷链TC.xlsx",
+                    [
+                        {"purchase_no": "160000000000001", "waybill_no": "JDV000000000001", "fee_type": "冷链TC装卸费", "actual_fee": 2.5},
+                        {"purchase_no": "160000000000001", "waybill_no": "JDV000000000001", "fee_type": "冷链TC保价", "actual_fee": 15.0},
+                        {"purchase_no": "160000000000001", "waybill_no": "JDV000000000001", "fee_type": "冷链TC转运费", "actual_fee": 82.5},
+                    ],
+                    "admin", bill_no="BR_TC_001", bill_type="transfer", subject_name="运输转运费-冷链TC",
+                )
+                self.assertEqual(b1["match_rate"], 100.0)
+                self.assertEqual(b1["total_actual"], 100.0)
+                self.assertEqual(b1["system_estimated"], 100.0)
+                self.assertEqual(b1["diff_amount"], 0.0)
+                cdb.commit()
+
+                # 2) 同月再导入仓储服务费账单（不同 bill_no → 并存不覆盖！）
+                b2 = reconcile_express_rows(
+                    cdb, "2026-11", "京东物流", "仓储费.xlsx",
+                    [{"sku_code": "100112233", "product_name": "脱皮玉米粒", "fee_type": "TC集货仓存储费", "actual_fee": 221.82}],
+                    "admin", bill_no="BR_ST_002", bill_type="storage", subject_name="仓储服务费-通用",
+                )
+                self.assertEqual(b2["total_actual"], 221.82)
+                self.assertEqual(b2["diff_amount"], 221.82)
+                cdb.commit()
+
+                # 3) 重导同 bill_no 的仓储账单 → 幂等覆盖，仍保持 2 份 active 账单
+                reconcile_express_rows(
+                    cdb, "2026-11", "京东物流", "仓储费.xlsx",
+                    [{"sku_code": "100112233", "product_name": "脱皮玉米粒", "fee_type": "TC集货仓存储费", "actual_fee": 221.82}],
+                    "admin", bill_no="BR_ST_002", bill_type="storage", subject_name="仓储服务费-通用",
+                )
+                cdb.commit()
+
+                ms = express_reconciliation_for_month(cdb, "2026-11")
+                self.assertEqual(ms["batch_count"], 2)
+                self.assertEqual(ms["actual_express"], 321.82)
+                self.assertEqual(ms["system_estimated"], 100.0)
+                self.assertEqual(ms["diff_amount"], 221.82)
         finally:
             for p in patches:
                 p.stop()

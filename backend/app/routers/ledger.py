@@ -597,7 +597,7 @@ def labor_check(
 
 # ---------------- 历史 OtherExpense 无损智能迁移 ----------------
 
-_HQ_KEYWORDS = ("办公室", "郑州", "财务公司", "代理费", "增值税", "接口费", "税费", "企业所得税")
+_HQ_KEYWORDS = ("办公室", "总部", "财务公司", "代理费", "增值税", "接口费", "税费", "企业所得税")
 _LABOR_SETTLE_KEYWORDS = ("入仓工资", "源头直发工资", "打包工资", "打包月结")
 _AD_PREPAY_KEYWORDS = ("广告费充值", "广告充值", "京准通充值")
 
@@ -693,7 +693,7 @@ def _classify_legacy_other_expense(wh_key: str, e: OtherExpense) -> list[dict]:
             "reason": f"分仓打包人工实发 → 人工核销（{wh_key} · {sm}，仅实发−预估差额进利润）",
         }]
 
-    # 5) 复合房租+押金+水电拆单（如：6个月房租+1个月押金+水电费150，共 53070）
+    # 5) 复合房租+押金+水电拆单（如：6个月房租+1个月押金+水电费150，共 14150）
     m_compound = re.search(r"(\d+)\s*个月房租.*?(\d+)\s*个月押金", full)
     if m_compound:
         rent_m = int(m_compound.group(1))
@@ -750,7 +750,7 @@ def _classify_legacy_other_expense(wh_key: str, e: OtherExpense) -> list[dict]:
                 })
             return out
 
-    # 6) 跨月房租（如「10.21到12月20日农发房租」）
+    # 6) 跨月房租（如「10.21到12月20日仓库房租」）
     m_span = re.search(r"(\d{1,2})[.\-/月](\d{1,2})日?\s*[到至\-~]\s*(\d{1,2})[.\-/月](\d{1,2})日?", full)
     if m_span and ("房租" in full or "场租" in full):
         sm_i, sd_i, em_i, ed_i = (int(m_span.group(i)) for i in range(1, 5))
@@ -908,7 +908,7 @@ class AiLedgerConfirmItem(LedgerEntryIn):
 
 class AiLedgerConfirmIn(BaseModel):
     items: list[AiLedgerConfirmItem]
-    remember_rule: str = ""   # 可选：勾选记住规则，写入中央库 AiMemory（如「农发房租属于昆明仓」）
+    remember_rule: str = ""   # 可选：勾选记住规则，写入中央库 AiMemory（如「A区房租属于蔬菜仓」）
 
 
 @router.post("/ledger/ai-parse")
@@ -917,7 +917,7 @@ def ai_parse_ledger(
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
-    """老板在系统内发一句话（如「今天卖了次品牛奶芋头收1000，付了2个月农发房租9254.5」），AI 实时归类并做防重护栏检查。"""
+    """老板在系统内发一句话（如「今天卖了次品土豆收1000，付了2个月仓库房租6000」），AI 实时归类并做防重护栏检查。"""
     from ..ledger_ai import parse_ledger_with_ai
 
     txt = (data.text or "").strip()

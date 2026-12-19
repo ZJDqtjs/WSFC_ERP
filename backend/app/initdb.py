@@ -569,6 +569,18 @@ _EXTRA_COLUMNS = {
         ("todo_kind", "VARCHAR(16) DEFAULT 'inbound'"),
         ("confirmed_ledger_ids", "VARCHAR(255) DEFAULT ''"),
     ),
+    # 京东物流月结账单：支持同月多主体/多科目并存（结算单号幂等 + 采购单号/费用类型/寄件人）
+    "express_bill_batches": (
+        ("bill_no", "VARCHAR(64) DEFAULT ''"),
+        ("bill_type", "VARCHAR(24) DEFAULT 'delivery'"),
+        ("subject_name", "VARCHAR(128) DEFAULT ''"),
+        ("customer_name", "VARCHAR(128) DEFAULT ''"),
+    ),
+    "express_bill_items": (
+        ("purchase_no", "VARCHAR(64) DEFAULT ''"),
+        ("fee_type", "VARCHAR(64) DEFAULT ''"),
+        ("sender", "VARCHAR(64) DEFAULT ''"),
+    ),
 }
 
 

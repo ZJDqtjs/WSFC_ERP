@@ -647,21 +647,25 @@ class LedgerEntry(Base):
 
 
 class ExpressBillBatch(Base):
-    """京东快递月结账单导入批次（中央库）：用于月底按运单号 / SKU 回冲快递费并算估实差额。"""
+    """京东物流月结账单导入批次（中央库）：支持同月多主体/多科目并存（收派服务费 / 运输转运费 / 仓储服务费）。"""
 
     __tablename__ = "express_bill_batches"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     settle_month: Mapped[str] = mapped_column(String(7), index=True)  # YYYY-MM
+    bill_no: Mapped[str] = mapped_column(String(64), default="", index=True)  # 京东结算单号 BR...（同单号重导幂等替换）
+    bill_type: Mapped[str] = mapped_column(String(24), default="delivery", index=True)  # delivery/transfer/storage/generic
+    subject_name: Mapped[str] = mapped_column(String(128), default="")  # 费用科目原文：收派服务费/运输转运费-冷链TC/仓储服务费-通用
+    customer_name: Mapped[str] = mapped_column(String(128), default="")  # 账单客户名称（如：示例商贸有限公司-010K0000001）
     carrier: Mapped[str] = mapped_column(String(64), default="京东快递")
     filename: Mapped[str] = mapped_column(String(255), default="")
     row_count: Mapped[int] = mapped_column(Integer, default=0)
     matched_count: Mapped[int] = mapped_column(Integer, default=0)
     total_actual: Mapped[float] = mapped_column(Float, default=0.0)       # 账单实付合计
     matched_actual: Mapped[float] = mapped_column(Float, default=0.0)     # 成功归属到 SKU/单据的实付
-    unmatched_actual: Mapped[float] = mapped_column(Float, default=0.0)   # 未归属余量（保价/拦截/漏单等，归总部）
-    system_estimated: Mapped[float] = mapped_column(Float, default=0.0)   # 系统该月全仓自动估算快递费合计
-    diff_amount: Mapped[float] = mapped_column(Float, default=0.0)        # 净调差 = total_actual - system_estimated
+    unmatched_actual: Mapped[float] = mapped_column(Float, default=0.0)   # 未归属余量（归总部或待补仓数据）
+    system_estimated: Mapped[float] = mapped_column(Float, default=0.0)   # 对应口径的系统预估运费（按单据匹配）
+    diff_amount: Mapped[float] = mapped_column(Float, default=0.0)        # 本批次估实差额 = total_actual - system_estimated
     status: Mapped[str] = mapped_column(String(16), default="active", index=True)  # active / archived
     remark: Mapped[str] = mapped_column(String(500), default="")
     operator: Mapped[str] = mapped_column(String(32), default="")
@@ -669,7 +673,7 @@ class ExpressBillBatch(Base):
 
 
 class ExpressBillItem(Base):
-    """快递月结账单明细行（回冲到运单/SKU/分仓）。"""
+    """京东物流月结账单回冲明细行（归属到运单/采购单/SKU/分仓）。"""
 
     __tablename__ = "express_bill_items"
 
@@ -677,15 +681,18 @@ class ExpressBillItem(Base):
     batch_id: Mapped[int] = mapped_column(ForeignKey("express_bill_batches.id"), index=True)
     settle_month: Mapped[str] = mapped_column(String(7), index=True)  # YYYY-MM
     waybill_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    purchase_no: Mapped[str] = mapped_column(String(64), default="", index=True)  # 运输转运费匹配的入仓采购单号
     sku_code: Mapped[str] = mapped_column(String(128), default="", index=True)
     product_name: Mapped[str] = mapped_column(String(128), default="")
+    fee_type: Mapped[str] = mapped_column(String(64), default="")  # 费用类型：生鲜特惠运费/冷链TC转运费/TC集货仓存储费…
+    sender: Mapped[str] = mapped_column(String(64), default="")    # 寄件人（未匹配归因用，如 生鲜产地仓干货）
     warehouse_key: Mapped[str] = mapped_column(String(64), default="hq", index=True)  # 匹配到的分仓或 hq
     outbound_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     outbound_code: Mapped[str] = mapped_column(String(32), default="")
     actual_fee: Mapped[float] = mapped_column(Float, default=0.0)      # 账单实付运费（含附加费）
     estimated_fee: Mapped[float] = mapped_column(Float, default=0.0)   # 对应系统估单快递费（按分摊）
     diff_fee: Mapped[float] = mapped_column(Float, default=0.0)        # actual - estimated
-    match_method: Mapped[str] = mapped_column(String(24), default="unmatched")  # waybill / sku / unmatched
+    match_method: Mapped[str] = mapped_column(String(24), default="unmatched")  # waybill/return_waybill/purchase_no/sku/unmatched
     remark: Mapped[str] = mapped_column(String(255), default="")
 
 

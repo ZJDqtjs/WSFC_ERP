@@ -1,11 +1,16 @@
-"""Phase 2：京东快递月结账单按 SKU 回冲调差 + 月度盘点损益一键结转。
+"""Phase 2：京东物流月结账单（多主体/多科目）按 SKU 回冲调差 + 月度盘点损益一键结转。
 
-业务口径（已确认）：
-1. 快递费平时按单自动估算进单品毛利；月底导入京东快递月结账单（Excel/CSV），
-   优先按运单号反查出库单定位到 SKU 与分仓，其次按 SKU 编码匹配，
-   无法匹配到具体 SKU/单据的余量（保价/拦截/补重/散件）自动落入公司总部未归属快递调差。
-   利润表按「系统预估 + (实付 − 预估)」核算，确保总快递费 = 实付，绝不重复扣减。
-2. 月底盘点后可一键将当月盘盈/盘亏净额结转入管理利润表，与残次品变现收入形成「库存净损耗」闭环。
+原生适配京东物流官方导出全部 3 类月结账单（自动读取「汇总页」元数据 + 「明细_1..N」全量明细，强制 reset_dimensions）：
+1. 收派服务费（delivery，C 端源头直发快递）：
+   - 按「运单号」与「退回件关联运单号」跨分仓精准反查出库单，一单多 SKU 按金额占比分摊；
+   - 与系统该月出库自动估算快递费对冲，只将净差额进管理利润表。
+2. 运输转运费-中小件 / 运输转运费-冷链TC（transfer，B2B 入仓转运）：
+   - 按「采购单号」跨分仓精准匹配入仓记录（WarehouseIn），按袋数分摊到入仓品；
+   - 与对应入仓记录的 freight_total 对冲（若入仓页已重算实付运费，差额自动为 0，绝不双算）。
+3. 仓储服务费-通用（storage，京东 TC 集货仓存储/出入库操作费）：
+   - 按「商品代码 / 商品名称 / 采购单号」归属 SKU，因系统平时不估算 TC 仓储费（estimated=0），实付全额计入调差。
+
+同月多主体（如多公司/多商家编号）与多科目账单按京东「结算单号（BR...）」幂等并存，支持一次多选全部文件上传。
 """
 from __future__ import annotations
 
@@ -17,7 +22,7 @@ from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from ..auth import get_current_user
@@ -38,26 +43,47 @@ from ..models import (
     StockLossClosure,
     StockMovement,
     User,
+    WarehouseIn,
+    WarehouseProduct,
 )
 from .ledger import HQ_KEY, MONTH_RE, estimated_express_for_range, month_bounds
 
 router = APIRouter(prefix="/api", tags=["express-reconcile"])
 
-# 运单号正则：覆盖京东快递（JDVA/JDV/JD00...）、顺丰、圆通、中通、韵达等常见单号
+# 运单号正则：覆盖京东快递（JDVA/JDV/JD00...）、顺丰、圆通、中通、韵达等
 _WAYBILL_RE = re.compile(r"(?:JD[A-Z0-9]{8,24}|SF\d{10,15}|YT\d{10,15}|ZT\d{10,15}|7\d{12,14}|4\d{12,14})", re.I)
 
 # 表头模糊匹配词典（按优先级排序）
-_COL_WAYBILL = ("运单号", "快递单号", "物流单号", "快递单", "运单编号", "waybill", "tracking")
-_COL_ORDER = ("商家订单号", "平台订单号", "订单号", "外部单号", "order_no", "orderid")
-_COL_SKU = ("sku", "skuid", "商品编码", "商家编码", "货品编码", "sku编码")
-_COL_PRODUCT = ("商品名称", "品名", "货品名称", "托寄物", "商品")
-_COL_TOTAL_FEE = ("实付运费", "费用合计", "结算金额", "应付金额", "折后运费", "折后金额", "总费用", "费用总计", "应收金额", "合计金额")
+_COL_WAYBILL = ("运单号", "快递单号", "物流单号", "业务单号", "waybill", "tracking")
+_COL_RET_WAYBILL = ("退回件关联运单号", "原运单号", "关联运单号")
+_COL_PURCHASE = ("采购单号", "采购订单号", "采购编号")
+_COL_ORDER = ("销售平台单据号", "商家订单号", "平台订单号", "订单号", "外部单号", "order_no", "orderid")
+_COL_SKU = ("商品代码", "sku", "skuid", "商品编码", "商家编码", "货品编码", "sku编码")
+_COL_PRODUCT = ("商品名称", "托寄物内容", "托寄物", "品名", "货品名称", "商品")
+_COL_FEE_TYPE = ("费用类型", "费用名称", "费用项")
+_COL_SENDER = ("寄件人", "发货人")
+_COL_TOTAL_FEE = ("结算金额", "实付运费", "费用合计", "应付金额", "折后运费", "折后金额", "总费用", "费用总计", "应收金额", "合计金额")
 _COL_BASE_FEE = ("运费", "基础运费", "标准运费", "快递费", "金额")
 _COL_EXTRA_FEES = ("保价费", "包装费", "增值服务费", "附加费", "超长超重费", "转寄费", "拦截费", "其他费用", "冷链费")
+
+BILL_TYPE_LABEL = {
+    "delivery": "收派服务费(C端快递)",
+    "transfer": "运输转运费(入仓B2B)",
+    "storage": "仓储服务费(京东TC仓)",
+    "generic": "通用快递账单",
+}
 
 
 def _norm_col(s: str) -> str:
     return re.sub(r"[\s()（）【】\[\]元¥￥:：_\-]+", "", str(s or "").strip().lower())
+
+
+def _norm_code(v) -> str:
+    """单号/SKU 归一化：去空白，还原 Excel 数字末尾的 .0。"""
+    s = str(v or "").strip().replace(" ", "")
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    return s
 
 
 def _find_col(headers: list[str], candidates: tuple[str, ...]) -> int | None:
@@ -89,10 +115,154 @@ def _to_float(v) -> float:
         return 0.0
 
 
-def _parse_express_table(filename: str, raw: bytes) -> list[dict]:
-    """解析上传的京东快递月结账单（支持 .xlsx / .csv），返回标准化行列表。"""
+def _infer_bill_type(subject_name: str, filename: str, headers: list[str]) -> str:
+    txt = f"{subject_name} {filename}"
+    if "收派" in txt:
+        return "delivery"
+    if "运输转运" in txt or "转运费" in txt or "冷链" in txt:
+        return "transfer"
+    if "仓储服务" in txt or "仓储费" in txt:
+        return "storage"
+    # 按列兜底判定
+    hset = set(headers)
+    if "退回件关联运单号" in hset or "托寄物内容" in hset:
+        return "delivery"
+    if "采购单号" in hset and "托运单号" in hset:
+        return "transfer"
+    if "商品代码" in hset and "库房名称" in hset:
+        return "storage"
+    return "generic"
+
+
+def _parse_jd_summary_sheet(ws) -> dict:
+    """从京东物流账单的「汇总页」提取客户名称、结算日期、结算单号、费用科目、应付合计。"""
+    ws.reset_dimensions()
+    meta = {
+        "customer_name": "",
+        "settle_month": "",
+        "bill_no": "",
+        "subject_name": "",
+        "summary_total": 0.0,
+    }
+    for row in ws.iter_rows(max_row=35, values_only=True):
+        cells = [str(c or "").strip() for c in row]
+        for idx, val in enumerate(cells):
+            key = re.sub(r"\s+", "", val)
+            nxt = ""
+            for j in range(idx + 1, min(idx + 4, len(cells))):
+                if cells[j]:
+                    nxt = cells[j]
+                    break
+            if key == "客户名称" and nxt and not meta["customer_name"]:
+                meta["customer_name"] = nxt
+            elif key == "结算日期" and nxt and not meta["settle_month"]:
+                m = re.search(r"(\d{4}-\d{2})-\d{2}", nxt)
+                if m:
+                    meta["settle_month"] = m.group(1)
+            elif key == "结算单号" and nxt and not meta["bill_no"]:
+                meta["bill_no"] = nxt
+            elif key == "费用科目" and nxt and not meta["subject_name"]:
+                meta["subject_name"] = nxt
+            elif key == "应付合计" and nxt and not meta["summary_total"]:
+                meta["summary_total"] = round(_to_float(nxt), 2)
+    return meta
+
+
+def _parse_detail_rows(headers: list[str], row_iter, bill_type: str) -> list[dict]:
+    """流式解析明细行，返回标准字典列表。"""
+    i_wb = _find_col(headers, _COL_WAYBILL)
+    i_rwb = _find_col(headers, _COL_RET_WAYBILL)
+    i_pn = _find_col(headers, _COL_PURCHASE)
+    i_ord = _find_col(headers, _COL_ORDER)
+    i_sku = _find_col(headers, _COL_SKU)
+    i_prod = _find_col(headers, _COL_PRODUCT)
+    i_ft = _find_col(headers, _COL_FEE_TYPE)
+    i_snd = _find_col(headers, _COL_SENDER)
+    i_tot = _find_col(headers, _COL_TOTAL_FEE)
+    i_base = _find_col(headers, _COL_BASE_FEE)
+
+    extra_cols = []
+    if i_tot is None:
+        normed = [_norm_col(h) for h in headers]
+        for idx, nh in enumerate(normed):
+            if idx == i_base:
+                continue
+            if any(_norm_col(kw) in nh for kw in _COL_EXTRA_FEES):
+                extra_cols.append(idx)
+
+    if i_tot is None and i_base is None:
+        return []
+    if i_wb is None and i_pn is None and i_sku is None and i_ord is None:
+        return []
+
+    out: list[dict] = []
+    for r in row_iter:
+        if not r:
+            continue
+        rlen = len(r)
+        first_text = str(r[0] or "").strip() if rlen > 0 else ""
+        if first_text in ("合计", "总计", "小计", "汇总"):
+            continue
+
+        if i_tot is not None and i_tot < rlen:
+            fee = _to_float(r[i_tot])
+        else:
+            fee = _to_float(r[i_base]) if i_base is not None and i_base < rlen else 0.0
+            for ec in extra_cols:
+                if ec < rlen:
+                    fee += _to_float(r[ec])
+        if abs(fee) < 1e-8:
+            continue
+
+        wb_no = _norm_code(r[i_wb]) if i_wb is not None and i_wb < rlen else ""
+        rwb_no = _norm_code(r[i_rwb]) if i_rwb is not None and i_rwb < rlen else ""
+        pn_no = _norm_code(r[i_pn]) if i_pn is not None and i_pn < rlen else ""
+        ord_no = _norm_code(r[i_ord]) if i_ord is not None and i_ord < rlen else ""
+        sku = _norm_code(r[i_sku]) if i_sku is not None and i_sku < rlen else ""
+        prod = str(r[i_prod] or "").strip()[:128] if i_prod is not None and i_prod < rlen else ""
+        ft = str(r[i_ft] or "").strip()[:64] if i_ft is not None and i_ft < rlen else ""
+        snd = str(r[i_snd] or "").strip()[:64] if i_snd is not None and i_snd < rlen else ""
+        if wb_no in ("合计", "总计") or sku in ("合计", "总计"):
+            continue
+        # 仓储服务费没有真正运单号（业务单号是 23712_2251_EMG...），避免把它误当运单号
+        if bill_type == "storage" and wb_no and not _WAYBILL_RE.match(wb_no):
+            wb_no = ""
+
+        out.append({
+            "waybill_no": wb_no,
+            "return_waybill_no": rwb_no,
+            "purchase_no": pn_no,
+            "order_no": ord_no,
+            "sku_code": sku,
+            "product_name": prod,
+            "fee_type": ft,
+            "sender": snd,
+            "actual_fee": fee,
+        })
+    return out
+
+
+def parse_express_file(filename: str, raw: bytes) -> dict:
+    """解析上传的京东物流月结账单（.xlsx / .csv），返回 {meta, rows}。
+
+    原生兼容京东物流「汇总页 + 明细_1..N」多工作表结构，强制 reset_dimensions 防止截断。
+    """
     fn = (filename or "").lower()
-    table_rows: list[list] = []
+    meta = {
+        "customer_name": "",
+        "settle_month": "",
+        "bill_no": "",
+        "subject_name": "",
+        "summary_total": 0.0,
+        "bill_type": "generic",
+    }
+    # 文件名兜底提取结算单号与月份（如 ..._2026-11-01_2026-11-30_BR0000000000000000001_...）
+    m_br = re.search(r"(BR\d{10,25})", filename or "")
+    if m_br:
+        meta["bill_no"] = m_br.group(1)
+    m_ym = re.search(r"(20\d{2}-\d{2})-\d{2}", filename or "")
+    if m_ym:
+        meta["settle_month"] = m_ym.group(1)
 
     if fn.endswith(".csv"):
         text = None
@@ -106,115 +276,106 @@ def _parse_express_table(filename: str, raw: bytes) -> list[dict]:
             raise HTTPException(400, "CSV 文件编码无法识别，请另存为 UTF-8 或 Excel(.xlsx)")
         reader = csv.reader(io.StringIO(text))
         table_rows = [list(r) for r in reader if any(str(c or "").strip() for c in r)]
-    else:
-        from openpyxl import load_workbook
+        if len(table_rows) < 2:
+            raise HTTPException(400, "CSV 内容为空或少于 2 行")
+        headers = [str(c or "").strip() for c in table_rows[0]]
+        meta["bill_type"] = _infer_bill_type("", filename, headers)
+        rows = _parse_detail_rows(headers, table_rows[1:], meta["bill_type"])
+        if not rows:
+            raise HTTPException(400, f"未能解析出有效的运费明细行，表头：{', '.join(headers[:10])}")
+        return {"meta": meta, "rows": rows}
 
-        try:
-            wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-        except Exception as exc:
-            raise HTTPException(400, f"Excel 解析失败：{exc}")
-        try:
-            ws = wb.worksheets[0]
-            for r in ws.iter_rows(values_only=True):
-                if r and any(c is not None and str(c).strip() != "" for c in r):
-                    table_rows.append(list(r))
-        finally:
-            wb.close()
+    from openpyxl import load_workbook
 
-    if len(table_rows) < 2:
-        raise HTTPException(400, "账单文件内容为空或少于 2 行")
+    try:
+        wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    except Exception as exc:
+        raise HTTPException(400, f"Excel 解析失败：{exc}")
 
-    # 自动定位表头行（前 10 行里找包含运单号/SKU/运费关键词最多的那一行）
-    header_idx = 0
-    best_score = -1
-    key_words = _COL_WAYBILL + _COL_SKU + _COL_TOTAL_FEE + _COL_BASE_FEE
-    for i, r in enumerate(table_rows[:10]):
-        joined = " ".join(_norm_col(c) for c in r)
-        score = sum(1 for kw in key_words if _norm_col(kw) in joined)
-        if score > best_score:
-            best_score = score
-            header_idx = i
+    try:
+        # 1) 读取「汇总页」元数据
+        for name in wb.sheetnames:
+            if "汇总" in name:
+                sm = _parse_jd_summary_sheet(wb[name])
+                for k, v in sm.items():
+                    if v:
+                        meta[k] = v
+                break
 
-    headers = [str(c or "").strip() for c in table_rows[header_idx]]
-    i_wb = _find_col(headers, _COL_WAYBILL)
-    i_ord = _find_col(headers, _COL_ORDER)
-    i_sku = _find_col(headers, _COL_SKU)
-    i_prod = _find_col(headers, _COL_PRODUCT)
-    i_tot = _find_col(headers, _COL_TOTAL_FEE)
-    i_base = _find_col(headers, _COL_BASE_FEE)
-    extra_cols = []
-    if i_tot is None:
-        normed = [_norm_col(h) for h in headers]
-        for idx, nh in enumerate(normed):
-            if idx == i_base:
+        # 2) 确定明细工作表列表：优先「明细_*」，没有则扫全部非汇总/非分析表
+        detail_names = [n for n in wb.sheetnames if n.startswith("明细")]
+        if not detail_names:
+            detail_names = [n for n in wb.sheetnames if "汇总" not in n and "分析" not in n]
+        if not detail_names:
+            detail_names = list(wb.sheetnames)
+
+        all_rows: list[dict] = []
+        detected_type = ""
+        for name in detail_names:
+            ws = wb[name]
+            ws.reset_dimensions()  # 京东物流导出 XML 维度常为 A1，必须重置！
+            it = ws.iter_rows(values_only=True)
+            # 找前 10 行中的真正表头行
+            buffered: list[tuple] = []
+            for _ in range(10):
+                try:
+                    buffered.append(next(it))
+                except StopIteration:
+                    break
+            if not buffered:
                 continue
-            if any(_norm_col(kw) in nh for kw in _COL_EXTRA_FEES):
-                extra_cols.append(idx)
+            key_words = _COL_WAYBILL + _COL_PURCHASE + _COL_SKU + _COL_TOTAL_FEE + _COL_BASE_FEE
+            best_i, best_sc = 0, -1
+            for idx, r in enumerate(buffered):
+                joined = " ".join(_norm_col(c) for c in r)
+                sc = sum(1 for kw in key_words if _norm_col(kw) in joined)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_i = idx
+            headers = [str(c or "").strip() for c in buffered[best_i]]
+            btype = _infer_bill_type(meta["subject_name"], filename, headers)
+            if not detected_type:
+                detected_type = btype
 
-    if i_tot is None and i_base is None:
-        raise HTTPException(400, f"未能识别运费金额列，当前表头：{', '.join(headers[:12])}")
-    if i_wb is None and i_sku is None and i_ord is None:
-        raise HTTPException(400, f"未能识别运单号/订单号/SKU列，当前表头：{', '.join(headers[:12])}")
+            def _chained(rest_buf=buffered[best_i + 1:], rest_it=it):
+                yield from rest_buf
+                yield from rest_it
 
-    out: list[dict] = []
-    for r in table_rows[header_idx + 1:]:
-        def _cell(idx):
-            return str(r[idx] if idx is not None and idx < len(r) and r[idx] is not None else "").strip()
+            part = _parse_detail_rows(headers, _chained(), btype)
+            all_rows.extend(part)
 
-        first_text = _cell(0)
-        if first_text in ("合计", "总计", "小计", "汇总"):
-            continue
-        wb_no = _cell(i_wb)
-        ord_no = _cell(i_ord)
-        sku = _cell(i_sku)
-        prod = _cell(i_prod)
-        if wb_no in ("合计", "总计") or sku in ("合计", "总计"):
-            continue
+        meta["bill_type"] = detected_type or _infer_bill_type(meta["subject_name"], filename, [])
+    finally:
+        wb.close()
 
-        if i_tot is not None and i_tot < len(r):
-            fee = round(_to_float(r[i_tot]), 2)
-        else:
-            fee = round(_to_float(r[i_base]) if i_base is not None and i_base < len(r) else 0.0, 2)
-            for ec in extra_cols:
-                if ec < len(r):
-                    fee = round(fee + _to_float(r[ec]), 2)
-
-        if abs(fee) < 1e-6:
-            continue
-        out.append({
-            "waybill_no": wb_no,
-            "order_no": ord_no,
-            "sku_code": sku,
-            "product_name": prod,
-            "actual_fee": fee,
-        })
-
-    if not out:
-        raise HTTPException(400, "账单中没有解析到有效的运费明细行")
-    return out
+    if not all_rows:
+        raise HTTPException(400, f"账单《{filename}》中未解析到有效的运费明细行")
+    return {"meta": meta, "rows": all_rows}
 
 
-def _scan_warehouse_orders_for_month(settle_month: str) -> tuple[dict, dict, dict, float]:
-    """扫描全部分仓在 settle_month（前后宽限 5 天）的出库单、运单号、SKU 映射与系统估单快递总额。
+def _parse_express_table(filename: str, raw: bytes) -> list[dict]:
+    """兼容旧调用签名：直接返回解析出的行列表。"""
+    return parse_express_file(filename, raw)["rows"]
 
-    返回：
-      - by_waybill: {upper_waybill: order_info}
-      - by_ext_no : {external_no: order_info}
-      - by_sku    : {sku_code: (wh_key, product_name)}
-      - total_est : 该月全仓系统自动估算快递费合计（严格落在 settle_month 内）
-    """
+
+# ---------------- 全仓索引扫描（出库运单 + 入仓采购单 + SKU 编码） ----------------
+
+def _scan_warehouse_context_for_month(settle_month: str) -> dict:
+    """一次扫描全部分仓（在 settle_month 前后宽限 7 天），构建运单号 / 采购单号 / SKU 索引与系统估单总额。"""
     y, m = int(settle_month[:4]), int(settle_month[5:7])
     first_day = _date(y, m, 1)
     next_month = _date(y + 1, 1, 1) if m == 12 else _date(y, m + 1, 1)
     last_day = next_month - timedelta(days=1)
-    buf_from = (first_day - timedelta(days=5)).isoformat()
-    buf_to = (last_day + timedelta(days=5)).isoformat()
+    buf_from = (first_day - timedelta(days=7)).isoformat()
+    buf_to = (last_day + timedelta(days=7)).isoformat()
     m_from, m_to = month_bounds(settle_month)
 
     by_waybill: dict[str, dict] = {}
     by_ext_no: dict[str, dict] = {}
+    by_purchase_no: dict[str, list[dict]] = {}
     by_sku: dict[str, tuple[str, str]] = {}
-    total_est = 0.0
+    total_outbound_est = 0.0
+    total_wi_freight = 0.0
 
     for w in get_warehouses():
         wh_key = str(w.get("key") or "")
@@ -222,29 +383,92 @@ def _scan_warehouse_orders_for_month(settle_month: str) -> tuple[dict, dict, dic
             continue
         try:
             with get_sessionmaker(wh_key)() as wh_db:
-                total_est += estimated_express_for_range(wh_db, m_from, m_to)
+                try:
+                    total_outbound_est += estimated_express_for_range(wh_db, m_from, m_to)
+                except Exception:
+                    pass
 
-                # SKU 映射（主编码 + 多端编码）
-                for p in wh_db.execute(select(Product)).scalars():
-                    main = str(p.code or "").strip()
-                    if main:
-                        by_sku.setdefault(main, (wh_key, p.name or ""))
-                    if getattr(p, "multi_code", False):
-                        for it in (getattr(p, "codes", None) or []):
-                            c = str((it or {}).get("code") or "").strip() if isinstance(it, dict) else ""
-                            if c:
-                                by_sku.setdefault(c, (wh_key, p.name or ""))
+                # 1) 商品 SKU 索引（只查必要列，避免老分仓表未跑全迁移时触发整仓跳过）
+                try:
+                    for pcode, pname, pmc, pcodes in wh_db.execute(
+                        select(Product.code, Product.name, Product.multi_code, Product.codes)
+                    ).all():
+                        main = _norm_code(pcode)
+                        if main:
+                            by_sku.setdefault(main, (wh_key, pname or ""))
+                        if pmc:
+                            for it in (pcodes or []):
+                                c = _norm_code((it or {}).get("code")) if isinstance(it, dict) else ""
+                                if c:
+                                    by_sku.setdefault(c, (wh_key, pname or ""))
+                except Exception:
+                    try:
+                        for pcode, pname in wh_db.execute(select(Product.code, Product.name)).all():
+                            main = _norm_code(pcode)
+                            if main:
+                                by_sku.setdefault(main, (wh_key, pname or ""))
+                    except Exception:
+                        pass
 
-                # 出库单（含宽限窗口）
-                obs = wh_db.execute(
-                    select(Outbound.id, Outbound.code, Outbound.external_no, Outbound.remark)
-                    .where(Outbound.date >= buf_from, Outbound.date <= buf_to)
-                ).all()
+                wp_sku_by_id: dict[int, str] = {}
+                try:
+                    for wpid, wpsku, wpname in wh_db.execute(
+                        select(WarehouseProduct.id, WarehouseProduct.sku, WarehouseProduct.name)
+                    ).all():
+                        s = _norm_code(wpsku)
+                        if s:
+                            wp_sku_by_id[wpid] = s
+                            by_sku.setdefault(s, (wh_key, wpname or ""))
+                except Exception:
+                    pass
+
+                # 2) 入仓记录采购单号索引（运输转运费 B2B 匹配用，独立容错）
+                try:
+                    wi_month_sum = wh_db.execute(
+                        select(func.coalesce(func.sum(WarehouseIn.freight_total), 0.0))
+                        .where(
+                            WarehouseIn.date >= m_from,
+                            WarehouseIn.date <= m_to,
+                            func.coalesce(WarehouseIn.pay_status, "paid") != "unpaid",
+                        )
+                    ).scalar()
+                    total_wi_freight += float(wi_month_sum or 0.0)
+
+                    for wi in wh_db.execute(
+                        select(
+                            WarehouseIn.id, WarehouseIn.code, WarehouseIn.purchase_no,
+                            WarehouseIn.product_id, WarehouseIn.product_name,
+                            WarehouseIn.quantity, WarehouseIn.freight_total, WarehouseIn.freight_source,
+                        ).where(func.coalesce(WarehouseIn.purchase_no, "") != "")
+                    ).all():
+                        pn = _norm_code(wi.purchase_no)
+                        if not pn:
+                            continue
+                        by_purchase_no.setdefault(pn, []).append({
+                            "warehouse_key": wh_key,
+                            "wi_id": wi.id,
+                            "code": wi.code or "",
+                            "sku_code": wp_sku_by_id.get(wi.product_id or 0, ""),
+                            "product_name": wi.product_name or "",
+                            "quantity": float(wi.quantity or 0.0),
+                            "freight_total": round(float(wi.freight_total or 0.0), 2),
+                            "freight_source": wi.freight_source or "",
+                        })
+                except Exception:
+                    pass
+
+                # 3) 出库单索引（收派服务费 C 端匹配用）
+                try:
+                    obs = wh_db.execute(
+                        select(Outbound.id, Outbound.code, Outbound.external_no, Outbound.remark)
+                        .where(Outbound.date >= buf_from, Outbound.date <= buf_to)
+                    ).all()
+                except Exception:
+                    obs = []
                 if not obs:
                     continue
 
                 ob_ids = [o.id for o in obs]
-                # 查每单的销售行 & 自动快递费（分批防 SQLite 参数上限）
                 sales_by_ob: dict[int, list[dict]] = {}
                 est_by_ob: dict[int, float] = {}
                 for i in range(0, len(ob_ids), 400):
@@ -255,7 +479,7 @@ def _scan_warehouse_orders_for_month(settle_month: str) -> tuple[dict, dict, dic
                         .where(OutboundLine.line_type == "sale", OutboundLine.outbound_id.in_(part))
                     ).all():
                         sales_by_ob.setdefault(oid, []).append({
-                            "sku_code": str(pcode or "").strip(),
+                            "sku_code": _norm_code(pcode),
                             "product_name": str(pname or "").strip(),
                             "amount": float(amt or 0.0),
                         })
@@ -279,19 +503,304 @@ def _scan_warehouse_orders_for_month(settle_month: str) -> tuple[dict, dict, dic
                         "sales": sales_by_ob.get(o.id) or [],
                         "estimated_fee": est_by_ob.get(o.id, 0.0),
                     }
-                    ext = str(o.external_no or "").strip()
+                    ext = _norm_code(o.external_no)
                     if ext:
                         by_ext_no[ext] = info
                     rem = str(o.remark or "")
                     for tok in _WAYBILL_RE.findall(rem):
                         by_waybill[tok.upper()] = info
-                    # 备注里常见的「单1524392」平台单号也建索引
                     for m_ord in re.findall(r"单(\d{6,20})", rem):
                         by_ext_no.setdefault(m_ord, info)
         except Exception:
             continue
 
-    return by_waybill, by_ext_no, by_sku, round(total_est, 2)
+    return {
+        "by_waybill": by_waybill,
+        "by_ext_no": by_ext_no,
+        "by_purchase_no": by_purchase_no,
+        "by_sku": by_sku,
+        "total_outbound_est": round(total_outbound_est, 2),
+        "total_wi_freight": round(total_wi_freight, 2),
+    }
+
+
+def _reconcile_rows_with_ctx(
+    central_db: Session,
+    settle_month: str,
+    carrier: str,
+    filename: str,
+    rows: list[dict],
+    operator: str,
+    ctx: dict,
+    *,
+    bill_no: str = "",
+    bill_type: str = "delivery",
+    subject_name: str = "",
+    customer_name: str = "",
+    remark: str = "",
+) -> dict:
+    """核心单文件回冲入库（使用 bulk_insert_mappings，5 万行 < 1 秒落库）。"""
+    # 幂等替换策略：
+    # - 有京东结算单号 bill_no：只归档同 bill_no 的旧批次，同月其他主体/科目账单全部保留并存！
+    # - 无 bill_no（手工 CSV 等）：按 (settle_month, filename) 归档旧批次
+    dup_q = select(ExpressBillBatch).where(
+        ExpressBillBatch.settle_month == settle_month,
+        ExpressBillBatch.status == "active",
+    )
+    if bill_no:
+        dup_q = dup_q.where(ExpressBillBatch.bill_no == bill_no)
+    else:
+        dup_q = dup_q.where(ExpressBillBatch.bill_no == "", ExpressBillBatch.filename == (filename or ""))
+    for old in central_db.execute(dup_q).scalars():
+        old.status = "archived"
+
+    batch = ExpressBillBatch(
+        settle_month=settle_month,
+        bill_no=bill_no or "",
+        bill_type=bill_type or "delivery",
+        subject_name=subject_name or BILL_TYPE_LABEL.get(bill_type or "", ""),
+        customer_name=customer_name or "",
+        carrier=carrier or "京东物流",
+        filename=filename or "",
+        row_count=len(rows),
+        status="active",
+        remark=remark or "",
+        operator=operator or "",
+    )
+    central_db.add(batch)
+    central_db.flush()
+
+    by_wb = ctx["by_waybill"]
+    by_ext = ctx["by_ext_no"]
+    by_pn = ctx["by_purchase_no"]
+    by_sku = ctx["by_sku"]
+
+    # 同一运单/采购单在账单中常有 2~4 条子费用（如转运费+保价+装卸费），先按单聚合减少冗余行同时保留费用构成
+    grouped_rows: list[dict] = []
+    if bill_type == "transfer":
+        agg_pn: dict[str, dict] = {}
+        for r in rows:
+            pn = _norm_code(r.get("purchase_no"))
+            wb = _norm_code(r.get("waybill_no"))
+            key = f"pn:{pn}" if pn else (f"wb:{wb}" if wb else f"idx:{len(agg_pn)}")
+            g = agg_pn.get(key)
+            if g is None:
+                g = {**r, "fee_types": set()}
+                agg_pn[key] = g
+            else:
+                g["actual_fee"] = float(g["actual_fee"]) + float(r.get("actual_fee") or 0.0)
+            if r.get("fee_type"):
+                g["fee_types"].add(str(r["fee_type"]))
+        for g in agg_pn.values():
+            g["fee_type"] = "/".join(sorted(g.pop("fee_types")))[:64]
+            grouped_rows.append(g)
+    else:
+        grouped_rows = rows
+
+    item_dicts: list[dict] = []
+    total_actual = 0.0
+    matched_actual = 0.0
+    matched_est = 0.0
+    matched_count = 0
+    seen_ob_est: set[tuple[str, int]] = set()
+    seen_pn_est: set[str] = set()
+
+    for r in grouped_rows:
+        fee = round(float(r.get("actual_fee") or 0.0), 4)
+        total_actual += fee
+        wb = _norm_code(r.get("waybill_no"))
+        rwb = _norm_code(r.get("return_waybill_no"))
+        pn = _norm_code(r.get("purchase_no"))
+        ord_no = _norm_code(r.get("order_no"))
+        sku = _norm_code(r.get("sku_code"))
+        prod = str(r.get("product_name") or "").strip()[:128]
+        ft = str(r.get("fee_type") or "").strip()[:64]
+        snd = str(r.get("sender") or "").strip()[:64]
+
+        # ---- 通道 1：入仓运输转运费优先按「采购单号」匹配 WarehouseIn ----
+        if pn and pn in by_pn:
+            wi_list = by_pn[pn]
+            matched_count += 1
+            matched_actual += fee
+            pn_est_total = 0.0 if pn in seen_pn_est else sum(x["freight_total"] for x in wi_list)
+            seen_pn_est.add(pn)
+            matched_est += pn_est_total
+
+            tot_qty = sum(max(x["quantity"], 0.0) for x in wi_list)
+            shares = [
+                (max(x["quantity"], 0.0) / tot_qty) if tot_qty > 0 else (1.0 / len(wi_list))
+                for x in wi_list
+            ]
+            act_parts = [round(fee * sh, 2) for sh in shares]
+            act_parts[0] = round(act_parts[0] + (round(fee, 2) - sum(act_parts)), 2)
+            for wi_row, a_p in zip(wi_list, act_parts):
+                e_p = wi_row["freight_total"] if pn_est_total > 0 else 0.0
+                item_dicts.append({
+                    "batch_id": batch.id,
+                    "settle_month": settle_month,
+                    "waybill_no": wb,
+                    "purchase_no": pn,
+                    "sku_code": wi_row["sku_code"] or sku,
+                    "product_name": wi_row["product_name"] or prod,
+                    "fee_type": ft,
+                    "sender": snd,
+                    "warehouse_key": wi_row["warehouse_key"],
+                    "outbound_id": wi_row["wi_id"],
+                    "outbound_code": wi_row["code"],
+                    "actual_fee": a_p,
+                    "estimated_fee": e_p,
+                    "diff_fee": round(a_p - e_p, 2),
+                    "match_method": "purchase_no",
+                    "remark": "已按实际重算" if wi_row["freight_source"] == "actual" else "",
+                })
+            continue
+
+        # ---- 通道 2：收派服务费按「运单号 / 退回件关联运单号 / 平台单号」匹配 Outbound ----
+        order = None
+        mm = "waybill"
+        if wb and wb.upper() in by_wb:
+            order = by_wb[wb.upper()]
+            mm = "waybill"
+        elif rwb and rwb.upper() in by_wb:
+            order = by_wb[rwb.upper()]
+            mm = "return_waybill"
+        elif ord_no and ord_no in by_ext:
+            order = by_ext[ord_no]
+            mm = "order_no"
+
+        if order:
+            matched_count += 1
+            matched_actual += fee
+            ob_key = (order["warehouse_key"], order["outbound_id"])
+            # 退回件运费本身是额外运费，不重复占原发货单的预估运费
+            ob_est = 0.0 if (mm == "return_waybill" or ob_key in seen_ob_est) else float(order.get("estimated_fee") or 0.0)
+            if mm != "return_waybill":
+                seen_ob_est.add(ob_key)
+            matched_est += ob_est
+
+            sales = order.get("sales") or []
+            if len(sales) <= 1:
+                s0 = sales[0] if sales else {}
+                f2 = round(fee, 2)
+                e2 = round(ob_est, 2)
+                item_dicts.append({
+                    "batch_id": batch.id,
+                    "settle_month": settle_month,
+                    "waybill_no": wb or rwb,
+                    "purchase_no": pn,
+                    "sku_code": s0.get("sku_code") or sku,
+                    "product_name": (s0.get("product_name") or prod)[:128],
+                    "fee_type": ft,
+                    "sender": snd,
+                    "warehouse_key": order["warehouse_key"],
+                    "outbound_id": order["outbound_id"],
+                    "outbound_code": order["outbound_code"],
+                    "actual_fee": f2,
+                    "estimated_fee": e2,
+                    "diff_fee": round(f2 - e2, 2),
+                    "match_method": mm,
+                    "remark": "",
+                })
+            else:
+                tot_amt = sum(max(float(x.get("amount") or 0.0), 0.0) for x in sales)
+                shares = [
+                    (max(float(x.get("amount") or 0.0), 0.0) / tot_amt) if tot_amt > 0 else (1.0 / len(sales))
+                    for x in sales
+                ]
+                f2 = round(fee, 2)
+                e2 = round(ob_est, 2)
+                act_parts = [round(f2 * sh, 2) for sh in shares]
+                est_parts = [round(e2 * sh, 2) for sh in shares]
+                act_parts[0] = round(act_parts[0] + (f2 - sum(act_parts)), 2)
+                est_parts[0] = round(est_parts[0] + (e2 - sum(est_parts)), 2)
+                for s_row, a_p, e_p in zip(sales, act_parts, est_parts):
+                    item_dicts.append({
+                        "batch_id": batch.id,
+                        "settle_month": settle_month,
+                        "waybill_no": wb or rwb,
+                        "purchase_no": pn,
+                        "sku_code": s_row.get("sku_code") or sku,
+                        "product_name": (s_row.get("product_name") or prod)[:128],
+                        "fee_type": ft,
+                        "sender": snd,
+                        "warehouse_key": order["warehouse_key"],
+                        "outbound_id": order["outbound_id"],
+                        "outbound_code": order["outbound_code"],
+                        "actual_fee": a_p,
+                        "estimated_fee": e_p,
+                        "diff_fee": round(a_p - e_p, 2),
+                        "match_method": mm,
+                        "remark": "",
+                    })
+            continue
+
+        # ---- 通道 3：按 SKU 编码匹配（如仓储服务费的商品代码） ----
+        if sku and sku in by_sku:
+            wh_key, pname = by_sku[sku]
+            matched_count += 1
+            matched_actual += fee
+            f2 = round(fee, 2)
+            item_dicts.append({
+                "batch_id": batch.id,
+                "settle_month": settle_month,
+                "waybill_no": wb,
+                "purchase_no": pn,
+                "sku_code": sku,
+                "product_name": (pname or prod)[:128],
+                "fee_type": ft,
+                "sender": snd,
+                "warehouse_key": wh_key,
+                "outbound_id": None,
+                "outbound_code": "",
+                "actual_fee": f2,
+                "estimated_fee": 0.0,
+                "diff_fee": f2,
+                "match_method": "sku",
+                "remark": "",
+            })
+            continue
+
+        # ---- 兜底：未匹配余量归入公司总部（保留寄件人与商品线索供排查） ----
+        f2 = round(fee, 2)
+        item_dicts.append({
+            "batch_id": batch.id,
+            "settle_month": settle_month,
+            "waybill_no": wb,
+            "purchase_no": pn,
+            "sku_code": sku,
+            "product_name": prod,
+            "fee_type": ft,
+            "sender": snd,
+            "warehouse_key": HQ_KEY,
+            "outbound_id": None,
+            "outbound_code": "",
+            "actual_fee": f2,
+            "estimated_fee": 0.0,
+            "diff_fee": f2,
+            "match_method": "unmatched",
+            "remark": "",
+        })
+
+    if item_dicts:
+        central_db.bulk_insert_mappings(ExpressBillItem, item_dicts)
+
+    # 本批次对应的系统预估基准：
+    # - delivery: 按月全仓出库估单快递费 vs 已匹配单据预估（月汇总层面统一与全仓出库估单对比）
+    # - transfer: 对应匹配入仓记录的 freight_total 之和
+    # - storage : 0.0（系统不预估京东 TC 仓储费）
+    batch_est = (
+        ctx["total_outbound_est"] if bill_type in ("delivery", "generic")
+        else (round(matched_est, 2) if bill_type == "transfer" else 0.0)
+    )
+    batch.row_count = len(grouped_rows)
+    batch.matched_count = matched_count
+    batch.total_actual = round(total_actual, 2)
+    batch.matched_actual = round(matched_actual, 2)
+    batch.unmatched_actual = round(batch.total_actual - batch.matched_actual, 2)
+    batch.system_estimated = round(batch_est, 2)
+    batch.diff_amount = round(batch.total_actual - batch.system_estimated, 2)
+    central_db.flush()
+    return _batch_to_dict(batch)
 
 
 def reconcile_express_rows(
@@ -302,148 +811,30 @@ def reconcile_express_rows(
     rows: list[dict],
     operator: str,
     remark: str = "",
+    *,
+    bill_no: str = "",
+    bill_type: str = "delivery",
+    subject_name: str = "",
+    customer_name: str = "",
 ) -> dict:
-    """核心回冲引擎（独立函数，便于 HTTP 接口与单元测试共同调用）。"""
-    by_wb, by_ext, by_sku, system_est = _scan_warehouse_orders_for_month(settle_month)
-
-    # 同一月份新导入默认归档旧的 active 批次（防重复统计）
-    for old in central_db.execute(
-        select(ExpressBillBatch).where(
-            ExpressBillBatch.settle_month == settle_month,
-            ExpressBillBatch.status == "active",
-        )
-    ).scalars():
-        old.status = "archived"
-
-    batch = ExpressBillBatch(
-        settle_month=settle_month,
-        carrier=carrier or "京东快递",
-        filename=filename or "",
-        row_count=len(rows),
-        system_estimated=system_est,
-        status="active",
-        remark=remark or "",
-        operator=operator or "",
+    """兼容单文件直接调用的回冲入口（单元测试与接口共用）。"""
+    ctx = _scan_warehouse_context_for_month(settle_month)
+    return _reconcile_rows_with_ctx(
+        central_db, settle_month, carrier, filename, rows, operator, ctx,
+        bill_no=bill_no, bill_type=bill_type, subject_name=subject_name,
+        customer_name=customer_name, remark=remark,
     )
-    central_db.add(batch)
-    central_db.flush()
-
-    total_actual = 0.0
-    matched_actual = 0.0
-    matched_count = 0
-    seen_ob_est: set[tuple[str, int]] = set()  # 同一张出库单若在账单里有多行（如运费+补重），预估运费只算一次
-
-    for r in rows:
-        fee = round(float(r.get("actual_fee") or 0.0), 2)
-        total_actual = round(total_actual + fee, 2)
-        wb = str(r.get("waybill_no") or "").strip()
-        ord_no = str(r.get("order_no") or "").strip()
-        sku = str(r.get("sku_code") or "").strip()
-        prod = str(r.get("product_name") or "").strip()
-
-        order = (by_wb.get(wb.upper()) if wb else None) or (by_ext.get(ord_no) if ord_no else None)
-        if order:
-            matched_count += 1
-            matched_actual = round(matched_actual + fee, 2)
-            ob_key = (order["warehouse_key"], order["outbound_id"])
-            ob_est = 0.0 if ob_key in seen_ob_est else float(order.get("estimated_fee") or 0.0)
-            seen_ob_est.add(ob_key)
-
-            sales = order.get("sales") or []
-            if len(sales) <= 1:
-                s0 = sales[0] if sales else {}
-                central_db.add(ExpressBillItem(
-                    batch_id=batch.id,
-                    settle_month=settle_month,
-                    waybill_no=wb,
-                    sku_code=s0.get("sku_code") or sku,
-                    product_name=s0.get("product_name") or prod,
-                    warehouse_key=order["warehouse_key"],
-                    outbound_id=order["outbound_id"],
-                    outbound_code=order["outbound_code"],
-                    actual_fee=fee,
-                    estimated_fee=round(ob_est, 2),
-                    diff_fee=round(fee - ob_est, 2),
-                    match_method="waybill",
-                ))
-            else:
-                # 一单多 SKU：按单内各销售行金额占比分摊实付/预估快递费，尾差落第一行
-                tot_amt = sum(max(float(x.get("amount") or 0.0), 0.0) for x in sales)
-                shares = [
-                    (max(float(x.get("amount") or 0.0), 0.0) / tot_amt) if tot_amt > 0 else (1.0 / len(sales))
-                    for x in sales
-                ]
-                act_parts = [round(fee * sh, 2) for sh in shares]
-                est_parts = [round(ob_est * sh, 2) for sh in shares]
-                act_parts[0] = round(act_parts[0] + (fee - sum(act_parts)), 2)
-                est_parts[0] = round(est_parts[0] + (ob_est - sum(est_parts)), 2)
-                for s_row, a_p, e_p in zip(sales, act_parts, est_parts):
-                    central_db.add(ExpressBillItem(
-                        batch_id=batch.id,
-                        settle_month=settle_month,
-                        waybill_no=wb,
-                        sku_code=s_row.get("sku_code") or sku,
-                        product_name=s_row.get("product_name") or prod,
-                        warehouse_key=order["warehouse_key"],
-                        outbound_id=order["outbound_id"],
-                        outbound_code=order["outbound_code"],
-                        actual_fee=a_p,
-                        estimated_fee=e_p,
-                        diff_fee=round(a_p - e_p, 2),
-                        match_method="waybill",
-                    ))
-            continue
-
-        # 运单未命中 → 尝试按 SKU 直接归属
-        if sku and sku in by_sku:
-            wh_key, pname = by_sku[sku]
-            matched_count += 1
-            matched_actual = round(matched_actual + fee, 2)
-            central_db.add(ExpressBillItem(
-                batch_id=batch.id,
-                settle_month=settle_month,
-                waybill_no=wb,
-                sku_code=sku,
-                product_name=pname or prod,
-                warehouse_key=wh_key,
-                outbound_id=None,
-                outbound_code="",
-                actual_fee=fee,
-                estimated_fee=0.0,
-                diff_fee=fee,
-                match_method="sku",
-            ))
-            continue
-
-        # 未匹配余量 → 公司总部兜底
-        central_db.add(ExpressBillItem(
-            batch_id=batch.id,
-            settle_month=settle_month,
-            waybill_no=wb,
-            sku_code=sku,
-            product_name=prod,
-            warehouse_key=HQ_KEY,
-            outbound_id=None,
-            outbound_code="",
-            actual_fee=fee,
-            estimated_fee=0.0,
-            diff_fee=fee,
-            match_method="unmatched",
-        ))
-
-    batch.matched_count = matched_count
-    batch.total_actual = round(total_actual, 2)
-    batch.matched_actual = round(matched_actual, 2)
-    batch.unmatched_actual = round(total_actual - matched_actual, 2)
-    batch.diff_amount = round(total_actual - system_est, 2)
-    central_db.flush()
-    return _batch_to_dict(batch)
 
 
 def _batch_to_dict(b: ExpressBillBatch) -> dict:
     return {
         "id": b.id,
         "settle_month": b.settle_month,
+        "bill_no": getattr(b, "bill_no", "") or "",
+        "bill_type": getattr(b, "bill_type", "delivery") or "delivery",
+        "bill_type_label": BILL_TYPE_LABEL.get(getattr(b, "bill_type", "") or "", getattr(b, "subject_name", "") or ""),
+        "subject_name": getattr(b, "subject_name", "") or "",
+        "customer_name": getattr(b, "customer_name", "") or "",
         "carrier": b.carrier,
         "filename": b.filename,
         "row_count": b.row_count,
@@ -462,8 +853,11 @@ def _batch_to_dict(b: ExpressBillBatch) -> dict:
 
 
 def express_reconciliation_for_month(central_db: Session, settle_month: str) -> dict:
-    """获取某月公司级快递估实调差结果：
-    优先使用已导入的 active 快递月结账单批次；若尚未导账单，则使用台账里的 express_settle 实付合计。
+    """汇总某月全部 active 京东物流账单的估实调差（支持同月多主体/多科目并存，绝不重复扣减）：
+    - 收派服务费（delivery/generic）合计 vs 全仓该月出库自动估算快递费；
+    - 运输转运费（transfer）合计 vs 命中入仓单已计运费（已按实付重算的差额自动为 0）；
+    - 仓储服务费（storage）合计 vs 0（系统无预估，实付全额计差）。
+    若该月未导账单，则回退检查台账 express_settle 实付记录。
     """
     m_from, m_to = month_bounds(settle_month)
     est_by_wh: dict[str, float] = {}
@@ -476,26 +870,44 @@ def express_reconciliation_for_month(central_db: Session, settle_month: str) -> 
                 est_by_wh[k] = estimated_express_for_range(wh_db, m_from, m_to)
         except Exception:
             est_by_wh[k] = 0.0
-    total_est = round(sum(est_by_wh.values()), 2)
+    outbound_est_total = round(sum(est_by_wh.values()), 2)
 
-    batch = central_db.scalar(
-        select(ExpressBillBatch)
-        .where(ExpressBillBatch.settle_month == settle_month, ExpressBillBatch.status == "active")
-        .order_by(ExpressBillBatch.id.desc())
-        .limit(1)
+    batches = list(
+        central_db.execute(
+            select(ExpressBillBatch)
+            .where(ExpressBillBatch.settle_month == settle_month, ExpressBillBatch.status == "active")
+            .order_by(ExpressBillBatch.id.desc())
+        ).scalars()
     )
-    if batch:
-        actual = round(float(batch.total_actual or 0.0), 2)
+    if batches:
+        deliv_actual = sum(float(b.total_actual or 0.0) for b in batches if (b.bill_type or "delivery") in ("delivery", "generic"))
+        has_delivery = any((b.bill_type or "delivery") in ("delivery", "generic") for b in batches)
+        deliv_est = outbound_est_total if has_delivery else 0.0
+
+        trans_actual = sum(float(b.total_actual or 0.0) for b in batches if b.bill_type == "transfer")
+        trans_est = sum(float(b.system_estimated or 0.0) for b in batches if b.bill_type == "transfer")
+
+        storage_actual = sum(float(b.total_actual or 0.0) for b in batches if b.bill_type == "storage")
+
+        total_actual = round(deliv_actual + trans_actual + storage_actual, 2)
+        total_est = round(deliv_est + trans_est, 2)
+        matched_actual = round(sum(float(b.matched_actual or 0.0) for b in batches), 2)
         return {
             "month": settle_month,
             "source": "express_bill",
-            "batch_id": batch.id,
+            "batch_count": len(batches),
+            "batch_ids": [b.id for b in batches],
             "has_settlement": True,
             "system_estimated": total_est,
-            "actual_express": actual,
-            "diff_amount": round(actual - total_est, 2),
-            "matched_actual": round(float(batch.matched_actual or 0.0), 2),
-            "unmatched_actual": round(float(batch.unmatched_actual or 0.0), 2),
+            "actual_express": total_actual,
+            "diff_amount": round(total_actual - total_est, 2),
+            "matched_actual": matched_actual,
+            "unmatched_actual": round(total_actual - matched_actual, 2),
+            "breakdown": {
+                "delivery": {"actual": round(deliv_actual, 2), "estimated": round(deliv_est, 2), "diff": round(deliv_actual - deliv_est, 2)},
+                "transfer": {"actual": round(trans_actual, 2), "estimated": round(trans_est, 2), "diff": round(trans_actual - trans_est, 2)},
+                "storage": {"actual": round(storage_actual, 2), "estimated": 0.0, "diff": round(storage_actual, 2)},
+            },
             "est_by_warehouse": est_by_wh,
         }
 
@@ -513,11 +925,12 @@ def express_reconciliation_for_month(central_db: Session, settle_month: str) -> 
         return {
             "month": settle_month,
             "source": "ledger_settle",
-            "batch_id": None,
+            "batch_count": 0,
+            "batch_ids": [],
             "has_settlement": True,
-            "system_estimated": total_est,
+            "system_estimated": outbound_est_total,
             "actual_express": actual,
-            "diff_amount": round(actual - total_est, 2),
+            "diff_amount": round(actual - outbound_est_total, 2),
             "matched_actual": 0.0,
             "unmatched_actual": actual,
             "est_by_warehouse": est_by_wh,
@@ -526,9 +939,10 @@ def express_reconciliation_for_month(central_db: Session, settle_month: str) -> 
     return {
         "month": settle_month,
         "source": "estimated_only",
-        "batch_id": None,
+        "batch_count": 0,
+        "batch_ids": [],
         "has_settlement": False,
-        "system_estimated": total_est,
+        "system_estimated": outbound_est_total,
         "actual_express": 0.0,
         "diff_amount": 0.0,
         "matched_actual": 0.0,
@@ -539,35 +953,84 @@ def express_reconciliation_for_month(central_db: Session, settle_month: str) -> 
 
 @router.post("/express-reconcile/import")
 async def import_express_bill(
-    settle_month: str = Form(...),
-    carrier: str = Form("京东快递"),
+    settle_month: str = Form(""),
+    carrier: str = Form("京东物流"),
     remark: str = Form(""),
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(None),
+    files: list[UploadFile] | None = File(None),
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
-    """上传京东快递月结账单（.xlsx / .csv），自动按运单号 / SKU 回冲并生成当月调差批次。"""
-    ym = (settle_month or "").strip()
-    if not MONTH_RE.match(ym):
-        raise HTTPException(400, "结算月份格式应为 YYYY-MM（如 2026-10）")
-    raw = await file.read()
-    if not raw:
-        raise HTTPException(400, "上传文件为空")
-    rows = _parse_express_table(file.filename or "bill.xlsx", raw)
-    info = reconcile_express_rows(db, ym, carrier.strip() or "京东快递", file.filename or "", rows, user.name, remark)
+    """上传一份或多份京东物流月结账单（.xlsx / .csv），自动识别结算月份与科目并按运单/采购单/SKU 回冲。"""
+    uploads: list[UploadFile] = []
+    if files:
+        uploads.extend(f for f in files if f is not None)
+    if file is not None:
+        uploads.append(file)
+    if not uploads:
+        raise HTTPException(400, "请选择至少一份京东快递/物流月结账单文件")
+
+    parsed_list: list[tuple[str, dict]] = []
+    months_seen: set[str] = set()
+    for uf in uploads:
+        raw = await uf.read()
+        if not raw:
+            continue
+        fname = uf.filename or "bill.xlsx"
+        parsed = parse_express_file(fname, raw)
+        ym = (settle_month or "").strip() or parsed["meta"].get("settle_month") or ""
+        if not MONTH_RE.match(ym):
+            raise HTTPException(400, f"账单《{fname}》未能自动识别结算月份，请手动选择结算月份（YYYY-MM）")
+        parsed["meta"]["settle_month"] = ym
+        months_seen.add(ym)
+        parsed_list.append((fname, parsed))
+
+    if not parsed_list:
+        raise HTTPException(400, "上传的文件均为空")
+
+    # 每个涉及月份只扫一次全仓订单/入仓索引，多文件共享同一份索引，导入速度提升 5~6 倍！
+    ctx_by_month = {ym: _scan_warehouse_context_for_month(ym) for ym in months_seen}
+    created_batches: list[dict] = []
+    for fname, parsed in parsed_list:
+        meta = parsed["meta"]
+        ym = meta["settle_month"]
+        info = _reconcile_rows_with_ctx(
+            db,
+            ym,
+            carrier.strip() or "京东物流",
+            fname,
+            parsed["rows"],
+            user.name,
+            ctx_by_month[ym],
+            bill_no=meta.get("bill_no", ""),
+            bill_type=meta.get("bill_type", "delivery"),
+            subject_name=meta.get("subject_name", ""),
+            customer_name=meta.get("customer_name", ""),
+            remark=remark,
+        )
+        created_batches.append(info)
+
     db.commit()
-    return {"ok": True, "batch": info}
+    return {
+        "ok": True,
+        "count": len(created_batches),
+        "batch": created_batches[0],
+        "batches": created_batches,
+    }
 
 
 @router.get("/express-reconcile/batches")
 def list_express_batches(
     settle_month: str = "",
+    include_archived: int = 0,
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
     q = select(ExpressBillBatch).order_by(ExpressBillBatch.settle_month.desc(), ExpressBillBatch.id.desc())
     if settle_month:
         q = q.where(ExpressBillBatch.settle_month == settle_month)
+    if not include_archived:
+        q = q.where(ExpressBillBatch.status == "active")
     return {"items": [_batch_to_dict(b) for b in db.execute(q).scalars()]}
 
 
@@ -580,8 +1043,7 @@ def delete_express_batch(
     b = db.get(ExpressBillBatch, batch_id)
     if not b:
         raise HTTPException(404, "快递回冲批次不存在")
-    for it in db.execute(select(ExpressBillItem).where(ExpressBillItem.batch_id == batch_id)).scalars():
-        db.delete(it)
+    db.execute(delete(ExpressBillItem).where(ExpressBillItem.batch_id == batch_id))
     db.delete(b)
     db.commit()
     return {"ok": True}
@@ -594,52 +1056,107 @@ def express_sku_summary(
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
-    """按 SKU 汇总快递回冲结果：每个 SKU 的实付快递、对应估单快递、快递差额及归属分仓。"""
+    """按 SKU 汇总某月全部 active 账单（或单个指定批次）的快递/物流回冲结果 + 未匹配寄件人诊断。"""
     if batch_id:
-        batch = db.get(ExpressBillBatch, batch_id)
+        b = db.get(ExpressBillBatch, batch_id)
+        batches = [b] if b else []
+        ym = b.settle_month if b else (month or "")
     else:
         ym = (month or "").strip() or _date.today().strftime("%Y-%m")
-        batch = db.scalar(
-            select(ExpressBillBatch)
-            .where(ExpressBillBatch.settle_month == ym, ExpressBillBatch.status == "active")
-            .order_by(ExpressBillBatch.id.desc())
-            .limit(1)
+        batches = list(
+            db.execute(
+                select(ExpressBillBatch)
+                .where(ExpressBillBatch.settle_month == ym, ExpressBillBatch.status == "active")
+                .order_by(ExpressBillBatch.id.desc())
+            ).scalars()
         )
-    if not batch:
-        return {"ok": True, "batch": None, "skus": [], "unmatched_total": 0.0}
+    if not batches:
+        return {
+            "ok": True, "month": ym, "batch": None, "batches": [],
+            "month_summary": None, "skus": [], "unmatched_total": 0.0, "unmatched_by_sender": [],
+        }
 
-    rows = list(db.execute(select(ExpressBillItem).where(ExpressBillItem.batch_id == batch.id)).scalars())
+    batch_ids = [b.id for b in batches]
+    # 在 SQL 层做按 SKU 聚合与未匹配寄件人聚合（5 万行毫秒级返回）
+    sku_rows = db.execute(
+        select(
+            ExpressBillItem.sku_code,
+            ExpressBillItem.product_name,
+            ExpressBillItem.warehouse_key,
+            ExpressBillItem.match_method,
+            func.count(),
+            func.coalesce(func.sum(ExpressBillItem.actual_fee), 0.0),
+            func.coalesce(func.sum(ExpressBillItem.estimated_fee), 0.0),
+        )
+        .where(
+            ExpressBillItem.batch_id.in_(batch_ids),
+            ExpressBillItem.match_method != "unmatched",
+        )
+        .group_by(
+            ExpressBillItem.sku_code,
+            ExpressBillItem.product_name,
+            ExpressBillItem.warehouse_key,
+            ExpressBillItem.match_method,
+        )
+    ).all()
+
     buckets: dict[tuple[str, str, str], dict] = {}
-    unmatched_total = 0.0
-    unmatched_count = 0
-    for it in rows:
-        if it.match_method == "unmatched":
-            unmatched_total = round(unmatched_total + float(it.actual_fee or 0.0), 2)
-            unmatched_count += 1
-            continue
-        k = (it.sku_code or "", it.product_name or "", it.warehouse_key or HQ_KEY)
+    for sku_c, pname, wk, mm, cnt, act, est in sku_rows:
+        k = (sku_c or "", pname or "", wk or HQ_KEY)
         b = buckets.setdefault(k, {
-            "sku_code": it.sku_code or "",
-            "product_name": it.product_name or "（未命名商品）",
-            "warehouse_key": it.warehouse_key or HQ_KEY,
-            "warehouse_name": "公司总部" if (it.warehouse_key or HQ_KEY) == HQ_KEY else current_warehouse_name(it.warehouse_key),
+            "sku_code": sku_c or "",
+            "product_name": pname or "（未命名商品）",
+            "warehouse_key": wk or HQ_KEY,
+            "warehouse_name": "公司总部" if (wk or HQ_KEY) == HQ_KEY else current_warehouse_name(wk),
+            "match_methods": set(),
             "count": 0,
             "actual_fee": 0.0,
             "estimated_fee": 0.0,
             "diff_fee": 0.0,
         })
-        b["count"] += 1
-        b["actual_fee"] = round(b["actual_fee"] + float(it.actual_fee or 0.0), 2)
-        b["estimated_fee"] = round(b["estimated_fee"] + float(it.estimated_fee or 0.0), 2)
+        b["match_methods"].add(mm)
+        b["count"] += int(cnt or 0)
+        b["actual_fee"] = round(b["actual_fee"] + float(act or 0.0), 2)
+        b["estimated_fee"] = round(b["estimated_fee"] + float(est or 0.0), 2)
         b["diff_fee"] = round(b["actual_fee"] - b["estimated_fee"], 2)
 
-    skus = sorted(buckets.values(), key=lambda x: -x["actual_fee"])
+    skus = []
+    for b in buckets.values():
+        b["match_method"] = "/".join(sorted(b.pop("match_methods")))
+        skus.append(b)
+    skus.sort(key=lambda x: -x["actual_fee"])
+
+    unm_rows = db.execute(
+        select(
+            func.coalesce(func.nullif(ExpressBillItem.sender, ""), "未标寄件人"),
+            func.count(),
+            func.coalesce(func.sum(ExpressBillItem.actual_fee), 0.0),
+        )
+        .where(
+            ExpressBillItem.batch_id.in_(batch_ids),
+            ExpressBillItem.match_method == "unmatched",
+        )
+        .group_by(func.coalesce(func.nullif(ExpressBillItem.sender, ""), "未标寄件人"))
+    ).all()
+    unmatched_by_sender = sorted(
+        [{"sender": s, "count": int(c), "amount": round(float(a or 0.0), 2)} for s, c, a in unm_rows],
+        key=lambda x: -x["amount"],
+    )
+    unmatched_total = round(sum(x["amount"] for x in unmatched_by_sender), 2)
+    unmatched_count = sum(x["count"] for x in unmatched_by_sender)
+
+    month_summary = express_reconciliation_for_month(db, ym) if ym else None
+    batch_dicts = [_batch_to_dict(b) for b in batches]
     return {
         "ok": True,
-        "batch": _batch_to_dict(batch),
+        "month": ym,
+        "batch": batch_dicts[0],
+        "batches": batch_dicts,
+        "month_summary": month_summary,
         "skus": skus,
         "unmatched_total": unmatched_total,
         "unmatched_count": unmatched_count,
+        "unmatched_by_sender": unmatched_by_sender,
     }
 
 

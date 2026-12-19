@@ -37,15 +37,15 @@ LEDGER_AI_SYSTEM_PROMPT = """你是「企业轻量管理账」的随手记财务
 
 6 种会计性质（nature，必须精确使用以下英文键）：
 1. "period_expense"（当期期间费用）：单月房租、水电费、垃圾费、网线费、售后赔付、增值税、财务代理费、非打包类临时工、办公室杂费、转账手续费等，直接进发生当月利润表。
-2. "amortize"（跨期待摊费用）：一次性付多个月的房租/场租（如半年房租、2个月农发房租）、办公桌椅/设备、年度软件费等；必须填 amort_start_month 和 amort_end_month（YYYY-MM）。
+2. "amortize"（跨期待摊费用）：一次性付多个月的房租/场租（如半年房租、2个月仓库房租）、办公桌椅/设备、年度软件费等；必须填 amort_start_month 和 amort_end_month（YYYY-MM）。
 3. "asset_transfer"（押金/预付/划转）：广告费充值（京准通/京东投放充值）、房租押金、平台保证金、押金退回、股东注资/分红、银行卡互转。绝不进利润表！
 4. "labor_settle"（分仓打包人工核销）：明确是某个分仓的打包月结工资（如入仓工资、源头直发工资、打包工资）；必须填 settle_month（YYYY-MM）与对应 warehouse_key。
 5. "express_settle"（月结快递核销）：大额月结快递账单实付（如“9月快递费20万”、“付京东快递月结款”）；必须填 settle_month（YYYY-MM），归属固定为 "hq"。注意：几十元的办公室顺丰零星快递仍归 "period_expense"。
 6. "defect_recovery"（残次品/尾货变现及其他收入）：残次货品/尾货打包卖出收钱（如“残次牛奶芋头卖了1000”、“卖废纸箱155”）、供应商破损补偿/返利；direction 为 "income"，金额填正数，ref_product_name 填关联品名，不需要重量和单价！
 
 关键拆单与归属规则：
-- 一句话里含多笔事项、或一笔付款里混合了不同性质（例如「付了53070，含6个月房租+1个月押金+150水电」），**必须拆成多条记录**，且拆出金额之和必须严格等于总金额！
-- 归属（warehouse_key）：郑州办公室、财务代理费、增值税、全公司软件接口费、广告费充值、月结快递 → 归属 "hq"（公司总部）；提到具体仓库/地点/品类（如昆明/农发/蔬菜 → 对应蔬菜仓，奥斯迪/干货 → 对应奥斯迪仓）→ 填对应分仓 key。
+- 一句话里含多笔事项、或一笔付款里混合了不同性质（例如「付了14150，含6个月房租+1个月押金+150水电」），**必须拆成多条记录**，且拆出金额之和必须严格等于总金额！
+- 归属（warehouse_key）：总部办公室、财务代理费、增值税、全公司软件接口费、广告费充值、月结快递 → 归属 "hq"（公司总部）；提到具体仓库名称或品类（如蔬菜类 → 对应蔬菜仓，干货类 → 对应干货仓）→ 填对应分仓 key。
 - 如果老板提到「赊欠 / 未付 / 待付 / 欠款」，pay_status 填 "unpaid"，否则默认 "paid"。
 - 如果提到了“线下推广 / 好评卡片 / 宣传拍摄 / 达人推广”，请在 category 写明并设 is_ad_spend=true（方便同步进广告消耗表）。
 
@@ -87,21 +87,21 @@ def infer_warehouse_key(text: str, default_wh_key: str = HQ_KEY) -> tuple[str, s
         short = nm.replace("仓", "").strip()
         if (nm and nm in s) or (short and len(short) >= 2 and short in s):
             return k, f"提及「{nm}」"
-    if any(k in s for k in ("昆明", "农发", "蔬菜", "西芹", "土豆", "玉米", "辣椒", "番茄", "芋头")):
+    if any(k in s for k in ("蔬菜", "西芹", "土豆", "玉米", "辣椒", "番茄", "芋头")):
         for w in whs:
             if "蔬菜" in (w.get("name") or "") or w["key"] == "wh01":
-                return w["key"], "命中昆明/蔬菜仓线索"
-    if any(k in s for k in ("奥斯迪", "干货", "木耳", "姬松茸", "菌")):
+                return w["key"], "命中蔬菜仓线索"
+    if any(k in s for k in ("干货", "木耳", "姬松茸", "菌")):
         for w in whs:
-            if "奥斯迪" in (w.get("name") or "") or w["key"] == "aosidi":
-                return w["key"], "命中奥斯迪仓线索"
+            if "干货" in (w.get("name") or "") or w["key"] == "aosidi":
+                return w["key"], "命中干货仓线索"
     if default_wh_key and (default_wh_key == HQ_KEY or key_exists(default_wh_key)):
         return default_wh_key, "沿用当前会话归属"
     return HQ_KEY, "默认归属公司总部"
 
 
 def _maybe_split_compound_rent(item: dict, fallback_text: str) -> list[dict]:
-    """确定性拆分：如 53070 含「6个月房租+1个月押金+水电费150」，自动拆成 3 条且金额严格守恒。"""
+    """确定性拆分：如 14150 含「6个月房租+1个月押金+水电费150」，自动拆成 3 条且金额严格守恒。"""
     full = f"{item.get('category', '')} {item.get('remark', '')} {fallback_text}"
     m_compound = re.search(r"(\d+)\s*个月房租.*?(\d+)\s*个月押金", full)
     if not m_compound:

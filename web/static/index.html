@@ -803,12 +803,12 @@
           <div class="lg-panel card" data-panel="ai">
             <h4 style="margin-top:0;">像发微信一样随手记（文字 / 转账截图 → AI 自动归类防重）</h4>
             <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
-              <button class="btn sm ghost" onclick="lgFillExample('今天卖了残次牛奶芋头收了1000元')">示例：残次品变现</button>
-              <button class="btn sm ghost" onclick="lgFillExample('今天付了奥斯迪房租53070元，含6个月房租+1个月押金+水电费150')">示例：房租+押金+水电拆单</button>
-              <button class="btn sm ghost" onclick="lgFillExample('发了昆明蔬菜仓11月源头直发工资16800元')">示例：分仓打包工资核销</button>
-              <button class="btn sm ghost" onclick="lgFillExample('给京准通充了2万广告费，顺便付了郑州办公室电费150元')">示例：广告充值+总部杂费</button>
+              <button class="btn sm ghost" onclick="lgFillExample('今天卖了残次土豆收了1000元')">示例：残次品变现</button>
+              <button class="btn sm ghost" onclick="lgFillExample('今天付了仓库房租14150元，含6个月房租+1个月押金+水电费150')">示例：房租+押金+水电拆单</button>
+              <button class="btn sm ghost" onclick="lgFillExample('发了蔬菜仓11月打包工资8000元')">示例：分仓打包工资核销</button>
+              <button class="btn sm ghost" onclick="lgFillExample('给京准通充了2万广告费，顺便付了总部办公室电费150元')">示例：广告充值+总部杂费</button>
             </div>
-            <textarea id="lgAiInput" rows="3" placeholder="直接输入款项与事由，例如：今天卖了次品牛奶芋头收了1000，付了2个月农发房租9254.5…" style="width:100%;box-sizing:border-box;margin-bottom:10px;"></textarea>
+            <textarea id="lgAiInput" rows="3" placeholder="直接输入款项与事由，例如：今天卖了次品土豆收了1000，付了2个月仓库房租6000…" style="width:100%;box-sizing:border-box;margin-bottom:10px;"></textarea>
             <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:14px;">
               <input id="lgAiFile" type="file" accept="image/*" />
               <button class="btn primary" id="lgAiParseBtn" onclick="lgAiParseText()">AI 实时归类</button>
@@ -839,11 +839,12 @@
 
           <div class="lg-panel" data-panel="reconcile" style="display:none;">
             <div class="card" style="margin-bottom:14px;">
-              <h4 style="margin-top:0;">京东快递月结账单按 SKU 回冲调差</h4>
+              <h4 style="margin-top:0;">京东物流月结账单按 SKU 回冲调差（支持一次多选：收派服务费 / 运输转运费 / 仓储服务费）</h4>
               <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px;">
                 <label>结算月份：<input id="lgExpMonth" type="month" onchange="lgLoadExpressReconcile()" /></label>
-                <input id="lgExpFile" type="file" accept=".xlsx,.csv" />
-                <button class="btn primary sm" onclick="lgImportExpressBill()">上传账单并回冲</button>
+                <input id="lgExpFile" type="file" accept=".xlsx,.csv" multiple />
+                <button class="btn primary sm" id="lgExpImportBtn" onclick="lgImportExpressBill()">批量上传账单并回冲</button>
+                <span class="muted" style="font-size:12px;">同月多主体/多科目按京东结算单号自动并存，重导同单号自动覆盖</span>
               </div>
               <div id="lgExpBox"></div>
             </div>

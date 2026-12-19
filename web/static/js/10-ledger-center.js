@@ -159,7 +159,7 @@ function lgRenderAiDraft() {
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
       <div style="font-weight:600;">识别草稿（共 ${LG_AI_DRAFT.items.length} 条 · 金额合计 ¥${totalAmt.toFixed(2)} · ${LG_AI_DRAFT.used_llm ? "大模型归类" : "规则引擎归类"}）</div>
       <div style="display:flex;gap:8px;align-items:center;">
-        <input id="lgRememberRule" type="text" placeholder="可选：记住归类规则（如：农发房租归昆明仓）" style="width:260px;" />
+        <input id="lgRememberRule" type="text" placeholder="可选：记住归类规则（如：某仓房租归蔬菜仓）" style="width:260px;" />
         <button class="btn primary" id="lgAiConfirmBtn" onclick="lgAiConfirmAll()">一键确认入账</button>
       </div>
     </div>
@@ -338,16 +338,39 @@ async function lgMigrateLegacy(dryRun) {
 
 /* ==================== Tab 4: 快递按 SKU 回冲 & 盘点损益结转 ==================== */
 async function lgImportExpressBill() {
-  const ym = ($("lgExpMonth") && $("lgExpMonth").value) || lgDefaultMonth();
+  const ym = ($("lgExpMonth") && $("lgExpMonth").value) || "";
   const fileEl = $("lgExpFile");
-  const file = fileEl && fileEl.files && fileEl.files[0];
-  if (!file) return toast("请先选择京东快递月结账单（.xlsx 或 .csv）");
+  const files = fileEl && fileEl.files ? Array.from(fileEl.files) : [];
+  if (!files.length) return toast("请先选择一份或多份京东物流月结账单（.xlsx 或 .csv）");
+  const btn = $("lgExpImportBtn");
+  if (btn) { btn.disabled = true; btn.textContent = `回冲中(${files.length}个文件)…`; }
   try {
-    const d = await apiUpload("/api/express-reconcile/import", file, { settle_month: ym, carrier: "京东快递" });
-    toast(`回冲完成：账单实付 ¥${d.batch.total_actual}，匹配率 ${d.batch.match_rate}%，净调差 ¥${d.batch.diff_amount}`);
+    const fd = new FormData();
+    fd.append("settle_month", ym);
+    fd.append("carrier", "京东物流");
+    files.forEach((f) => fd.append("files", f));
+    const res = await fetch(routePath("/api/express-reconcile/import"), { method: "POST", body: fd });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.detail || "导入失败");
+    const tot = (d.batches || []).reduce((s, b) => s + Number(b.total_actual || 0), 0);
+    toast(`已回冲 ${d.count} 份账单，实付合计 ¥${tot.toFixed(2)}`);
+    if (d.batch && d.batch.settle_month && $("lgExpMonth")) $("lgExpMonth").value = d.batch.settle_month;
     if (fileEl) fileEl.value = "";
     lgLoadExpressReconcile();
-  } catch (e) { toast(e.message || "导入失败"); }
+  } catch (e) {
+    toast(e.message || "导入失败");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "批量上传账单并回冲"; }
+  }
+}
+
+async function lgDeleteExpressBatch(id) {
+  if (!confirm("确认删除该份已导入的物流账单批次？")) return;
+  try {
+    await api(`/api/express-reconcile/batches/${id}`, "DELETE");
+    toast("已删除");
+    lgLoadExpressReconcile();
+  } catch (e) { toast(e.message); }
 }
 
 async function lgLoadExpressReconcile() {
@@ -356,24 +379,44 @@ async function lgLoadExpressReconcile() {
   if (!box) return;
   try {
     const d = await api(`/api/express-reconcile/sku-summary?month=${encodeURIComponent(ym)}`);
-    if (!d.batch) {
-      box.innerHTML = `<div class="muted" style="padding:12px;">${esc(ym)} 尚未导入京东快递月结账单。上传后系统将自动按运单号 / SKU 匹配回冲，并在月度利润表按「实付 − 预估」调差。</div>`;
+    const batches = d.batches || [];
+    if (!batches.length) {
+      box.innerHTML = `<div class="muted" style="padding:12px;">${esc(ym)} 尚未导入京东物流月结账单。可一次性多选全部账单（收派服务费 / 运输转运费-中小件 / 冷链TC / 仓储服务费）上传，系统自动按运单号 / 采购单号 / SKU 回冲。</div>`;
       return;
     }
-    const b = d.batch;
+    const ms = d.month_summary || {};
+    const bd = ms.breakdown || {};
+    const unmSenders = (d.unmatched_by_sender || []).slice(0, 8)
+      .map((x) => `${esc(x.sender)} ¥${x.amount.toFixed(2)}(${x.count}单)`).join(" · ");
+
     box.innerHTML = `
       <div style="display:flex;flex-wrap:wrap;gap:14px;padding:10px 12px;background:#f8fafc;border-radius:8px;margin-bottom:10px;font-size:13px;">
-        <span>账单实付：<strong>¥${b.total_actual.toFixed(2)}</strong></span>
-        <span>系统预估：<strong>¥${b.system_estimated.toFixed(2)}</strong></span>
-        <span>净调差：<strong>${b.diff_amount >= 0 ? "+" : ""}¥${b.diff_amount.toFixed(2)}</strong></span>
-        <span>匹配率：<strong>${b.match_rate}%</strong>（已匹配 ¥${b.matched_actual.toFixed(2)} / 未归属总部 ¥${b.unmatched_actual.toFixed(2)}）</span>
+        <span>本月账单实付合计（${batches.length}份）：<strong>¥${Number(ms.actual_express || 0).toFixed(2)}</strong></span>
+        <span>系统对应预估：<strong>¥${Number(ms.system_estimated || 0).toFixed(2)}</strong></span>
+        <span>利润表净调差：<strong>${Number(ms.diff_amount || 0) >= 0 ? "+" : ""}¥${Number(ms.diff_amount || 0).toFixed(2)}</strong></span>
+        <span class="muted">收派 ¥${Number((bd.delivery && bd.delivery.actual) || 0).toFixed(2)} · 入仓转运 ¥${Number((bd.transfer && bd.transfer.actual) || 0).toFixed(2)} · TC仓储 ¥${Number((bd.storage && bd.storage.actual) || 0).toFixed(2)}</span>
       </div>
+      <div class="table-wrap" style="margin-bottom:12px;"><table class="table">
+        <thead><tr><th>账单主体</th><th>费用科目</th><th>结算单号</th><th>明细数</th><th>匹配率</th><th>账单实付</th><th>已归属实付</th><th>未归属余量</th><th>操作</th></tr></thead>
+        <tbody>${batches.map((b) => `<tr>
+          <td>${esc(b.customer_name || b.filename)}</td>
+          <td>${esc(b.subject_name || b.bill_type_label)}</td>
+          <td><code style="font-size:11px;">${esc(b.bill_no || "—")}</code></td>
+          <td>${b.row_count}</td>
+          <td><strong>${b.match_rate}%</strong></td>
+          <td><strong>¥${b.total_actual.toFixed(2)}</strong></td>
+          <td style="color:#16a34a;">¥${b.matched_actual.toFixed(2)}</td>
+          <td class="muted">¥${b.unmatched_actual.toFixed(2)}</td>
+          <td><button class="btn sm ghost" onclick="lgDeleteExpressBatch(${b.id})">删</button></td>
+        </tr>`).join("")}</tbody></table></div>
+      ${unmSenders ? `<div style="padding:8px 12px;background:#fffbeb;color:#92400e;border-radius:8px;margin-bottom:10px;font-size:12px;">⚠ 未匹配余量合计 ¥${Number(d.unmatched_total || 0).toFixed(2)}（按寄件人归因）：${unmSenders}</div>` : ""}
       <div class="table-wrap"><table class="table">
-        <thead><tr><th>SKU 编码</th><th>商品名称</th><th>归属分仓</th><th>单数</th><th>账单实付</th><th>系统预估</th><th>快递差额</th></tr></thead>
-        <tbody>${(d.skus || []).slice(0, 100).map((s) => `<tr>
+        <thead><tr><th>SKU 编码</th><th>商品名称</th><th>归属分仓</th><th>匹配方式</th><th>单数</th><th>账单实付</th><th>系统预估</th><th>快递差额</th></tr></thead>
+        <tbody>${(d.skus || []).slice(0, 150).map((s) => `<tr>
           <td>${esc(s.sku_code || "—")}</td>
           <td>${esc(s.product_name)}</td>
           <td>${esc(s.warehouse_name)}</td>
+          <td class="muted" style="font-size:12px;">${esc(s.match_method || "")}</td>
           <td>${s.count}</td>
           <td>¥${s.actual_fee.toFixed(2)}</td>
           <td>¥${s.estimated_fee.toFixed(2)}</td>
