@@ -565,8 +565,13 @@ _EXTRA_COLUMNS = {
                  # 订单商品自带的按单人工打包费（元/单，默认单位「单」）
                  ("labor_cost", "FLOAT DEFAULT 0")),
     # 库存流水：出库行 id（一单多货时一行出库明细对应多条流水）；
-    # cost_locked：指定批次成本（货款回收按本次入库批次结转，FIFO 重放时优先消耗最新批次）
-    "stock_movements": (("line_id", "INTEGER"), ("cost_locked", "BOOLEAN DEFAULT 0")),
+    # cost_locked：指定批次成本（货款回收按本次入库批次结转，FIFO 重放时优先消耗最新批次）；
+    # adjust_reason：盘点原因分类（real_loss / book_correction / fresh_daily / "" 历史未分类）
+    "stock_movements": (
+        ("line_id", "INTEGER"),
+        ("cost_locked", "BOOLEAN DEFAULT 0"),
+        ("adjust_reason", "VARCHAR(24) DEFAULT ''"),
+    ),
     # 微信群待办：支持入库 / 财务台账 / 混合待办
     "wechat_todos": (
         ("todo_kind", "VARCHAR(16) DEFAULT 'inbound'"),
