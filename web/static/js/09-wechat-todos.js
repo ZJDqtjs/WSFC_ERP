@@ -793,11 +793,12 @@ function wxRenderLedgerDetail(t) {
   const readonly = t.status === "confirmed";
   const dis = readonly ? "disabled" : "";
   const natureLabels = {
+    goods_purchase: "货款/包材/代发实付",
     period_expense: "当期期间费用",
     amortize: "跨期待摊费用",
     asset_transfer: "押金/预付/划转",
-    labor_settle: "打包人工核销",
-    express_settle: "快递月结核销",
+    labor_settle: "实发工资/人工",
+    express_settle: "物流/快递实付",
     defect_recovery: "残次品/其他收入",
   };
   const scopeOpts = (sel) => `<option value="hq"${sel === "hq" ? " selected" : ""}>公司总部</option>` +

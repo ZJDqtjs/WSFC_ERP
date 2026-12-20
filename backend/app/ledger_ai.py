@@ -3,7 +3,7 @@
 职责分工：
 - LLM 只负责把老板口语/截图里的非结构化描述抽成初始 JSON 条目；
 - 本模块负责「确定性规则护栏」：
-  1. 6 种会计性质强制规范与防重复扣减拦截（广告充值→预付划转、月结快递→快递核销、打包工资→人工核销）；
+  1. 7 种会计性质强制规范与防重复扣减拦截（货款/包材/代发实付→解耦直记、广告充值→预付划转、月结快递→物流实付防重、工资→实发人工）；
   2. 复合房租/押金/水电自动拆分与金额 100% 守恒校验；
   3. 残次品/尾货变现无重量直录（绝不逼填公斤数与单价）；
   4. 归属自动路由（分仓 vs 公司总部 hq）；
@@ -25,6 +25,7 @@ from .routers.ledger import (
     LEDGER_NATURES,
     MONTH_RE,
     _AD_PREPAY_KEYWORDS,
+    _GOODS_PURCHASE_KEYWORDS,
     _HQ_KEYWORDS,
     _LABOR_SETTLE_KEYWORDS,
     _parse_month_from_text,
@@ -33,19 +34,20 @@ from .routers.ledger import (
     month_list,
 )
 
-LEDGER_AI_SYSTEM_PROMPT = """你是「企业轻量管理账」的随手记财务解析助手。老板会用口语、微信消息、或转账/收据截图描述日常资金收支，请你把每笔事项拆解为标准化的 6 性质台账草稿 JSON。
+LEDGER_AI_SYSTEM_PROMPT = """你是「企业解耦财务管理账」的随手记财务解析助手。老板会用口语、微信消息、或转账/收据截图描述日常资金收支，请你把每笔事项拆解为标准化的 7 性质台账草稿 JSON。
 
-6 种会计性质（nature，必须精确使用以下英文键）：
-1. "period_expense"（当期期间费用）：单月房租、水电费、垃圾费、网线费、售后赔付、增值税、财务代理费、非打包类临时工、办公室杂费、转账手续费等，直接进发生当月利润表。
-2. "amortize"（跨期待摊费用）：一次性付多个月的房租/场租（如半年房租、2个月仓库房租）、办公桌椅/设备、年度软件费等；必须填 amort_start_month 和 amort_end_month（YYYY-MM）。
-3. "asset_transfer"（押金/预付/划转）：广告费充值（京准通/京东投放充值）、房租押金、平台保证金、押金退回、股东注资/分红、银行卡互转。绝不进利润表！
-4. "labor_settle"（分仓打包人工核销）：明确是某个分仓的打包月结工资（如入仓工资、源头直发工资、打包工资）；必须填 settle_month（YYYY-MM）与对应 warehouse_key。
-5. "express_settle"（月结快递核销）：大额月结快递账单实付（如“9月快递费20万”、“付京东快递月结款”）；必须填 settle_month（YYYY-MM），归属固定为 "hq"。注意：几十元的办公室顺丰零星快递仍归 "period_expense"。
-6. "defect_recovery"（残次品/尾货变现及其他收入）：残次货品/尾货打包卖出收钱（如“残次牛奶芋头卖了1000”、“卖废纸箱155”）、供应商破损补偿/返利；direction 为 "income"，金额填正数，ref_product_name 填关联品名，不需要重量和单价！
+7 种会计性质（nature，必须精确使用以下英文键）：
+1. "goods_purchase"（货款/包材/代发实付）：采货货款、菜农结款、代发结款、纸箱/泡沫箱/冰袋/标签等包材采购款、进货大车运费与装卸费。**直接记实付金额，无需填重量、单价或入库单**，解耦财务口径直接计入采购成本！
+2. "period_expense"（当期期间费用）：单月房租、水电费、垃圾费、网线费、售后赔付、增值税、财务代理费、办公室杂费、转账手续费等，直接进发生当月利润表。
+3. "amortize"（跨期待摊费用）：一次性付多个月的房租/场租（如半年房租、2个月仓库房租）、办公桌椅/设备、年度软件费等；必须填 amort_start_month 和 amort_end_month（YYYY-MM）。
+4. "asset_transfer"（押金/预付/划转）：广告费充值（京准通/京东投放充值）、房租押金、平台保证金、押金退回、股东注资/分红、银行卡互转。绝不进利润表！
+5. "labor_settle"（实发工资/人工）：实发工资与人工支出（分仓打包月结工资、源头直发工资、入仓工资、临时工资、或总部/运营工资均可）；填 settle_month（YYYY-MM），分仓工资填对应仓 key，总部工资填 "hq"。
+6. "express_settle"（物流/快递实付）：大额月结快递账单实付（如“9月快递费20万”、“付京东快递月结款”）；必须填 settle_month（YYYY-MM），归属固定为 "hq"。若该月已导入京东物流账单，利润表自动优先取账单总额并跳过本条防重复扣减。注意：几十元的办公室顺丰零星快递仍归 "period_expense"。
+7. "defect_recovery"（残次品/尾货变现及其他收入）：残次货品/尾货打包卖出收钱（如“残次牛奶芋头卖了1000”、“卖废纸箱155”）、供应商破损补偿/返利；direction 为 "income"，金额填正数，ref_product_name 填关联品名，不需要重量和单价，解耦财务口径直接增利！
 
 关键拆单与归属规则：
 - 一句话里含多笔事项、或一笔付款里混合了不同性质（例如「付了14150，含6个月房租+1个月押金+150水电」），**必须拆成多条记录**，且拆出金额之和必须严格等于总金额！
-- 归属（warehouse_key）：总部办公室、财务代理费、增值税、全公司软件接口费、广告费充值、月结快递 → 归属 "hq"（公司总部）；提到具体仓库名称或品类（如蔬菜类 → 对应蔬菜仓，干货类 → 对应干货仓）→ 填对应分仓 key。
+- 归属（warehouse_key）：总部办公室、财务代理费、增值税、全公司软件接口费、广告费充值、月结快递、总部员工工资 → 归属 "hq"（公司总部）；提到具体仓库名称或品类（如蔬菜类 → 对应蔬菜仓，干货类 → 对应干货仓）→ 填对应分仓 key。
 - 如果老板提到「赊欠 / 未付 / 待付 / 欠款」，pay_status 填 "unpaid"，否则默认 "paid"。
 - 如果提到了“线下推广 / 好评卡片 / 宣传拍摄 / 达人推广”，请在 category 写明并设 is_ad_spend=true（方便同步进广告消耗表）。
 
@@ -57,7 +59,7 @@ LEDGER_AI_SYSTEM_PROMPT = """你是「企业轻量管理账」的随手记财务
     {
       "date": "YYYY-MM-DD",
       "direction": "expense" | "income",
-      "nature": "period_expense" | "amortize" | "asset_transfer" | "labor_settle" | "express_settle" | "defect_recovery",
+      "nature": "goods_purchase" | "period_expense" | "amortize" | "asset_transfer" | "labor_settle" | "express_settle" | "defect_recovery",
       "category": "类目名称",
       "amount": 100.0,
       "fee": 0.0,
@@ -219,6 +221,17 @@ def normalize_and_guard_ledger_items(
             warnings: list[str] = []
             confidence = "green"
 
+            # ---- 护栏 0：货款 / 包材 / 代发实付自动归入 goods_purchase（与库存入库解耦） ----
+            if (
+                nature == "period_expense"
+                and direction != "income"
+                and any(k in f"{cat} {rmk}" for k in _GOODS_PURCHASE_KEYWORDS)
+                and not any(x in f"{cat} {rmk}" for x in ("废纸箱", "纸箱收入", "废品", "押金", "房租", "水电"))
+            ):
+                nature = "goods_purchase"
+                direction = "expense"
+                warnings.append("已识别为「货款/包材/代发实付」，直接计入财务实付净利，与库存入库完全解耦")
+
             # ---- 护栏 1：广告费充值强转 asset_transfer（绝不进期间费用） ----
             if any(k in f"{cat} {rmk}" for k in _AD_PREPAY_KEYWORDS) or ("京准通" in f"{cat} {rmk}" and "充" in f"{cat} {rmk}"):
                 if nature != "asset_transfer":
@@ -233,7 +246,7 @@ def normalize_and_guard_ledger_items(
                     warnings.append("防重护栏：押金/保证金为往来资产，已自动调整为「押金/预付/划转」，不进利润表")
                 nature = "asset_transfer"
 
-            # ---- 护栏 3：大额月结快递强转 express_settle + 查系统估算对比 ----
+            # ---- 护栏 3：大额月结快递强转 express_settle + 检查是否与京东账单重叠 ----
             if (
                 nature == "period_expense"
                 and ("快递费" in cat or "快递月结" in cat or "京东快递" in f"{cat} {rmk}")
@@ -243,7 +256,7 @@ def normalize_and_guard_ledger_items(
                 and amt >= 2000
             ):
                 nature = "express_settle"
-                warnings.append("防重护栏：识别为月结快递账单，已转为「快递月结核销」，仅估实差额进利润（建议月底导入京东快递明细做 SKU 回冲）")
+                warnings.append("防重护栏：识别为月结快递账单，已转为「物流/快递实付」（导入京东账单后将自动以账单为准避免重复扣减）")
 
             if nature == "express_settle":
                 direction = "expense"
@@ -252,41 +265,44 @@ def normalize_and_guard_ledger_items(
                     settle_m = _parse_month_from_text(f"{cat} {rmk} {source_text}", day)
                 try:
                     erec = express_reconciliation_for_month(cdb, settle_m)
-                    est = erec.get("system_estimated", 0.0)
-                    diff = round(amt - est, 2)
-                    warnings.append(f"{settle_m} 全仓系统已自动估算快递 ¥{est:.2f}，本次实付差额 {diff:+.2f} 元")
+                    if erec.get("source") == "express_bill":
+                        warnings.append(
+                            f"防重提示：{settle_m} 已导入京东物流账单 ¥{erec.get('actual_express', 0):.2f}，"
+                            "财务利润表将优先取京东账单实付并自动跳过本条，避免重复扣减"
+                        )
+                    else:
+                        est = erec.get("system_estimated", 0.0)
+                        warnings.append(
+                            f"已归为「物流/快递实付」（{settle_m}）；运营估单快递参考 ¥{est:.2f}，"
+                            "月底导入京东账单后将自动以账单为准避免重复扣减"
+                        )
                 except Exception:
                     pass
                 if confidence == "green":
                     confidence = "yellow"
 
-            # ---- 护栏 4：分仓打包工资强转 labor_settle + 查该仓估算人工 ----
-            if nature == "period_expense" and any(k in f"{cat} {rmk}" for k in _LABOR_SETTLE_KEYWORDS):
+            # ---- 护栏 4：工资/人工自动归入 labor_settle（支持分仓与总部，解耦模式全额计入） ----
+            cat_rmk = f"{cat} {rmk}"
+            if nature == "period_expense" and (
+                any(k in cat_rmk for k in _LABOR_SETTLE_KEYWORDS)
+                or ("工资" in cat_rmk and not any(x in cat_rmk for x in ("财务代理", "代理费", "社保代理")))
+            ):
                 nature = "labor_settle"
-                warnings.append("防重护栏：识别为分仓打包工资，已转为「打包人工核销」，仅实发−预估差额进利润")
+                warnings.append("已归入「实发工资/人工」，解耦财务口径实发全额计入利润表")
 
             if nature == "labor_settle":
                 direction = "expense"
                 if not MONTH_RE.match(settle_m):
                     settle_m = _parse_month_from_text(f"{cat} {rmk} {source_text}", day)
                 if wh_key == HQ_KEY:
-                    # 打包工资必须归属具体分仓
-                    whs = get_warehouses()
-                    if len(whs) == 1:
-                        wh_key = whs[0]["key"]
-                    else:
-                        confidence = "red"
-                        warnings.append("打包人工按分仓核算，请在确认前选择具体归属分仓")
-                if wh_key != HQ_KEY and key_exists(wh_key):
+                    warnings.append("归属公司总部人工/工资，解耦财务口径实发全额进利润表")
+                elif key_exists(wh_key):
                     try:
                         lrec = labor_reconciliation_for_month(cdb, wh_key, settle_m)
                         est = lrec.get("estimated_labor", 0.0)
-                        diff = round(amt - est, 2)
-                        warnings.append(f"{lrec['warehouse_name']} {settle_m} 预估打包人工 ¥{est:.2f}，实发差额 {diff:+.2f} 元")
+                        warnings.append(f"{lrec['warehouse_name']} {settle_m} 运营估单打包人工参考 ¥{est:.2f}（解耦财务口径按实发全额计入）")
                     except Exception:
                         pass
-                if confidence == "green":
-                    confidence = "yellow"
 
             # ---- 护栏 5：残次品 / 尾货变现无重量直录 ----
             if (
@@ -299,7 +315,7 @@ def normalize_and_guard_ledger_items(
                 pay_status = "paid"
                 if not cat:
                     cat = "残次品变现"
-                warnings.append("残次品/非标变现：无需填公斤数和单价，月底自动与盘点损耗对冲")
+                warnings.append("残次品/其他变现：无需填公斤数和单价，解耦财务口径直接增利")
 
             # ---- 护栏 6：跨期待摊起止月完整性检查 ----
             if nature == "amortize":
@@ -419,19 +435,57 @@ def quick_rule_parse_ledger_text(text: str, default_date: str = "", default_wh_k
         if amt_val <= 0:
             continue
         is_income = any(k in p for k in ("卖了", "卖出", "收了", "收到", "收回", "收入", "补偿", "返利", "退回"))
-        nature = "defect_recovery" if (is_income and any(k in p for k in ("残次", "次品", "次货", "尾货", "废"))) else (
-            "defect_recovery" if is_income else "period_expense"
+        is_goods = (
+            not is_income
+            and any(k in p for k in _GOODS_PURCHASE_KEYWORDS)
+            and not any(x in p for x in ("废纸箱", "纸箱收入", "废品", "押金", "房租", "广告"))
         )
+        is_labor = (
+            not is_income
+            and (
+                any(k in p for k in _LABOR_SETTLE_KEYWORDS)
+                or ("工资" in p and "代理" not in p)
+            )
+        )
+        is_express = (
+            not is_income
+            and "快递" in p
+            and amt_val >= 2000
+            and not any(x in p for x in ("顺丰", "顺风", "办公室"))
+        )
+        if is_income:
+            nature = "defect_recovery"
+        elif is_goods:
+            nature = "goods_purchase"
+        elif is_labor:
+            nature = "labor_settle"
+        elif is_express:
+            nature = "express_settle"
+        else:
+            nature = "period_expense"
         wh_key, _ = infer_warehouse_key(p, default_wh_key)
-        cat = "残次品变现" if nature == "defect_recovery" else (
-            "广告费充值" if ("广告" in p and "充" in p) else
-            "房租" if ("房租" in p or "场租" in p) else
-            "快递费" if "快递" in p else
-            "打包工资" if any(k in p for k in _LABOR_SETTLE_KEYWORDS) else
-            "水电费" if "水电" in p or "电费" in p else
-            "售后赔付" if "赔付" in p else
-            p[:12]
-        )
+        if nature == "defect_recovery":
+            cat = "残次品变现"
+        elif nature == "goods_purchase":
+            cat = (
+                "代发结款" if "代发" in p else
+                "包材采购" if any(k in p for k in ("包材", "纸箱", "泡沫箱", "冰袋", "标签", "标贴", "贴纸", "礼盒")) else
+                "进货大车运费" if "大车运费" in p else
+                "采货货款"
+            )
+        elif nature == "labor_settle":
+            cat = "打包月结工资" if any(k in p for k in _LABOR_SETTLE_KEYWORDS) else "实发工资"
+        elif nature == "express_settle":
+            cat = "京东快递月结" if "京东" in p else "快递月结"
+        else:
+            cat = (
+                "广告费充值" if ("广告" in p and "充" in p) else
+                "房租" if ("房租" in p or "场租" in p) else
+                "快递费" if "快递" in p else
+                "水电费" if "水电" in p or "电费" in p else
+                "售后赔付" if "赔付" in p else
+                p[:12]
+            )
         raw_items.append({
             "date": today_iso,
             "direction": "income" if is_income else "expense",
@@ -450,7 +504,7 @@ def parse_ledger_with_ai(
     image_data_uri: str = "",
     central_db: Session | None = None,
 ) -> dict:
-    """调用云端 LLM（带 AiMemory 记忆注入）把老板随手记文字/截图解析为 6 性质台账草稿；无 LLM 时自动降级规则解析。"""
+    """调用云端 LLM（带 AiMemory 记忆注入）把老板随手记文字/截图解析为 7 性质台账草稿；无 LLM 时自动降级规则解析。"""
     from .config import llm_config
     from .routers import ai as ai_mod
 

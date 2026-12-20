@@ -1,13 +1,14 @@
 """中央轻量管理账（ledger_entries）：公司总部 + 各分仓统一记账底座。
 
 设计原则：
-1. 6 种清晰会计性质（nature），彻底取代靠字符串猜与用负数存收入：
+1. 7 种清晰会计性质（nature），财务利润表与库存彻底解耦，取代靠字符串猜与用负数存收入：
+   - goods_purchase  : 货款/包材/代发实付（采货货款、代发结款、包材采购及进货大车运费实付，直接计入成本，不依赖入库单）
    - period_expense  : 当期期间费用（直接进发生月利润表）
    - amortize        : 跨期待摊费用（按起止月份均摊进各月利润表）
    - asset_transfer  : 押金 / 预付 / 广告费充值 / 内部划转（绝不进利润表，只反映在资产/预付区）
-   - labor_settle    : 分仓打包人工实发核销（仅 实发 − 系统预估 差额进该仓利润表）
-   - express_settle  : 月结快递实付核销（与快递 SKU 回冲联动，仅 实付 − 系统预估 差额进利润表）
-   - defect_recovery : 残次品 / 尾货变现及其他非销售收入（免填重量/单价，与盘点损耗对冲）
+   - labor_settle    : 实发工资/人工（解耦财务口径实发全额进利润表，支持总部与分仓；旧口径下用于估实调差）
+   - express_settle  : 物流/快递实付（未导京东月结账单时进财务利润表；导入后自动跳过防重复扣减）
+   - defect_recovery : 残次品 / 尾货变现及其他非销售收入（免填重量/单价，直接增利）
 2. 归属维度：具体分仓（warehouse_key）或公司总部（scope_type="hq", warehouse_key="hq"）。
 3. 存储在默认中央库（DEFAULT_WAREHOUSE_KEY），天然继承在线备份与 WAL 机制。
 """
@@ -33,7 +34,16 @@ from ..database import (
     get_warehouses,
     key_exists,
 )
-from ..models import AdDailySpend, LedgerEntry, OtherExpense, Outbound, OutboundLine, Product, User
+from ..models import (
+    AdDailySpend,
+    FinanceMonthAdjust,
+    LedgerEntry,
+    OtherExpense,
+    Outbound,
+    OutboundLine,
+    Product,
+    User,
+)
 from ..services import (
     INBOUND_FEE_EXPENSE_REF,
     INBOUND_FEE_PENDING_REF,
@@ -47,10 +57,15 @@ MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 HQ_KEY = "hq"
 
 LEDGER_NATURES: dict[str, dict] = {
+    "goods_purchase": {
+        "label": "货款/包材/代发实付",
+        "direction": "expense",
+        "desc": "采货货款、代发结款、纸箱/泡沫箱/冰袋等包材采购及进货大车运费实付，解耦财务口径直接计入货品采购成本，不依赖仓库入库单",
+    },
     "period_expense": {
         "label": "当期期间费用",
         "direction": "expense",
-        "desc": "水电、垃圾、网线、单月房租、售后赔付、增值税、代理费、非打包临工等，直接进当月利润表",
+        "desc": "水电、垃圾、网线、单月房租、售后赔付、增值税、代理费、办公杂费等，直接进当月利润表",
     },
     "amortize": {
         "label": "跨期待摊费用",
@@ -63,31 +78,32 @@ LEDGER_NATURES: dict[str, dict] = {
         "desc": "广告费充值、房租押金、保证金、股东注资/分红等，只记资产/预付余额，绝不进利润表",
     },
     "labor_settle": {
-        "label": "打包人工核销",
+        "label": "实发工资/人工",
         "direction": "expense",
-        "desc": "分仓月度打包工资实发，系统自动与该仓按单预估人工比对，仅差额进利润表，防重复扣减",
+        "desc": "实发工资与人工支出（分仓打包或总部运营均可），解耦财务口径实发全额进利润表；同时可供运营预估人工对比核对",
     },
     "express_settle": {
-        "label": "快递月结核销",
+        "label": "物流/快递实付",
         "direction": "expense",
-        "desc": "月结快递账单实付，系统自动与按单预估快递费比对（可配合京东账单按 SKU 回冲），仅差额进利润表",
+        "desc": "月结快递账单实付；若当月未导入京东物流账单则直接计入财务利润表，导入京东账单后自动优先采用账单总额防重复扣减",
     },
     "defect_recovery": {
         "label": "残次品/其他收入",
         "direction": "income",
-        "desc": "残次货品打包卖出、废纸箱变现、供应商破损赔偿等，无需强制填重量单价，与盘点损耗对冲",
+        "desc": "残次货品打包卖出、废纸箱变现、供应商破损赔偿等，无需强制填重量单价，解耦财务口径直接增利（无需依赖盘点结转）",
     },
 }
 
 PRESET_LEDGER_CATEGORIES: dict[str, list[str]] = {
+    "goods_purchase": ["采货货款", "代发结款", "包材采购", "产地直采", "进货大车运费", "装卸费", "货品样品费"],
     "period_expense": [
         "仓库水电", "仓库垃圾", "网线费", "办公室房租", "办公室杂费",
-        "售后赔付", "增值税", "财务代理费", "临时工资", "转账手续费",
-        "设备维修", "样品费", "系统接口费", "包材零星耗材", "其他费用",
+        "售后赔付", "增值税", "财务代理费", "转账手续费",
+        "设备维修", "系统接口费", "其他费用",
     ],
     "amortize": ["仓库房租(跨期)", "办公室房租(跨期)", "办公设备/桌椅", "软件年费", "装修待摊"],
     "asset_transfer": ["广告费充值", "房租押金", "平台保证金", "押金退回", "内部划转"],
-    "labor_settle": ["源头直发工资", "入仓工资", "打包月结工资"],
+    "labor_settle": ["打包月结工资", "源头直发工资", "入仓工资", "临时工资", "总部/运营工资"],
     "express_settle": ["京东快递月结", "顺丰/其他快递月结"],
     "defect_recovery": ["残次品变现", "尾货处理", "供应商补偿", "废品/纸箱收入", "其他收入"],
 }
@@ -369,9 +385,7 @@ def _clean_entry(data: LedgerEntryIn) -> dict:
         if not settle_m:
             settle_m = day[:7]
         if not MONTH_RE.match(settle_m):
-            raise HTTPException(400, "核销归属月份格式应为 YYYY-MM")
-        if nature == "labor_settle" and scope_type == HQ_KEY:
-            raise HTTPException(400, "打包人工核销必须选择具体分仓（打包人工按分仓核算）")
+            raise HTTPException(400, "归属月份格式应为 YYYY-MM")
         if nature == "express_settle":
             # 快递月结跨仓汇总，统一挂公司总部
             scope_type = HQ_KEY
@@ -418,7 +432,7 @@ def create_ledger_entry_row(db: Session, data: LedgerEntryIn, operator: str) -> 
 
 @router.get("/ledger/meta")
 def ledger_meta(user: User = Depends(get_current_user)):
-    """返回 6 种会计性质说明、预设类目及可用归属列表（公司总部 + 全部分仓）。"""
+    """返回 7 种会计性质说明、预设类目及可用归属列表（公司总部 + 全部分仓）。"""
     whs = [{"key": HQ_KEY, "name": "公司总部（公共）", "scope_type": HQ_KEY}] + [
         {"key": w["key"], "name": w.get("name") or w["key"], "scope_type": "warehouse"}
         for w in get_warehouses()
@@ -600,6 +614,10 @@ def labor_check(
 _HQ_KEYWORDS = ("办公室", "总部", "财务公司", "代理费", "增值税", "接口费", "税费", "企业所得税")
 _LABOR_SETTLE_KEYWORDS = ("入仓工资", "源头直发工资", "打包工资", "打包月结")
 _AD_PREPAY_KEYWORDS = ("广告费充值", "广告充值", "京准通充值")
+_GOODS_PURCHASE_KEYWORDS = (
+    "包材", "货款", "采货", "代发", "菜款", "进货",
+    "样品货款", "礼盒", "纸箱", "泡沫箱", "冰袋", "标签", "标贴", "贴纸",
+)
 
 
 def _parse_month_from_text(text: str, fallback_date: str) -> str:
@@ -777,6 +795,21 @@ def _classify_legacy_other_expense(wh_key: str, e: OtherExpense) -> list[dict]:
                 "reason": f"识别到跨月房租，自动按 {start_ym}~{end_ym} 均摊",
             }]
 
+    # 6.5) 货款 / 包材 / 代发实付（排除废纸箱变现等废品字样）
+    if any(k in full for k in _GOODS_PURCHASE_KEYWORDS) and not any(
+        x in full for x in ("废纸箱", "纸箱收入", "废品")
+    ):
+        return [{
+            **base,
+            "direction": "expense",
+            "nature": "goods_purchase",
+            "category": cat,
+            "amount": amt,
+            "scope_type": "warehouse",
+            "warehouse_key": wh_key,
+            "reason": "识别为货款/包材/代发实付 → 解耦财务口径直接计入采购成本",
+        }]
+
     # 7) 其余常规费用：区分总部 vs 单仓
     is_hq = any(k in full for k in _HQ_KEYWORDS)
     return [{
@@ -893,6 +926,103 @@ def migrate_legacy_other_expenses(
         "by_nature": list(by_nature.values()),
         "items": proposals[:500],
     }
+
+
+# ---------------- 可选：月度财务存货人工估调（零库存表依赖） ----------------
+
+class FinanceMonthAdjustIn(BaseModel):
+    month: str
+    warehouse_key: str = "all"
+    amount: float = 0.0
+    remark: str = ""
+
+
+def _adjust_to_dict(row: FinanceMonthAdjust | None, month: str, wh_key: str) -> dict:
+    if not row:
+        return {
+            "ok": True,
+            "month": month,
+            "warehouse_key": wh_key,
+            "amount": 0.0,
+            "remark": "",
+            "operator": "",
+            "updated_at": "",
+        }
+    return {
+        "ok": True,
+        "month": row.month,
+        "warehouse_key": row.warehouse_key,
+        "amount": round(float(row.amount or 0.0), 2),
+        "remark": row.remark or "",
+        "operator": row.operator or "",
+        "updated_at": row.updated_at.isoformat(timespec="seconds") if row.updated_at else "",
+    }
+
+
+@router.get("/ledger/month-adjust")
+def get_finance_month_adjust(
+    month: str = "",
+    warehouse_key: str = "all",
+    db: Session = Depends(get_db_central),
+    user: User = Depends(get_current_user),
+):
+    """查询指定月份的财务存货人工估调额（正=囤货增利，负=去库存减利，默认 0）。"""
+    ym = (month or "").strip() or _date.today().strftime("%Y-%m")
+    if not MONTH_RE.match(ym):
+        raise HTTPException(400, "月份格式应为 YYYY-MM")
+    wk = (warehouse_key or "all").strip() or "all"
+    if wk != "all" and not key_exists(wk):
+        raise HTTPException(400, f"分仓不存在：{wk}")
+    row = db.execute(
+        select(FinanceMonthAdjust).where(
+            FinanceMonthAdjust.month == ym,
+            FinanceMonthAdjust.warehouse_key == wk,
+        )
+    ).scalar_one_or_none()
+    return _adjust_to_dict(row, ym, wk)
+
+
+@router.post("/ledger/month-adjust")
+def save_finance_month_adjust(
+    data: FinanceMonthAdjustIn,
+    db: Session = Depends(get_db_central),
+    user: User = Depends(get_current_user),
+):
+    """保存或更新指定月份的财务存货人工估调额（幂等 upsert，零库存表依赖）。"""
+    ym = (data.month or "").strip()
+    if not MONTH_RE.match(ym):
+        raise HTTPException(400, "月份格式应为 YYYY-MM")
+    wk = (data.warehouse_key or "all").strip() or "all"
+    if wk != "all" and not key_exists(wk):
+        raise HTTPException(400, f"分仓不存在：{wk}")
+    try:
+        amt = round(float(data.amount or 0.0), 2)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "估调金额格式不正确")
+    rmk = (data.remark or "").strip()[:255]
+    row = db.execute(
+        select(FinanceMonthAdjust).where(
+            FinanceMonthAdjust.month == ym,
+            FinanceMonthAdjust.warehouse_key == wk,
+        )
+    ).scalar_one_or_none()
+    if not row:
+        row = FinanceMonthAdjust(
+            month=ym,
+            warehouse_key=wk,
+            amount=amt,
+            remark=rmk,
+            operator=user.name or "",
+        )
+        db.add(row)
+    else:
+        row.amount = amt
+        row.remark = rmk
+        row.operator = user.name or ""
+        row.updated_at = datetime.now()
+    db.commit()
+    db.refresh(row)
+    return _adjust_to_dict(row, ym, wk)
 
 
 # ---------------- 老板随手记：AI 实时归类 + 防重复预警 + 一键批量入账 ----------------

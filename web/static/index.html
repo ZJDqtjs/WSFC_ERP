@@ -814,7 +814,7 @@
                 <div class="lg-hero-ico"><svg class="ic"><use href="#i-receipt"/></svg></div>
                 <div>
                   <h2>管理账中心 <span class="lg-badge lg-b-hq">公司总部 + 全部分仓</span></h2>
-                  <div class="lg-hero-sub">AI 随手记防重入账 · 零重复扣减月度管理利润表 · 京东物流 SKU 回冲 · 盘点损益结转 · 本地广告日表</div>
+                  <div class="lg-hero-sub">财务与库存彻底解耦 · AI 随手记防重入账 · 双轨月度利润表 · 京东物流 SKU 回冲 · 本地广告日表</div>
                 </div>
               </div>
               <div class="lg-hero-actions">
@@ -840,9 +840,10 @@
                   <span class="lg-badge lg-b-ok">自动拦截重复扣减 · 残次品免填重量</span>
                 </div>
                 <div class="lg-examples">
+                  <button class="lg-ex-btn" onclick="lgFillExample('给菜农转了3万采货货款，顺便付了蔬菜仓纸箱包材款4800元')">采货/包材实付</button>
                   <button class="lg-ex-btn" onclick="lgFillExample('今天卖了残次土豆收了1000元')">残次品变现</button>
                   <button class="lg-ex-btn" onclick="lgFillExample('今天付了仓库房租14150元，含6个月房租+1个月押金+水电费150')">房租+押金+水电拆单</button>
-                  <button class="lg-ex-btn" onclick="lgFillExample('发了蔬菜仓11月打包工资8000元')">分仓打包工资核销</button>
+                  <button class="lg-ex-btn" onclick="lgFillExample('发了蔬菜仓11月打包工资8000元')">实发工资/人工</button>
                   <button class="lg-ex-btn" onclick="lgFillExample('给京准通充了2万广告费，顺便付了总部办公室电费150元')">广告充值+总部杂费</button>
                 </div>
                 <div class="lg-composer" id="lgAiComposer">
@@ -870,16 +871,17 @@
               <div style="display:flex;flex-direction:column;gap:14px;">
                 <div class="card" style="margin-bottom:0;">
                   <div class="card-head compact">
-                    <h3>6 种记账性质速查</h3>
+                    <h3>7 种记账性质速查</h3>
                     <span class="hint">决定如何进利润表</span>
                   </div>
                   <div class="lg-guide-list">
+                    <div class="lg-guide-row"><span class="lg-badge lg-b-goods">货款/包材/代发实付</span><span>采货/代发/纸箱包材实付，<strong>解耦库存直接计入成本</strong></span></div>
                     <div class="lg-guide-row"><span class="lg-badge lg-b-period">当期期间费用</span><span>水电/办公/税费/零星杂费，直接计入当月费用</span></div>
                     <div class="lg-guide-row"><span class="lg-badge lg-b-amort">跨期待摊费用</span><span>多月房租/软件年费，系统按起止月自动均摊</span></div>
                     <div class="lg-guide-row"><span class="lg-badge lg-b-asset">押金/预付/划转</span><span>广告充值、房租押金等资产项，<strong>不扣减利润</strong></span></div>
-                    <div class="lg-guide-row"><span class="lg-badge lg-b-labor">打包人工核销</span><span>分仓月结实发工资，仅<strong>实发−预估差额</strong>进利润</span></div>
-                    <div class="lg-guide-row"><span class="lg-badge lg-b-express">快递月结核销</span><span>月结快递实付，与估单快递自动调差防重复</span></div>
-                    <div class="lg-guide-row"><span class="lg-badge lg-b-defect">残次品/其他收入</span><span>免填公斤和单价，直接增利并对冲盘点损耗</span></div>
+                    <div class="lg-guide-row"><span class="lg-badge lg-b-labor">实发工资/人工</span><span>分仓或总部工资，<strong>解耦模式实发全额进利润</strong></span></div>
+                    <div class="lg-guide-row"><span class="lg-badge lg-b-express">物流/快递实付</span><span>无京东账单时进利润；导入账单后自动跳过防重</span></div>
+                    <div class="lg-guide-row"><span class="lg-badge lg-b-defect">残次品/其他收入</span><span>免填公斤和单价，<strong>直接增加财务净利</strong></span></div>
                   </div>
                 </div>
 
@@ -906,6 +908,10 @@
                 <button class="btn sm secondary" onclick="lgQuickMonth('lgProfitMonth', 0, lgLoadProfitStatement)">本月</button>
                 <button class="btn sm secondary" onclick="lgQuickMonth('lgProfitMonth', -1, lgLoadProfitStatement)">上月</button>
                 <div class="lg-bar-grow"></div>
+                <div class="lg-mode-seg" id="lgProfitModeSeg" role="tablist">
+                  <button type="button" class="lg-mode-btn active" data-mode="decoupled" onclick="lgSetProfitMode('decoupled')">解耦财务口径（推荐）</button>
+                  <button type="button" class="lg-mode-btn" data-mode="reconciled" onclick="lgSetProfitMode('reconciled')">旧版库存对冲口径</button>
+                </div>
                 <button class="btn sm" onclick="lgLoadProfitStatement()"><svg class="ic"><use href="#i-refresh"/></svg> 刷新核算</button>
               </div>
               <div class="lg-pills" id="lgProfitWhPills"></div>
@@ -945,7 +951,7 @@
               <div class="card-head">
                 <div>
                   <h3><svg class="ic"><use href="#i-truck"/></svg> 京东物流月结账单 · 按 SKU 回冲调差</h3>
-                  <div class="hint" style="margin-top:2px;">支持一次多选上传：收派服务费 / 运输转运费（中小件・冷链TC）/ 仓储服务费，同月多主体按结算单号自动并存</div>
+                  <div class="hint" style="margin-top:2px;">同时用于「运营 SKU 单利回冲」与「财务实付利润表物流总额」（导入后自动覆盖同月台账快递实付，零重复扣减）</div>
                 </div>
                 <div class="lg-mstep">
                   <button type="button" title="上个月" onclick="lgStepMonth('lgExpMonth', -1, lgLoadExpressReconcile)">◀</button>
@@ -974,8 +980,8 @@
             <div class="card">
               <div class="card-head">
                 <div>
-                  <h3><svg class="ic"><use href="#i-sliders"/></svg> 月度盘点损益一键结转</h3>
-                  <div class="hint" style="margin-top:2px;">仅结转「真实损耗/报废」与「鲜货日清盘亏」，并与残次品变现收入自动对冲；账务纠错与历史未分类盘点自动屏蔽</div>
+                  <h3><svg class="ic"><use href="#i-sliders"/></svg> 月度盘点损益一键结转 <span class="lg-badge lg-b-muted" style="margin-left:6px;">可选 · 仅旧版库存口径使用</span></h3>
+                  <div class="hint" style="margin-top:2px;">财务解耦模式下不再强制要求盘点结转；可作为仓库日常损耗体检工具按需使用（仅结转「真实损耗/报废」与「鲜货日清盘亏」）</div>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;">
                   <div class="lg-mstep">

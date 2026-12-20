@@ -2019,6 +2019,7 @@ tr.draft-off { opacity: 0.45; }
   white-space: nowrap;
   line-height: 1.4;
 }
+.lg-b-goods    { background: rgba(234, 88, 12, 0.13); color: #c2410c; }
 .lg-b-period   { background: rgba(79, 70, 229, 0.12); color: #4f46e5; }
 .lg-b-amort    { background: rgba(217, 119, 6, 0.14); color: #b45309; }
 .lg-b-asset    { background: rgba(8, 145, 178, 0.13); color: #0e7490; }
@@ -2032,6 +2033,7 @@ tr.draft-off { opacity: 0.45; }
 .lg-b-wh       { background: var(--bg-soft); color: var(--text-secondary); border: 1px solid var(--border); }
 .lg-b-muted    { background: var(--bg-soft); color: var(--muted); }
 
+:root[data-theme="dark"] .lg-b-goods   { color: #fdba74; background: rgba(249, 115, 22, 0.22); }
 :root[data-theme="dark"] .lg-b-period  { color: #a5b4fc; background: rgba(99, 102, 241, 0.22); }
 :root[data-theme="dark"] .lg-b-amort   { color: #fcd34d; background: rgba(245, 158, 11, 0.2); }
 :root[data-theme="dark"] .lg-b-asset   { color: #67e8f9; background: rgba(6, 182, 212, 0.2); }
@@ -2039,6 +2041,7 @@ tr.draft-off { opacity: 0.45; }
 :root[data-theme="dark"] .lg-b-express { color: #d8b4fe; background: rgba(168, 85, 247, 0.2); }
 :root[data-theme="dark"] .lg-b-defect  { color: #6ee7b7; background: rgba(16, 185, 129, 0.2); }
 @media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .lg-b-goods   { color: #fdba74; background: rgba(249, 115, 22, 0.22); }
   :root:not([data-theme="light"]) .lg-b-period  { color: #a5b4fc; background: rgba(99, 102, 241, 0.22); }
   :root:not([data-theme="light"]) .lg-b-amort   { color: #fcd34d; background: rgba(245, 158, 11, 0.2); }
   :root:not([data-theme="light"]) .lg-b-asset   { color: #67e8f9; background: rgba(6, 182, 212, 0.2); }
@@ -2475,9 +2478,84 @@ tr.draft-off { opacity: 0.45; }
 .lg-empty-title { font-size: 14px; font-weight: 600; color: var(--text); margin-bottom: 4px; }
 .lg-empty-sub { font-size: 12.5px; color: var(--muted); }
 
+/* 利润表口径切换 + 双轨镜像核对卡 + 存货估调行内输入 */
+.lg-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+.lg-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: var(--transition);
+}
+.lg-mode-btn:hover { color: var(--text); }
+.lg-mode-btn.active {
+  background: var(--card);
+  color: var(--primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.lg-mirror-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.lg-mirror-box {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--bg-soft);
+}
+.lg-mirror-box.highlight {
+  background: rgba(37, 99, 235, 0.05);
+  border-color: rgba(37, 99, 235, 0.25);
+}
+.lg-mirror-lbl { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.lg-mirror-val { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text); }
+.lg-mirror-sub { font-size: 11.5px; color: var(--text-secondary); margin-top: 3px; }
+.lg-mirror-gaps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.lg-mirror-gap-item {
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.lg-adj-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.lg-adj-inline input[type="number"] { width: 110px; padding: 4px 8px; font-weight: 600; }
+.lg-adj-inline input[type="text"] { flex: 1; min-width: 150px; padding: 4px 8px; }
+
 @media (max-width: 1080px) {
   .lg-ai-layout { grid-template-columns: 1fr; }
   .lg-subject-strip { grid-template-columns: 1fr; }
+  .lg-mirror-grid, .lg-mirror-gaps { grid-template-columns: 1fr; }
 }
 @media (max-width: 720px) {
   .lg-modal-grid { grid-template-columns: 1fr; }

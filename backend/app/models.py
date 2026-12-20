@@ -799,3 +799,17 @@ class SystemTodo(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class FinanceMonthAdjust(Base):
+    """月度财务存货人工估调（中央库）：可选记录月底大额囤货/去库存对解耦财务净利的 rough 估调额，零库存表依赖。"""
+
+    __tablename__ = "finance_month_adjusts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    month: Mapped[str] = mapped_column(String(7), index=True)  # YYYY-MM
+    warehouse_key: Mapped[str] = mapped_column(String(64), default="all", index=True)  # all 或具体分仓 key
+    amount: Mapped[float] = mapped_column(Float, default=0.0)  # 有符号：正=月底库存增加(增利)，负=去库存(减利)
+    remark: Mapped[str] = mapped_column(String(255), default="")
+    operator: Mapped[str] = mapped_column(String(32), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)

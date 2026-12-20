@@ -1,6 +1,7 @@
 /* ==================== 管理账中心（轻量管理账 + AI 随手记 + 利润表 + 快递回冲 + 盘点结转 + 本地广告） ==================== */
 let LG_META = null;
 let LG_TAB = "ai"; // ai | profit | entries | reconcile | ads
+let LG_PROFIT_MODE = "decoupled"; // decoupled | reconciled
 let LG_AI_DRAFT = null;
 let LG_AI_ATTACHMENT = "";
 let LG_AI_PASTED_FILE = null;
@@ -17,12 +18,21 @@ let LG_AD_CH_FILTER = "";
 let LG_EVENTS_BOUND = false;
 
 const LG_NATURE_UI = {
-  period_expense: { text: "当期期间费用", cls: "lg-b-period", impact: "直接计入当月费用" },
-  amortize:       { text: "跨期待摊费用", cls: "lg-b-amort",  impact: "按起止月自动均摊" },
-  asset_transfer: { text: "押金/预付/划转", cls: "lg-b-asset", impact: "资产项 · 不扣减利润" },
-  labor_settle:   { text: "打包人工核销", cls: "lg-b-labor",  impact: "仅实发−预估差额进利润" },
-  express_settle: { text: "快递月结核销", cls: "lg-b-express", impact: "仅实付−预估差额进利润" },
-  defect_recovery:{ text: "残次品/其他收入", cls: "lg-b-defect", impact: "增加利润 · 对冲盘亏" },
+  goods_purchase: { text: "货款/包材/代发实付", cls: "lg-b-goods",   impact: "直接扣减财务净利 · 解耦库存" },
+  period_expense: { text: "当期期间费用",       cls: "lg-b-period",  impact: "直接计入当月费用" },
+  amortize:       { text: "跨期待摊费用",       cls: "lg-b-amort",   impact: "按起止月自动均摊" },
+  asset_transfer: { text: "押金/预付/划转",     cls: "lg-b-asset",   impact: "资产项 · 不扣减利润" },
+  labor_settle:   { text: "实发工资/人工",      cls: "lg-b-labor",   impact: "实发全额进财务净利" },
+  express_settle: { text: "物流/快递实付",      cls: "lg-b-express", impact: "无京东账单时进财务净利" },
+  defect_recovery:{ text: "残次品/其他收入",    cls: "lg-b-defect",  impact: "免填重量 · 直接增加财务净利" },
+};
+
+const LG_LOGISTICS_SRC_UI = {
+  express_bill:    { text: "京东月结账单",     cls: "lg-b-ok" },
+  express_bill_wh: { text: "京东账单(本仓)",   cls: "lg-b-ok" },
+  ledger_settle:   { text: "台账快递实付",     cls: "lg-b-express" },
+  mixed:           { text: "账单+台账混合",    cls: "lg-b-hq" },
+  unsettled:       { text: "待导入/录入",      cls: "lg-b-warn" },
 };
 
 const LG_CONF_UI = {
@@ -482,16 +492,48 @@ function lgSelectProfitWh(key) {
   lgLoadProfitStatement();
 }
 
+function lgSetProfitMode(mode) {
+  LG_PROFIT_MODE = mode === "reconciled" ? "reconciled" : "decoupled";
+  document.querySelectorAll("#lgProfitModeSeg .lg-mode-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.mode === LG_PROFIT_MODE);
+  });
+  lgLoadProfitStatement();
+}
+
+async function lgSaveMonthAdjust(ym, wh) {
+  const amtEl = $("lgAdjAmt");
+  const rmkEl = $("lgAdjRemark");
+  const amount = Number((amtEl && amtEl.value) || 0);
+  if (Number.isNaN(amount)) return toast("请输入合法的存货估调金额");
+  const remark = ((rmkEl && rmkEl.value) || "").trim();
+  const btn = $("lgAdjSaveBtn");
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/ledger/month-adjust", "POST", { month: ym, warehouse_key: wh || "all", amount, remark });
+    toast("已保存月底存货人工估调");
+    lgLoadProfitStatement();
+  } catch (e) {
+    toast(e.message || "保存失败");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function lgLoadProfitStatement() {
   const ym = ($("lgProfitMonth") && $("lgProfitMonth").value) || lgDefaultMonth();
   const wh = ($("lgProfitWh") && $("lgProfitWh").value) || "all";
   lgRenderProfitWhPills(wh);
+  document.querySelectorAll("#lgProfitModeSeg .lg-mode-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.mode === LG_PROFIT_MODE);
+  });
   const box = $("lgProfitBox");
   if (!box) return;
   box.innerHTML = `<div class="card" style="text-align:center;padding:36px 20px;color:var(--muted);">正在核算 <strong>${esc(ym)}</strong> 管理利润表…</div>`;
   try {
-    const d = await api(`/api/report/profit-statement?month=${encodeURIComponent(ym)}&wh=${encodeURIComponent(wh)}&include_ads=1`);
+    const d = await api(`/api/report/profit-statement?month=${encodeURIComponent(ym)}&wh=${encodeURIComponent(wh)}&include_ads=1&mode=${encodeURIComponent(LG_PROFIT_MODE)}`);
     const op = d.operating || {};
+    const fin = d.finance || {};
+    const cmp = d.comparison || {};
     const rec = d.reconciliations || {};
     const inv = d.inventory_loss || {};
     const ads = d.ads || {};
@@ -499,34 +541,6 @@ async function lgLoadProfitStatement() {
     const memo = d.excluded_memo || {};
 
     const rev = Number(op.revenue || 0);
-    const gpEst = Number(op.gross_profit_estimated || 0);
-    const gpMargin = rev > 0 ? ((gpEst / rev) * 100).toFixed(1) : "0.0";
-    const diffImpact = -(Number(rec.labor_diff || 0) + Number(rec.express_diff || 0)); // 正数=少付增利，负数=多付减利
-    const netProfit = Number(d.net_profit || 0);
-
-    // 利润去向可视化占比（以主营收入为 100% 基准）
-    const baseRev = Math.max(rev, 1);
-    const effCogs = Math.max(0, Number(op.cogs || 0) + Number(op.brush_cost || 0) + Number(rec.labor_diff || 0) + Number(rec.express_diff || 0));
-    const adVal = Math.max(0, Number(ads.spend_total || 0));
-    const opexVal = Math.max(0, Number(exp.total_operating_expense || 0));
-    const netPos = Math.max(0, netProfit);
-    const wfSum = Math.max(effCogs + adVal + opexVal + netPos, 1);
-    const pct = (x) => ((x / baseRev) * 100).toFixed(1);
-    const wPct = (x) => ((x / wfSum) * 100).toFixed(2);
-
-    // 可展开明细构造器
-    const laborDetailHtml = (rec.labor_details || []).length
-      ? `<details class="lg-pl-details"><summary>查看 ${rec.labor_details.length} 个仓人工核销明细</summary><div class="lg-pl-details-body">${rec.labor_details.map((x) =>
-          `<div class="lg-pl-mini-row"><span>${esc(x.warehouse_name)}</span><span class="lg-num">实发 ${lgMoney(x.actual_labor)} vs 预估 ${lgMoney(x.estimated_labor)}（差 ${lgSignedMoney(x.diff_amount)}）</span></div>`
-        ).join("")}</div></details>`
-      : `<span class="hint">本月尚未录入打包实发工资，沿用系统预估</span>`;
-
-    const expressDetailHtml = (rec.express_details || []).length
-      ? `<details class="lg-pl-details"><summary>查看快递回冲明细（${rec.express_details[0].source === "express_bill" || rec.express_details[0].source === "express_bill_wh" ? "京东账单回冲" : "月结实付核销"}）</summary><div class="lg-pl-details-body">${rec.express_details.map((x) =>
-          `<div class="lg-pl-mini-row"><span>${esc(x.month || ym)}</span><span class="lg-num">实付 ${lgMoney(x.actual_express)} vs 预估 ${lgMoney(x.system_estimated)}（差 ${lgSignedMoney(x.diff_amount)}）</span></div>`
-        ).join("")}</div></details>`
-      : `<span class="hint">尚未导入本月快递账单，沿用出库预估 · <button class="btn-link" onclick="$('lgExpMonth').value='${esc(ym)}';lgSwitchTab('reconcile')">去导入 →</button></span>`;
-
     const adDetailHtml = ads.has_local_data
       ? `<details class="lg-pl-details"><summary>查看渠道与店铺拆解（${Object.entries(ads.by_channel || {}).map(([k, v]) => `${(LG_CHANNEL_UI[k] && LG_CHANNEL_UI[k].text) || k} ${lgMoney(v)}`).join(" · ")}）</summary><div class="lg-pl-details-body">${(ads.by_account || []).map((a) =>
           `<div class="lg-pl-mini-row"><span>${esc(a.label)} <span class="hint">(${esc(a.warehouse_name)})</span></span><span class="lg-num">京准通 ${lgMoney(a.jzt)} · CPS ${lgMoney(a.cps)} · 合计 <strong>${lgMoney(a.total)}</strong></span></div>`
@@ -545,12 +559,6 @@ async function lgLoadProfitStatement() {
         ).join("")}</div></details>`
       : `<span class="hint">本月无跨期待摊费用</span>`;
 
-    const invDetailHtml = `残次品/其他收入 <strong style="color:var(--green);">+${lgMoney(inv.defect_recovery_income)}</strong> · 盘点已结转净亏 <strong style="color:var(--red);">-${lgMoney(inv.stock_loss_closed)}</strong>（${inv.closures_count || 0} 仓已结转）` +
-      ((inv.defect_items || []).length ? `<details class="lg-pl-details"><summary>查看残次变现明细</summary><div class="lg-pl-details-body">${inv.defect_items.map((it) =>
-        `<div class="lg-pl-mini-row"><span>${esc(it.date)} · ${esc(it.ref_product_name || it.category)} (${esc(it.warehouse_name)})</span><span class="lg-num" style="color:var(--green);">+${lgMoney(it.amount)}</span></div>`
-      ).join("")}</div></details>` : "");
-
-    // 底部左卡：当期期间费用 Top 类目占比条
     const cats = exp.period_by_category || [];
     const maxCat = cats.length ? Math.max(...cats.map((c) => Number(c.amount || 0)), 1) : 1;
     const catBarsHtml = cats.length
@@ -567,7 +575,6 @@ async function lgLoadProfitStatement() {
         }).join("")}</div>`
       : `<div class="hint" style="padding:14px 0;">本月暂无期间费用支出</div>`;
 
-    // 底部右卡：已排除资产项 & 本月摊销
     const exclCats = memo.by_category || [];
     const exclHtml = exclCats.length
       ? exclCats.map((x) => `<div class="lg-pl-mini-row" style="padding:6px 0;border-bottom:1px solid var(--border-light);">
@@ -576,7 +583,311 @@ async function lgLoadProfitStatement() {
         </div>`).join("")
       : `<div class="hint" style="padding:10px 0;">本月无押金/广告充值等资产划转项</div>`;
 
+    /* ---------- 默认：解耦财务实付口径 ---------- */
+    if ((d.mode || "decoupled") !== "reconciled") {
+      const fNet = Number(fin.net_profit || 0);
+      const fMargin = Number(fin.net_margin || 0);
+      const gpTotal = Number(fin.goods_purchase_total || 0);
+      const logAct = Number(fin.logistics_actual || 0);
+      const labAct = Number(fin.labor_actual || 0);
+      const brushCost = Number(fin.brush_cost || 0);
+      const defInc = Number(fin.defect_recovery || 0);
+      const adjAmt = Number(fin.inventory_adjust || 0);
+      const adVal = Math.max(0, Number(fin.ad_spend || 0));
+      const opexVal = Math.max(0, Number(exp.total_operating_expense || 0));
+      const logSrcUi = LG_LOGISTICS_SRC_UI[fin.logistics_source] || LG_LOGISTICS_SRC_UI.unsettled;
+
+      const warnHtml = (fin.warnings || []).map((w) =>
+        `<div class="lg-banner warn" style="margin-bottom:10px;">⚠ <span>${esc(w)}</span></div>`
+      ).join("");
+
+      const baseRev = Math.max(rev, 1);
+      const fulfillVal = Math.max(0, logAct + labAct);
+      const wfGoods = Math.max(0, gpTotal);
+      const wfBrush = Math.max(0, brushCost);
+      const netPos = Math.max(0, fNet);
+      const wfSum = Math.max(wfGoods + fulfillVal + wfBrush + adVal + opexVal + netPos, 1);
+      const pct = (x) => ((x / baseRev) * 100).toFixed(1);
+      const wPct = (x) => ((x / wfSum) * 100).toFixed(2);
+
+      const gpDetailHtml = (fin.goods_purchase_items || []).length
+        ? `<details class="lg-pl-details"><summary>共 ${fin.goods_purchase_items.length} 笔实付 · 点击展开（与入库单完全解耦）</summary><div class="lg-pl-details-body">${fin.goods_purchase_items.slice(0, 40).map((it) =>
+            `<div class="lg-pl-mini-row"><span>${esc(it.date)} · <strong>${esc(it.category)}</strong> <span class="hint">(${esc(it.warehouse_name)})</span>${it.counterparty ? " · " + esc(it.counterparty) : ""}${it.remark ? " · " + esc(it.remark.slice(0, 20)) : ""}</span><span class="lg-num">${lgMoney(it.amount)}</span></div>`
+          ).join("")}${fin.goods_purchase_items.length > 40 ? `<div class="hint" style="text-align:center;">其余 ${fin.goods_purchase_items.length - 40} 笔请到「公司台账明细」查看</div>` : ""}</div></details>`
+        : `<span class="hint">尚未录入货款/包材/代发实付 · <button class="btn-link" onclick="lgSwitchTab('ai')">去随手记 →</button></span>`;
+
+      const labDetailHtml = (fin.labor_items || []).length
+        ? `<details class="lg-pl-details"><summary>共 ${fin.labor_items.length} 笔实发工资/人工（含分仓与总部）</summary><div class="lg-pl-details-body">${fin.labor_items.map((it) =>
+            `<div class="lg-pl-mini-row"><span>${esc(it.date)} · <strong>${esc(it.category)}</strong> <span class="hint">(${esc(it.warehouse_name)} · ${esc(it.settle_month)})</span>${it.remark ? " · " + esc(it.remark.slice(0, 20)) : ""}</span><span class="lg-num">${lgMoney(it.amount)}</span></div>`
+          ).join("")}</div></details>`
+        : `<span class="hint">尚未录入本月实发工资/人工（运营估单参考 ${lgMoney(op.estimated_labor_cogs)}）</span>`;
+
+      const logDetailHtml = `<span class="lg-badge ${logSrcUi.cls}">${esc(logSrcUi.text)}</span> ` +
+        ((fin.logistics_source === "unsettled")
+          ? `<span class="hint">运营估单参考 ${lgMoney(op.estimated_express_cogs)} · <button class="btn-link" onclick="$('lgExpMonth').value='${esc(ym)}';lgSwitchTab('reconcile')">去导京东账单 →</button></span>`
+          : `<span class="hint">${fin.logistics_source === "express_bill" || fin.logistics_source === "express_bill_wh" ? "已按京东账单实付计入（不依赖出库估算）" : "未导京东账单，暂按台账实付计入"}</span>`) +
+        ((fin.logistics_overlap_memo || []).map((ov) =>
+          `<div class="hint" style="color:var(--amber);margin-top:4px;">🛡 ${esc(ov.note)}</div>`
+        ).join(""));
+
+      const defDetailHtml = (fin.defect_items || []).length
+        ? `<details class="lg-pl-details"><summary>共 ${fin.defect_items.length} 笔残次品/其他收入（免填重量，直接增利）</summary><div class="lg-pl-details-body">${fin.defect_items.map((it) =>
+            `<div class="lg-pl-mini-row"><span>${esc(it.date)} · ${esc(it.ref_product_name || it.category)} <span class="hint">(${esc(it.warehouse_name)})</span></span><span class="lg-num" style="color:var(--green);">+${lgMoney(it.amount)}</span></div>`
+          ).join("")}</div></details>`
+        : `<span class="hint">本月无残次品/其他变现收入</span>`;
+
+      const gpCats = fin.goods_purchase_by_category || [];
+      const maxGpCat = gpCats.length ? Math.max(...gpCats.map((c) => Number(c.amount || 0)), 1) : 1;
+      const gpBarsHtml = gpCats.length
+        ? `<div class="lg-bars" style="margin-bottom:14px;">${gpCats.slice(0, 6).map((c) => {
+            const w = Math.max(3, (Number(c.amount || 0) / maxGpCat) * 100).toFixed(1);
+            const share = gpTotal > 0 ? ((Number(c.amount || 0) / gpTotal) * 100).toFixed(1) : "0.0";
+            return `<div class="lg-bar-row">
+              <div class="lg-bar-top">
+                <span><strong>${esc(c.category)}</strong></span>
+                <span class="lg-num"><strong>${lgMoney(c.amount)}</strong> <span class="hint">(${share}%)</span></span>
+              </div>
+              <div class="lg-bar-track"><div class="lg-bar-fill" style="width:${w}%;background:#ea580c;"></div></div>
+            </div>`;
+          }).join("")}</div>`
+        : "";
+
+      const gapTotal = Number(cmp.gap_vs_operating || 0);
+      const goodsGap = Number(cmp.goods_gap || 0);
+      const logGap = Number(cmp.logistics_gap || 0);
+      const labGap = Number(cmp.labor_gap || 0);
+      const otherPack = Number(cmp.other_pack_cogs || 0);
+
+      box.innerHTML = `
+        <div class="lg-banner info" style="margin-bottom:12px;">
+          🛡 <span><strong>解耦财务口径已启用：</strong>财务净利仅统计真实收付资金与账单（不依赖仓库入库单、FIFO 结转或月末盘点），彻底杜绝漏录/负库存对公司利润的干扰。</span>
+        </div>
+        ${warnHtml}
+
+        <div class="lg-kpis">
+          <div class="lg-kpi accent-blue">
+            <div class="lg-kpi-top"><span class="lg-kpi-label">主营业务收入</span><span class="lg-badge lg-b-hq">${op.order_count || 0} 单</span></div>
+            <div class="lg-kpi-val">${lgMoney(rev)}</div>
+            <div class="lg-kpi-sub"><span>残次/其他 +${lgMoney(defInc)}</span></div>
+          </div>
+          <div class="lg-kpi accent-amber">
+            <div class="lg-kpi-top"><span class="lg-kpi-label">货款/包材/代发实付</span><span class="lg-badge lg-b-goods">解耦直记</span></div>
+            <div class="lg-kpi-val">${lgMoney(gpTotal)}</div>
+            <div class="lg-kpi-sub"><span>${(fin.goods_purchase_items || []).length} 笔 · 占营收 ${rev > 0 ? pct(gpTotal) : "0.0"}%</span></div>
+          </div>
+          <div class="lg-kpi accent-indigo">
+            <div class="lg-kpi-top"><span class="lg-kpi-label">物流 + 人工实付</span><span class="lg-badge ${logSrcUi.cls}">${esc(logSrcUi.text)}</span></div>
+            <div class="lg-kpi-val">${lgMoney(logAct + labAct)}</div>
+            <div class="lg-kpi-sub"><span>物流 ${lgMoney(logAct)}</span><span>人工 ${lgMoney(labAct)}</span></div>
+          </div>
+          <div class="lg-kpi accent-amber">
+            <div class="lg-kpi-top"><span class="lg-kpi-label">广告实际消耗</span><span class="lg-badge ${ads.has_local_data ? "lg-b-amort" : "lg-b-muted"}">${ads.has_local_data ? "本地日表" : "暂未同步"}</span></div>
+            <div class="lg-kpi-val">${lgMoney(adVal)}</div>
+            <div class="lg-kpi-sub"><span>仅算实际花费，不含预付充值</span></div>
+          </div>
+          <div class="lg-kpi accent-slate">
+            <div class="lg-kpi-top"><span class="lg-kpi-label">期间费用 + 本月摊销</span></div>
+            <div class="lg-kpi-val">${lgMoney(opexVal)}</div>
+            <div class="lg-kpi-sub"><span>当期 ${lgMoney(exp.period_total)}</span><span>摊销 ${lgMoney(exp.amortized_total)}</span></div>
+          </div>
+          <div class="lg-kpi ${fNet >= 0 ? "hero-pos" : "hero-neg"}">
+            <div class="lg-kpi-top"><span class="lg-kpi-label">本月财务实付净利</span><span class="lg-badge ${fNet >= 0 ? "lg-b-ok" : "lg-b-err"}">净利率 ${fMargin}%</span></div>
+            <div class="lg-kpi-val ${fNet >= 0 ? "pos" : "neg"}">${lgMoney(fNet)}</div>
+            <div class="lg-kpi-sub"><span>零库存表依赖 · 零重复扣减</span></div>
+          </div>
+        </div>
+
+        ${rev > 0 ? `<div class="lg-waterfall">
+          <div class="lg-wf-head">
+            <span>每一元营收的真实去向结构（解耦财务口径 · ${esc(ym)}）</span>
+            <span class="hint">按主营收入 ${lgMoney(rev)} 为基准</span>
+          </div>
+          <div class="lg-wf-bar">
+            <div class="lg-wf-seg" style="width:${wPct(wfGoods)}%;background:#ea580c;" title="货款/包材/代发实付"></div>
+            <div class="lg-wf-seg" style="width:${wPct(fulfillVal)}%;background:#64748b;" title="物流与人工实付"></div>
+            ${wfBrush > 0 ? `<div class="lg-wf-seg" style="width:${wPct(wfBrush)}%;background:#94a3b8;" title="刷单结算成本"></div>` : ""}
+            <div class="lg-wf-seg" style="width:${wPct(adVal)}%;background:#f59e0b;" title="广告实际消耗"></div>
+            <div class="lg-wf-seg" style="width:${wPct(opexVal)}%;background:#6366f1;" title="期间费用与待摊"></div>
+            ${netPos > 0 ? `<div class="lg-wf-seg" style="width:${wPct(netPos)}%;background:#10b981;" title="财务实付净利润"></div>` : ""}
+          </div>
+          <div class="lg-wf-legend">
+            <span><i class="lg-wf-dot" style="background:#ea580c;"></i>货款/包材/代发 ${pct(wfGoods)}%（${lgMoney(wfGoods)}）</span>
+            <span><i class="lg-wf-dot" style="background:#64748b;"></i>物流+人工 ${pct(fulfillVal)}%（${lgMoney(fulfillVal)}）</span>
+            <span><i class="lg-wf-dot" style="background:#f59e0b;"></i>广告消耗 ${pct(adVal)}%（${lgMoney(adVal)}）</span>
+            <span><i class="lg-wf-dot" style="background:#6366f1;"></i>期间+待摊 ${pct(opexVal)}%（${lgMoney(opexVal)}）</span>
+            <span><i class="lg-wf-dot" style="background:${fNet >= 0 ? "#10b981" : "#ef4444"};"></i><strong>财务净利 ${fMargin}%（${lgMoney(fNet)}）</strong></span>
+          </div>
+        </div>` : ""}
+
+        <div class="card">
+          <div class="card-head compact">
+            <h3>财务实付净利润桥（解耦库存 · 点击展开明细）</h3>
+            <span class="hint">${esc((d.warehouse && d.warehouse.name) || "")} · ${esc(ym)}</span>
+          </div>
+          <div class="table-wrap"><table class="table lg-pl-table">
+            <thead><tr><th>利润表项目</th><th class="amt">金额</th><th>口径与可展开明细</th></tr></thead>
+            <tbody>
+              <tr>
+                <td><strong>一、主营业务收入</strong></td>
+                <td class="amt"><strong>${lgMoney(rev)}</strong></td>
+                <td class="hint">出库实收 + 入仓销售收入（共 ${op.order_count || 0} 单）</td>
+              </tr>
+              <tr>
+                <td class="lg-pl-indent">加：残次品 / 其他变现收入</td>
+                <td class="amt" style="color:${defInc > 0 ? "var(--green)" : ""};">${defInc > 0 ? "+" : ""}${lgMoney(defInc)}</td>
+                <td>${defDetailHtml}</td>
+              </tr>
+              <tr>
+                <td><strong>二、减：货款 / 包材 / 代发实付</strong></td>
+                <td class="amt" style="color:${gpTotal > 0 ? "var(--red)" : ""};">-${lgMoney(gpTotal)}</td>
+                <td>${gpDetailHtml}</td>
+              </tr>
+              <tr>
+                <td><strong>三、减：物流 / 快递实付</strong></td>
+                <td class="amt" style="color:${logAct > 0 ? "var(--red)" : ""};">-${lgMoney(logAct)}</td>
+                <td>${logDetailHtml}</td>
+              </tr>
+              <tr>
+                <td><strong>四、减：实发工资 / 人工支出</strong></td>
+                <td class="amt" style="color:${labAct > 0 ? "var(--red)" : ""};">-${lgMoney(labAct)}</td>
+                <td>${labDetailHtml}</td>
+              </tr>
+              ${brushCost !== 0 ? `<tr>
+                <td class="lg-pl-indent">减：刷单结算成本</td>
+                <td class="amt" style="color:var(--red);">-${lgMoney(brushCost)}</td>
+                <td class="hint">来自出库单据刷单成本口径</td>
+              </tr>` : ""}
+              <tr>
+                <td><strong>五、减：广告实际消耗</strong>（京准通 + CPS + 线下）</td>
+                <td class="amt" style="color:${adVal > 0 ? "var(--red)" : ""};">-${lgMoney(adVal)}</td>
+                <td>${adDetailHtml}</td>
+              </tr>
+              <tr>
+                <td><strong>六、减：当期期间费用</strong></td>
+                <td class="amt" style="color:${exp.period_total > 0 ? "var(--red)" : ""};">-${lgMoney(exp.period_total)}</td>
+                <td>${periodDetailHtml}</td>
+              </tr>
+              <tr>
+                <td class="lg-pl-indent">减：跨期待摊费用（本月分摊额）</td>
+                <td class="amt" style="color:${exp.amortized_total > 0 ? "var(--red)" : ""};">-${lgMoney(exp.amortized_total)}</td>
+                <td>${amortDetailHtml}</td>
+              </tr>
+              <tr>
+                <td><strong>七、月底存货人工估调</strong>（可选，默认 ¥0.00）</td>
+                <td class="amt" style="color:${adjAmt > 0 ? "var(--green)" : (adjAmt < 0 ? "var(--red)" : "")};">${lgSignedMoney(adjAmt)}</td>
+                <td>
+                  <div class="lg-adj-inline">
+                    <input id="lgAdjAmt" type="number" step="0.01" value="${adjAmt}" placeholder="0.00" title="正数=月底囤货增加(增利)，负数=消耗旧库存(减利)" />
+                    <input id="lgAdjRemark" type="text" value="${esc(fin.inventory_adjust_remark || "")}" placeholder="可选备注（如：月底多囤纸箱与干货）" />
+                    <button type="button" class="btn sm secondary" id="lgAdjSaveBtn" onclick="lgSaveMonthAdjust('${esc(ym)}','${esc(wh)}')">保存估调</button>
+                  </div>
+                </td>
+              </tr>
+              <tr class="is-total${fNet < 0 ? " is-neg" : ""}">
+                <td>八、本月财务实付净利润</td>
+                <td class="amt" style="font-size:16px;color:${fNet >= 0 ? "var(--green)" : "var(--red)"};">${lgMoney(fNet)}</td>
+                <td>净利率 <strong>${fMargin}%</strong> · 与库存入库/盘点彻底解耦，资产充值项已隔离</td>
+              </tr>
+            </tbody>
+          </table></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head compact">
+            <h3>🔍 双轨交叉核对（运营单品预估 vs 财务实付真实）</h3>
+            <span class="hint">不用天天盘点，一眼看清隐性损耗 / 囤货波动 / 估单偏差</span>
+          </div>
+          <div class="lg-mirror-grid">
+            <div class="lg-mirror-box">
+              <div class="lg-mirror-lbl">运营单品预估参考净利（Track A）</div>
+              <div class="lg-mirror-val">${lgMoney(cmp.operating_ref_net)}</div>
+              <div class="lg-mirror-sub">毛利 ${lgMoney(op.gross_profit_estimated)} − 广告 ${lgMoney(adVal)} − 费用 ${lgMoney(opexVal)}</div>
+            </div>
+            <div class="lg-mirror-box">
+              <div class="lg-mirror-lbl">财务实付净利润（Track B）</div>
+              <div class="lg-mirror-val" style="color:${fNet >= 0 ? "var(--green)" : "var(--red)"};">${lgMoney(fNet)}</div>
+              <div class="lg-mirror-sub">实付口径 · 含残次变现与存货估调</div>
+            </div>
+            <div class="lg-mirror-box highlight">
+              <div class="lg-mirror-lbl">真实差额（财务 − 运营）</div>
+              <div class="lg-mirror-val" style="color:${gapTotal >= 0 ? "var(--green)" : "var(--red)"};">${lgSignedMoney(gapTotal)}</div>
+              <div class="lg-mirror-sub">${gapTotal < 0 ? "财务比运营少赚（多为损耗/涨价/囤货未调）" : (gapTotal > 0 ? "财务比运营多赚（多为消耗旧库存/待录成本）" : "双轨完全吻合")}</div>
+            </div>
+          </div>
+          <div class="lg-mirror-gaps">
+            <div class="lg-mirror-gap-item">
+              <span class="hint">货品/包材差（损耗/采价/囤货）</span>
+              <strong class="lg-num" style="color:${goodsGap >= 0 ? "var(--green)" : "var(--red)"};">${lgSignedMoney(goodsGap)}</strong>
+            </div>
+            <div class="lg-mirror-gap-item">
+              <span class="hint">物流估实差（估单 − 实付）</span>
+              <strong class="lg-num" style="color:${logGap >= 0 ? "var(--green)" : "var(--red)"};">${lgSignedMoney(logGap)}</strong>
+            </div>
+            <div class="lg-mirror-gap-item">
+              <span class="hint">人工估实差（估单 − 实发）</span>
+              <strong class="lg-num" style="color:${labGap >= 0 ? "var(--green)" : "var(--red)"};">${lgSignedMoney(labGap)}</strong>
+            </div>
+          </div>
+          ${Math.abs(otherPack) > 0.01 ? `<div class="hint" style="margin-top:8px;">注：另有其他未归类打包成本项 ${lgSignedMoney(otherPack)}（满足 财务−运营 = 货品差 + 物流差 + 人工差 + 其他项）。</div>` : ""}
+        </div>
+
+        <div class="grid-2">
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-head compact">
+              <h3>货款/包材与期间费用构成</h3>
+              <span class="hint">采购 ${lgMoney(gpTotal)} · 期间 ${lgMoney(exp.period_total)}</span>
+            </div>
+            ${gpBarsHtml}
+            ${gpCats.length && cats.length ? `<div class="hint" style="margin-bottom:6px;font-weight:600;">当期期间费用（分仓 ${lgMoney(exp.period_wh)} · 总部 ${lgMoney(exp.period_hq)}）</div>` : ""}
+            ${catBarsHtml}
+          </div>
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-head compact">
+              <h3>已自动排除的资产 / 预付项备忘</h3>
+              <strong class="lg-num" style="color:var(--primary);">${lgMoney(memo.asset_transfer_total)}</strong>
+            </div>
+            <div class="lg-banner info" style="margin-bottom:10px;">🛡 <span>押金、广告费充值、内部资金划转属于资产变动，已记录备查但<strong>绝不扣减本月利润</strong>。</span></div>
+            ${exclHtml}
+          </div>
+        </div>`;
+      return;
+    }
+
+    /* ---------- 兼容模式：旧版库存对冲口径 ---------- */
+    const gpEst = Number(op.gross_profit_estimated || 0);
+    const gpMargin = rev > 0 ? ((gpEst / rev) * 100).toFixed(1) : "0.0";
+    const diffImpact = -(Number(rec.labor_diff || 0) + Number(rec.express_diff || 0));
+    const netProfit = Number(d.net_profit || 0);
+    const baseRev = Math.max(rev, 1);
+    const effCogs = Math.max(0, Number(op.cogs || 0) + Number(op.brush_cost || 0) + Number(rec.labor_diff || 0) + Number(rec.express_diff || 0));
+    const adVal = Math.max(0, Number(ads.spend_total || 0));
+    const opexVal = Math.max(0, Number(exp.total_operating_expense || 0));
+    const netPos = Math.max(0, netProfit);
+    const wfSum = Math.max(effCogs + adVal + opexVal + netPos, 1);
+    const pct = (x) => ((x / baseRev) * 100).toFixed(1);
+    const wPct = (x) => ((x / wfSum) * 100).toFixed(2);
+
+    const laborDetailHtml = (rec.labor_details || []).length
+      ? `<details class="lg-pl-details"><summary>查看 ${rec.labor_details.length} 个仓人工核销明细</summary><div class="lg-pl-details-body">${rec.labor_details.map((x) =>
+          `<div class="lg-pl-mini-row"><span>${esc(x.warehouse_name)}</span><span class="lg-num">实发 ${lgMoney(x.actual_labor)} vs 预估 ${lgMoney(x.estimated_labor)}（差 ${lgSignedMoney(x.diff_amount)}）</span></div>`
+        ).join("")}</div></details>`
+      : `<span class="hint">本月尚未录入打包实发工资，沿用系统预估</span>`;
+
+    const expressDetailHtml = (rec.express_details || []).length
+      ? `<details class="lg-pl-details"><summary>查看快递回冲明细（${rec.express_details[0].source === "express_bill" || rec.express_details[0].source === "express_bill_wh" ? "京东账单回冲" : "月结实付核销"}）</summary><div class="lg-pl-details-body">${rec.express_details.map((x) =>
+          `<div class="lg-pl-mini-row"><span>${esc(x.month || ym)}</span><span class="lg-num">实付 ${lgMoney(x.actual_express)} vs 预估 ${lgMoney(x.system_estimated)}（差 ${lgSignedMoney(x.diff_amount)}）</span></div>`
+        ).join("")}</div></details>`
+      : `<span class="hint">尚未导入本月快递账单，沿用出库预估 · <button class="btn-link" onclick="$('lgExpMonth').value='${esc(ym)}';lgSwitchTab('reconcile')">去导入 →</button></span>`;
+
+    const invDetailHtml = `残次品/其他收入 <strong style="color:var(--green);">+${lgMoney(inv.defect_recovery_income)}</strong> · 盘点已结转净亏 <strong style="color:var(--red);">-${lgMoney(inv.stock_loss_closed)}</strong>（${inv.closures_count || 0} 仓已结转）` +
+      ((inv.defect_items || []).length ? `<details class="lg-pl-details"><summary>查看残次变现明细</summary><div class="lg-pl-details-body">${inv.defect_items.map((it) =>
+        `<div class="lg-pl-mini-row"><span>${esc(it.date)} · ${esc(it.ref_product_name || it.category)} (${esc(it.warehouse_name)})</span><span class="lg-num" style="color:var(--green);">+${lgMoney(it.amount)}</span></div>`
+      ).join("")}</div></details>` : "");
+
     box.innerHTML = `
+      <div class="lg-banner warn" style="margin-bottom:12px;">
+        ⚠ <span>当前处于「<strong>旧版库存对冲口径</strong>」（依赖完整入库单、FIFO 结转及月末盘点结转），仅供历史对比参考。日常财务核算请切回「解耦财务口径（推荐）」。</span>
+      </div>
       <div class="lg-kpis">
         <div class="lg-kpi accent-blue">
           <div class="lg-kpi-top"><span class="lg-kpi-label">主营业务收入</span><span class="lg-badge lg-b-hq">${op.order_count || 0} 单</span></div>
@@ -604,9 +915,9 @@ async function lgLoadProfitStatement() {
           <div class="lg-kpi-sub"><span>当期 ${lgMoney(exp.period_total)}</span><span>摊销 ${lgMoney(exp.amortized_total)}</span></div>
         </div>
         <div class="lg-kpi ${netProfit >= 0 ? "hero-pos" : "hero-neg"}">
-          <div class="lg-kpi-top"><span class="lg-kpi-label">本月真实管理净利</span><span class="lg-badge ${netProfit >= 0 ? "lg-b-ok" : "lg-b-err"}">净利率 ${d.net_margin}%</span></div>
+          <div class="lg-kpi-top"><span class="lg-kpi-label">旧口径管理净利</span><span class="lg-badge ${netProfit >= 0 ? "lg-b-ok" : "lg-b-err"}">净利率 ${d.net_margin}%</span></div>
           <div class="lg-kpi-val ${netProfit >= 0 ? "pos" : "neg"}">${lgMoney(netProfit)}</div>
-          <div class="lg-kpi-sub"><span>零重复扣减 · 资产项已排除</span></div>
+          <div class="lg-kpi-sub"><span>旧版库存对冲口径</span></div>
         </div>
       </div>
 
@@ -619,7 +930,7 @@ async function lgLoadProfitStatement() {
           <div class="lg-wf-seg" style="width:${wPct(effCogs)}%;background:#64748b;" title="商品/包材/实际快递与人工成本"></div>
           <div class="lg-wf-seg" style="width:${wPct(adVal)}%;background:#f59e0b;" title="广告实际消耗"></div>
           <div class="lg-wf-seg" style="width:${wPct(opexVal)}%;background:#6366f1;" title="期间费用与待摊"></div>
-          ${netPos > 0 ? `<div class="lg-wf-seg" style="width:${wPct(netPos)}%;background:#10b981;" title="真实管理净利润"></div>` : ""}
+          ${netPos > 0 ? `<div class="lg-wf-seg" style="width:${wPct(netPos)}%;background:#10b981;" title="管理净利润"></div>` : ""}
         </div>
         <div class="lg-wf-legend">
           <span><i class="lg-wf-dot" style="background:#64748b;"></i>履约与货品成本 ${pct(effCogs)}%（${lgMoney(effCogs)}）</span>
@@ -631,7 +942,7 @@ async function lgLoadProfitStatement() {
 
       <div class="card">
         <div class="card-head compact">
-          <h3>月度管理利润桥明细（点击行内蓝色链接可展开明细）</h3>
+          <h3>月度管理利润桥明细（旧版库存对冲口径）</h3>
           <span class="hint">${esc((d.warehouse && d.warehouse.name) || "")} · ${esc(ym)}</span>
         </div>
         <div class="table-wrap"><table class="table lg-pl-table">
@@ -665,7 +976,7 @@ async function lgLoadProfitStatement() {
             <tr class="is-sub">
               <td>= 调差后实际毛利</td>
               <td class="amt">${lgMoney(rec.gross_profit_adjusted)}</td>
-              <td class="hint">消除快递与人工估实偏差后的真实经营毛利</td>
+              <td class="hint">消除快递与人工估实偏差后的经营毛利</td>
             </tr>
             <tr>
               <td><strong>三、库存净损耗</strong>（残次品变现 − 盘点已结转净亏）</td>
@@ -688,7 +999,7 @@ async function lgLoadProfitStatement() {
               <td>${amortDetailHtml}</td>
             </tr>
             <tr class="is-total${netProfit < 0 ? " is-neg" : ""}">
-              <td>六、本月真实管理净利润</td>
+              <td>六、旧口径管理净利润</td>
               <td class="amt" style="font-size:16px;color:${netProfit >= 0 ? "var(--green)" : "var(--red)"};">${lgMoney(netProfit)}</td>
               <td>净利率 <strong>${d.net_margin}%</strong> · 自动隔离历史旧表重复项与押金/充值资产项</td>
             </tr>
@@ -773,8 +1084,8 @@ async function lgLoadEntries() {
       const effExpense = Math.max(0, Number(sum.expense_total || 0) - assetAmt);
       kpiBox.innerHTML = `<div class="lg-kpis" style="margin-bottom:12px;">
         <div class="lg-kpi accent-blue"><div class="lg-kpi-label">筛选记录数</div><div class="lg-kpi-val">${d.total_count || 0} <span style="font-size:13px;font-weight:500;color:var(--muted);">笔</span></div><div class="lg-kpi-sub"><span>${ym ? esc(ym) : "全部月份"}</span></div></div>
-        <div class="lg-kpi accent-indigo"><div class="lg-kpi-label">费用 / 核销支出</div><div class="lg-kpi-val">${lgMoney(effExpense)}</div><div class="lg-kpi-sub"><span>不含押金与广告充值</span></div></div>
-        <div class="lg-kpi accent-green"><div class="lg-kpi-label">残次品 / 其他收入</div><div class="lg-kpi-val pos">${lgSignedMoney(sum.income_total || 0)}</div><div class="lg-kpi-sub"><span>直接增利并对冲盘亏</span></div></div>
+        <div class="lg-kpi accent-indigo"><div class="lg-kpi-label">采购 / 人工 / 物流 / 费用支出</div><div class="lg-kpi-val">${lgMoney(effExpense)}</div><div class="lg-kpi-sub"><span>含货款/工资/物流/期间，不含押金与充值</span></div></div>
+        <div class="lg-kpi accent-green"><div class="lg-kpi-label">残次品 / 其他收入</div><div class="lg-kpi-val pos">${lgSignedMoney(sum.income_total || 0)}</div><div class="lg-kpi-sub"><span>免填重量 · 直接增利</span></div></div>
         <div class="lg-kpi accent-slate"><div class="lg-kpi-label">已排除资产 / 预付划转</div><div class="lg-kpi-val">${lgMoney(assetAmt)}</div><div class="lg-kpi-sub"><span>手续费合计 ${lgMoney(sum.fee_total || 0)}</span></div></div>
       </div>`;
     }
@@ -865,7 +1176,7 @@ async function lgOpenEntryModal(entry) {
       </div>
       <div class="lg-f full">
         <label>类目名称</label>
-        <input id="lgmCategory" type="text" value="${esc(e.category || "")}" placeholder="如 房租 / 水电费 / 打包工资 / 残次品变现" />
+        <input id="lgmCategory" type="text" value="${esc(e.category || "")}" placeholder="如 采货货款 / 包材采购 / 房租 / 打包工资 / 残次品变现" />
         <div id="lgmPresets" class="lg-presets"></div>
       </div>
       <div class="lg-f" id="lgmAmortStartWrap" style="display:none;">
@@ -877,7 +1188,7 @@ async function lgOpenEntryModal(entry) {
         <input id="lgmAmortEnd" type="month" value="${esc(e.amort_end_month || lgDefaultMonth(5))}" />
       </div>
       <div class="lg-f full" id="lgmSettleWrap" style="display:none;">
-        <label>核销归属月份（冲抵该月预估成本）</label>
+        <label>归属月份（实发工资 / 月结快递，默认取业务日期月份）</label>
         <input id="lgmSettleMonth" type="month" value="${esc(e.settle_month || (e.date || "").slice(0, 7) || lgDefaultMonth())}" />
       </div>
       <div class="lg-f full" id="lgmProdWrap" style="display:none;">
