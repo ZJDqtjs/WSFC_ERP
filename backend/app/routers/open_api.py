@@ -30,7 +30,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Header, HTTPException, Request
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import and_, case, func, literal, select
 from sqlalchemy.orm import Session
 
 from .. import login_guard as guard
@@ -63,6 +63,12 @@ _CACHE: dict = {}
 # 单仓汇总结果缓存（key = (date_from, date_to)）：方案 B 每次请求要用「区间」+「全量」两份
 _SUMMARY_CACHE: dict = {}
 _CACHE_TTL = timedelta(minutes=10)
+
+
+def invalidate_cache() -> None:
+    """清空进程内汇总与响应缓存（商品编码/多端分档变更后调用，立即生效）。"""
+    _CACHE.clear()
+    _SUMMARY_CACHE.clear()
 
 
 def _configured_token() -> str:
@@ -138,35 +144,56 @@ def _defaults() -> dict:
 
 # ---------------- 订单商品（聚水潭出库单） ----------------
 def _code_entries(db: Session) -> dict[int, dict]:
-    """商品 id → 编码清单：[{code, shop}]（主编码 shop 为空 = 通用兜底编码）。
+    """商品 id → 编码清单：[{code, shop, price, label}]（主编码 shop 为空 = 通用兜底编码）。
 
-    多端商品（``multi_code``）的额外编码带店铺名：同一规格在多个店铺各有一个平台 SKU 时，
-    按出库单的店铺（= 客户名）把销量算到该店铺自己的 SKU 上，而不是混成一个均价。
+    多端商品（``multi_code``）的额外编码支持：
+    - 店铺名 ``shop``：按出库单的店铺（= 客户名）归集；
+    - 参考采购价 ``price`` + 档位名 ``label``（如一般货/中等货/优质货）：
+      同店铺（或通用）命中多条带价格的编码时，按单件扣点前成交价就近归入最接近的参考价档位。
     """
     out: dict[int, dict] = {}
     for p in db.execute(select(Product)).scalars():
         main = (p.code or "").strip()
         multi = bool(getattr(p, "multi_code", False))
-        pairs: list[tuple[str, str]] = []
+        items: list[dict] = []
         if multi:
             for it in (getattr(p, "codes", None) or []):
                 if not isinstance(it, dict):
                     continue
                 c = str(it.get("code") or "").strip()
                 s = str(it.get("shop") or "").strip()
-                if c and all(c != x[0] for x in pairs):
-                    pairs.append((c, s))
-        # 主编码的店铺绑定可能写在 codes 里（用户把主编码也登记了一条）——要保留，不能丢掉
-        main_shop = next((s for c, s in pairs if c == main), "")
+                lbl = str(it.get("label") or "").strip()
+                try:
+                    pv = float(it.get("price") or 0)
+                except (TypeError, ValueError):
+                    pv = 0.0
+                pr = pv if pv > 0 else None
+                if c and all(c != x["code"] for x in items):
+                    items.append({"code": c, "shop": s, "price": pr, "label": lbl})
+        # 主编码的店铺/价格档位绑定可能写在 codes 里（用户把主编码也登记了一条）——要完整保留，不能丢掉
+        main_it = next((x for x in items if x["code"] == main), None)
         entries: list[dict] = []
         if main:
-            entries.append({"code": main, "shop": main_shop})
-        for c, s in pairs:
-            if c != main:
-                entries.append({"code": c, "shop": s})
+            entries.append({
+                "code": main,
+                "shop": main_it["shop"] if main_it else "",
+                "price": main_it["price"] if main_it else None,
+                "label": main_it["label"] if main_it else "",
+            })
+        for it in items:
+            if it["code"] != main:
+                entries.append(it)
         du = (p.default_unit or p.base_unit or "").strip()
         factor = float((p.conversions or {}).get(du) or 1) or 1.0
-        out[p.id] = {"entries": entries, "multi": multi, "factor": factor}
+        has_price_tiers = multi and sum(1 for e in entries if (e.get("price") or 0) > 0) >= 2
+        tier_of = {e["code"]: e["label"] for e in entries if e.get("label")}
+        out[p.id] = {
+            "entries": entries,
+            "multi": multi,
+            "factor": factor,
+            "has_price_tiers": has_price_tiers,
+            "tier_of": tier_of,
+        }
     return out
 
 
@@ -175,33 +202,43 @@ def _norm_shop(s: str) -> str:
     return re.sub(r"\s+", "", str(s or "")).lower()
 
 
-def _pick_code(info: dict | None, shop: str) -> str:
-    """按店铺挑编码：店铺名一致 → 包含（简称/全称都算）→ 通用编码 → 第一条编码。
+def _pick_by_price(cands: list[dict], unit_price: float | None) -> str:
+    """同店铺/通用候选组内有多条编码时，若 ≥2 条配置了参考采购价且有正向单价，则就近匹配档位。"""
+    if len(cands) == 1:
+        return cands[0]["code"]
+    if unit_price is not None and unit_price > 0:
+        priced = [e for e in cands if (e.get("price") or 0) > 0]
+        if len(priced) >= 2:
+            best = min(priced, key=lambda e: (abs(float(e["price"]) - unit_price), float(e["price"])))
+            return best["code"]
+    return cands[0]["code"]
 
-    实际数据里商品上常填简称（如「梓云茶」），而出库单的客户是全名
-    （「梓云茶蔬菜源头直发京东自营专区」），所以除了完全一致还要做**包含**匹配：
-    谁的名字更长更具体就归谁，避免「梓云茶」把「梓云茶旗舰店」的单也吃掉。
+
+def _pick_code(info: dict | None, shop: str, unit_price: float | None = None) -> str:
+    """按店铺与参考采购价档位挑编码：店铺名一致 → 包含（最长具体名）→ 通用编码 → 全体兜底；
+    命中同组多条带参考采购价的编码时，按单件扣点前成交价就近匹配对应档位。
     """
     entries = (info or {}).get("entries") or []
     if not entries:
         return ""
     sn = _norm_shop(shop)
     if sn:
-        for e in entries:
-            if e["shop"] and _norm_shop(e["shop"]) == sn:
-                return e["code"]
+        exact = [e for e in entries if e["shop"] and _norm_shop(e["shop"]) == sn]
+        if exact:
+            return _pick_by_price(exact, unit_price)
         cands = [
-            (len(_norm_shop(e["shop"])), e["code"])
+            (len(_norm_shop(e["shop"])), e)
             for e in entries
             if e["shop"] and (_norm_shop(e["shop"]) in sn or sn in _norm_shop(e["shop"]))
         ]
         if cands:
-            cands.sort(key=lambda x: -x[0])
-            return cands[0][1]
-    for e in entries:
-        if not e["shop"]:
-            return e["code"]
-    return entries[0]["code"]
+            max_len = max(l for l, _ in cands)
+            top = [e for l, e in cands if l == max_len]
+            return _pick_by_price(top, unit_price)
+    generic = [e for e in entries if not e["shop"]]
+    if generic:
+        return _pick_by_price(generic, unit_price)
+    return _pick_by_price(entries, unit_price)
 
 
 def _sku_rows_sale(db: Session, date_from: str, date_to: str, key: str) -> dict:
@@ -210,17 +247,29 @@ def _sku_rows_sale(db: Session, date_from: str, date_to: str, key: str) -> dict:
     直接复用报表的 ``_summary_of``：出库时结算的快递费、包材、人工的归属与分摊规则都在那儿
     （有关联销售商品的直接归它，无归属的按单内销售金额占比分摊），这里不另写一套口径。
 
-    多端商品（同一规格多店铺多编码）传 ``split_shop`` 让报表把销量按店铺拆行，
-    再按「店铺 → 编码」各自归集 —— 每个 SKU 拿到的是自己店铺的结算价与成本，不是混合均价。
+    多端商品（同一规格多店铺/多价格档位）传 ``split_shop`` 与 ``price_split_ids`` 让报表把销量
+    按店铺与价格档位拆行，再按「店铺 + 单价档位 → 编码」各自归集。
     """
     codes_of = _code_entries(db)
     multi_ids = {pid for pid, info in codes_of.items() if info.get("multi")}
-    data = _summary_of(db, date_from, date_to, key, False, split_shop=multi_ids or None)
+    price_tiered_ids = {pid for pid, info in codes_of.items() if info.get("has_price_tiers")}
+    price_code_fn = (
+        (lambda pid, shop, ug: _pick_code(codes_of.get(pid), shop, ug))
+        if price_tiered_ids else None
+    )
+    data = _summary_of(
+        db, date_from, date_to, key, False,
+        split_shop=multi_ids or None,
+        price_split_ids=price_tiered_ids or None,
+        price_code_fn=price_code_fn,
+    )
     out: dict = {}
     for r in data.get("by_product") or []:
         pid = r.get("product_id")
-        # 多端商品按店铺选编码；普通商品只有主编码
-        code = _pick_code(codes_of.get(pid), r.get("shop") or "")
+        # 价格分档商品优先用 _summary_of 逐行分档解析出的 sku_code；否则按店铺选编码
+        code = str(r.get("sku_code") or "").strip()
+        if not code:
+            code = _pick_code(codes_of.get(pid), r.get("shop") or "")
         if not code:
             code = str(r.get("code") or "").strip()
         if not code:
@@ -232,7 +281,7 @@ def _sku_rows_sale(db: Session, date_from: str, date_to: str, key: str) -> dict:
         gross = float(r.get("gross_sales") or 0) or amount  # 扣点前销售金额
         d = out.setdefault(code, {
             "_qty": 0.0, "_amount": 0.0, "_gross": 0.0, "_labor": 0.0,
-            "_material": 0.0, "_express": 0.0, "_cogs": 0.0, "_name": "",
+            "_material": 0.0, "_express": 0.0, "_cogs": 0.0, "_name": "", "_tier": "",
         })
         d["_qty"] += qty
         d["_amount"] += amount
@@ -243,10 +292,12 @@ def _sku_rows_sale(db: Session, date_from: str, date_to: str, key: str) -> dict:
         d["_cogs"] += float(r.get("goods_cogs") or 0)
         if not d["_name"]:
             d["_name"] = r.get("name") or ""
+        if not d["_tier"]:
+            d["_tier"] = ((codes_of.get(pid) or {}).get("tier_of") or {}).get(code, "")
 
     # 该商品在区间内**实际有出库**的日期范围 + 按日正向有效成交聚合（用来取最近结算日单日价）。
     # 排除退货红冲单（is_return=1）与非正数量行，防止旧价退货污染当日单价或退货日导致除零/负价。
-    # 同样按「商品 × 店铺 × 日期」查一次再映射回编码，保证多端商品各自取自己店铺最近成交日的价格。
+    # 对配置了价格分档的商品，按出库行（OutboundLine.id）拆开，再按单件扣点前成交价归入对应 SKU。
     conds = [
         OutboundLine.line_type == "sale",
         func.coalesce(Outbound.pay_status, PAID) != "unpaid",
@@ -264,24 +315,44 @@ def _sku_rows_sale(db: Session, date_from: str, date_to: str, key: str) -> dict:
         (func.coalesce(OutboundLine.gross_sales, 0) != 0, OutboundLine.gross_sales),
         else_=OutboundLine.amount,
     )
+    line_key_expr = (
+        case((Product.id.in_(price_tiered_ids), OutboundLine.id), else_=0)
+        if price_tiered_ids else literal(0)
+    )
     daily: dict[str, dict[str, list[float]]] = {}
-    for pid, shop, d_date, pos_qb, pos_amt, pos_gross in db.execute(
+    for pid, shop, d_date, _lk, pos_qb, pos_amt, pos_gross, all_qb, all_gross in db.execute(
         select(
             Product.id,
             shop_expr,
             Outbound.date,
+            line_key_expr,
             func.coalesce(func.sum(case((is_normal_sale, OutboundLine.quantity_base), else_=0.0)), 0.0),
             func.coalesce(func.sum(case((is_normal_sale, OutboundLine.amount), else_=0.0)), 0.0),
             func.coalesce(func.sum(case((is_normal_sale, gross_expr), else_=0.0)), 0.0),
+            func.coalesce(func.sum(OutboundLine.quantity_base), 0.0),
+            func.coalesce(func.sum(gross_expr), 0.0),
         )
         .select_from(OutboundLine)
         .join(Outbound, Outbound.id == OutboundLine.outbound_id)
         .join(Product, Product.id == OutboundLine.product_id)
         .where(*conds)
-        .group_by(Product.id, shop_expr, Outbound.date)
+        .group_by(Product.id, shop_expr, Outbound.date, line_key_expr)
     ):
         info = codes_of.get(pid)
-        code = _pick_code(info, shop)
+        factor = float((info or {}).get("factor") or 1.0) or 1.0
+        q_day = float(pos_qb or 0.0) / factor
+        unit_g: float | None = None
+        if pid in price_tiered_ids:
+            if q_day > 0:
+                g_val = float(pos_gross or 0.0) or float(pos_amt or 0.0)
+                if g_val > 0:
+                    unit_g = abs(g_val) / q_day
+            elif float(all_qb or 0.0) != 0:
+                q_all = abs(float(all_qb or 0.0)) / factor
+                g_all = abs(float(all_gross or 0.0))
+                if q_all > 0 and g_all > 0:
+                    unit_g = g_all / q_all
+        code = _pick_code(info, shop, unit_g)
         d = out.get(code)
         if d is None:
             continue
@@ -290,8 +361,6 @@ def _sku_rows_sale(db: Session, date_from: str, date_to: str, key: str) -> dict:
             cur0, cur1 = d.get("_firstDate") or "", d.get("_lastDate") or ""
             d["_firstDate"] = min(x for x in (cur0, dt_s) if x) if (cur0 or dt_s) else ""
             d["_lastDate"] = max(cur1, dt_s)
-        factor = float((info or {}).get("factor") or 1.0) or 1.0
-        q_day = float(pos_qb or 0.0) / factor
         if q_day > 0:
             slot = daily.setdefault(code, {}).setdefault(dt_s, [0.0, 0.0, 0.0])
             slot[0] += q_day
@@ -487,9 +556,11 @@ def _merge_into(dst: dict, src: dict) -> dict:
                 cur["_lastDate"] = max(cur.get("_lastDate") or "", d.get("_lastDate") or "")
             continue
         _merge_latest_price(cur, d, include_deduction=False)
+        if not cur.get("_tier") and d.get("_tier"):
+            cur["_tier"] = d["_tier"]
         for k, v in d.items():                       # 已有出库口径 → 金额累加，日期取并集
             if k in (
-                "_name", "_deduction", "_source", "_priceDate",
+                "_name", "_deduction", "_source", "_priceDate", "_tier",
                 "_latestQty", "_latestAmount", "_latestGross", "_latestDeduction", "_specOnly",
             ):
                 continue
@@ -619,6 +690,8 @@ def _sale_item(cost: dict, period: str, rq: float, ra: float, tq: float, ta: flo
         "_lastDate": cost.get("_lastDate") or "",
         # supply / supplyGross 实际取自哪个结算日（回落均价时为空串）
         "_priceDate": price_date,
+        # 多端价格分档备注（如 优质货 / 中等货 / 一般货；未配置档位名时为空串）
+        "_tier": cost.get("_tier") or "",
     }
 
 
@@ -792,6 +865,7 @@ def sku_costs(
             "failed": full["failed"],
             "note": "supply/supplyGross/platformRate 取该 SKU 最近一个有效结算日（_priceDate）的单日价"
                     "（无正向有效成交时回落区间/全量均价）；avgSupply/avgSupplyGross 为区间（或全量兜底）加权均价；"
+                    "多端多编码支持按店铺名与参考采购价分档（如一般货/中等货/优质货），同店铺多档时按每笔成交单价就近归入对应 SKU；"
                     "price 留空请用报表真实客单价；null 回落到 default；"
                     "_period=range 成本取自所选区间，=all 区间内没卖用全量历史兜底，"
                     "=spec 入仓品只有资料、还没录入仓记录（用的是资料上的采购价）；"

@@ -794,6 +794,7 @@ data: {"done": true}
 | `returnRate` | 固定 `null`，ERP 不记退货率，回落到 `default` |
 | `_period` | 成本口径：`range` = 所选区间；`all` = 区间内没卖，用了全量历史兜底；`spec` = 仅有入仓品资料 |
 | `_priceDate` | `supply` / `supplyGross` 实际取自哪个结算日 / 入仓日（`YYYY-MM-DD`；资料价或回落均价时为空串） |
+| `_tier` | 多端商品价格分档备注（如 `优质货` / `中等货` / `一般货`；未配档位名时为空串）。同店铺/通用下配置 ≥2 条带「参考采购价」的编码时，接口按每笔出库单件扣点前成交价就近归入对应 SKU |
 
 * `null` 字段由对方回落到 `default`（可在 `backend/json/sku_cost_defaults.json` 维护）。
 * `_` 前缀的是附带信息（名称、销量、我方买货成本、毛利率、数据日期），对方可忽略。

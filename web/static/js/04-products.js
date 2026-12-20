@@ -362,7 +362,10 @@ function codeCellHtml(p) {
   const extra = ((p && p.multi_code) ? (p.codes || []) : []).filter((x) => x && x.code);
   const main = esc((p && p.code) || "") || "—";
   if (!extra.length) return main;
-  const tip = extra.map((x) => `${x.code}${x.shop ? "（" + x.shop + "）" : ""}`).join("\n");
+  const tip = extra.map((x) => {
+    const parts = [x.shop, x.label, (Number(x.price) > 0 ? "¥" + x.price : "")].filter(Boolean);
+    return `${x.code}${parts.length ? "（" + parts.join(" · ") + "）" : ""}`;
+  }).join("\n");
   return `${main} <span class="badge income" title="${esc(tip)}">多端商品 +${extra.length}</span>`;
 }
 
@@ -421,9 +424,9 @@ async function renderProducts() {
     const packs = (p.pack_items || [])
       .map((it) => (PRODUCTS.find((x) => x.id === it.product_id) || {}).name || "")
       .join(" ");
-    // 多端商品的其它编码 / 店铺名也进搜索：搜店铺能筛出它的商品，搜副编码也能找到
+    // 多端商品的其它编码 / 店铺名 / 档位名也进搜索：搜店铺或档位能筛出它的商品，搜副编码也能找到
     const extraCodes = p.multi_code
-      ? (p.codes || []).map((it) => `${it.code || ""} ${it.shop || ""}`).join(" ")
+      ? (p.codes || []).map((it) => `${it.code || ""} ${it.shop || ""} ${it.label || ""}`).join(" ")
       : "";
     return [p.name, p.category, p.spec, p.code, extraCodes, p.warehouse_party || "", p.unit, p.base_unit, way, packs]
       .join(" ").toLowerCase();
@@ -741,14 +744,24 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
           <label class="check-inline">
             <input type="checkbox" id="pMultiCode" ${p?.multi_code ? "checked" : ""} onchange="pMultiToggle()" />
             多端多编码
-            <button type="button" class="help-btn" data-help="同一规格在多家店铺有不同编码（如京东多店 skuId）时开启；对外成本表 /api/open/sku-costs 将按店铺名分别归集销量与成本。">?</button>
+            <button type="button" class="help-btn" data-help="同一规格在多家店铺有不同编码，或同店铺同品名存在高低价档位（如一般货 ¥27.8 / 中等货 / 优质货 ¥35）时开启；对外成本表 /api/open/sku-costs 将按店铺名与参考采购价就近归集各 SKU 的销量与成本，历史出库单无需重导。">?</button>
           </label>
         </div>
       </div>
       <div id="pCodesBox" style="margin-top:8px;display:${p?.multi_code ? "" : "none"};">
         <div id="pCodeRows"></div>
         <datalist id="shopList"></datalist>
-        <button class="btn secondary sm" type="button" onclick="addCodeRow()">＋ 新增编码</button>
+        <datalist id="priceTierLabelList">
+          <option value="优质货"></option>
+          <option value="中等货"></option>
+          <option value="一般货"></option>
+          <option value="高价档"></option>
+          <option value="低价档"></option>
+        </datalist>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:4px;">
+          <button class="btn secondary sm" type="button" onclick="addCodeRow()">＋ 新增编码</button>
+          <span class="muted" style="font-size:11.5px;">同店铺同品名分高低价档（如一般货 27.8 / 优质货 35）时，填「参考采购价」即可按每笔出库单价就近归类到对应 SKU（不填则仅按店铺名分流，保存即对历史单生效）。</span>
+        </div>
       </div>
     </div>
 
@@ -1196,11 +1209,14 @@ function collectPacks() {
   });
   return out;
 }
-/* ---------- 多端商品（同一规格多店铺多编码，如京东多家店 skuId） ---------- */
-function codeRowHtml(code = "", shop = "") {
-  return `<div class="code-row" style="display:flex;gap:8px;align-items:center;margin-bottom:6px;">
-    <input class="pc-code" placeholder="编码（如京东 skuId 100157104844）" value="${esc(code)}" style="flex:1;" />
-    <input class="pc-shop" list="shopList" placeholder="店铺名（选或填，留空=通用）" value="${esc(shop)}" style="flex:1;" />
+/* ---------- 多端商品（同一规格多店铺/多价格档位多编码，如京东多店或高低价档 skuId） ---------- */
+function codeRowHtml(code = "", shop = "", label = "", price = "") {
+  const pv = (price !== null && price !== undefined && Number(price) > 0) ? String(price) : "";
+  return `<div class="code-row" style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
+    <input class="pc-code" placeholder="编码（如京东 skuId）" value="${esc(code)}" style="flex:1.2;min-width:130px;" />
+    <input class="pc-shop" list="shopList" placeholder="店铺名（留空=通用）" value="${esc(shop)}" style="flex:1.2;min-width:130px;" />
+    <input class="pc-label" list="priceTierLabelList" placeholder="档位（如优质货/一般货）" value="${esc(label)}" style="flex:0.8;min-width:105px;" />
+    <input class="pc-price" type="number" step="any" min="0" placeholder="参考采购价(元)" value="${esc(pv)}" style="width:120px;" />
     <button class="btn sm danger" type="button" onclick="this.closest('.code-row').remove()">删</button>
   </div>`;
 }
@@ -1238,14 +1254,14 @@ function initCodeRows(codes, multi) {
   const box = $("pCodeRows");
   if (!box) return;
   const list = Array.isArray(codes) ? codes.filter((x) => x && x.code) : [];
-  box.innerHTML = list.map((it) => codeRowHtml(it.code || "", it.shop || "")).join("");
+  box.innerHTML = list.map((it) => codeRowHtml(it.code || "", it.shop || "", it.label || "", it.price)).join("");
   if (multi && !list.length) addCodeRow();
 }
 
-function addCodeRow(code = "", shop = "") {
+function addCodeRow(code = "", shop = "", label = "", price = "") {
   const box = $("pCodeRows");
   if (!box) return;
-  box.insertAdjacentHTML("beforeend", codeRowHtml(code, shop));
+  box.insertAdjacentHTML("beforeend", codeRowHtml(code, shop, label, price));
   const rows = box.querySelectorAll(".code-row");
   const last = rows[rows.length - 1];
   const inp = last && last.querySelector(".pc-code");
@@ -1259,14 +1275,20 @@ function pMultiToggle() {
   if (on && $("pCodeRows") && !$("pCodeRows").children.length) addCodeRow();
 }
 
-/** 读编码行 → [{code, shop}]（丢掉空编码） */
+/** 读编码行 → [{code, shop, label, price}]（丢掉空编码） */
 function collectCodes() {
   const box = $("pCodeRows");
   if (!box) return [];
-  return [...box.querySelectorAll(".code-row")].map((row) => ({
-    code: ((row.querySelector(".pc-code") || {}).value || "").trim(),
-    shop: ((row.querySelector(".pc-shop") || {}).value || "").trim(),
-  })).filter((x) => x.code);
+  return [...box.querySelectorAll(".code-row")].map((row) => {
+    const rawPrice = ((row.querySelector(".pc-price") || {}).value || "").trim();
+    const numPrice = rawPrice === "" ? null : Number(rawPrice);
+    return {
+      code: ((row.querySelector(".pc-code") || {}).value || "").trim(),
+      shop: ((row.querySelector(".pc-shop") || {}).value || "").trim(),
+      label: ((row.querySelector(".pc-label") || {}).value || "").trim(),
+      price: (numPrice !== null && !Number.isNaN(numPrice) && numPrice > 0) ? numPrice : null,
+    };
+  }).filter((x) => x.code);
 }
 
 /** 从商品弹窗当前填写的内容收集保存 payload（「保存」与「复制」共用，保证两者口径一致）。 */

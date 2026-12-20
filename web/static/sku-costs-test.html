@@ -210,9 +210,10 @@ var rows = ids.map(function (id) {
       }
       var mrTxt = mr === null ? "—" : num(mr) + "%";
       var mrColor = mr === null ? "" : (mr < 0 ? " color:#b42318;font-weight:600" : (mr < 5 ? " color:#b54708" : " color:#0a7d33"));
+      var tierBadge = r._tier ? ' <span class="tag" style="background:#e8f0fe;color:#1a5fb4">' + esc(r._tier) + "</span>" : "";
       return "<tr>"
         + '<td class="l mono">' + esc(id) + "</td>"
-        + '<td class="l">' + esc(r._name || "—") + "</td>"
+        + '<td class="l">' + esc(r._name || "—") + tierBadge + "</td>"
         + '<td class="l">' + srcTag(r) + "</td>"
         + '<td class="num" title="' + esc(priceTip(r, "avgSupply")) + '">' + num(r.supply) + "</td>"
         + '<td class="num" title="' + esc(priceTip(r, "avgSupplyGross")) + '">' + num(r.supplyGross) + "</td>"

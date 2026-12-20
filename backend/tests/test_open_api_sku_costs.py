@@ -448,6 +448,216 @@ def test_sku_costs_endpoint_fallback_and_refresh():
         _reset_caches()
 
 
+def test_price_tiers_two_grades_same_shop_100147954206():
+    """复现 100234953111(一般货 27.8) 与 100147954206(优质货 35.0) 同店铺同商品分流（含包材/人工/快递）。"""
+    sm = _make_sessionmaker()
+    db = sm()
+    try:
+        box = _make_product(db, name="纸箱", code="", base_unit="个", default_unit="个")
+        box.category = "包材"
+        express = _make_product(db, name="快递费", code="", base_unit="单", default_unit="单")
+        express.category = "快递"
+        p = _make_product(
+            db,
+            name="鹿茸菇干货500g",
+            code="100234953111",
+            multi_code=True,
+            codes=[
+                {"code": "100234953111", "shop": "沛沛佳", "label": "一般货", "price": 27.8},
+                {"code": "100147954206", "shop": "沛沛佳", "label": "优质货", "price": 35.0},
+            ],
+        )
+        db.commit()
+
+        def _add_full_order(code: str, dt: str, qty: float, unit_price: float, ship_cost: float):
+            amt = round(qty * unit_price, 2)
+            ob = Outbound(
+                code=code, customer="沛沛佳蔬菜源头直发京东自营专区", operator="测试",
+                date=dt, total_amount=amt, pay_status="paid",
+            )
+            db.add(ob)
+            db.flush()
+            db.add_all([
+                OutboundLine(
+                    outbound_id=ob.id, product_id=p.id, line_type="sale",
+                    unit="单", quantity=qty, quantity_base=qty,
+                    unit_price=unit_price, amount=amt, gross_sales=amt, cogs=round(qty * 20.0, 2),
+                ),
+                # 关联包材（sale_product_id = p.id）
+                OutboundLine(
+                    outbound_id=ob.id, product_id=box.id, line_type="pack",
+                    sale_product_id=p.id, unit="个", quantity=qty, quantity_base=qty,
+                    cogs=round(qty * 0.7, 2),
+                ),
+                # 关联人工（is_labor = True）
+                OutboundLine(
+                    outbound_id=ob.id, product_id=p.id, line_type="pack",
+                    sale_product_id=p.id, is_labor=True, unit="单", quantity=qty, quantity_base=qty,
+                    cogs=round(qty * 0.75, 2),
+                ),
+                # 无归属快递费（按单分摊）
+                OutboundLine(
+                    outbound_id=ob.id, product_id=express.id, line_type="pack",
+                    sale_product_id=None, unit="单", quantity=1, quantity_base=1,
+                    cogs=ship_cost,
+                ),
+            ])
+            db.commit()
+
+        # 12-18: 10件×27.8 + 3件×35.0；12-19: 11件×27.8 + 2件×35.0
+        _add_full_order("D18_L", "2026-12-18", 10, 27.8, 22.0)
+        _add_full_order("D18_H", "2026-12-18", 3, 35.0, 9.0)
+        _add_full_order("D19_L", "2026-12-19", 11, 27.8, 24.2)
+        _add_full_order("D19_H", "2026-12-19", 2, 35.0, 6.0)
+
+        rows = open_api._sku_rows_sale(db, "2026-12-16", "2026-12-19", "wh01")
+        low = rows["100234953111"]
+        high = rows["100147954206"]
+        it_low = open_api._sale_item(low, "range", low["_qty"], low["_amount"], low["_qty"], low["_amount"],
+                                     low["_express"], low["_qty"])
+        it_high = open_api._sale_item(high, "range", high["_qty"], high["_amount"], high["_qty"], high["_amount"],
+                                      high["_express"], high["_qty"])
+
+        assert it_low["supplyGross"] == 27.8 and it_low["supply"] == 27.8, it_low
+        assert it_low["_qty"] == 21.0 and it_low["_priceDate"] == "2026-12-19", it_low
+        assert it_low["_tier"] == "一般货", it_low
+        assert it_low["package"] == 0.7 and it_low["labor"] == 0.75 and it_low["shipping"] == 2.2, it_low
+
+        assert it_high["supplyGross"] == 35.0 and it_high["supply"] == 35.0, it_high
+        assert it_high["_qty"] == 5.0 and it_high["_priceDate"] == "2026-12-19", it_high
+        assert it_high["_tier"] == "优质货", it_high
+        assert it_high["package"] == 0.7 and it_high["labor"] == 0.75 and it_high["shipping"] == 3.0, it_high
+    finally:
+        db.close()
+
+
+def test_price_tiers_three_grades_and_slight_price_drift():
+    """三档分流（一般货 27.8 / 中等货 31.5 / 优质货 35.0）+ 轻微调价不跨中点时仍精准归档且返回真实价。"""
+    sm = _make_sessionmaker()
+    db = sm()
+    try:
+        p = _make_product(
+            db,
+            name="三档鹿茸菇500g",
+            code="SKU_LOW",
+            multi_code=True,
+            codes=[
+                {"code": "SKU_LOW", "shop": "", "label": "一般货", "price": 27.8},
+                {"code": "SKU_MID", "shop": "", "label": "中等货", "price": 31.5},
+                {"code": "SKU_HIGH", "shop": "", "label": "优质货", "price": 35.0},
+            ],
+        )
+        # 12-15 按原参考价出库，12-19 三档均发生轻微调价（未跨中点 29.65 / 33.25）
+        _add_sale(db, p, code="T1", dt="2026-12-15", qty=2, amount=55.6, gross_sales=55.6)
+        _add_sale(db, p, code="T2", dt="2026-12-15", qty=2, amount=63.0, gross_sales=63.0)
+        _add_sale(db, p, code="T3", dt="2026-12-15", qty=2, amount=70.0, gross_sales=70.0)
+        _add_sale(db, p, code="T4", dt="2026-12-19", qty=3, amount=round(3 * 28.4, 2), gross_sales=round(3 * 28.4, 2))
+        _add_sale(db, p, code="T5", dt="2026-12-19", qty=2, amount=round(2 * 31.8, 2), gross_sales=round(2 * 31.8, 2))
+        _add_sale(db, p, code="T6", dt="2026-12-19", qty=2, amount=round(2 * 34.2, 2), gross_sales=round(2 * 34.2, 2))
+
+        rows = open_api._sku_rows_sale(db, "2026-12-01", "2026-12-20", "wh01")
+        for code, exp_price, exp_tier in [
+            ("SKU_LOW", 28.4, "一般货"),
+            ("SKU_MID", 31.8, "中等货"),
+            ("SKU_HIGH", 34.2, "优质货"),
+        ]:
+            d = rows[code]
+            it = open_api._sale_item(d, "range", d["_qty"], d["_amount"], d["_qty"], d["_amount"])
+            assert it["supplyGross"] == exp_price, (code, it)
+            assert it["_tier"] == exp_tier, (code, it)
+            assert it["_priceDate"] == "2026-12-19", (code, it)
+    finally:
+        db.close()
+
+
+def test_price_tiers_mixed_shops_returns_dual_lines_and_zero_gift():
+    """同店两档 + 另一店铺单编码共存、退货归回对应档位、同单含两档行、0元赠品回落主编码。"""
+    sm = _make_sessionmaker()
+    db = sm()
+    try:
+        p = _make_product(
+            db,
+            name="混合测试品",
+            code="SHOPA_LOW",
+            multi_code=True,
+            codes=[
+                {"code": "SHOPA_LOW", "shop": "沛沛佳", "label": "一般货", "price": 27.8},
+                {"code": "SHOPA_HIGH", "shop": "沛沛佳", "label": "优质货", "price": 35.0},
+                {"code": "SHOPB_ONLY", "shop": "洽味仙"},
+            ],
+        )
+        # 另一店铺（不受价格分档影响）
+        _add_sale(db, p, code="B1", dt="2026-12-19", qty=4, amount=140.0, gross_sales=140.0, customer="洽味仙京东自营旗舰店")
+        # 同一张出库单同时包含两档销售行
+        ob_dual = Outbound(
+            code="DUAL1", customer="沛沛佳蔬菜源头直发京东自营专区", operator="测试",
+            date="2026-12-19", total_amount=62.8, pay_status="paid",
+        )
+        db.add(ob_dual)
+        db.flush()
+        db.add_all([
+            OutboundLine(
+                outbound_id=ob_dual.id, product_id=p.id, line_type="sale",
+                unit="单", quantity=1, quantity_base=1, unit_price=27.8, amount=27.8, gross_sales=27.8,
+            ),
+            OutboundLine(
+                outbound_id=ob_dual.id, product_id=p.id, line_type="sale",
+                unit="单", quantity=1, quantity_base=1, unit_price=35.0, amount=35.0, gross_sales=35.0,
+            ),
+        ])
+        db.commit()
+        # 优质货另有一笔正常销售 + 一笔退货（退货应冲减 SHOPA_HIGH 而不是 SHOPA_LOW）
+        _add_sale(db, p, code="H2", dt="2026-12-18", qty=3, amount=105.0, gross_sales=105.0, customer="沛沛佳蔬菜源头直发京东自营专区")
+        _add_sale(db, p, code="H_RET", dt="2026-12-19", qty=-1, amount=-35.0, gross_sales=-35.0,
+                  customer="沛沛佳蔬菜源头直发京东自营专区", is_return=True)
+        # 0 元赠品单（不崩，回落主编码 SHOPA_LOW）
+        _add_sale(db, p, code="GIFT", dt="2026-12-17", qty=1, amount=0.0, gross_sales=0.0, customer="沛沛佳蔬菜源头直发京东自营专区")
+
+        rows = open_api._sku_rows_sale(db, "2026-12-01", "2026-12-20", "wh01")
+        assert rows["SHOPB_ONLY"]["_qty"] == 4.0
+        assert rows["SHOPA_HIGH"]["_qty"] == 3.0  # 1 + 3 - 1 = 3
+        assert rows["SHOPA_LOW"]["_qty"] == 2.0   # 1 (27.8) + 1 (0元赠品)
+        it_hi = open_api._sale_item(rows["SHOPA_HIGH"], "range", 3.0, 105.0, 3.0, 105.0)
+        it_lo = open_api._sale_item(rows["SHOPA_LOW"], "range", 2.0, 27.8, 2.0, 27.8)
+        assert it_hi["supplyGross"] == 35.0 and it_hi["_priceDate"] == "2026-12-19", it_hi
+        assert it_lo["supplyGross"] == 27.8 and it_lo["_priceDate"] == "2026-12-19", it_lo
+
+        # 跨分仓合并含 _tier 字符串不报错
+        dst = {"SHOPA_HIGH": dict(rows["SHOPA_HIGH"])}
+        open_api._merge_into(dst, {"SHOPA_HIGH": dict(rows["SHOPA_HIGH"])})
+        assert dst["SHOPA_HIGH"]["_tier"] == "优质货"
+    finally:
+        db.close()
+
+
+def test_products_norm_codes_and_cache_invalidation():
+    """校验 products._norm_codes 保留 price/label、拒绝负价、以及 invalidate_cache 清空缓存。"""
+    from fastapi import HTTPException
+    from app.routers.products import CodeEntry, _norm_codes
+
+    normed = _norm_codes([
+        CodeEntry(code="100234953111", shop="沛沛佳", label="一般货", price=27.8),
+        CodeEntry(code="100147954206", shop="沛沛佳", label="优质货", price=35.0),
+        CodeEntry(code="ZERO_P", shop="", label="", price=0.0),
+    ])
+    assert normed == [
+        {"code": "100234953111", "shop": "沛沛佳", "label": "一般货", "price": 27.8},
+        {"code": "100147954206", "shop": "沛沛佳", "label": "优质货", "price": 35.0},
+        {"code": "ZERO_P", "shop": ""},
+    ], normed
+
+    try:
+        _norm_codes([CodeEntry(code="BAD", shop="", price=-1.0)])
+        raise AssertionError("expected 400 for negative price")
+    except HTTPException as e:
+        assert e.status_code == 400
+
+    open_api._CACHE[("a", "b")] = ("t", {})
+    open_api._SUMMARY_CACHE[("a", "b")] = ("t", {})
+    open_api.invalidate_cache()
+    assert not open_api._CACHE and not open_api._SUMMARY_CACHE
+
+
 if __name__ == "__main__":
     test_price_change_latest_day_4117360()
     test_returns_and_zero_price_boundaries()
@@ -456,4 +666,8 @@ if __name__ == "__main__":
     test_merge_into_across_warehouses()
     test_warehouse_items_latest_and_spec_only()
     test_sku_costs_endpoint_fallback_and_refresh()
-    print("OK: all 7 sku-costs tests passed")
+    test_price_tiers_two_grades_same_shop_100147954206()
+    test_price_tiers_three_grades_and_slight_price_drift()
+    test_price_tiers_mixed_shops_returns_dual_lines_and_zero_gift()
+    test_products_norm_codes_and_cache_invalidation()
+    print("OK: all 11 sku-costs tests passed")

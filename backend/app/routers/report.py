@@ -1216,7 +1216,8 @@ def _inbound_unpaid(i) -> float:
 
 
 def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_other: bool = False,
-                split_shop: set[int] | None = None, exclude_brush: bool = False) -> dict:
+                split_shop: set[int] | None = None, exclude_brush: bool = False,
+                price_split_ids: set[int] | None = None, price_code_fn=None) -> dict:
     """单个分仓的经营汇总（「单仓总览」各分区的数据源）。
 
     exclude_other=True 时不计入「其他收支」（other_expenses 表）：期间费用只剩手工记账支出，
@@ -1342,8 +1343,8 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     #      单内只有一条 sale 行时全部归它，与该单口径一致，不会丢账。
     by_product: dict = {}
 
-    def _bucket(pid, spec, dropship, name="", shop="", recovery=False, brush=False):
-        """按「商品 + 规格 + 出库方式（代发/货款回收/刷单）+ 多端商品的店铺」分桶：
+    def _bucket(pid, spec, dropship, name="", shop="", recovery=False, brush=False, sku_code=""):
+        """按「商品 + 规格 + 出库方式（代发/货款回收/刷单）+ 多端商品的店铺/价格档位 SKU」分桶：
         出库明细里代发、货款回收、刷单与正常库存出库各自成行、互不混算，也按规格区分。
 
         注意：这里**不能**把空规格就地归一成商品名——结算行（owned_rows/_spread）调用时
@@ -1351,11 +1352,13 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         规格归一统一放在输出阶段做（见下方 _merge_by_name）。
 
         店铺维度只在 split_shop 指定了该商品时生效（多端商品多店铺多编码，对外成本表按店铺拆）；
-        其它商品一律 shop="" 入桶，报表口径与行数完全不变。
+        sku_code 只在 price_split_ids 指定了价格分档商品时非空；
+        其它商品一律 shop=""、sku_code="" 入桶，报表口径与行数完全不变。
         """
         key_shop = shop if (split_shop and pid in split_shop) else ""
+        key_sku = sku_code or ""
         spec = _norm_spec(spec)   # 「，合并N件」是订单件数，不算规格差异
-        key = (pid, spec, dropship, key_shop, bool(recovery), bool(brush))
+        key = (pid, spec, dropship, key_shop, bool(recovery), bool(brush), key_sku)
         d = by_product.get(key)
         if d is not None:
             return d
@@ -1369,6 +1372,8 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             "is_brush": bool(brush),
             # 店铺（多端商品才非空）：对外成本表据此把销量算到该店铺的 SKU 上
             "shop": key_shop,
+            # 价格分档解析出的目标 SKU（仅 price_split_ids 命中的多端价格分档商品非空）
+            "sku_code": key_sku,
             "name": name,
             "code": "",  # 商品编码：订单商品上一般填的是平台 SKU（京东 skuId），对外成本表按它对账
             "unit": "",  # 销量单位（商品的默认单位，如 单 / 袋 / 公斤）
@@ -1430,6 +1435,11 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     # 混进来会把该商品的销量做大、商品成本/成本占比拉低（如「七彩花生1.5斤装」100/125 件是刷单，
     # 商品成本占比看起来只有 2%）。被排除的部分单独汇总在 brush_excluded 里给前端提示。
     brush_conds = [] if not exclude_brush else [~brush_cond_expr]
+    use_price_split = bool(price_split_ids and price_code_fn)
+    line_key_expr = (
+        case((OutboundLine.product_id.in_(price_split_ids), OutboundLine.id), else_=0)
+        if use_price_split else literal(0)
+    )
     sale_rows = db.execute(
         select(
             OutboundLine.outbound_id.label("oid"),
@@ -1451,13 +1461,14 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             func.max(case((Outbound.remark.like("%聚水潭%"), 1), else_=0)).label("jst"),
             # 店铺名（= 出库单的客户/店铺）：多端商品按店铺拆行时才用，见 _bucket
             func.trim(func.coalesce(Outbound.customer, "")).label("shop"),
+            line_key_expr.label("line_key"),
         )
         .select_from(OutboundLine)
         .join(Outbound, Outbound.id == OutboundLine.outbound_id)
         .join(Product, Product.id == OutboundLine.product_id, isouter=True)
         .where(OutboundLine.line_type == "sale", *line_conds, paid_out, *brush_conds)
         .group_by(OutboundLine.outbound_id, OutboundLine.product_id, spec_expr, dr_expr,
-                  rec_expr, br_expr, func.trim(func.coalesce(Outbound.customer, "")))
+                  rec_expr, br_expr, func.trim(func.coalesce(Outbound.customer, "")), line_key_expr)
     ).all()
 
     # ①补 被排除的刷单单据：按单去重汇总（件数/收入/商品成本/刷单成本），供前端单独提示
@@ -1515,6 +1526,10 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         .subquery()
     )
     owner = aliased(OutboundLine)
+    oid_key_expr = (
+        case((owner.product_id.in_(price_split_ids), OutboundLine.outbound_id), else_=0)
+        if use_price_split else literal(0)
+    )
     owned_rows = db.execute(
         select(
             owner.product_id.label("pid"),
@@ -1526,6 +1541,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             func.coalesce(func.sum(OutboundLine.cogs), 0).label("amt"),
             # 结算成本也要落到「该单店铺」的桶里（多端商品按店铺拆行时才生效）
             func.trim(func.coalesce(Outbound.customer, "")).label("shop"),
+            oid_key_expr.label("oid_key"),
         )
         .select_from(OutboundLine)
         .join(Outbound, Outbound.id == OutboundLine.outbound_id)
@@ -1536,7 +1552,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         .where(OutboundLine.line_type == "pack", *line_conds, paid_out, *brush_conds)
         .group_by(owner.product_id, _spec_norm_expr(owner.spec),
                   func.coalesce(owner.is_dropship, 0), rec_expr, br_expr, field_expr,
-                  func.trim(func.coalesce(Outbound.customer, "")))
+                  func.trim(func.coalesce(Outbound.customer, "")), oid_key_expr)
     ).all()
 
     # ③ 无归属的结算成本：按「单 × 类别」聚合，稍后按销售金额占比分摊
@@ -1573,14 +1589,29 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             _f = float((_p.conversions or {}).get(_du) or 1) or 1.0
             du_of[_p.id] = (_du, _f)
 
+    row_skus: list[str] = []
+    order_sku_min: dict[tuple[int, int], tuple[int, str]] = {}
     for r in sale_rows:
-        d = _bucket(r.pid, r.spec, bool(r.dr), r.pname or "", r.shop or "", bool(r.rec), bool(r.br))
+        du, factor = du_of.get(r.pid or 0, ("", 1.0))
+        q_row = float(r.qb or 0.0) / (factor or 1.0)
+        sku_c = ""
+        if use_price_split and r.pid in price_split_ids:
+            gross_row = float(r.gross or 0.0) or float(r.amt or 0.0)
+            unit_g = (abs(gross_row) / abs(q_row)) if q_row else None
+            sku_c = price_code_fn(r.pid, r.shop or "", unit_g) or ""
+            if sku_c:
+                ok_key = (r.oid, r.pid)
+                lk = int(r.line_key or 0)
+                prev = order_sku_min.get(ok_key)
+                if prev is None or lk < prev[0]:
+                    order_sku_min[ok_key] = (lk, sku_c)
+        row_skus.append(sku_c)
+        d = _bucket(r.pid, r.spec, bool(r.dr), r.pname or "", r.shop or "", bool(r.rec), bool(r.br), sku_c)
         if r.pname:  # 名称以销售行自身的商品为准（结算行只累加金额，不参与命名）
             d["name"] = r.pname
         if r.pcode:  # 同理带上商品编码（对外成本表按平台 SKU 对账用）
             d["code"] = r.pcode
-        du, factor = du_of.get(r.pid or 0, ("", 1.0))
-        d["qty"] += float(r.qb or 0.0) / (factor or 1.0)
+        d["qty"] += q_row
         if du and not d.get("unit"):
             d["unit"] = du
         # 来源：关联结算（商品资料）里设置了仓储方为「沛沛佳pop」时标「沛沛佳pop」；
@@ -1595,7 +1626,12 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         d["cogs"] += float(r.goods or 0.0)
 
     for r in owned_rows:
-        d = _bucket(r.pid, r.spec, bool(r.dr), "", r.shop or "", bool(r.rec), bool(r.br))
+        sku_c = ""
+        if use_price_split and r.oid_key:
+            got = order_sku_min.get((r.oid_key, r.pid))
+            if got is not None:
+                sku_c = got[1]
+        d = _bucket(r.pid, r.spec, bool(r.dr), "", r.shop or "", bool(r.rec), bool(r.br), sku_c)
         d[r.field] += float(r.amt or 0.0)
 
     # 分摊无归属的关联成本（按单内销售金额占比；金额为 0 时按销售行数平均）——
@@ -1605,15 +1641,15 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     # 原来每次 _spread 都要对同一单重新 sum 两遍，一单会被分摊 2~4 次（刷单 + 代收 + 无归属），
     # 相当于把整月销售行多扫了 3 遍。
     per_order_base: dict[int, list] = {}
-    for r in sale_rows:
+    for r, sku_c in zip(sale_rows, row_skus):
         lst = per_order.get(r.oid)
         amt_x = float(r.amt or 0.0)
         n_x = int(r.n or 0)
         if lst is None:
-            per_order[r.oid] = [r]
+            per_order[r.oid] = [(r, sku_c)]
             per_order_base[r.oid] = [amt_x, n_x]
         else:
-            lst.append(r)
+            lst.append((r, sku_c))
             base = per_order_base[r.oid]
             base[0] += amt_x
             base[1] += n_x
@@ -1625,9 +1661,9 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             return
         base = per_order_base.get(oid) or (0.0, 0)
         tot_amt, tot_n = base[0], base[1]
-        for x in rows_o:
+        for x, sku_c in rows_o:
             share = (float(x.amt or 0.0) / tot_amt) if tot_amt else ((int(x.n or 0) / tot_n) if tot_n else 0.0)
-            _bucket(x.pid, x.spec, bool(x.dr), "", x.shop or "", bool(x.rec), bool(x.br))[field] += float(amt or 0.0) * share
+            _bucket(x.pid, x.spec, bool(x.dr), "", x.shop or "", bool(x.rec), bool(x.br), sku_c)[field] += float(amt or 0.0) * share
 
     for r in unowned_rows:
         _spread(r.oid, r.field, float(r.amt or 0.0))
@@ -1766,6 +1802,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
                 "is_brush": bool(d.get("is_brush")),
                 # 店铺：只有对外成本表（多端商品按店铺拆行）会用，报表页不显示（默认全为空串）
                 "shop": d.get("shop") or "",
+                "sku_code": d.get("sku_code") or "",
                 "name": d["name"],
                 "category": cat_map.get(d["product_id"], ""),
                 # 商品编码：订单商品上一般填的是平台 SKU（京东为数字 skuId）
@@ -1813,9 +1850,10 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     #   多个非空规格（真有规格差异）→ 空规格单独成行，规格标为「未标注规格」，不丢数据。
     _by_pid: dict[tuple, list[dict]] = {}
     for r in product_rows:
-        # 多端商品按店铺拆行时，规格归一只能在同一个店铺与同一种出库方式内做，否则会把不同方式的行并回去
+        # 多端商品按店铺/价格档位拆行时，规格归一只能在同一个店铺、档位与同一种出库方式内做
         _by_pid.setdefault((r["product_id"], bool(r["is_dropship"]), r.get("shop") or "",
-                            bool(r.get("is_recovery")), bool(r.get("is_brush"))), []).append(r)
+                            bool(r.get("is_recovery")), bool(r.get("is_brush")),
+                            r.get("sku_code") or ""), []).append(r)
     _merged: list[dict] = []
     for _rows in _by_pid.values():
         _named = [r for r in _rows if (r["spec"] or "").strip()]
