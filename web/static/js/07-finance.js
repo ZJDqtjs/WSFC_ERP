@@ -1847,6 +1847,7 @@ function lastMonthRange() {
 }
 
 async function loadOtherExpensePage() {
+  if (typeof lgUpdateOtherExpWhBadge === "function") lgUpdateOtherExpWhBadge();
   if (!oeInited) {
     oeInited = true;
     if ($("oeDate") && !$("oeDate").value) $("oeDate").value = today();

@@ -455,6 +455,7 @@ def list_ledger(
     warehouse_key: str = "",  # 空=全部；hq=仅总部；某仓key=仅该仓
     nature: str = "",
     direction: str = "",
+    source: str = "",         # 空=全部；manual_ai=AI/手工/微信；auto_sync=业务单据同步；migrated=历史迁移
     keyword: str = "",
     limit: int = 300,
     db: Session = Depends(get_db_central),
@@ -475,6 +476,11 @@ def list_ledger(
         q = q.where(LedgerEntry.nature == nature)
     if direction in ("income", "expense"):
         q = q.where(LedgerEntry.direction == direction)
+    src = (source or "").strip()
+    if src == "manual_ai":
+        q = q.where(LedgerEntry.source.in_(["ai_chat", "manual", "wechat"]))
+    elif src:
+        q = q.where(LedgerEntry.source == src)
     rows = list(db.execute(q).scalars())
     kw = (keyword or "").strip().lower()
     if kw:

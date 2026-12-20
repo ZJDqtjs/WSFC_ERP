@@ -818,11 +818,12 @@
                 <div class="lg-hero-ico"><svg class="ic"><use href="#i-receipt"/></svg></div>
                 <div>
                   <h2>管理账中心 <span class="lg-badge lg-b-hq">公司总部 + 全部分仓</span></h2>
-                  <div class="lg-hero-sub">财务与库存彻底解耦 · AI 随手记防重入账 · 双轨月度利润表 · 京东物流 SKU 回冲 · 本地广告日表</div>
+                  <div class="lg-hero-sub">全公司日常记账 · 月度管理利润表 · 快递回冲 · 本地广告</div>
                 </div>
               </div>
               <div class="lg-hero-actions">
-                <button class="btn secondary sm" onclick="lgSwitchTab('profit')"><svg class="ic"><use href="#i-chart"/></svg> 看本月利润</button>
+                <button class="btn secondary sm" id="lgHeroOtherExpBtn" onclick="lgSwitchTab('otherexp')" title="只读查看当前分仓的历史及实时同步其他收支"><svg class="ic"><use href="#i-wallet"/></svg> 其他收支</button>
+                <button class="btn secondary sm" id="lgHeroProfitBtn" onclick="lgSwitchTab('profit')"><svg class="ic"><use href="#i-chart"/></svg> 看本月利润</button>
                 <button class="btn sm" onclick="lgOpenEntryModal()"><svg class="ic"><use href="#i-plus"/></svg> 手工记一笔</button>
               </div>
             </div>
@@ -830,8 +831,7 @@
               <button class="lg-tab active" data-tab="ai" onclick="lgSwitchTab('ai')"><svg class="ic"><use href="#i-ai"/></svg> AI 随手记</button>
               <button class="lg-tab" data-tab="profit" onclick="lgSwitchTab('profit')"><svg class="ic"><use href="#i-chart"/></svg> 月度管理利润表</button>
               <button class="lg-tab" data-tab="entries" onclick="lgSwitchTab('entries')"><svg class="ic"><use href="#i-list"/></svg> 公司台账明细</button>
-              <button class="lg-tab" data-tab="otherexp" onclick="lgSwitchTab('otherexp')"><svg class="ic"><use href="#i-wallet"/></svg> 其他收支(只读)</button>
-              <button class="lg-tab" data-tab="reconcile" onclick="lgSwitchTab('reconcile')"><svg class="ic"><use href="#i-truck"/></svg> 快递回冲 &amp; 盘点结转</button>
+              <button class="lg-tab" data-tab="reconcile" onclick="lgSwitchTab('reconcile')"><svg class="ic"><use href="#i-truck"/></svg> 快递账单回冲</button>
               <button class="lg-tab" data-tab="ads" onclick="lgSwitchTab('ads')"><svg class="ic"><use href="#i-activity"/></svg> 本地广告</button>
             </div>
           </div>
@@ -913,10 +913,10 @@
                 <button class="btn sm secondary" onclick="lgQuickMonth('lgProfitMonth', 0, lgLoadProfitStatement)">本月</button>
                 <button class="btn sm secondary" onclick="lgQuickMonth('lgProfitMonth', -1, lgLoadProfitStatement)">上月</button>
                 <div class="lg-bar-grow"></div>
-                <div class="lg-mode-seg" id="lgProfitModeSeg" role="tablist">
-                  <button type="button" class="lg-mode-btn active" data-mode="decoupled" onclick="lgSetProfitMode('decoupled')">解耦财务口径（推荐）</button>
-                  <button type="button" class="lg-mode-btn" data-mode="reconciled" onclick="lgSetProfitMode('reconciled')">旧版库存对冲口径</button>
-                </div>
+                <select id="lgProfitModeSel" class="lg-mode-sel" onchange="lgSetProfitMode(this.value)" title="利润表核算口径">
+                  <option value="decoupled" selected>财务实付口径（默认）</option>
+                  <option value="reconciled">旧版库存对冲口径</option>
+                </select>
                 <button class="btn sm" onclick="lgLoadProfitStatement()"><svg class="ic"><use href="#i-refresh"/></svg> 刷新核算</button>
               </div>
               <div class="lg-pills" id="lgProfitWhPills"></div>
@@ -936,11 +936,14 @@
                 </div>
                 <button class="btn sm secondary" id="lgEntryAllMonthBtn" onclick="lgToggleAllMonths()">全部月份</button>
                 <select id="lgEntryScope" onchange="lgLoadEntries()"></select>
+                <select id="lgEntrySource" onchange="lgLoadEntries()" title="按记录来源筛选">
+                  <option value="">全部来源</option>
+                  <option value="manual_ai">AI / 手工 / 微信记账</option>
+                  <option value="auto_sync">业务单据同步</option>
+                  <option value="migrated">历史迁移</option>
+                </select>
                 <select id="lgEntryNature" style="display:none;" onchange="lgLoadEntries()"></select>
-                <input id="lgEntryKw" type="text" placeholder="搜索类目 / 备注 / 关联商品 / 往来方…" oninput="lgDebouncedEntries()" style="min-width:220px;flex:1;max-width:320px;" />
-                <div class="lg-bar-grow"></div>
-                <button class="btn sm secondary" onclick="lgMigrateLegacy(true)"><svg class="ic"><use href="#i-refresh"/></svg> 预览/迁移旧收支</button>
-                <button class="btn sm" onclick="lgOpenEntryModal()"><svg class="ic"><use href="#i-plus"/></svg> 新增一笔</button>
+                <input id="lgEntryKw" type="text" placeholder="搜索类目 / 备注 / 关联商品 / 往来方…" oninput="lgDebouncedEntries()" style="min-width:220px;flex:1;max-width:340px;" />
               </div>
               <div class="lg-pills" id="lgEntryNaturePills"></div>
             </div>
@@ -950,16 +953,8 @@
             </div>
           </div>
 
-          <!-- Tab 3.5: 其他收支（只读查看，实时同步管理账新数据） -->
+          <!-- 辅助只读视图：其他收支（由右上角「其他收支」按钮进入） -->
           <div class="lg-panel" data-panel="otherexp" style="display:none;">
-            <div class="lg-banner info" style="margin-bottom:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
-              <span>📖 <strong>只读查看模式：</strong>已保留原有的「其他支出 / 其他收入 / 商品运卸费 / 按日·按月·按类型」统计视图，且<strong>管理账中心新增的记录会自动实时同步到这里</strong>。此页面不再提供记账，新增/修改请前往管理账中心。</span>
-              <div style="display:flex;gap:8px;flex-shrink:0;">
-                <button class="btn sm" onclick="lgSwitchTab('ai')"><svg class="ic"><use href="#i-ai"/></svg> 去 AI 随手记 →</button>
-                <button class="btn sm secondary" onclick="lgOpenEntryModal()"><svg class="ic"><use href="#i-plus"/></svg> 手工记一笔</button>
-              </div>
-            </div>
-
             <div class="page-subbar" style="margin-top:0;">
               <div class="seg" id="oeScopeSeg">
                 <button class="seg-item active" data-scope="expense" onclick="oeScope(this)">其他支出</button>
@@ -972,7 +967,7 @@
               </div>
               <span class="hint" id="oeScopeHint" style="display:none;"></span>
               <div class="grow"></div>
-              <span class="lg-badge lg-b-muted">仅查看 · 禁止从此处录账</span>
+              <span class="lg-badge lg-b-muted" id="oeWhReadonlyBadge">只读 · 当前分仓</span>
             </div>
 
             <div class="stat-grid" id="oeStats"></div>
@@ -1060,13 +1055,13 @@
               <div id="lgExpBox"></div>
             </div>
 
-            <div class="card">
-              <div class="card-head">
-                <div>
-                  <h3><svg class="ic"><use href="#i-sliders"/></svg> 月度盘点损益一键结转 <span class="lg-badge lg-b-muted" style="margin-left:6px;">可选 · 仅旧版库存口径使用</span></h3>
-                  <div class="hint" style="margin-top:2px;">财务解耦模式下不再强制要求盘点结转；可作为仓库日常损耗体检工具按需使用（仅结转「真实损耗/报废」与「鲜货日清盘亏」）</div>
-                </div>
-                <div style="display:flex;align-items:center;gap:8px;">
+            <details class="card lg-collapse-card" id="lgLossDetails" ontoggle="if(this.open) lgLoadStockLossPreview()">
+              <summary class="lg-collapse-sum">
+                <span><svg class="ic" style="vertical-align:-2px;margin-right:5px;"><use href="#i-sliders"/></svg>高级 / 旧口径兼容：月度盘点损益结转</span>
+                <span class="hint">解耦财务模式无需操作 · 按需展开做仓库损耗体检</span>
+              </summary>
+              <div style="margin-top:12px;">
+                <div class="lg-bar" style="margin-bottom:10px;">
                   <div class="lg-mstep">
                     <button type="button" title="上个月" onclick="lgStepMonth('lgLossMonth', -1, lgLoadStockLossPreview)">◀</button>
                     <input id="lgLossMonth" type="month" onchange="lgLoadStockLossPreview()" />
@@ -1074,9 +1069,9 @@
                   </div>
                   <button class="btn sm secondary" onclick="lgLoadStockLossPreview()"><svg class="ic"><use href="#i-refresh"/></svg> 刷新预览</button>
                 </div>
+                <div id="lgLossBox"><div class="hint">展开后加载盘点损益预览…</div></div>
               </div>
-              <div id="lgLossBox"></div>
-            </div>
+            </details>
           </div>
 
           <!-- Tab 5: 本地广告 -->

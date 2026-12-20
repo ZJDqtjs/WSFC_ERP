@@ -865,6 +865,30 @@ class TestFinanceRedesign(unittest.TestCase):
             for p in patches:
                 p.stop()
 
+    def test_list_ledger_source_filter(self):
+        """验证管理账列表按 source 筛选（manual_ai / auto_sync / migrated）返回准确。"""
+        from app.routers.ledger import list_ledger
+
+        class _U:
+            name = "boss"
+
+        with self.central_maker() as cdb:
+            cdb.add_all([
+                LedgerEntry(date="2026-12-10", direction="expense", nature="period_expense", category="电费", amount=100, scope_type="hq", warehouse_key="hq", source="ai_chat"),
+                LedgerEntry(date="2026-12-11", direction="expense", nature="period_expense", category="水费", amount=50, scope_type="hq", warehouse_key="hq", source="manual"),
+                LedgerEntry(date="2026-12-12", direction="expense", nature="goods_purchase", category="采货货款", amount=300, scope_type="warehouse", warehouse_key="wh01", source="auto_sync", sync_key="inbound:wh01:1"),
+                LedgerEntry(date="2026-12-13", direction="expense", nature="period_expense", category="旧费用", amount=80, scope_type="warehouse", warehouse_key="wh01", source="migrated"),
+            ])
+            cdb.commit()
+            r_all = list_ledger(month="2026-12", db=cdb, user=_U())
+            r_ma = list_ledger(month="2026-12", source="manual_ai", db=cdb, user=_U())
+            r_sync = list_ledger(month="2026-12", source="auto_sync", db=cdb, user=_U())
+            r_mig = list_ledger(month="2026-12", source="migrated", db=cdb, user=_U())
+            self.assertEqual(r_all["total_count"], 4)
+            self.assertEqual(r_ma["total_count"], 2)
+            self.assertEqual(r_sync["total_count"], 1)
+            self.assertEqual(r_mig["total_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
