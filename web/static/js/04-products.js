@@ -478,6 +478,10 @@ async function renderProducts() {
           : '<span class="badge income">代发</span> <span class="muted">不扣库存，只统计代发数量/成本</span>')
         : esc(p.spec || "");
       const isLabor = p.category === "人工";
+      const subConvTxt = p.product_type === "stock" && !isLabor ? formatSubConversionsSummary(p) : "";
+      const linkInfoFull = subConvTxt
+        ? (linkInfo ? `${linkInfo} · <span style="color:var(--primary,#2563eb);">换算：${esc(subConvTxt)}</span>` : `<span style="color:var(--primary,#2563eb);">换算：${esc(subConvTxt)}</span>`)
+        : linkInfo;
       const orderLabor = p.product_type === "order" ? (Number(p.labor_cost) || 0) : 0;
       const orderWl = p.product_type === "order" ? (Number(p.workload) || 0) : 0;
       // 订单商品：配置了人工打包或有工作量时直接展示工作量徽章；否则配了扣减方案标「经库存商品」
@@ -497,7 +501,7 @@ async function renderProducts() {
         <td class="cb-col"><input type="checkbox" value="${p.id}" ${prodSel.has(p.id) ? "checked" : ""} onchange="toggleSel('prod',${p.id},this.checked)" /></td>
         <td class="muted mono">${codeCellHtml(p)}</td>
         <td><b>${typeBadge} ${esc(p.name)}</b>${p.warehouse_party
-          ? ` <span class="badge adjust" title="仓储方：聚水潭导入按它区分同名商品">${esc(p.warehouse_party)}</span>` : ""}<div class="muted" style="font-size:12px;">${linkInfo}</div></td>
+          ? ` <span class="badge adjust" title="仓储方：聚水潭导入按它区分同名商品">${esc(p.warehouse_party)}</span>` : ""}<div class="muted" style="font-size:12px;">${linkInfoFull}</div></td>
         <td>${esc(p.category) ? `<span class="badge adjust">${esc(p.category)}</span>` : "—"}</td>
         <td class="muted" style="max-width:170px;">${esc(packs) || "—"}</td>
         <td class="num mono" title="${esc(refCostTitle(p))}">${refCostHtml(p)}</td>
@@ -716,6 +720,16 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
       </div>
     </div>
 
+    <div id="pSubConvBox" class="pm-section" style="display:${ptype === "stock" ? "" : "none"};">
+      <div class="pm-sec-head">
+        <h4>辅助 / 子单位换算 <button type="button" class="help-btn" data-help="配置本商品采购/票据里常见的其他单位与默认单位的换算关系（如 1 公斤 = 108 个、1 包 = 1600 张、1 件 = 4000 个）。配置后，AI 识图入库与手动入库会自动将数量和单价折算到默认单位，无需每次手改！">?</button></h4>
+        <button class="btn secondary sm" type="button" onclick="addSubConvRow()">＋ 添加换算单位</button>
+      </div>
+      <div id="subConvRows" style="display:flex;flex-direction:column;gap:6px;"></div>
+      <datalist id="subConvUnitList"></datalist>
+      <div class="muted" style="font-size:11.5px;margin-top:6px;">例如：自封袋按「个」记账但票据按「公斤」开，可配 <b>1 公斤 = 108 个</b>；吸水纸按「包」记账但票据按「张」开，可配 <b>1 包 = 1600 张</b>。</div>
+    </div>
+
     <div id="pMultiBox" class="pm-section" style="display:${ptype === "order" ? "" : "none"};">
       <div class="pm-grid-3">
         <div class="field pm-span-2">
@@ -775,6 +789,8 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
   ensureProductShops();                                   // 店铺名下拉候选（出库单里出现过的客户名）
   ensureProductWarehouses();                              // 仓储方下拉候选（同名商品按它区分渠道）
   if ($("pMultiBox")) $("pMultiBox").style.display = ptype === "order" ? "" : "none";
+  if ($("pSubConvBox")) $("pSubConvBox").style.display = ptype === "stock" ? "" : "none";
+  initSubConvRows(p, up0);                                // 辅助 / 子单位换算行回填
   updateProductPriceLabels(du0, f0, up0.base_unit);   // 价格字段标签/提示按默认单位显示
   updateUnitChangeBox(up0);                            // 跨类别换单位时显示「换算关系」输入框（初始=没换，隐藏）
   pFreeShipChanged();                                  // 包邮时快递公司下拉置灰（包邮就不计快递费）
@@ -891,6 +907,143 @@ function pUnitChanged() {
   if ($("pUnitCost")) $("pUnitCost").value = +(PM_COST_BASE * f).toFixed(6);
   updateProductPriceLabels(du, f, up.base_unit);
   updateUnitChangeBox(up);
+  refreshSubConvLabels(du);
+}
+/* ---------- 辅助 / 子单位换算（如 1公斤=108个、1包=1600张、1件=4000个） ---------- */
+function standardUnitKeysFor(p) {
+  const base = (p && p.base_unit) || "";
+  const du = (p && (p.default_unit || p.base_unit)) || "";
+  const std = new Set([base, du].filter(Boolean));
+  if (pUnitCat(base) === "weight") {
+    Object.keys(unitConversions("weight")).forEach((k) => std.add(k));
+  }
+  return std;
+}
+function extractCustomSubConvs(p) {
+  if (!p || !p.conversions) return [];
+  const du = p.default_unit || p.base_unit || "";
+  const fDu = Number((p.conversions || {})[du]) || 1;
+  const std = standardUnitKeysFor(p);
+  const out = [];
+  Object.entries(p.conversions || {}).forEach(([u, f]) => {
+    const nf = Number(f);
+    if (!u || !(nf > 0) || std.has(u)) return;
+    const rel = nf / fDu;   // 1 u = rel * du
+    if (rel >= 1 - 1e-9) {
+      out.push({ unit: u, dir: "to_def", ratio: +rel.toFixed(6) });
+    } else {
+      out.push({ unit: u, dir: "from_def", ratio: +(1 / rel).toFixed(6) });
+    }
+  });
+  return out;
+}
+function formatSubConversionsSummary(p) {
+  const du = (p && (p.default_unit || p.base_unit)) || "";
+  return extractCustomSubConvs(p).map((it) => (
+    it.dir === "to_def"
+      ? `1${it.unit}=${fmtNum(it.ratio)}${du}`
+      : `1${du}=${fmtNum(it.ratio)}${it.unit}`
+  )).join("、");
+}
+function subConvRowHtml(it, du) {
+  const dir = (it && it.dir) || "to_def";
+  const unit = (it && it.unit) || "";
+  const ratio = (it && it.ratio != null && it.ratio !== "") ? it.ratio : "";
+  const duEsc = esc(du || "个");
+  return `<div class="sub-conv-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+    <select class="sc-dir" onchange="subConvRowSync(this)" style="width:140px;">
+      <option value="to_def"${dir === "to_def" ? " selected" : ""}>大单位 → 默认单位</option>
+      <option value="from_def"${dir === "from_def" ? " selected" : ""}>默认单位 → 子单位</option>
+    </select>
+    <span class="sc-prefix muted" style="font-size:12.5px;">${dir === "to_def" ? "1" : `1 ${duEsc} =`}</span>
+    <input class="sc-unit" list="subConvUnitList" value="${esc(unit)}" placeholder="单位(如 公斤/张/件)" oninput="subConvRowSync(this)" style="width:125px;${dir === "to_def" ? "order:0;" : "order:2;"}" />
+    <span class="sc-mid muted" style="font-size:12.5px;${dir === "to_def" ? "order:1;" : "order:0;"}">${dir === "to_def" ? "=" : ""}</span>
+    <input class="sc-ratio" type="number" step="any" min="0" value="${ratio}" placeholder="换算数量" oninput="subConvRowSync(this)" style="width:100px;${dir === "to_def" ? "order:2;" : "order:1;"}" />
+    <span class="sc-suffix muted" style="font-size:12.5px;order:3;">${dir === "to_def" ? duEsc : ""}</span>
+    <span class="sc-preview muted" style="font-size:11.5px;order:4;margin-left:4px;"></span>
+    <button class="btn danger sm" type="button" style="order:5;margin-left:auto;" onclick="this.closest('.sub-conv-row').remove()">删</button>
+  </div>`;
+}
+function subConvRowSync(el) {
+  const row = el.closest(".sub-conv-row");
+  if (!row) return;
+  const du = ($("pUnit") && $("pUnit").value) || (PM_EDIT_P && (PM_EDIT_P.default_unit || PM_EDIT_P.base_unit)) || "个";
+  const dir = row.querySelector(".sc-dir").value;
+  const unitInp = row.querySelector(".sc-unit");
+  const ratioInp = row.querySelector(".sc-ratio");
+  const pre = row.querySelector(".sc-prefix");
+  const mid = row.querySelector(".sc-mid");
+  const suf = row.querySelector(".sc-suffix");
+  const prev = row.querySelector(".sc-preview");
+  if (dir === "to_def") {
+    pre.textContent = "1";
+    unitInp.style.order = "0";
+    mid.textContent = "=";
+    mid.style.order = "1";
+    ratioInp.style.order = "2";
+    suf.textContent = du;
+  } else {
+    pre.textContent = `1 ${du} =`;
+    mid.textContent = "";
+    mid.style.order = "0";
+    ratioInp.style.order = "1";
+    unitInp.style.order = "2";
+    suf.textContent = "";
+  }
+  const u = (unitInp.value || "").trim();
+  const r = parseFloat(ratioInp.value);
+  if (u && r > 0) {
+    prev.textContent = dir === "to_def"
+      ? `（AI 识别到「${u}」时 ×${fmtNum(r)} 折算为「${du}」）`
+      : `（AI 识别到「${u}」时 ÷${fmtNum(r)} 折算为「${du}」）`;
+  } else {
+    prev.textContent = "";
+  }
+}
+function initSubConvRows(p, up0) {
+  const dl = $("subConvUnitList");
+  if (dl) {
+    const names = [...new Set([...(UNITS || []).map((u) => u.name), "个", "包", "张", "袋", "盒", "箱", "件", "捆", "卷", "板", "公斤", "斤"])].filter(Boolean);
+    dl.innerHTML = names.map((n) => `<option value="${esc(n)}"></option>`).join("");
+  }
+  const box = $("subConvRows");
+  if (!box) return;
+  const du = (up0 && (up0.default_unit || up0.base_unit)) || "个";
+  const list = p ? extractCustomSubConvs(p) : [];
+  box.innerHTML = list.map((it) => subConvRowHtml(it, du)).join("");
+  box.querySelectorAll(".sub-conv-row").forEach((r) => subConvRowSync(r.querySelector(".sc-dir")));
+}
+function addSubConvRow() {
+  const box = $("subConvRows");
+  if (!box) return;
+  const du = ($("pUnit") && $("pUnit").value) || "个";
+  box.insertAdjacentHTML("beforeend", subConvRowHtml({ dir: "to_def", unit: "", ratio: "" }, du));
+  const last = box.querySelector(".sub-conv-row:last-child");
+  if (last) {
+    subConvRowSync(last.querySelector(".sc-dir"));
+    last.querySelector(".sc-unit")?.focus();
+  }
+}
+function refreshSubConvLabels(du) {
+  const box = $("subConvRows");
+  if (!box) return;
+  box.querySelectorAll(".sub-conv-row").forEach((r) => subConvRowSync(r.querySelector(".sc-dir")));
+}
+function mergeSubConversions(unitPayload) {
+  const convs = { ...(unitPayload.conversions || {}) };
+  const du = unitPayload.default_unit || unitPayload.base_unit || "";
+  const fDu = Number(convs[du]) || 1;
+  const box = $("subConvRows");
+  if (!box) return convs;
+  box.querySelectorAll(".sub-conv-row").forEach((row) => {
+    const dir = row.querySelector(".sc-dir")?.value || "to_def";
+    const u = (row.querySelector(".sc-unit")?.value || "").trim();
+    const r = parseFloat(row.querySelector(".sc-ratio")?.value);
+    if (!u || !(r > 0) || u === du || u === unitPayload.base_unit) return;
+    const factor = dir === "to_def" ? (fDu * r) : (fDu / r);
+    if (isFinite(factor) && factor > 0) convs[u] = +factor.toFixed(10);
+  });
+  return convs;
 }
 /* 由「默认单位」推出基础单位与换算表：
    - 订单商品固定「单」；
@@ -903,23 +1056,17 @@ function deriveUnitPayload(ptype, unit, prev) {
     payload = { base_unit: "单", default_unit: "单", conversions: { 单: 1 } };
   } else if (isWeightUnitName(unit)) {
     payload = { base_unit: "克", default_unit: unit, conversions: unitConversions("weight") };
-    // 编辑同为重量类的老商品时，保留它原有的其它重量单位（如导入产生的 g/kg），避免一编辑就少单位
+    // 仅保留标准重量别名（g/kg）；自定义辅助单位（如 1件=13公斤）由「辅助/子单位换算」列表统一维护
     if (prev && prev.base_unit === payload.base_unit) {
-      Object.entries(prev.conversions || {}).forEach(([u, f]) => {
-        if (!(u in payload.conversions) && Number(f) > 0) payload.conversions[u] = Number(f);
+      ["g", "kg"].forEach((u) => {
+        const f = Number((prev.conversions || {})[u]);
+        if (!(u in payload.conversions) && f > 0) payload.conversions[u] = f;
       });
     }
   } else {
     const keepOldBase = prev && prev.base_unit && pUnitCat(prev.base_unit) === "count";
     const base = keepOldBase ? prev.base_unit : unit;
     const convs = { [base]: 1, [unit]: 1 };
-    // 仅保留用户明确配过的非 1 换算关系（如 1 箱 = 12 个），不沿用历史被批量塞进来的 1:1 脏单位
-    if (keepOldBase) {
-      Object.entries(prev.conversions || {}).forEach(([u, f]) => {
-        const nf = Number(f);
-        if (!(u in convs) && nf > 0 && Math.abs(nf - 1) > 1e-6) convs[u] = nf;
-      });
-    }
     payload = { base_unit: base, default_unit: unit, conversions: convs };
   }
   if (!(unit in payload.conversions)) payload.conversions[unit] = 1;   // 兜底：单位表没加载时也要能存
@@ -931,6 +1078,7 @@ function pTypeChanged() {
   // 多端商品（多店铺多编码）只对订单商品有意义（平台 SKU 是卖出商品的编码）
   if ($("pMultiBox")) $("pMultiBox").style.display = t === "order" ? "" : "none";
   if ($("pLaborCostBox")) $("pLaborCostBox").style.display = t === "order" ? "" : "none";
+  if ($("pSubConvBox")) $("pSubConvBox").style.display = t === "stock" ? "" : "none";
   initProductUnitSelect(t, $("pUnit").value);
   // 切换类型会改变默认单位（订单商品固定「单」），必须同步换算系数与价格标签，
   // 否则 PM_UNIT_F 还停留在旧单位（如 斤=500），保存时售价/参考成本会被按旧单位折回基础单位（除以 500）。
@@ -1153,7 +1301,7 @@ function collectProductPayload(opts) {
     // 跨类别换单位（个↔克）时的换算关系：1 旧基础单位 = N 新基础单位；没换/无历史数据时留空
     unit_change_ratio: parseFloat($("pUnitRatio") ? $("pUnitRatio").value : "") || null,
     weight_kg: +($("pWeightKg").value || 0),
-    conversions: unitPayload.conversions,
+    conversions: ptype === "stock" ? mergeSubConversions(unitPayload) : unitPayload.conversions,
     pack_items: collectPacks(),
     pack_fee: +$("pPackFee").value || 0,
     labor_cost: ptype === "order" ? (+($("pLaborCost")?.value || 0)) : 0,

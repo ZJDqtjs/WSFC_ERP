@@ -1197,23 +1197,33 @@ def _normalize_line(db: Session, p: Product | None, line: dict, op_type: str, au
     out["category"] = _product_category(p) or category
     out["hint"] = f"已匹配「{p.name}」（{AI_CATEGORY_LABELS.get(out['category'], p.product_type)}）" + ("，🆕 自动新增" if auto_created else "")
 
-    # 换算到默认展示单位：数量与单价都折算到 1 个默认单位
+    # 换算到默认展示单位：数量与单价都折算到 1 个默认单位（金额守恒，单价保留 6 位防分厘误差）
+    auto_converted_from = ""
     if u and u in conv and du in conv and conv.get(u):
         qty_default = qty * conv[u] / conv[du]
         out["quantity"] = round(qty_default, 4)
         out["unit"] = du
         if price:
-            out["unit_price"] = round(price * conv[du] / conv[u], 4)
+            out["unit_price"] = round(price * conv[du] / conv[u], 6)
+        if not _same_unit(u, du):
+            auto_converted_from = u
     else:
-        # 换算表没有该单位：尝试 斤<->公斤 兜底
-        if u == "斤" and "公斤" in conv:
-            out["quantity"] = round(qty * 0.5, 4)
-            out["unit"] = "公斤"
+        # 换算表没有该单位：尝试 斤<->公斤 兜底（若商品配了「公斤」换算，例如自封袋 1公斤=108个，则连带折算到默认单位）
+        if u == "斤" and "公斤" in conv and du in conv and conv.get("公斤"):
+            f_jin = float(conv["公斤"]) * 0.5
+            out["quantity"] = round(qty * f_jin / conv[du], 4)
+            out["unit"] = du
             if price:
-                out["unit_price"] = round(price * 2, 4)
-        elif u in ("公斤", "千克") and "公斤" in conv:
-            out["quantity"] = round(qty, 4)
-            out["unit"] = "公斤"
+                out["unit_price"] = round(price * conv[du] / f_jin, 6)
+            if not _same_unit(u, du):
+                auto_converted_from = u
+        elif u in ("公斤", "千克") and "公斤" in conv and du in conv and conv.get("公斤"):
+            out["quantity"] = round(qty * conv["公斤"] / conv[du], 4)
+            out["unit"] = du
+            if price:
+                out["unit_price"] = round(price * conv[du] / conv["公斤"], 6)
+            if not _same_unit(u, du):
+                auto_converted_from = u
         elif not u:
             out["unit"] = du if du else unit
         else:
@@ -1225,12 +1235,16 @@ def _normalize_line(db: Session, p: Product | None, line: dict, op_type: str, au
     if tgt != out["unit"] and (not conv or tgt in conv):
         out["unit"] = tgt
 
-    # 单位冲突检测：识别原始单位 与 商品库存/展示单位 不一致时，提示用户确认换算
-    # 注意：千克/公斤 是同一单位，不可当冲突报（否则票据里的「千克」会全行刷告警）。
+    # 单位换算说明 / 冲突检测：
+    # - 已按商品「辅助/子单位换算」成功折算 → 给出清晰换算提示，不报红色冲突；
+    # - 未配置该单位换算（无法自动换算） → 标 unit_conflict=True 强提醒核对或去商品资料补充子单位换算。
     raw_unit = _norm_unit(unit, conv) or (unit or "")  # 归一化后的识别单位
     stored_unit = du or p.base_unit
-    if (
-        out["unit"]                       # 已换算出的目标单位
+    if auto_converted_from:
+        out["unit_converted"] = True
+        out["hint"] += f"；已按换算自动折算：{qty:g}{auto_converted_from} → {out['quantity']:g}{out['unit']}"
+    elif (
+        out["unit"]
         and raw_unit
         and stored_unit
         and not _same_unit(raw_unit, stored_unit)
@@ -1239,8 +1253,8 @@ def _normalize_line(db: Session, p: Product | None, line: dict, op_type: str, au
     ):
         out["unit_conflict"] = True
         out["unit_conflict_msg"] = (
-            f"识别单位为「{raw_unit}」，商品「{p.name}」当前按「{stored_unit}」记录，"
-            f"已换算为「{out['unit']}」，请核对数量与单位"
+            f"识别单位为「{raw_unit}」，商品「{p.name}」当前按「{stored_unit}」记录且未配置「{raw_unit}」的换算关系，"
+            f"请核对数量与单价（可在商品资料的「辅助/子单位换算」中配置）"
         )
         out["hint"] += f"；⚠ {out['unit_conflict_msg']}"
 

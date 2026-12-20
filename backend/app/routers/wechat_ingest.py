@@ -376,7 +376,12 @@ def _run_wechat_ai_tool(name: str, args_json: str, warehouses: list[dict], budge
                 ).scalars().all()
                 if prods:
                     out[f"{wk}({wh_map[wk]})"] = [
-                        {"id": p.id, "name": p.name, "unit": p.default_unit or p.base_unit}
+                        {
+                            "id": p.id,
+                            "name": p.name,
+                            "unit": p.default_unit or p.base_unit,
+                            **({"conversions": p.conversions} if len(p.conversions or {}) > 1 else {}),
+                        }
                         for p in prods[:80]
                     ]
             finally:
