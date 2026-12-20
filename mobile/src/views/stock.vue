@@ -160,7 +160,7 @@
         <!-- 分页：明细与图表分开取，翻页不影响图表口径 -->
         <div class="mv-pager">
           <div class="muted">
-            第 {{ mvTotal ? mvOffset + 1 : 0 }}–{{ Math.min(mvOffset + mvSize, mvTotal) }} 条，共 {{ mvTotal }} 条{{ mvMerged ? '（出库已合并）' : '' }}
+            第 {{ mvTotal ? mvOffset + 1 : 0 }}–{{ Math.min(mvOffset + mvSize, mvTotal) }} 条，共 {{ mvTotal }} 条{{ mvMerged ? '（出库已合并）' : '' }}<template v-if="mvRange"> · 实际范围 {{ mvRange }}</template>
           </div>
           <div v-if="mvTruncated" class="mv-warn">区间内流水过多，本次只处理了最新的一部分，请缩小时间范围</div>
           <div class="row" style="gap:6px;margin-top:6px;align-items:center;flex-wrap:wrap;">
@@ -287,7 +287,7 @@ import api from '../api'
 import ProductPicker from '../components/ProductPicker.vue'
 import OperatorField from '../components/OperatorField.vue'
 import AttachmentField from '../components/AttachmentField.vue'
-import { fmtMoney, fmtNum, fmtSign, fmtStock, num, unitFactor, defaultUnit, moveTypeLabel, todayStr, shrink } from '../utils/format'
+import { fmtMoney, fmtNum, fmtSign, fmtStock, num, unitFactor, defaultUnit, moveTypeLabel, todayStr, daysAgoStr, shrink } from '../utils/format'
 import { splitSearchKeywords, prodCatsOf, searchHit } from '../utils/search'
 import { userName, ensureUserName } from '../utils/user'
 
@@ -313,7 +313,9 @@ const adjList = ref([])
 const adjKw = ref('')
 const adjFilter = reactive({ product_id: '', from: '', to: '' })
 const mvList = ref([])
-const mvFilter = reactive({ product_id: '', from: '', to: '', keyword: '', mergeOut: true })
+// 默认最近 7 天：wh01 有 42 万条流水，不传日期会整表扫（2026-12-20 整站 504 的元凶）；
+// 后端也会兜底（不传日期按近 7 天、最长 62 天、单次最多处理 6 万条）
+const mvFilter = reactive({ product_id: '', from: daysAgoStr(6), to: todayStr(), keyword: '', mergeOut: true })
 /* 流水分页：「合并出库 → 关键字筛选 → 排序 → 切片」都在后端做，前端只记页码，
    否则「合计出库 N 单」会随翻页变化（同一批出库在不同页显示成不同单数）。 */
 const MV_SIZES = [50, 100, 200, 500]
@@ -323,6 +325,8 @@ const mvTotal = ref(0)
 const mvOffset = ref(0)
 const mvMerged = ref(false)
 const mvTruncated = ref(false)
+// 后端实际生效的日期区间（没传日期或区间过大时后端会自动收紧，回显给用户看）
+const mvRange = ref('')
 const mvPages = computed(() => Math.max(1, Math.ceil(mvTotal.value / mvSize.value)))
 /* 库存变动柱状图：走聚合接口，口径只含真实库存进出，且不受分页影响 */
 const mvChart = ref([])
@@ -543,6 +547,7 @@ async function loadMovements() {
     mvOffset.value = res.offset || 0
     mvMerged.value = !!res.merged
     mvTruncated.value = !!res.truncated
+    mvRange.value = res.date_from && res.date_to ? `${res.date_from} ~ ${res.date_to}` : ''
     mvChart.value = (chart.series || []).filter((s) => (num(s.total_in) + num(s.total_out)) > 0)
   } catch (e) { showToast(e.message || '加载失败') }
   refreshing.value = false

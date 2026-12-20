@@ -30,9 +30,11 @@ router = APIRouter(prefix="/api/outbounds", tags=["outbound"])
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
-# 无日期筛选（列表页「全部」）时的兜底上限。出库单已 3.3 万单 / 13 万明细，
-# 整表一次性序列化实测 ~73MB、22 秒，会把 1.6G 小机器拖进 swap 并让整站 502，
-# 所以只回最近 OUTBOUND_LIST_CAP 单；更早的记录必须带日期区间查。
+# 列表接口的硬上限：无论带不带日期/批次筛选，一次最多只回最近 OUTBOUND_LIST_CAP 单。
+# 出库单已 12.8 万单 / 45 万明细（wh01），30 天就有 5 万+ 单：
+#   - 不带筛选整表序列化 ~73MB、22 秒，会把 1.6G 小机器拖进 swap 并让整站 502；
+#   - 只给「无筛选」兜底也没用——移动端默认查 30 天，照样 504（2026-12-20 事故）。
+# 所以统一按 id 倒序截断，更早的记录请缩小日期区间再查。
 OUTBOUND_LIST_CAP = 3000
 
 
@@ -501,17 +503,20 @@ def preview(data: PreviewIn, db: Session = Depends(get_db), user: User = Depends
 
 @router.get("")
 def list_outbounds(date_from: str = "", date_to: str = "", g: str = "", db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    # _to_dict 遍历 o.lines 与 l.product，selectinload 一次性预载避免 N+1
-    q = select(Outbound).options(selectinload(Outbound.lines).selectinload(OutboundLine.product)).order_by(Outbound.id.desc())
+    # _to_dict 遍历 o.lines 与 l.product，selectinload 一次性预载避免 N+1。
+    # 任何筛选组合都硬截断在 OUTBOUND_LIST_CAP（见常量注释），前端据「返回条数 == 上限」提示已截断。
+    q = (
+        select(Outbound)
+        .options(selectinload(Outbound.lines).selectinload(OutboundLine.product))
+        .order_by(Outbound.id.desc())
+        .limit(OUTBOUND_LIST_CAP)
+    )
     if date_from:
         q = q.where(Outbound.date >= date_from)
     if date_to:
         q = q.where(Outbound.date <= date_to)
     if g:
         q = q.where(Outbound.import_group.in_([x for x in g.split(",") if x]))
-    if not date_from and not date_to and not g:
-        # 无任何条件 = 列表页点了「全部」：只给最近 N 单，避免整表加载拖垮服务
-        q = q.limit(OUTBOUND_LIST_CAP)
     return [_to_dict(o) for o in db.execute(q).scalars()]
 
 

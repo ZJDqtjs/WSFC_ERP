@@ -211,7 +211,7 @@ const batchState = {
           <van-field v-model="filter.to" type="date" style="max-width:132px;background:var(--m-bg-soft);border-radius:6px;padding:6px 10px;" />
           <van-button size="small" type="primary" @click="loadList">筛选</van-button>
           <van-button size="small" plain @click="quick(0)">今天</van-button>
-          <van-button size="small" plain @click="quick(7)">近7天</van-button>
+          <van-button size="small" plain @click="quick(1)">昨天</van-button>
           <van-button size="small" plain @click="quick(null)">全部</van-button>
         </div>
         <van-field v-model="kw" placeholder="筛选单号 / 客户 / #分类" style="background:var(--m-bg-soft);border-radius:6px;margin-top:8px;" />
@@ -1470,8 +1470,9 @@ function onPackUnitSelect(a) {
 /* ---------- 记录列表 ---------- */
 const list = ref([])
 const kw = ref('')
-// 默认最近 30 天：出库单已有 3 万+，不带日期会整表拉取（响应 70MB+，后端会被拖死）
-const filter = reactive({ from: daysAgoStr(29), to: todayStr() })
+// 默认今天：wh01 出库单已 12.8 万张（近 30 天 5.2 万张），30 天区间后端要序列化几万单，
+// 移动端直接 504 并把整站拖垮（2026-12-20）；后端也有 3000 单硬上限兜底
+const filter = reactive({ from: todayStr(), to: todayStr() })
 const capped = ref(false)
 const selectedIds = ref([])
 const detailId = ref(null)
@@ -1536,8 +1537,8 @@ async function loadList() {
     if (filter.from) q.push(`date_from=${filter.from}`)
     if (filter.to) q.push(`date_to=${filter.to}`)
     list.value = await api('/api/outbounds' + (q.length ? '?' + q.join('&') : ''))
-    // 后端对「全部」有兜底上限（OUTBOUND_LIST_CAP=3000），触顶时提示一下
-    capped.value = !q.length && list.value.length >= 3000
+    // 后端对任何筛选都硬截断在 OUTBOUND_LIST_CAP=3000 单，触顶时提示一下
+    capped.value = list.value.length >= 3000
     selectedIds.value = selectedIds.value.filter((id) => list.value.some((r) => r.id === id))
   } catch (e) { showToast(e.message || '加载失败') }
   refreshing.value = false

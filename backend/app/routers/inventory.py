@@ -52,8 +52,15 @@ def _parse_rel(s: str, what: str) -> float:
 # 等于 96% 的流水静默看不到（越早的日期越缺，且没有任何提示），所以改成显式分页。
 MV_DEFAULT_PAGE = 100
 MV_MAX_PAGE = 1000
-# 单次最多从库里取多少条来处理（极端区间兜底，防止把内存吃光）；触顶会在响应里标 truncated
-MV_FETCH_CAP = 200_000
+# 单次最多从库里取多少条来处理（极端区间兜底，防止把内存吃光）；触顶会在响应里标 truncated。
+# 从 20 万降到 6 万：wh01 已有 42 万条流水，移动端「库存流水」页不传日期时整表扫 20 万条
+# 会吃掉几百 MB 内存并把 1.6G 小机器拖进 swap（2026-12-20 整站 504/499 的直接元凶）。
+MV_FETCH_CAP = 60_000
+# 日期保护：
+# 不传日期默认只看最近 MV_DEFAULT_DAYS 天；区间超过 MV_MAX_DAYS 天时自动收紧到最近这么多天。
+# 默认 7 天而不是 30 天：wh01 近 30 天有 18 万条流水，7 天约 4 万条，正好落在 MV_FETCH_CAP 内。
+MV_DEFAULT_DAYS = 7
+MV_MAX_DAYS = 62
 MV_SORT_KEYS = ("date", "product_name", "move_type", "quantity_base", "amount", "operator")
 
 
@@ -163,19 +170,29 @@ def list_movements(
     if sort not in MV_SORT_KEYS:
         sort = "date"
 
-    # 遍历使用 m.product，selectinload 预载避免每行一条懒加载查询
+    # 日期兜底：空日期 = 最近 MV_DEFAULT_DAYS 天；区间过大收紧到最近 MV_MAX_DAYS 天
+    try:
+        end = date.fromisoformat(date_to) if date_to else date.today()
+        start = date.fromisoformat(date_from) if date_from else end - timedelta(days=MV_DEFAULT_DAYS - 1)
+    except ValueError:
+        raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+    if start > end:
+        start = end
+    if (end - start).days + 1 > MV_MAX_DAYS:
+        start = end - timedelta(days=MV_MAX_DAYS - 1)
+
+    # 遍历使用 m.product，selectinload 预载避免每行一条懒加载查询。
+    # 排序按「日期倒序、同一天 id 倒序」→ 正好顺着 ix_stock_movements_date 索引倒扫，
+    # 触到 MV_FETCH_CAP 时留下的也是最新的流水（先按 id 倒序会退化成整表 SCAN，单日也要 3 秒）。
     q = (
         select(StockMovement)
         .options(selectinload(StockMovement.product))
-        .order_by(StockMovement.id.desc())
+        .where(StockMovement.date >= start.isoformat(), StockMovement.date <= end.isoformat())
+        .order_by(StockMovement.date.desc(), StockMovement.id.desc())
         .limit(MV_FETCH_CAP)
     )
     if product_id:
         q = q.where(StockMovement.product_id == product_id)
-    if date_from:
-        q = q.where(StockMovement.date >= date_from)
-    if date_to:
-        q = q.where(StockMovement.date <= date_to)
 
     rows = []
     for m in db.execute(q).scalars():
@@ -234,6 +251,9 @@ def list_movements(
         "sort": sort,
         "dir": "asc" if dir == "asc" else "desc",
         "truncated": truncated,
+        # 实际生效的日期区间（没传日期 / 区间过大时会自动收紧），前端用来提示用户
+        "date_from": start.isoformat(),
+        "date_to": end.isoformat(),
         "rows": page,
     }
 
@@ -259,7 +279,7 @@ UNIT_DISPLAY: dict[str, tuple[str, float]] = {
 # 不是库存数量。人工工作量已由 move_type 排除，这里再挡掉其它残留：
 # 例如 wh01 的「墨西哥葫芦8个」（订单商品）把自己写进了随货包材，每次出库都记一笔 -1 单。
 CHART_EXCLUDE_UNITS = ("单",)
-CHART_DEFAULT_DAYS = 30
+CHART_DEFAULT_DAYS = 7   # 与 /movements 的 MV_DEFAULT_DAYS 对齐：不传日期时列表与图表同一区间
 CHART_MAX_DAYS = 62
 
 
