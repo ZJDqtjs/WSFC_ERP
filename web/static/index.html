@@ -239,6 +239,7 @@
             <div class="seg eva-subseg" id="evaSubSeg">
               <button class="seg-item active" data-tab="ai" onclick="evaTab('ai')">识别队列<span class="badge" id="evaTabAiQ"></span></button>
               <button class="seg-item" data-tab="in" onclick="evaTab('in')">入库<span class="badge" id="evaTabIn"></span></button>
+              <button class="seg-item" data-tab="auto" onclick="evaTab('auto')">AI 自动入库<span class="badge" id="evaTabAuto"></span></button>
               <button class="seg-item" data-tab="out" onclick="evaTab('out')">出库<span class="badge" id="evaTabOut"></span></button>
               <button class="seg-item" data-tab="st" onclick="evaTab('st')">盘点<span class="badge" id="evaTabSt"></span></button>
               <button class="seg-item" data-tab="exp" onclick="evaTab('exp')">其他收支<span class="badge" id="evaTabExp"></span></button>
@@ -262,6 +263,7 @@
                   <button type="button" class="help-btn" data-help="后台逐条识别队列（票据图片约 1~2 分钟/张）。识别成功后自动归入入库/出库/盘点待办，点击任务可核对修改。">?</button>
                 </h3>
                 <div class="grow"></div>
+                <button class="btn sm ghost" onclick="openAutoReviewConfigModal()">⚙ 专家团设置</button>
                 <button class="btn sm secondary" onclick="evaRunQueue()"><svg class="ic"><use href="#i-ai"/></svg> 继续识别</button>
               </div>
               <div class="inline-live" id="evaLiveCard" style="display:none;">
@@ -285,6 +287,24 @@
                 <button class="btn green" onclick="evaSubmitChecked('inbound')"><svg class="ic"><use href="#i-check"/></svg> 批量提交入库</button>
               </div>
               <div id="evaInList"></div>
+            </div>
+
+            <div class="card eva-panel" id="evaPanelAuto" style="display:none;">
+              <div class="card-head">
+                <h3>
+                  <svg class="ic"><use href="#i-check"/></svg> AI 专家团自动入库留痕
+                  <button type="button" class="help-btn" data-help="多轮独立识别一致且 3 位评审专家全票无异议时自动入库；每笔保留完整多轮对比与专家意见，随时可一键「驳回重判」撤回入库单。">?</button>
+                </h3>
+                <div class="grow"></div>
+                <div class="seg" id="aiRevStatusSeg" style="margin:0;">
+                  <button class="seg-item active" data-status="auto_confirmed" onclick="aiRevFilterStatus('auto_confirmed')">自动入库</button>
+                  <button class="seg-item" data-status="rejected" onclick="aiRevFilterStatus('rejected')">已驳回</button>
+                  <button class="seg-item" data-status="all" onclick="aiRevFilterStatus('all')">全部留痕</button>
+                </div>
+                <button class="btn sm ghost" onclick="openAutoReviewConfigModal()">⚙ 专家团设置</button>
+                <button class="btn sm secondary" onclick="loadAiReviews(true)"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
+              </div>
+              <div id="evaAutoList"></div>
             </div>
 
             <div class="card eva-panel" id="evaPanelOut" style="display:none;">
@@ -351,9 +371,11 @@
               <div class="grow"></div>
               <div class="seg" id="wxStatusSeg" style="margin:0;">
                 <button class="seg-item active" data-status="pending" onclick="wxFilterStatus('pending')">待处理</button>
+                <button class="seg-item" data-status="auto_confirmed" onclick="wxFilterStatus('auto_confirmed')">AI 自动入库</button>
                 <button class="seg-item" data-status="confirmed" onclick="wxFilterStatus('confirmed')">已入库</button>
                 <button class="seg-item" data-status="ignored" onclick="wxFilterStatus('ignored')">已忽略</button>
               </div>
+              <button class="btn sm ghost" onclick="openAutoReviewConfigModal()">⚙ 专家团设置</button>
               <button class="btn sm secondary" onclick="refreshWxTodos(true)"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
             </div>
             <div id="evaWxList"></div>

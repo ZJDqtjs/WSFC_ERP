@@ -572,10 +572,15 @@ _EXTRA_COLUMNS = {
         ("cost_locked", "BOOLEAN DEFAULT 0"),
         ("adjust_reason", "VARCHAR(24) DEFAULT ''"),
     ),
-    # 微信群待办：支持入库 / 财务台账 / 混合待办
+    # 微信群待办：支持入库 / 财务台账 / 混合待办 + 多轮评审自动入库留痕与驳回重判
     "wechat_todos": (
         ("todo_kind", "VARCHAR(16) DEFAULT 'inbound'"),
         ("confirmed_ledger_ids", "VARCHAR(255) DEFAULT ''"),
+        ("auto_approved", "BOOLEAN DEFAULT 0"),
+        ("review_json", "TEXT DEFAULT ''"),
+        ("rejected_by", "VARCHAR(32) DEFAULT ''"),
+        ("rejected_at", "DATETIME"),
+        ("reject_reason", "VARCHAR(500) DEFAULT ''"),
     ),
     # 京东物流月结账单：支持同月多主体/多科目并存（结算单号幂等 + 采购单号/费用类型/寄件人）
     "express_bill_batches": (

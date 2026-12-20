@@ -1,5 +1,6 @@
 /* ==================== 微信群自动入库待办（按天切换 + 类微信分栏审核工作台） ==================== */
 let WX_PENDING_N = 0;
+let WX_AUTO_N = 0;
 let WX_PENDING_LIST = [];
 let WX_TODOS = [];
 let WX_WAREHOUSES = [];
@@ -99,6 +100,7 @@ async function refreshWxTodos(forceRender, silent) {
     const d = await api(`/api/wechat/todos?status=${encodeURIComponent(WX_STATUS_FILTER)}&limit=80`);
     WX_LOADED = true;
     WX_PENDING_N = Number(d.pending_count || 0);
+    WX_AUTO_N = Number(d.auto_confirmed_count || 0);
     WX_TODOS = Array.isArray(d.todos) ? d.todos : [];
     WX_WAREHOUSES = Array.isArray(d.warehouses) ? d.warehouses : [];
     WX_BATCHES = Array.isArray(d.recent_batches) ? d.recent_batches : [];
@@ -437,11 +439,14 @@ async function renderWxTodos() {
 
   const pendSeg = document.querySelector('#wxStatusSeg [data-status="pending"]');
   if (pendSeg) pendSeg.innerHTML = `待处理${WX_PENDING_N ? `<span class="wx-count">${WX_PENDING_N}</span>` : ""}`;
+  const autoSeg = document.querySelector('#wxStatusSeg [data-status="auto_confirmed"]');
+  if (autoSeg) autoSeg.innerHTML = `AI 自动入库${WX_AUTO_N ? `<span class="wx-count" style="background:#dcfce7;color:#166534;">${WX_AUTO_N}</span>` : ""}`;
 
   if (!WX_TODOS.length) {
     const emptyMap = {
       pending: ["🎉", "全部审核完啦", "群里出现送货 / 到货 / 票据信息后，会自动识别并出现在这里。"],
-      confirmed: ["📦", "暂无已入库记录", "确认入库的待办会归档在这里。"],
+      auto_confirmed: ["🤖", "暂无 AI 自动入库记录", "多轮独立识别一致且专家团全票无异议的入库单会自动入库并留痕在这里，随时可驳回重判。"],
+      confirmed: ["📦", "暂无已入库记录", "人工确认入库的待办会归档在这里。"],
       ignored: ["🗂️", "暂无已忽略记录", "被忽略的待办可在这里恢复。"],
     };
     const e = emptyMap[WX_STATUS_FILTER] || ["📭", "暂无记录", ""];
@@ -536,7 +541,8 @@ async function renderWxTodos() {
       batchBox.innerHTML = `<div class="muted">暂无推送记录</div>`;
     } else {
       const stMap = {
-        todo_created: '<span class="wx-pill ok">已建待办</span>',
+        auto_confirmed: '<span class="wx-pill ok">AI自动入库</span>',
+        todo_created: '<span class="wx-pill info">已建待办</span>',
         ignored: '<span class="wx-pill">已忽略</span>',
         processing: '<span class="wx-pill info">识别中</span>',
         queued: '<span class="wx-pill info">排队中</span>',
@@ -563,7 +569,7 @@ function wxRenderDetail(t, prods) {
   const d = t.draft || {};
   const lines = Array.isArray(d.lines) ? d.lines : [];
   const atts = Array.isArray(t.attachments) ? t.attachments : [];
-  const readonly = t.status === "confirmed";
+  const readonly = t.status === "confirmed" || t.status === "auto_confirmed";
   const dis = readonly ? "disabled" : "";
   const dateVal = d.date || new Date().toISOString().slice(0, 10);
   const whName = t.warehouse_name || t.warehouse_key || "所选分仓";
@@ -606,8 +612,15 @@ function wxRenderDetail(t, prods) {
       </div>
     </details>`;
 
+  const reviewHtml = (t.review && typeof renderExpertReviewHtml === "function")
+    ? renderExpertReviewHtml(t.review, { collapsible: true, openByDefault: true }) : "";
+
+  const hasInboundIds = (t.confirmed_inbound_ids || []).length > 0;
   const footer = readonly
-    ? `<span class="wx-pill ok">✓ 已确认入库 · 单号 ${(t.confirmed_inbound_ids || []).join(", ")} · ${esc(t.confirmed_by || "")} · ${esc(t.confirmed_at || "")}</span>`
+    ? `
+      <span class="wx-pill ok">${t.status === "auto_confirmed" ? "✅ AI 专家团自动入库" : "✓ 人工确认入库"} · 单号 #${(t.confirmed_inbound_ids || []).join(", #")} · ${esc(t.confirmed_by || "")} · ${esc((t.confirmed_at || "").replace("T", " "))}</span>
+      <div class="grow"></div>
+      ${hasInboundIds ? `<button class="btn ${t.status === "auto_confirmed" ? "danger" : "secondary"}" onclick="wxOpenRejectModal(${t.id})">↩ 驳回重判</button>` : ""}`
     : `
       <div class="wx-foot-sum" id="wxFootSum"></div>
       <div class="grow"></div>
@@ -623,6 +636,7 @@ function wxRenderDetail(t, prods) {
   return `
     <div class="wx-split">
       <div class="wx-pane-src">
+        ${reviewHtml}
         ${wxChatHtml(t)}
         ${attHtml}
         ${aiNoteHtml}
@@ -789,6 +803,57 @@ async function wxRetryBatch(batchId) {
     setTimeout(() => refreshWxTodos(true), 4000);
   } catch (e) {
     toast("重试失败：" + e.message);
+  }
+}
+
+function wxOpenRejectModal(todoId) {
+  const t = WX_TODOS.find((x) => x.id === Number(todoId));
+  if (!t) return;
+  const ids = (t.confirmed_inbound_ids || []).join(", #");
+  openModal(`
+    <h3>↩ 驳回重判：${esc(t.title || t.group_name || "微信待办")} <button class="close" onclick="closeModal()">✕</button></h3>
+    <div class="alert warn" style="margin-bottom:10px;">
+      驳回将自动<b>撤回本次生成的入库单</b>（#${esc(ids)}，同步回滚【${esc(t.warehouse_name || t.warehouse_key)}】库存、FIFO 成本与管理账），保留完整的多轮识别、专家评审与驳回留痕，并退回「待处理」由你终审。
+    </div>
+    <div class="field">
+      <label>驳回原因 / 纠错意见（可选；填别名或装箱换算规则会自动写入 AI 记忆）</label>
+      <textarea id="wxRejReason" rows="2" placeholder="例如：1板邮政6号箱是100个；或 应该归属奥斯迪仓；或 付款状态应为待付款"></textarea>
+    </div>
+    <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin:8px 0;">
+      <input type="checkbox" id="wxRejReRun" checked /> 撤回后立即按上述意见重新识别（重判后停在待处理，不再自动入库）
+    </label>
+    <div class="modal-foot">
+      <button class="btn secondary" onclick="closeModal()">取消</button>
+      <button class="btn danger" id="wxRejSubmitBtn" onclick="wxSubmitReject(${t.id})">确认撤回并驳回重判</button>
+    </div>`);
+}
+
+async function wxSubmitReject(todoId) {
+  const reason = ($("wxRejReason")?.value || "").trim();
+  const re_recognize = !!$("wxRejReRun")?.checked;
+  const btn = $("wxRejSubmitBtn");
+  if (btn) { btn.disabled = true; btn.textContent = re_recognize ? "撤回并重新识别中…" : "正在撤回…"; }
+  try {
+    const r = await api(`/api/wechat/todos/${todoId}/reject`, "POST", { reason, re_recognize });
+    closeModal();
+    const delN = (r.rolled_back && r.rolled_back.deleted) || 0;
+    const memSaved = r.memory && (r.memory.added || r.memory.reactivated);
+    let msg = `已撤回 ${delN} 条入库单并退回待处理`;
+    if (re_recognize && !r.re_recognize_error) msg += "，已完成重新识别";
+    if (r.re_recognize_error) msg += `（重新识别失败：${r.re_recognize_error}）`;
+    if (memSaved) msg += "，已记住规则 💡";
+    toast(msg);
+    WX_ACTIVE_ID = todoId;
+    WX_STATUS_FILTER = "pending";
+    document.querySelectorAll("#wxStatusSeg .seg-item").forEach((b) => {
+      b.classList.toggle("active", b.dataset.status === "pending");
+    });
+    await refreshWxTodos(true);
+    if (typeof loadDashboard === "function") loadDashboard();
+    if (typeof loadStock === "function") loadStock();
+  } catch (e) {
+    toast("驳回失败：" + e.message);
+    if (btn) { btn.disabled = false; btn.textContent = "确认撤回并驳回重判"; }
   }
 }
 

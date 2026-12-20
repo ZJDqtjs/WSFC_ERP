@@ -576,7 +576,7 @@ class WechatTodo(Base):
     batch_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
     group_id: Mapped[str] = mapped_column(String(128), default="", index=True)
     group_name: Mapped[str] = mapped_column(String(128), default="")
-    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)  # pending/confirmed/ignored
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending/auto_confirmed/confirmed/ignored
     todo_kind: Mapped[str] = mapped_column(String(16), default="inbound", index=True)  # inbound/ledger/mixed
     warehouse_key: Mapped[str] = mapped_column(String(64), default="aosidi")
     warehouse_reason: Mapped[str] = mapped_column(String(255), default="")
@@ -589,6 +589,34 @@ class WechatTodo(Base):
     confirmed_ledger_ids: Mapped[str] = mapped_column(String(255), default="")
     confirmed_by: Mapped[str] = mapped_column(String(32), default="")
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    auto_approved: Mapped[bool] = mapped_column(Boolean, default=False)
+    review_json: Mapped[str] = mapped_column(Text, default="")
+    rejected_by: Mapped[str] = mapped_column(String(32), default="")
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reject_reason: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class AiReviewRecord(Base):
+    """工作台 AI 识别多轮评审与自动入库留痕记录（存在默认主库，跨分仓共享，支持驳回重判）。"""
+
+    __tablename__ = "ai_review_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source: Mapped[str] = mapped_column(String(24), default="ai_image", index=True)  # ai_text / ai_image
+    warehouse_key: Mapped[str] = mapped_column(String(64), default="aosidi", index=True)
+    status: Mapped[str] = mapped_column(String(20), default="need_review", index=True)  # auto_confirmed / need_review / rejected
+    title: Mapped[str] = mapped_column(String(255), default="")
+    input_text: Mapped[str] = mapped_column(Text, default="")
+    image_url: Mapped[str] = mapped_column(String(255), default="")
+    draft_json: Mapped[str] = mapped_column(Text, default="{}")
+    review_json: Mapped[str] = mapped_column(Text, default="{}")
+    inbound_ids: Mapped[str] = mapped_column(String(255), default="")
+    operator: Mapped[str] = mapped_column(String(32), default="")
+    rejected_by: Mapped[str] = mapped_column(String(32), default="")
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reject_reason: Mapped[str] = mapped_column(String(500), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 

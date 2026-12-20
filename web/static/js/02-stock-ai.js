@@ -2105,6 +2105,7 @@ function openAiConfirm(r) {
   openModal(`
     <h3>确认${modalTitle} <button class="close" onclick="closeModal()">✕</button></h3>
     ${invImg}
+    ${r.review ? renderExpertReviewHtml(r.review, { collapsible: false }) : ""}
     <p class="hint" style="margin-bottom:12px;">已自动识别以下内容，请核对（可修改/可删除行）后提交；🆕 标记的商品为新物品，点「确认提交」后才会新增商品档案（取消不会创建）。<b>付款状态会按票据上的「赊欠 / 应付 / 未付 / 部分付款」自动识别</b>（未识别到赊欠等字样时默认已付款），也可逐行调整。</p>
     ${thinkHtml}
     <div class="form-grid">
@@ -3177,21 +3178,34 @@ async function aiQueueTick() {
       const fd = new FormData();
       fd.append("file", f);
       if (job.text) fd.append("text", job.text);
+      if (job.no_auto_review) fd.append("auto_review", "0");
       const res = await fetch(routePath("/api/ai/parse-image/stream"), { method: "POST", body: fd, signal: AI_QUEUE_CTRL.signal });
       result = await aiCollectStream(res, sink);
     } else {
       const res = await fetch(routePath("/api/ai/parse/stream"), {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: job.text }), signal: AI_QUEUE_CTRL.signal,
+        body: JSON.stringify({ text: job.text, auto_review: !job.no_auto_review }), signal: AI_QUEUE_CTRL.signal,
       });
       result = await aiCollectStream(res, sink);
     }
-    job.status = "done";
     job.result = result;
     if (result && result.image_url) job.image_url = result.image_url;   // 兜底：早期回执没收到也补上
     job.finished_at = new Date().toISOString();
     job.elapsed = Math.round((Date.now() - started) / 1000);
-    aiFinishThinking("队列识别完成");
+    if (result && result.auto_inbound) {
+      // 多轮识别一致 + 专家团全票无异议，后端已自动入库并留痕
+      job.status = "auto_submitted";
+      job.auto_inbound = result.auto_inbound;
+      const codes = (result.auto_inbound.inbound_codes || result.auto_inbound.inbound_ids || []).join("、");
+      aiFinishThinking("专家团全票通过，已自动入库");
+      toast(`✅ 专家团无异议，已自动入库【${result.auto_inbound.warehouse_name || ""}】（${codes}），可随时驳回重判`);
+      if (typeof loadAiReviews === "function") loadAiReviews(true);
+      if (typeof loadDashboard === "function") loadDashboard();
+      if (typeof loadStock === "function") loadStock();
+    } else {
+      job.status = "done";
+      aiFinishThinking("队列识别完成");
+    }
     AI_QUEUE_FILES.delete(job.id);        // 原图用完即弃，避免内存堆积
   } catch (e) {
     job.status = "error";
@@ -3250,7 +3264,7 @@ function refreshEvaBadge() {
    AI 识别下再分：ai 队列 / in 入库 / out 出库 / st 盘点（共用 EVA_TAB 一个状态）。 */
 let EVA_TAB = "all";
 let EVA_AI_LAST = "ai";                       // 回到「AI 识别」时停在上次的二级页
-const EVA_AI_TABS = ["ai", "in", "out", "st", "exp"];
+const EVA_AI_TABS = ["ai", "in", "auto", "out", "st", "exp"];
 const EVA_TABS = ["all", "sys", "jst", "pop", "wx", ...EVA_AI_TABS];
 /** 任意入口跳转到待办中心的某一页（工作台 / 出库页 / 设置页 / 登录弹窗都走这里） */
 function goTodo(tab) { EVA_TAB = EVA_TABS.includes(tab) ? tab : "all"; goPage("eva"); }
@@ -3267,9 +3281,10 @@ function evaTab(tab) {
   show("evaPanelJst", group === "jst");
   show("evaPanelPop", group === "pop");
   show("evaPanelWx", group === "wx");
-  [["ai", "evaPanelAi"], ["in", "evaPanelIn"], ["out", "evaPanelOut"], ["st", "evaPanelSt"], ["exp", "evaPanelExp"]]
+  [["ai", "evaPanelAi"], ["in", "evaPanelIn"], ["auto", "evaPanelAuto"], ["out", "evaPanelOut"], ["st", "evaPanelSt"], ["exp", "evaPanelExp"]]
     .forEach(([k, id]) => show(id, group === "ai" && k === EVA_TAB));
   if (EVA_TAB === "ai") evaRenderLive(); else { const c = $("evaLiveCard"); if (c) c.style.display = "none"; }
+  if (EVA_TAB === "auto") loadAiReviews(true);
   if (group === "all") renderEvaOverview();
   if (group === "sys") refreshSysTodos(true);
   if (group === "wx" && typeof wxOnTabOpen === "function") wxOnTabOpen();
@@ -3278,12 +3293,13 @@ function loadEva() {
   renderEva();
   evaTab(EVA_TAB);
   loadAiMemories(true);     // 「AI 记忆」（别名 / 装箱换算）
+  loadAiReviews(false);     // 「AI 自动入库留痕」角标与记录
   renderJstPending();       // 聚水潭待办（内联渲染到 #jstPendingList）
   refreshPopPending();      // 京东 POP SKU 未匹配
   refreshSysTodos();
   if (typeof refreshWxTodos === "function") refreshWxTodos();
 }
-function evaRefresh() { renderEva(); refreshEvaBadge(); aiQueueTick(); loadAiMemories(true); renderJstPending(); refreshPopPending(); refreshSysTodos(true); if (typeof refreshWxTodos === "function") refreshWxTodos(true); }
+function evaRefresh() { renderEva(); refreshEvaBadge(); aiQueueTick(); loadAiMemories(true); loadAiReviews(true); renderJstPending(); refreshPopPending(); refreshSysTodos(true); if (typeof refreshWxTodos === "function") refreshWxTodos(true); }
 function evaRunQueue() {
   const waiting = AI_QUEUE.filter((j) => j.status === "waiting").length;
   toast(waiting ? `队列里还有 ${waiting} 项，继续识别…` : "队列已全部识别完");
@@ -4416,6 +4432,276 @@ async function sysTodoDelete(id) {
     toast("已删除");
     refreshSysTodos(true);
   } catch (e) { toast("删除失败：" + e.message); }
+}
+
+/* ==================== 多轮交叉识别 + 专家团会审留痕 + 驳回重判 ==================== */
+let AI_REV_LIST = [];
+let AI_REV_AUTO_N = 0;
+let AI_REV_STATUS = "auto_confirmed";
+let AI_REV_CFG = null;
+
+/** 共用渲染：多轮识别对比 + 3 位评审专家意见 + 驳回留痕（供 AI 识别与微信待办共同复用） */
+function renderExpertReviewHtml(review, opts) {
+  if (!review || typeof review !== "object") return "";
+  const verdict = review.verdict || "need_review";
+  const boxCls = verdict === "auto_approved" ? "ok" : (verdict === "rejected" ? "rej" : "warn");
+  const badgeTxt = verdict === "auto_approved"
+    ? "✅ 专家团全票通过 · 已自动入库"
+    : (verdict === "rejected" ? "↩️ 已人工驳回重判" : "⚠️ 需人工复核");
+  const passes = Array.isArray(review.passes) ? review.passes : [];
+  const dis = Array.isArray(review.disagreements) ? review.disagreements : [];
+  const experts = Array.isArray(review.experts) ? review.experts : [];
+  const hist = Array.isArray(review.reject_history) ? review.reject_history : [];
+
+  const passesHtml = passes.length ? `<div class="ai-rev-passes">${passes.map((p) => {
+    const n = (p.lines || []).length;
+    const sum = (p.lines || []).reduce((s, x) => s + Number(x.quantity || 0) * Number(x.unit_price || 0), 0)
+      + Number(p.freight || 0) + Number(p.handling || 0) + Number(p.fee || 0) + Number(p.adjust_amount || 0);
+    return `<span class="ai-rev-pass">第 ${p.pass} 轮：${n} 项 · ¥${sum.toFixed(2)} · ${esc(p.pay_status || "paid")}</span>`;
+  }).join("")}<span class="ai-rev-pass" style="font-weight:600;color:${review.consensus ? "var(--green,#059669)" : "var(--amber,#d97706)"};">${review.consensus ? "✓ 多轮交叉一致" : "✕ 存在分歧或门禁拦截"}</span></div>` : "";
+
+  const disHtml = dis.length
+    ? `<ul class="ai-rev-dis">${dis.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : "";
+
+  const expHtml = experts.length
+    ? `<div class="ai-rev-experts">${experts.map((ex) => `
+        <div class="ai-rev-exp ${ex.approved ? "ok" : "no"}">
+          <div class="ai-rev-exp-top">
+            <span>${esc(ex.role || "评审专家")}</span>
+            <span style="color:${ex.approved ? "#166534" : "#991b1b"}">${ex.approved ? "✓ 无异议" : "✕ 有异议"}</span>
+          </div>
+          <div class="ai-rev-exp-cmt">${esc(ex.comment || (ex.approved ? "核验通过" : "建议人工复核"))}</div>
+        </div>`).join("")}</div>` : "";
+
+  const histHtml = hist.length
+    ? `<div class="ai-rev-hist"><b>驳回留痕：</b>${hist.map((h) =>
+        `<div>· ${esc((h.at || "").replace("T", " ").slice(0, 16))} ${esc(h.by || "")}：${esc(h.reason || "驳回重判")}${(h.rolled_back_inbound_ids || []).length ? `（已撤回入库单 #${h.rolled_back_inbound_ids.join(", #")}）` : ""}</div>`
+      ).join("")}</div>` : "";
+
+  const codes = (review.auto_inbound_codes || []).length
+    ? `<span class="mono" style="font-size:11.5px;color:#166534;">单号：${esc(review.auto_inbound_codes.join("、"))}</span>` : "";
+
+  const body = `
+    <div class="ai-rev-head">
+      <span class="ai-rev-badge ${boxCls}">${badgeTxt}</span>
+      <span class="ai-rev-sum">${esc(review.verdict_summary || "")}</span>
+      ${codes}
+    </div>
+    ${passesHtml}${disHtml}${expHtml}${histHtml}`;
+
+  if (opts && opts.collapsible) {
+    const open = (opts.openByDefault || verdict !== "auto_approved" || hist.length > 0) ? "open" : "";
+    return `<details class="ai-rev-box ${boxCls}" ${open}><summary style="cursor:pointer;font-weight:600;">👨‍⚖️ 多轮识别与专家团评审留痕（点击展开/收起）</summary><div style="margin-top:8px;">${body}</div></details>`;
+  }
+  return `<div class="ai-rev-box ${boxCls}">${body}</div>`;
+}
+
+async function openAutoReviewConfigModal() {
+  let cfg;
+  try {
+    cfg = await api("/api/ai/auto-review-config");
+    AI_REV_CFG = cfg;
+  } catch (e) {
+    toast("读取专家团配置失败：" + e.message);
+    return;
+  }
+  openModal(`
+    <h3>⚙ 多轮识别与专家团自动入库设置 <button class="close" onclick="closeModal()">✕</button></h3>
+    <p class="hint" style="margin-bottom:12px;">开启后，AI 识别与微信待办会自动安排多轮独立识别交叉比对，再由「票据核验 / 仓储商品 / 财务风控」3 位专家联合会审；全部一致且零异议时直接自动入库，并完整留痕供随时「驳回重判」。</p>
+    <div class="form-grid" style="grid-template-columns:1fr 1fr;">
+      <div class="field" style="grid-column:1/-1;">
+        <label style="display:flex;align-items:center;gap:8px;font-weight:600;cursor:pointer;">
+          <input type="checkbox" id="arCfgEnabled" ${cfg.enabled ? "checked" : ""} /> 启用多轮识别 + 专家团无异议自动入库（总开关）
+        </label>
+      </div>
+      <div class="field">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" id="arCfgWx" ${cfg.wechat_enabled ? "checked" : ""} /> 微信群待办启用自动入库
+        </label>
+      </div>
+      <div class="field">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" id="arCfgAi" ${cfg.ai_input_enabled ? "checked" : ""} /> 工作台 AI 录入启用自动入库
+        </label>
+      </div>
+      <div class="field">
+        <label>独立识别轮数</label>
+        <select id="arCfgPasses">
+          <option value="2" ${Number(cfg.passes) === 2 ? "selected" : ""}>2 轮交叉识别 + 专家团会审（推荐）</option>
+          <option value="3" ${Number(cfg.passes) === 3 ? "selected" : ""}>3 轮交叉识别 + 专家团会审（更严格）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>单笔自动入库金额上限（元，0 为不限）</label>
+        <input type="number" step="100" min="0" id="arCfgMaxAmt" value="${Number(cfg.max_auto_amount || 0)}" />
+      </div>
+      <div class="field">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" id="arCfgZeroPrice" ${cfg.allow_zero_price ? "checked" : ""} /> 允许单价为 0 时自动入库
+        </label>
+        <div class="field-hint">默认关闭：无历史价且票据未写单价时转人工补价。</div>
+      </div>
+      <div class="field">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" id="arCfgLedger" ${cfg.sync_to_ledger ? "checked" : ""} /> 自动入库后同步写入中央管理账
+        </label>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn secondary" onclick="closeModal()">取消</button>
+      <button class="btn green" onclick="saveAutoReviewConfigFromModal()">保存设置</button>
+    </div>`);
+}
+
+async function saveAutoReviewConfigFromModal() {
+  const payload = {
+    enabled: !!$("arCfgEnabled")?.checked,
+    wechat_enabled: !!$("arCfgWx")?.checked,
+    ai_input_enabled: !!$("arCfgAi")?.checked,
+    passes: Number($("arCfgPasses")?.value || 2),
+    max_auto_amount: Math.max(0, Number($("arCfgMaxAmt")?.value || 0)),
+    allow_zero_price: !!$("arCfgZeroPrice")?.checked,
+    sync_to_ledger: !!$("arCfgLedger")?.checked,
+  };
+  try {
+    AI_REV_CFG = await api("/api/ai/auto-review-config", "POST", payload);
+    toast(AI_REV_CFG.enabled ? "已开启多轮评审 + 专家团自动入库" : "已关闭自动入库（仍保留人工审核）");
+    closeModal();
+  } catch (e) {
+    toast("保存失败：" + e.message);
+  }
+}
+
+function aiRevFilterStatus(st) {
+  AI_REV_STATUS = st || "auto_confirmed";
+  document.querySelectorAll("#aiRevStatusSeg .seg-item").forEach((b) => {
+    b.classList.toggle("active", b.dataset.status === AI_REV_STATUS);
+  });
+  loadAiReviews(true);
+}
+
+async function loadAiReviews(forceRender) {
+  try {
+    const d = await api(`/api/ai/reviews?status=${encodeURIComponent(AI_REV_STATUS)}&limit=60`);
+    AI_REV_AUTO_N = Number(d.auto_confirmed_count || 0);
+    AI_REV_LIST = Array.isArray(d.records) ? d.records : [];
+    AI_REV_CFG = d.config || AI_REV_CFG;
+    const b = $("evaTabAuto");
+    if (b) { b.textContent = AI_REV_AUTO_N ? String(AI_REV_AUTO_N) : ""; b.style.display = AI_REV_AUTO_N ? "" : "none"; }
+    if (forceRender || EVA_TAB === "auto") renderAiReviews();
+  } catch (e) {}
+}
+
+function renderAiReviews() {
+  const box = $("evaAutoList");
+  if (!box) return;
+  if (!AI_REV_LIST.length) {
+    box.innerHTML = `<div class="empty">${AI_REV_STATUS === "rejected" ? "暂无驳回记录" : "暂无 AI 自动入库留痕记录。工作台 AI 录入达成多轮共识且专家团全票通过的入库单会自动记录在这里。"}</div>`;
+    return;
+  }
+  box.innerHTML = AI_REV_LIST.map((r) => {
+    const d = r.draft || {};
+    const lines = Array.isArray(d.lines) ? d.lines : [];
+    const total = lines.reduce((s, ln) => s + Number(ln.quantity || 0) * Number(ln.unit_price || 0), 0)
+      + Number(d.freight || 0) + Number(d.handling || 0) + Number(d.fee || 0) + Number(d.adjust_amount || 0);
+    const thumb = r.image_url
+      ? `<img class="ai-rev-thumb" src="${esc(routePath(r.image_url))}" alt="原图" onclick="openAttachmentPreview('${esc(r.image_url)}', '${esc(r.title || "票据原图")}')" title="点击放大查看原图" />` : "";
+    const statusPill = r.status === "auto_confirmed"
+      ? `<span class="wx-pill ok">✓ 自动入库 · 单号 #${(r.inbound_ids || []).join(", #")}</span>`
+      : (r.status === "rejected"
+        ? `<span class="wx-pill err">↩ 已驳回重判（${esc(r.rejected_by || "")}）</span>`
+        : `<span class="wx-pill info">转人工复核</span>`);
+    const linesTbl = lines.length ? `<div class="ai-rev-lines"><table>
+      <thead><tr><th>商品</th><th>日期</th><th>数量</th><th>单价</th><th>小计</th></tr></thead>
+      <tbody>${lines.map((ln) => {
+        const q = Number(ln.quantity || 0), p = Number(ln.unit_price || 0);
+        return `<tr><td>${esc(ln.product_name || ln.recognized_name || "")}</td><td class="mono">${esc(ln.date || d.date || "")}</td><td class="mono">${fmtNum(q)} ${esc(ln.unit || "")}</td><td class="mono">¥${p.toFixed(2)}</td><td class="mono">¥${(q * p).toFixed(2)}</td></tr>`;
+      }).join("")}</tbody></table></div>` : "";
+    const rejectBtn = r.status === "auto_confirmed"
+      ? `<button class="btn sm danger" onclick="aiOpenRejectReviewModal(${r.id})">↩ 驳回重判</button>` : "";
+    return `<div class="ai-rev-card">
+      <div class="ai-rev-card-head">
+        ${thumb}
+        <div style="flex:1;min-width:180px;">
+          <div style="font-weight:600;font-size:14px;">${esc(r.title || "AI 入库")} <span class="wx-wh">${esc(r.warehouse_name || r.warehouse_key)}</span></div>
+          <div class="muted" style="font-size:12px;margin-top:2px;">${r.source === "ai_image" ? "票据图片" : "文字录入"} · 合计 ¥${total.toFixed(2)} · 操作人 ${esc(r.operator || "")} · ${esc((r.created_at || "").replace("T", " "))}</div>
+        </div>
+        ${statusPill}
+        ${rejectBtn}
+      </div>
+      ${r.input_text ? `<div class="muted" style="font-size:12px;margin-bottom:6px;">原始说明：${esc(r.input_text.slice(0, 200))}</div>` : ""}
+      ${renderExpertReviewHtml(r.review, { collapsible: true, openByDefault: r.status !== "auto_confirmed" })}
+      ${linesTbl}
+    </div>`;
+  }).join("");
+}
+
+function aiOpenRejectReviewModal(recId) {
+  const r = AI_REV_LIST.find((x) => x.id === Number(recId));
+  if (!r) return;
+  openModal(`
+    <h3>↩ 驳回重判：${esc(r.title || "AI 自动入库")} <button class="close" onclick="closeModal()">✕</button></h3>
+    <div class="alert warn" style="margin-bottom:10px;">
+      驳回将自动<b>撤回已生成的入库单</b>（#${(r.inbound_ids || []).join(", #")}，同步回滚【${esc(r.warehouse_name || r.warehouse_key)}】库存、FIFO 成本与管理账），保留完整评审与驳回留痕，并退回「入库待办」供你人工重判。
+    </div>
+    <div class="field">
+      <label>驳回原因 / 纠错意见（可选；填别名或换算规则会自动记入 AI 记忆）</label>
+      <textarea id="aiRejReason" rows="2" placeholder="例如：数量看错了应为 20 件；或 1件清芹就是13公斤水果西芹"></textarea>
+    </div>
+    <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin:8px 0;">
+      <input type="checkbox" id="aiRejReRun" checked /> 撤回后按上述意见重新加入 AI 队列重认（不再自动入库，停在待办由我终审）
+    </label>
+    <div class="modal-foot">
+      <button class="btn secondary" onclick="closeModal()">取消</button>
+      <button class="btn danger" id="aiRejSubmitBtn" onclick="aiSubmitRejectReview(${r.id})">确认撤回并驳回重判</button>
+    </div>`);
+}
+
+async function aiSubmitRejectReview(recId) {
+  const reason = ($("aiRejReason")?.value || "").trim();
+  const reRun = !!$("aiRejReRun")?.checked;
+  const btn = $("aiRejSubmitBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "正在撤回…"; }
+  try {
+    const res = await api(`/api/ai/reviews/${recId}/reject`, "POST", { reason });
+    closeModal();
+    const rec = res.record || {};
+    const delN = (res.rolled_back && res.rolled_back.deleted) || 0;
+    const memSaved = res.memory && (res.memory.added || res.memory.reactivated);
+    toast(`已撤回 ${delN} 条入库单并保留驳回留痕${memSaved ? "，已记住规则 💡" : ""}`);
+    // 将记录退回工作台待办（强制 no_auto_review=true，绝不再自动入库）
+    if (reRun && (rec.image_url || rec.input_text)) {
+      const mergedText = [rec.input_text || "", reason ? `【人工驳回纠错】${reason}` : ""].filter(Boolean).join("\n");
+      const jid = aiEnqueue({
+        kind: rec.image_url ? "image" : "text",
+        text: mergedText,
+        image_url: rec.image_url || "",
+        source: "驳回重判",
+      });
+      const job = AI_QUEUE.find((x) => x.id === jid);
+      if (job) { job.no_auto_review = true; aiQueueSave(); }
+      evaTab("ai");
+    } else if (rec.draft && (rec.draft.lines || []).length) {
+      const draftCopy = Object.assign({}, rec.draft, { review: rec.review, image_url: rec.image_url || rec.draft.image_url || "" });
+      delete draftCopy.auto_inbound;
+      const jid = "rej_" + Date.now();
+      AI_QUEUE.push({
+        id: jid, kind: rec.image_url ? "image" : "text", text: rec.input_text || "",
+        image_url: rec.image_url || "", source: "驳回重判", status: "done",
+        no_auto_review: true, result: draftCopy, created_at: new Date().toISOString(), finished_at: new Date().toISOString(),
+      });
+      aiQueueSave();
+      renderEva();
+      evaTab("in");
+      setTimeout(() => evaReview(jid), 60);
+    }
+    await loadAiReviews(true);
+    if (typeof loadDashboard === "function") loadDashboard();
+    if (typeof loadStock === "function") loadStock();
+  } catch (e) {
+    toast("驳回失败：" + e.message);
+    if (btn) { btn.disabled = false; btn.textContent = "确认撤回并驳回重判"; }
+  }
 }
 
 

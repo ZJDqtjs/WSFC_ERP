@@ -20,10 +20,18 @@ from openai import OpenAI
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from .. import ai_consensus as consensus_mod
 from ..auth import get_current_user
 from ..config import llm_config
-from ..database import get_db
-from ..models import AiMemory, Inbound, OtherExpense, Outbound, OutboundLine, Product, Unit, User
+from ..database import (
+    DEFAULT_WAREHOUSE_KEY,
+    current_warehouse_name,
+    get_current_key,
+    get_db,
+    get_sessionmaker,
+    get_warehouses,
+)
+from ..models import AiMemory, AiReviewRecord, Inbound, OtherExpense, Outbound, OutboundLine, Product, Unit, User
 from ..services import build_order, get_or_create_express_product, pay_due
 from .others import INCOME_PRESET_CATEGORIES, PRESET_CATEGORIES
 
@@ -251,6 +259,7 @@ class ParseIn(BaseModel):
     text: str
     hint: str = ""   # 连续对话：用户这次要求改什么（如「灵芝按公斤算，不是按袋」）
     prev: str = ""   # 连续对话：上一次的识别结果（紧凑 JSON），让它只改该改的地方
+    auto_review: bool = True  # 是否启用多轮交叉识别 + 专家团会审自动入库（驳回重判时传 False）
 
 
 def _llm_config() -> dict:
@@ -404,15 +413,15 @@ def _chat_stream_agent(cfg, system, user_content, db, max_rounds=3, max_tokens=1
         yield ("content" if kind != "tool" else "tool"), piece
 
 
-def _chat_agent(cfg, system, user, db, max_rounds=3, max_tokens=1600) -> str:
-    """带工具的非流式识别（agent）：给移动端/脚本用，返回最终文本。"""
+def _chat_agent(cfg, system, user, db, max_rounds=3, max_tokens=1600, temperature: float = 0.1) -> str:
+    """带工具的非流式识别（agent）：给移动端/脚本与多轮交叉复核用，返回最终文本。"""
     msgs = [{"role": "user", "content": user}]
     client = _make_client(cfg)
     budget = [AI_TOOL_MAX_CALLS]
     for _ in range(max_rounds):
         msg = client.chat.completions.create(
             model=cfg["model"], messages=[{"role": "system", "content": system}] + msgs,
-            temperature=0.1, max_tokens=max_tokens, tools=AI_TOOLS, tool_choice="auto",
+            temperature=temperature, max_tokens=max_tokens, tools=AI_TOOLS, tool_choice="auto",
         ).choices[0].message
         tcs = list(getattr(msg, "tool_calls", None) or [])
         if not tcs:
@@ -427,7 +436,12 @@ def _chat_agent(cfg, system, user, db, max_rounds=3, max_tokens=1600) -> str:
             msgs.append({"role": "tool", "tool_call_id": t.id or "",
                          "content": _run_ai_tool(db, t.function.name or "",
                                                  t.function.arguments or "{}", budget)})
-    return ""
+    # 轮次用尽兜底：不带工具强制给最终 JSON
+    msg = client.chat.completions.create(
+        model=cfg["model"], messages=[{"role": "system", "content": system}] + msgs,
+        temperature=temperature, max_tokens=max_tokens,
+    ).choices[0].message
+    return msg.content or ""
 
 def _stream_tool_deltas(chunk) -> list[dict]:
     """从流式 chunk 里取出 tool_calls 的增量（OpenAI 兼容格式：arguments 分片到达）。"""
@@ -2824,15 +2838,181 @@ def parse_ai(data: ParseIn, db: Session = Depends(get_db), user: User = Depends(
         raise HTTPException(502, f"调用/解析大模型失败：{type(e).__name__}: {e}")
 
 
+def _ai_review_title(result: dict, fallback: str) -> str:
+    lines = (result or {}).get("lines") or []
+    if lines:
+        first = lines[0]
+        nm = str(first.get("product_name") or first.get("recognized_name") or "商品").strip()
+        qty = first.get("quantity")
+        unit = str(first.get("unit") or "").strip()
+        base = f"{nm} {qty}{unit}".strip()
+        return (f"{base} 等{len(lines)}项" if len(lines) > 1 else base)[:240]
+    return (fallback or "AI 入库识别")[:240]
+
+
+def _stream_consensus_review(
+    *,
+    db: Session,
+    cfg: dict,
+    source: str,
+    wh_key: str,
+    wh_name: str,
+    op_name: str,
+    result: dict,
+    system_prompt: str,
+    base_user_content,
+    raw_text: str,
+    image_url: str = "",
+    max_tokens: int = 2400,
+    pass1_model: str = "",
+):
+    """对工作台 AI 入库结果执行「多轮独立识别 + 专家团会审」，无异议则直接入库并落留痕。
+
+    作为生成器产出阶段提示字典（供 SSE 推送），结果直接回写进 `result["review"]` 与 `result["auto_inbound"]`。
+    """
+    auto_cfg = consensus_mod.get_auto_review_config()
+    if not (auto_cfg.get("enabled") and auto_cfg.get("ai_input_enabled")):
+        return
+    if (result or {}).get("type") != "inbound" or not (result or {}).get("lines"):
+        return
+
+    total_passes = max(2, int(auto_cfg.get("passes") or 2))
+    llm_model = str(cfg.get("model") or "")
+    pass_items = [
+        {"pass": 1, "warehouse_key": wh_key, "draft": result, "model": pass1_model or llm_model},
+    ]
+
+    for pno in range(2, total_passes + 1):
+        yield {"stage": f"🔍 交叉复核中（第 {pno}/{total_passes} 轮独立识别）…"}
+        extra_note = "\n\n【独立复核要求】请从头对照原始内容/票据图片，独立核对每一项商品、数量、单位、单价、日期、运费与付款状态，切勿漏项或误读。"
+        if isinstance(base_user_content, list):
+            p_content = [dict(x) for x in base_user_content]
+            if p_content and p_content[0].get("type") == "text":
+                p_content[0]["text"] = str(p_content[0].get("text") or "") + extra_note
+        else:
+            p_content = str(base_user_content) + extra_note
+        try:
+            raw_i = _chat_agent(
+                cfg,
+                system_prompt,
+                p_content,
+                db,
+                max_rounds=3,
+                max_tokens=max_tokens,
+                temperature=0.25 if pno == 2 else 0.35,
+            )
+            parsed_i = _extract_json(raw_i) if raw_i.strip() else {}
+            draft_i = _build_result(db, parsed_i or {}, raw_text or "(图片票据识别)")
+            pass_items.append({"pass": pno, "warehouse_key": wh_key, "draft": draft_i, "model": llm_model})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[ai_review] pass %d failed: %s", pno, exc)
+            pass_items.append({"pass": pno, "warehouse_key": wh_key, "draft": {"type": "error", "lines": []}, "model": llm_model})
+
+    cmp_res = consensus_mod.compare_inbound_passes(pass_items, db, auto_cfg)
+    panel_res = None
+    auto_ids: list[int] = []
+    auto_codes: list[str] = []
+    verdict = "need_review"
+    verdict_summary = "；".join(cmp_res.get("disagreements") or [])[:240] or "多轮识别未达成一致，转人工审核"
+
+    if cmp_res.get("consensus"):
+        yield {"stage": "👨‍⚖️ 专家团会审中（票据核验 / 仓储商品 / 财务风控）…"}
+        img_paths = []
+        if image_url:
+            p = UPLOAD_DIR / Path(image_url).name
+            if p.is_file():
+                img_paths.append(p)
+        panel_res = consensus_mod.run_expert_panel(
+            source_label=f"工作台 AI 录入（{wh_name}）",
+            source_text=raw_text or "(票据图片识别)",
+            image_paths=img_paths,
+            warehouse_key=wh_key,
+            warehouse_name=wh_name,
+            draft=result,
+            price_context=cmp_res.get("price_context") or [],
+        )
+        if panel_res.get("unanimous"):
+            yield {"stage": "✅ 专家团全票无异议，正在自动入库…"}
+            try:
+                exec_res = consensus_mod.execute_auto_inbound(
+                    wh_key,
+                    result,
+                    remark_prefix="AI专家团多轮评审自动入库",
+                    attachment_urls=[image_url] if image_url else [],
+                    operator=f"AI专家团({op_name})"[:32],
+                    sync_to_ledger=bool(auto_cfg.get("sync_to_ledger", True)),
+                )
+                auto_ids = exec_res["inbound_ids"]
+                auto_codes = exec_res["inbound_codes"]
+                verdict = "auto_approved"
+                verdict_summary = f"{len(pass_items)} 轮独立识别一致，3 位专家全票无异议，已自动入库（{'、'.join(auto_codes)}）"
+            except Exception as aexc:  # noqa: BLE001
+                log.exception("[ai_review] auto inbound failed: %s", aexc)
+                verdict = "need_review"
+                verdict_summary = f"自动入库写入异常，已安全转人工审核：{aexc}"[:240]
+        else:
+            verdict_summary = str(panel_res.get("summary") or "专家团提出异议，转人工审核")
+
+    review_payload = consensus_mod.build_review_record_payload(
+        cmp_res=cmp_res,
+        panel_res=panel_res,
+        verdict=verdict,
+        verdict_summary=verdict_summary,
+        auto_inbound_ids=auto_ids,
+        auto_inbound_codes=auto_codes,
+    )
+
+    # 持久化留痕到中央库（无论是否自动入库，均保留完整评审记录，供回溯或驳回重判）
+    rec_id = 0
+    cdb = get_sessionmaker(DEFAULT_WAREHOUSE_KEY)()
+    try:
+        rec = AiReviewRecord(
+            source=source,
+            warehouse_key=wh_key,
+            status="auto_confirmed" if verdict == "auto_approved" else "need_review",
+            title=_ai_review_title(result, raw_text),
+            input_text=(raw_text or "")[:4000],
+            image_url=image_url or "",
+            draft_json=json.dumps(result, ensure_ascii=False),
+            review_json=json.dumps(review_payload, ensure_ascii=False),
+            inbound_ids=",".join(str(x) for x in auto_ids),
+            operator=op_name,
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+        )
+        cdb.add(rec)
+        cdb.commit()
+        cdb.refresh(rec)
+        rec_id = rec.id
+    except Exception as rexc:  # noqa: BLE001
+        log.warning("[ai_review] save AiReviewRecord failed: %s", rexc)
+    finally:
+        cdb.close()
+
+    result["review"] = review_payload
+    result["review_record_id"] = rec_id
+    if verdict == "auto_approved":
+        result["auto_inbound"] = {
+            "record_id": rec_id,
+            "inbound_ids": auto_ids,
+            "inbound_codes": auto_codes,
+            "warehouse_key": wh_key,
+            "warehouse_name": wh_name,
+        }
+
+
 @router.post("/parse/stream")
 def parse_stream(data: ParseIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """流式解析：优先返回本地快速识别结果，随后补全大模型精修结果。"""
+    """流式解析：优先返回本地快速识别结果，随后补全大模型精修结果；开启专家团评审时无异议可直接自动入库。"""
     text = (data.text or "").strip()
     if not text:
         raise HTTPException(400, "请输入描述文字")
     cfg = _llm_config()
     if not cfg.get("api_key"):
         raise HTTPException(400, "未配置 LLM（product_rules.json 的 llm 段）")
+    wh_key = get_current_key()
+    wh_name = current_warehouse_name(wh_key)
+    op_name = user.name or user.username or "管理员"
 
     def event(obj: dict) -> str:
         return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
@@ -2844,13 +3024,21 @@ def parse_stream(data: ParseIn, db: Session = Depends(get_db), user: User = Depe
                 _mem = _remember_note(db, _note, _src)
                 if _mem and (_mem.get("added") or _mem.get("reactivated")):
                     yield event({"memory": _mem})
+            user_msg = _user_msg(text) + _memory_block(db, text) + _followup_block(data.prev, data.hint)
             # 追问（连续对话）时不走本地快速识别：用户要的是按他的要求重新识别，规则式解析满足不了
             if not (data.hint or "").strip():
                 quick = _quick_parse_text(text)
                 if quick:
                     try:
                         quick_result = _build_result(db, quick, text)
-                        # 本地快速识别已成功：直接返回，不再调用慢速大模型（识别即出结果）
+                        if data.auto_review and quick_result.get("type") == "inbound":
+                            for ev in _stream_consensus_review(
+                                db=db, cfg=cfg, source="ai_text", wh_key=wh_key, wh_name=wh_name,
+                                op_name=op_name, result=quick_result, system_prompt=SYSTEM_PROMPT,
+                                base_user_content=user_msg, raw_text=text, max_tokens=1600, pass1_model="quick_rule",
+                            ):
+                                yield event(ev)
+                        # 本地快速识别已成功：直接返回
                         yield event({"result": quick_result, "source": "quick", "confidence": "high"})
                         return
                     except HTTPException:
@@ -2858,7 +3046,6 @@ def parse_stream(data: ParseIn, db: Session = Depends(get_db), user: User = Depe
             yield event({"stage": "正在调用大模型识别…" if not (data.hint or "").strip()
                          else "正在按你的要求重新识别…"})
             buf = ""
-            user_msg = _user_msg(text) + _memory_block(db, text) + _followup_block(data.prev, data.hint)
             # agent：模型可调只读工具查本仓商品资料（见 AI_TOOLS / _run_ai_tool 的权限边界）
             for kind, piece in _chat_stream_agent(cfg, SYSTEM_PROMPT, user_msg, db, max_tokens=1600):
                 if kind == "think":
@@ -2893,6 +3080,13 @@ def parse_stream(data: ParseIn, db: Session = Depends(get_db), user: User = Depe
                     except Exception:  # noqa: BLE001
                         pass
             result = _build_result(db, parsed or {}, text)
+            if data.auto_review and not (data.hint or "").strip() and result.get("type") == "inbound":
+                for ev in _stream_consensus_review(
+                    db=db, cfg=cfg, source="ai_text", wh_key=wh_key, wh_name=wh_name,
+                    op_name=op_name, result=result, system_prompt=SYSTEM_PROMPT,
+                    base_user_content=user_msg, raw_text=text, max_tokens=1600,
+                ):
+                    yield event(ev)
             yield event({"result": result, "source": "llm", "confidence": "high"})
 
         except HTTPException as e:
@@ -2934,19 +3128,21 @@ async def parse_image_stream(
     text: str = Form(""),
     hint: str = Form(""),   # 连续对话：用户这次要求改什么
     prev: str = Form(""),   # 连续对话：上一次的识别结果（紧凑 JSON）
+    auto_review: str = Form("1"),  # "1" 开启多轮交叉识别 + 专家团会审自动入库；驳回重判时传 "0"
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """多模态图片识别：识别采购票据（发票/送货单），自动新增新商品与新单位。
-
-    流式返回，最后推送规范化结果（含 auto_created 标记）。
-    """
+    """多模态图片识别：识别采购票据（发票/送货单），自动新增新商品与新单位；开启专家团评审时无异议可直接自动入库。"""
     cfg = _llm_config()
     if not cfg.get("api_key"):
         raise HTTPException(400, "未配置 LLM（product_rules.json 的 llm 段）")
     data = await file.read()
     if not data:
         raise HTTPException(400, "未读取到图片内容")
+    wh_key = get_current_key()
+    wh_name = current_warehouse_name(wh_key)
+    op_name = user.name or user.username or "管理员"
+    want_auto_review = str(auto_review).strip().lower() not in ("0", "false", "no", "off")
     # 保存票据图片，供确认框预览与记录备注引用
     image_url = _save_invoice(data, file.filename or "invoice.jpg")
 
@@ -3009,6 +3205,14 @@ async def parse_image_stream(
                         pass
             result = _build_result(db, parsed or {}, text or "(图片票据识别)")
             result["image_url"] = image_url  # 供前端确认框展示与备注挂图
+            if want_auto_review and not (hint or "").strip() and result.get("type") == "inbound":
+                for ev in _stream_consensus_review(
+                    db=db, cfg=cfg, source="ai_image", wh_key=wh_key, wh_name=wh_name,
+                    op_name=op_name, result=result, system_prompt=IMAGE_SYSTEM_PROMPT,
+                    base_user_content=user_content, raw_text=text or (file.filename or "票据图片"),
+                    image_url=image_url, max_tokens=3200,
+                ):
+                    yield event(ev)
             yield event({"result": result})
 
         except HTTPException as e:
@@ -3313,3 +3517,166 @@ def clear_memories(db: Session = Depends(get_db), user: User = Depends(get_curre
     db.query(AiMemory).delete()
     db.commit()
     return {"ok": True}
+
+
+# =============== AI 多轮评审 + 自动入库配置、留痕查询与驳回重判 ===============
+class AutoReviewConfigIn(BaseModel):
+    enabled: bool | None = None
+    wechat_enabled: bool | None = None
+    ai_input_enabled: bool | None = None
+    passes: int | None = None
+    max_auto_amount: float | None = None
+    allow_zero_price: bool | None = None
+    sync_to_ledger: bool | None = None
+
+
+@router.get("/auto-review-config")
+def get_auto_review_cfg(user: User = Depends(get_current_user)):
+    return consensus_mod.get_auto_review_config()
+
+
+@router.post("/auto-review-config")
+def set_auto_review_cfg(data: AutoReviewConfigIn, user: User = Depends(get_current_user)):
+    patch = {k: v for k, v in data.model_dump().items() if v is not None}
+    return consensus_mod.save_auto_review_config(patch)
+
+
+def _review_rec_to_dict(r: AiReviewRecord, wh_map: dict[str, dict]) -> dict:
+    try:
+        draft = json.loads(r.draft_json or "{}")
+    except Exception:
+        draft = {}
+    try:
+        review = json.loads(r.review_json or "{}")
+    except Exception:
+        review = {}
+    wh = wh_map.get(r.warehouse_key) or {}
+    return {
+        "id": r.id,
+        "source": r.source,
+        "warehouse_key": r.warehouse_key,
+        "warehouse_name": wh.get("name") or r.warehouse_key,
+        "status": r.status,
+        "title": r.title,
+        "input_text": r.input_text,
+        "image_url": r.image_url,
+        "draft": draft,
+        "review": review,
+        "inbound_ids": [int(x) for x in (r.inbound_ids or "").split(",") if x.strip().isdigit()],
+        "operator": r.operator,
+        "rejected_by": r.rejected_by or "",
+        "rejected_at": r.rejected_at.isoformat(timespec="seconds") if r.rejected_at else "",
+        "reject_reason": r.reject_reason or "",
+        "created_at": r.created_at.isoformat(timespec="seconds") if r.created_at else "",
+    }
+
+
+@router.get("/reviews")
+def list_ai_reviews(
+    status: str = "auto_confirmed",
+    limit: int = 60,
+    user: User = Depends(get_current_user),
+):
+    """列出工作台 AI 识别的多轮评审与自动入库留痕记录（按分仓或全部，支持驳回重判）。"""
+    from sqlalchemy import desc as _desc, func as _func, select as _select
+
+    cdb = get_sessionmaker(DEFAULT_WAREHOUSE_KEY)()
+    try:
+        whs = get_warehouses()
+        wh_map = {w["key"]: w for w in whs}
+        q = _select(AiReviewRecord)
+        if status and status != "all":
+            q = q.where(AiReviewRecord.status == status)
+        rows = cdb.execute(q.order_by(_desc(AiReviewRecord.id)).limit(max(1, min(limit, 200)))).scalars().all()
+        auto_count = int(
+            cdb.execute(_select(_func.count(AiReviewRecord.id)).where(AiReviewRecord.status == "auto_confirmed")).scalar() or 0
+        )
+        return {
+            "auto_confirmed_count": auto_count,
+            "config": consensus_mod.get_auto_review_config(),
+            "records": [_review_rec_to_dict(r, wh_map) for r in rows],
+        }
+    finally:
+        cdb.close()
+
+
+class RejectReviewIn(BaseModel):
+    reason: str = ""
+
+
+@router.post("/reviews/{record_id}/reject")
+def reject_ai_review(
+    record_id: int,
+    body: RejectReviewIn,
+    user: User = Depends(get_current_user),
+):
+    """驳回重判工作台 AI 自动入库记录：安全撤回入库单 + 留痕 + 返回原草稿/图片供人工重判。"""
+    reason = (body.reason or "").strip()
+    op_name = user.name or user.username or "管理员"
+    wh_map = {w["key"]: w for w in get_warehouses()}
+
+    cdb = get_sessionmaker(DEFAULT_WAREHOUSE_KEY)()
+    try:
+        rec = cdb.get(AiReviewRecord, record_id)
+        if not rec:
+            raise HTTPException(404, "评审记录不存在")
+        if rec.status != "auto_confirmed":
+            raise HTTPException(400, "只有「AI 自动入库」记录需要撤回驳回")
+
+        wh_key = rec.warehouse_key
+        inbound_ids = [int(x) for x in (rec.inbound_ids or "").split(",") if x.strip().isdigit()]
+        rb = {"deleted": 0, "missing": 0, "inbound_ids": inbound_ids}
+        if inbound_ids:
+            try:
+                rb = consensus_mod.rollback_inbounds(wh_key, inbound_ids)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+
+        try:
+            rev = json.loads(rec.review_json or "{}") if rec.review_json else {}
+        except Exception:
+            rev = {}
+        if not isinstance(rev, dict):
+            rev = {}
+        hist = list(rev.get("reject_history") or [])
+        now = datetime.now()
+        hist.append({
+            "at": now.isoformat(timespec="seconds"),
+            "by": op_name,
+            "reason": reason or "人工驳回重判",
+            "rolled_back_inbound_ids": inbound_ids,
+            "deleted_count": rb["deleted"],
+            "warehouse_key": wh_key,
+        })
+        rev["reject_history"] = hist
+        rev["verdict"] = "rejected"
+        rev["verdict_summary"] = f"已由 {op_name} 驳回重判（撤回 {rb['deleted']} 条入库单）" + (f"：{reason}" if reason else "")
+
+        rec.status = "rejected"
+        rec.inbound_ids = ""
+        rec.rejected_by = op_name
+        rec.rejected_at = now
+        rec.reject_reason = (reason or "人工驳回重判")[:500]
+        rec.review_json = json.dumps(rev, ensure_ascii=False)
+        rec.updated_at = now
+        cdb.commit()
+
+        # 若驳回意见包含别名/换算规则，自动写入目标分仓 AI 记忆
+        mem_info = None
+        if reason and wh_key in wh_map:
+            wdb = get_sessionmaker(wh_key)()
+            try:
+                mem_info = _remember_note(wdb, reason, "hint")
+            except Exception:
+                mem_info = None
+            finally:
+                wdb.close()
+
+        return {
+            "ok": True,
+            "rolled_back": rb,
+            "record": _review_rec_to_dict(rec, wh_map),
+            "memory": mem_info,
+        }
+    finally:
+        cdb.close()
