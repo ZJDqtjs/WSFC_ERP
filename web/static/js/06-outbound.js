@@ -485,6 +485,114 @@ let QR_COST_MODE = "auto";     // "auto" FIFO | "batches" 选入库批次 | "cus
 let QR_BATCH_DATA = null;      // /api/inbounds/batches 返回的数据
 let QR_FIFO_COST = null, QR_FIFO_WARN = "", QR_FIFO_KEY = "", QR_FIFO_FAILED = "", QR_FIFO_SEQ = 0, QR_PREVIEW_TIMER = null;
 
+/* 货款回收 / 库存转卖：总额 / 数量 / 单价 三向联动（与采购退货同款） */
+const QR_LINK_IDS = {
+  out: { total: "qrOutTotal", qty: "qrOutQty", price: "qrOutPrice" },
+  in: { total: "qrInTotal", qty: "qrInQty", price: "qrInPrice" },
+};
+const QR_LINK = {};
+
+function qrLinkBegin(key) {
+  QR_LINK[key] = { locked: false, last: null, prev: null, touched: false };
+}
+function qrLinkEl(key, field) {
+  const ids = QR_LINK_IDS[key];
+  return ids ? $(ids[field]) : null;
+}
+function qrLinkNum(key, field) {
+  const el = qrLinkEl(key, field);
+  const v = el ? parseFloat(el.value) : NaN;
+  return Number.isFinite(v) ? v : 0;
+}
+function qrLinkSyncTotal(key) {
+  const st = QR_LINK[key];
+  if (st && st.locked) return;
+  const tEl = qrLinkEl(key, "total");
+  if (!tEl || document.activeElement === tEl) return;
+  const q = Math.max(qrLinkNum(key, "qty"), 0);
+  const p = Math.max(qrLinkNum(key, "price"), 0);
+  if (!tEl.value && !(st && st.touched)) return;
+  tEl.value = q > 0 && p > 0 ? +(q * p).toFixed(2) : "";
+}
+function qrLinkApply(key) {
+  const st = QR_LINK[key];
+  const qEl = qrLinkEl(key, "qty");
+  const pEl = qrLinkEl(key, "price");
+  if (!qEl || !pEl) return;
+  const q = Math.max(qrLinkNum(key, "qty"), 0);
+  const p = Math.max(qrLinkNum(key, "price"), 0);
+  const total = Math.max(qrLinkNum(key, "total"), 0);
+  if (st && st.locked && total > 0) {
+    if (st.last === "qty" && q > 0) {
+      pEl.value = +(total / q).toFixed(4);
+    } else if (p > 0) {
+      qEl.value = +(total / p).toFixed(4);
+    } else if (q > 0) {
+      pEl.value = +(total / q).toFixed(4);
+    }
+  } else {
+    qrLinkSyncTotal(key);
+  }
+}
+function qrLinkEdit(key, field) {
+  const st = QR_LINK[key];
+  if (!st) return;
+  st.prev = st.last;
+  st.last = field === "qty" ? "qty" : "price";
+  st.touched = true;
+  if (key === "out" && field === "qty") {
+    const outEl = $("qrOutQty");
+    if (outEl) outEl.dataset.touched = "1";
+  }
+  qrLinkApply(key);
+  if (key === "in" && field === "qty") {
+    const inEl = $("qrInQty"), outEl = $("qrOutQty");
+    if (inEl && outEl && outEl.dataset.touched !== "1") {
+      outEl.value = inEl.value;
+      qrLinkApply("out");
+    }
+  }
+  qrCalc();
+}
+function qrLinkTotalInput(key) {
+  const st = QR_LINK[key];
+  if (!st) return;
+  st.touched = true;
+  const total = Math.max(qrLinkNum(key, "total"), 0);
+  st.locked = total > 0;
+  if (st.locked) {
+    const qEl = qrLinkEl(key, "qty");
+    const pEl = qrLinkEl(key, "price");
+    const q = Math.max(qrLinkNum(key, "qty"), 0);
+    const p = Math.max(qrLinkNum(key, "price"), 0);
+    if (st.last === "qty" && q > 0 && pEl) {
+      pEl.value = +(total / q).toFixed(4);
+    } else if (p > 0 && qEl) {
+      const newQ = +(total / p).toFixed(4);
+      qEl.value = newQ;
+      if (key === "out") {
+        qEl.dataset.touched = "1";
+      } else if (key === "in") {
+        const outEl = $("qrOutQty");
+        if (outEl && outEl.dataset.touched !== "1") {
+          outEl.value = newQ;
+          qrLinkApply("out");
+        }
+      }
+    } else if (q > 0 && pEl) {
+      pEl.value = +(total / q).toFixed(4);
+    }
+  }
+  qrCalc();
+}
+function qrLinkPriceProgrammatic(key) {
+  const st = QR_LINK[key];
+  if (!st) return;
+  st.prev = st.last;
+  st.last = "price";
+  qrLinkApply(key);
+}
+
 async function openQuickRecovery() {
   try {
     if (!PRODUCTS.length) PRODUCTS = await api("/api/products");
@@ -503,6 +611,8 @@ async function openQuickRecovery() {
   QR_COST_MODE = "auto";
   QR_BATCH_DATA = null;
   QR_FIFO_COST = null; QR_FIFO_WARN = ""; QR_FIFO_KEY = ""; QR_FIFO_FAILED = "";
+  qrLinkBegin("out");
+  qrLinkBegin("in");
   $("modalBox").classList.add("wide");
 
   openModal(`
@@ -529,8 +639,11 @@ async function openQuickRecovery() {
     <div class="pm-section" id="qrBuySection" style="display:none;">
       <div class="pm-sec-head"><h4>本次采购入库</h4><span class="muted" id="qrInPriceHint" style="font-size:12px;"></span></div>
       <div class="pm-grid-3">
-        <div class="field"><label>采购数量 *</label><input id="qrInQty" type="number" step="any" min="0" value="1" oninput="qrInQtyChanged(this)" /></div>
-        <div class="field"><label>采购单价（元/单位）*</label><input id="qrInPrice" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
+        <div class="field"><label>采购数量 *</label><input id="qrInQty" type="number" step="any" min="0" value="1" oninput="qrLinkEdit('in','qty')" /></div>
+        <div class="field"><label>采购单价（元/单位）*</label><input id="qrInPrice" type="number" step="any" min="0" placeholder="0.00" oninput="qrLinkEdit('in','price')" /></div>
+        <div class="field"><label>采购总金额（元）</label>
+          <input id="qrInTotal" type="number" step="0.01" min="0" placeholder="填数量/单价后自动算出" oninput="qrLinkTotalInput('in')" />
+          <div class="field-hint">默认空；按 数量 × 单价 自动填入，也可手改总额反算数量 / 单价</div></div>
         <div class="field"><label>入库运费</label><input id="qrInFreight" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
         <div class="field"><label>入库装卸费</label><input id="qrInHandling" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
         <div class="field"><label>入库调整（抹零/补整）</label><input id="qrInAdjust" type="number" step="any" placeholder="正=多付 / 负=少付" oninput="qrCalc()" /></div>
@@ -548,8 +661,11 @@ async function openQuickRecovery() {
         </div>
       </div>
       <div class="pm-grid-3">
-        <div class="field"><label>出库数量 *</label><input id="qrOutQty" type="number" step="any" min="0" value="1" oninput="this.dataset.touched='1';qrCalc()" /></div>
-        <div class="field"><label>转卖 / 回收单价（元/单位）*</label><input id="qrOutPrice" type="number" step="any" min="0" placeholder="0.00" oninput="qrCalc()" /></div>
+        <div class="field"><label>出库数量 *</label><input id="qrOutQty" type="number" step="any" min="0" value="1" oninput="qrLinkEdit('out','qty')" /></div>
+        <div class="field"><label>转卖 / 回收单价（元/单位）*</label><input id="qrOutPrice" type="number" step="any" min="0" placeholder="0.00" oninput="qrLinkEdit('out','price')" /></div>
+        <div class="field"><label>转卖 / 回收总金额（元）</label>
+          <input id="qrOutTotal" type="number" step="0.01" min="0" placeholder="填数量/单价后自动算出" oninput="qrLinkTotalInput('out')" />
+          <div class="field-hint">默认空；按 数量 × 单价 自动填入，也可手改总额反算数量 / 单价</div></div>
         <div class="field" id="qrCustomCostWrap" style="display:none;">
           <label>实际购入单价（元/单位）*</label>
           <input id="qrCustomCost" type="number" step="any" min="0" placeholder="锁定本次成本" oninput="qrCalc()" />
@@ -749,6 +865,10 @@ function qrProductChanged() {
   const html = p ? unitOptions(p, unit) : "";
   $("qrUnit").innerHTML = html || `<option value="${esc(unit)}">${esc(unit)}</option>`;
   if ($("qrCustomCost")) $("qrCustomCost").value = "";
+  if ($("qrOutTotal")) $("qrOutTotal").value = "";
+  if ($("qrInTotal")) $("qrInTotal").value = "";
+  qrLinkBegin("out");
+  qrLinkBegin("in");
   QR_FIFO_KEY = ""; QR_FIFO_COST = null; QR_FIFO_FAILED = "";
   qrFillInPrice();
   qrLoadBatches();
@@ -761,6 +881,7 @@ function qrUnitChanged() {
   }
   QR_FIFO_KEY = ""; QR_FIFO_COST = null; QR_FIFO_FAILED = "";
   qrFillInPrice();
+  qrLinkPriceProgrammatic("in");
   qrCalc();
 }
 
@@ -1083,6 +1204,8 @@ function openPriceDiscountModal() {
     <div id="pdSummary" class="alert ok" style="margin-bottom:10px;">请输入优惠金额查看入账预览</div>
     <div id="pdMsg"></div>
     <div class="modal-foot">
+      <span class="muted" style="font-size:12px;">✓ 自动冲减管理账主营收入，无需重复同步</span>
+      <div class="grow"></div>
       <button class="btn secondary" onclick="closeModal()">取消</button>
       <button class="btn" id="pdSubmitBtn" onclick="submitPriceDiscount()">确认登记优惠</button>
     </div>`);
@@ -1200,6 +1323,8 @@ async function returnOutbound(id) {
     </div>
     <p class="hint" id="rtHint"></p>
     <div class="modal-foot">
+      <span class="muted" style="font-size:12px;">✓ 自动冲减管理账主营收入，无需重复同步</span>
+      <div class="grow"></div>
       <button class="btn secondary" onclick="closeModal()">取消</button>
       <button class="btn danger" onclick="submitReturn(${id})">✓ 确认退货</button>
     </div>`);

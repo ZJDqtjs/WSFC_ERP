@@ -734,6 +734,7 @@ async function returnInbound(id) {
   if (!(info.remaining > 0)) { toast("这张入库单已经退完了"); return; }
   IN_RT = info;
   rtLinkBegin("inRt");
+  const isUnpaidOrig = (info.pay_status || "paid") === "unpaid";
   const old = (info.returns || []).length
     ? `<div class="muted" style="font-size:12px;margin-bottom:8px;">已生成退货单：${info.returns.map((x) => `${esc(x.code)}（${esc(x.date)}，${fmtNum(Math.abs(x.quantity))}${esc(info.unit)}，${fmtMoney(x.total_amount)}）`).join("、")}</div>`
     : "";
@@ -759,6 +760,11 @@ async function returnInbound(id) {
     </div>
     <p class="hint" id="inRtHint"></p>
     <div class="modal-foot">
+      <label class="lg-sync-chk" title="${isUnpaidOrig ? "原入库单未付款，退货直接冲减待付款账单，默认不重复记退款；若此前已单独记过货款支出可手动勾选" : "勾选后将本次供应商退款同步记入「管理账中心」（残次/退货退款）"}">
+        <input id="inRtSyncLedger" type="checkbox" ${isUnpaidOrig ? "" : "checked"} />
+        <span>${isUnpaidOrig ? "供应商退款同步记入管理账（原单未付，默认不勾）" : "供应商退款同步记入管理账"}</span>
+      </label>
+      <div class="grow"></div>
       <button class="btn secondary" onclick="closeModal()">取消</button>
       <button class="btn green" onclick="submitInboundReturn(${id})">✓ 确认退货</button>
     </div>`);
@@ -822,12 +828,14 @@ async function submitInboundReturn(id) {
     }
   }
   try {
+    const syncToLedger = $("inRtSyncLedger") ? $("inRtSyncLedger").checked : true;
     const r = await api(`/api/inbounds/${id}/return`, "POST", {
       quantity: qty, unit_price: price, date, remark: ($("inRtRemark").value || "").trim(),
+      sync_to_ledger: syncToLedger,
     });
     IN_RT = null;
     closeModal();
-    toast(`已退货，生成 ${r.code}：退款 ${fmtMoney(-r.total_amount)}（库存已按 FIFO 出库）`, 4200);
+    toast(`已退货，生成 ${r.code}：退款 ${fmtMoney(-r.total_amount)}（库存已按 FIFO 出库${r.ledger_synced ? "，已同步管理账" : ""}）`, 4200);
     loadInbounds(); loadStock();
     if (typeof loadReport === "function") loadReport();
   } catch (e) { toast("退货失败：" + e.message); }
@@ -1243,6 +1251,11 @@ async function openCrossPurchaseReturn() {
     <div class="stat-grid" id="cprKpi" style="margin-bottom:12px;"></div>
     <div id="cprMsg"></div>
     <div class="modal-foot">
+      <label class="lg-sync-chk" title="勾选后将本次供应商退款同步记入「管理账中心」（残次/退货退款）">
+        <input id="cprSyncLedger" type="checkbox" checked />
+        <span>供应商退款同步记入管理账</span>
+      </label>
+      <div class="grow"></div>
       <button class="btn secondary" onclick="closeModal()">取消</button>
       <button class="btn" id="cprSubmitBtn" onclick="submitCrossPurchaseReturn()">确认采购退货</button>
     </div>`);
@@ -1483,14 +1496,16 @@ async function submitCrossPurchaseReturn() {
   const btn = $("cprSubmitBtn");
   if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
   try {
+    const syncToLedger = $("cprSyncLedger") ? $("cprSyncLedger").checked : true;
     const r = await api("/api/inbounds/purchase-return", "POST", {
       product_id: pid, unit, quantity: qty, unit_price: refundPrice,
       date, supplier, remark: [extra, remark].filter(Boolean).join(" "),
       cost_mode: CPR_COST_MODE, cost_unit_price: costUnitPrice,
+      sync_to_ledger: syncToLedger,
     });
     closeModal();
     const lossTip = r.loss_amount > 0 ? `，折损 ${fmtMoney(r.loss_amount)}` : "";
-    toast(`采购退货成功 ${r.order.code}：退款 ${fmtMoney(r.refund_amount)}，结转成本 ${fmtMoney(r.cost_amount)}${lossTip}`, 4200);
+    toast(`采购退货成功 ${r.order.code}：退款 ${fmtMoney(r.refund_amount)}，结转成本 ${fmtMoney(r.cost_amount)}${lossTip}${r.ledger_synced ? "（已同步管理账）" : ""}`, 4200);
     loadInbounds(); loadStock();
   } catch (e) {
     if ($("cprMsg")) $("cprMsg").innerHTML = `<div class="alert err">${esc(e.message)}</div>`;

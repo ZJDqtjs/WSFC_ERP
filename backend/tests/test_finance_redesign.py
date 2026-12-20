@@ -754,6 +754,117 @@ class TestFinanceRedesign(unittest.TestCase):
             for p in patches:
                 p.stop()
 
+    def test_purchase_return_auto_sync_and_delete(self):
+        """验证单张采购退货（已付默认同步/未付默认不重复记退款）与跨批采购退货同步管理账及删除联动清理。"""
+        from sqlalchemy import select as sa_select
+        from app.models import Product
+        from app.routers.inbound import (
+            CrossPurchaseReturnIn,
+            InboundIn,
+            InboundReturnIn,
+            create_cross_purchase_return_api,
+            create_inbound_api,
+            create_inbound_return,
+            delete_inbound,
+        )
+
+        class _U:
+            name = "tester"
+
+        patches = (
+            *self._patch_whs(),
+            patch("app.ledger_sync.get_warehouses", return_value=self.warehouses),
+            patch("app.ledger_sync.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
+            patch("app.ledger_sync.get_sessionmaker", side_effect=self._maker_for),
+            patch("app.routers.inbound.get_current_key", return_value="wh01"),
+        )
+        for p in patches:
+            p.start()
+        try:
+            with self.wh1_maker() as wh1:
+                prod = Product(
+                    name="红彩椒",
+                    category="农副产品",
+                    product_type="stock",
+                    base_unit="kg",
+                    default_unit="kg",
+                    conversions={"kg": 1.0},
+                )
+                wh1.add(prod)
+                wh1.commit()
+                wh1.refresh(prod)
+
+                # 1) 已付款入库单 -> 单张采购退货默认同步管理账（defect_recovery 收入）
+                in_paid = create_inbound_api(
+                    InboundIn(
+                        product_id=prod.id, unit="kg", quantity=100, unit_price=3.0,
+                        date="2026-12-01", supplier="菜农A", pay_status="paid", sync_to_ledger=True,
+                    ),
+                    db=wh1, user=_U(),
+                )
+                ret1 = create_inbound_return(
+                    in_paid["id"],
+                    InboundReturnIn(quantity=10, unit_price=2.5, date="2026-12-02", remark="次货退回"),
+                    db=wh1, user=_U(),
+                )
+                self.assertTrue(ret1["ledger_synced"])
+
+                # 2) 未付款入库单 -> 单张采购退货默认不重复记退款（直接冲减待付款）
+                in_unpaid = create_inbound_api(
+                    InboundIn(
+                        product_id=prod.id, unit="kg", quantity=50, unit_price=3.0,
+                        date="2026-12-03", supplier="菜农B", pay_status="unpaid", sync_to_ledger=True,
+                    ),
+                    db=wh1, user=_U(),
+                )
+                ret2 = create_inbound_return(
+                    in_unpaid["id"],
+                    InboundReturnIn(quantity=5, unit_price=3.0, date="2026-12-04", remark="破损退回"),
+                    db=wh1, user=_U(),
+                )
+                self.assertFalse(ret2["ledger_synced"])
+
+                # 3) 跨批次采购退货：勾选同步 -> 写入；取消勾选 -> 跳过
+                cpr1 = create_cross_purchase_return_api(
+                    CrossPurchaseReturnIn(
+                        product_id=prod.id, unit="kg", quantity=20, unit_price=2.0,
+                        date="2026-12-05", supplier="菜农A", remark="攒批退次货", sync_to_ledger=True,
+                    ),
+                    db=wh1, user=_U(),
+                )
+                self.assertTrue(cpr1["ledger_synced"])
+                cpr2 = create_cross_purchase_return_api(
+                    CrossPurchaseReturnIn(
+                        product_id=prod.id, unit="kg", quantity=5, unit_price=2.0,
+                        date="2026-12-06", supplier="菜农A", remark="不同步测试", sync_to_ledger=False,
+                    ),
+                    db=wh1, user=_U(),
+                )
+                self.assertFalse(cpr2["ledger_synced"])
+
+                with self.central_maker() as cdb:
+                    recs = list(cdb.execute(
+                        sa_select(LedgerEntry).where(LedgerEntry.sync_key.like("inbound_return:wh01:%"))
+                    ).scalars())
+                    self.assertEqual(len(recs), 2)
+                    by_key = {r.sync_key: r for r in recs}
+                    self.assertEqual(by_key[f"inbound_return:wh01:{ret1['id']}"].direction, "income")
+                    self.assertEqual(by_key[f"inbound_return:wh01:{ret1['id']}"].nature, "defect_recovery")
+                    self.assertAlmostEqual(by_key[f"inbound_return:wh01:{ret1['id']}"].amount, 25.0, places=2)
+                    self.assertAlmostEqual(by_key[f"inbound_return:wh01:{cpr1['order']['id']}"].amount, 40.0, places=2)
+
+                # 4) 删除退货单 -> 中央管理账对应退款记录自动清除
+                delete_inbound(ret1["id"], db=wh1, user=_U())
+                delete_inbound(cpr1["order"]["id"], db=wh1, user=_U())
+                with self.central_maker() as cdb:
+                    rem = list(cdb.execute(
+                        sa_select(LedgerEntry).where(LedgerEntry.sync_key.like("inbound_return:wh01:%"))
+                    ).scalars())
+                    self.assertEqual(len(rem), 0)
+        finally:
+            for p in patches:
+                p.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

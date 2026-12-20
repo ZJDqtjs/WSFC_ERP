@@ -327,6 +327,40 @@ def sync_recovery_fee_to_ledger(
     )
 
 
+def sync_purchase_return_to_ledger(
+    wh_key: str,
+    *,
+    inbound_id: int,
+    code: str,
+    refund_amount: float,
+    date: str,
+    product_name: str = "",
+    supplier: str = "",
+    remark: str = "",
+    operator: str = "",
+) -> int | None:
+    """同步采购退货（供应商退款）到中央管理账 defect_recovery（收入项，冲减净采货支出）。"""
+    amt = round(abs(float(refund_amount or 0.0)), 2)
+    sk = f"inbound_return:{wh_key}:{inbound_id}"
+    if amt <= 0:
+        delete_synced_ledger_entries([sk])
+        return None
+    rmk_first = str(remark or "").strip().splitlines()[0] if str(remark or "").strip() else ""
+    return upsert_synced_ledger_entry(
+        sk,
+        date=date or _date.today().isoformat(),
+        direction="income",
+        nature="defect_recovery",
+        category="采购退货退款",
+        amount=amt,
+        warehouse_key=wh_key,
+        ref_product_name=product_name,
+        counterparty=supplier,
+        remark=f"[{code}] 采购退货退款 {product_name} {rmk_first}".strip(),
+        operator=operator,
+    )
+
+
 def sync_finance_record_to_ledger(
     wh_key: str,
     rec_info: dict,
