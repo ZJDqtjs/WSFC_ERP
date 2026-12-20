@@ -525,6 +525,10 @@ function getProductTabFilter() {
 }
 function goProducts() { prodForceCat = ""; prodForceType = ""; goPage("products"); }
 function goPage(name) {
+  if (name === "otherexp") {
+    if (typeof LG_TAB !== "undefined") LG_TAB = "otherexp";
+    return goPage("ledger");
+  }
   if (typeof closeAllDrawers === "function") closeAllDrawers();
   if (typeof syncTopbarTitle === "function") syncTopbarTitle(name);
   // 高亮当前导航项

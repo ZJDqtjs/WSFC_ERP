@@ -1157,6 +1157,7 @@ class ConfirmTodoIn(BaseModel):
     remark: str = ""
     selected_attachments: list[str] = []
     lines: list[ConfirmLineIn] = []
+    sync_to_ledger: bool = True  # 默认将已付/部分付款入库单同步记入中央管理账
 
 
 @router.post("/todos/{todo_id}/confirm")
@@ -1197,8 +1198,11 @@ def confirm_todo(
         tdb = get_sessionmaker(body.warehouse_key)()
         created_ids: list[int] = []
         created_products: list[str] = []
+        sync_payloads: list[dict] = []
         try:
             op_name = user.name or user.username or "管理员"
+            from ..services import pay_due
+
             for idx, ln in enumerate(body.lines):
                 if ln.quantity <= 0:
                     raise HTTPException(400, f"第 {idx + 1} 行数量必须大于 0")
@@ -1248,6 +1252,23 @@ def confirm_todo(
                 }
                 rec = create_inbound(tdb, payload, operator=op_name)
                 created_ids.append(rec.id)
+                if body.sync_to_ledger:
+                    prod_obj = tdb.get(Product, rec.product_id)
+                    due = pay_due(
+                        rec.total_amount, getattr(rec, "adjust_amount", 0.0),
+                        getattr(rec, "freight", 0.0), getattr(rec, "handling", 0.0), getattr(rec, "fee", 0.0),
+                    )
+                    sync_payloads.append({
+                        "id": rec.id, "code": rec.code,
+                        "product_name": prod_obj.name if prod_obj else (ln.product_name or ""),
+                        "product_category": prod_obj.category if prod_obj else (ln.category or ""),
+                        "quantity_base": rec.quantity_base,
+                        "due_amount": due,
+                        "paid_amount": float(getattr(rec, "paid_amount", 0.0) or 0.0),
+                        "pay_status": getattr(rec, "pay_status", "paid") or "paid",
+                        "supplier": rec.supplier or "", "operator": op_name,
+                        "date": rec.date, "remark": rec.remark or "", "is_return": False,
+                    })
             tdb.commit()
         except HTTPException:
             tdb.rollback()
@@ -1266,12 +1287,20 @@ def confirm_todo(
         todo.updated_at = datetime.now()
         cdb.commit()
 
+        ledger_synced = 0
+        if sync_payloads:
+            from ..ledger_sync import sync_inbound_to_ledger
+            for sp in sync_payloads:
+                if sync_inbound_to_ledger(body.warehouse_key, sp, operator=user.name or user.username or ""):
+                    ledger_synced += 1
+
         return {
             "ok": True,
             "warehouse_key": body.warehouse_key,
             "warehouse_name": wh_map[body.warehouse_key]["name"],
             "created_inbound_ids": created_ids,
             "created_products": created_products,
+            "ledger_synced": ledger_synced,
         }
     finally:
         cdb.close()
@@ -1306,6 +1335,8 @@ def confirm_ledger_todo(
         valid_urls = [a["url"] for a in atts if isinstance(a, dict) and a.get("valid") and a.get("url")]
 
         created_ids: list[int] = []
+        created_dicts: list[dict] = []
+        from .ledger import _to_dict as _ledger_to_dict
         for raw in raw_items:
             if not isinstance(raw, dict):
                 continue
@@ -1329,6 +1360,7 @@ def confirm_ledger_todo(
                     source="ai", remark=f"{row.category} {row.remark}".strip()[:255], operator=user.name,
                 ))
             created_ids.append(row.id)
+            created_dicts.append(_ledger_to_dict(row))
 
         rule = str((body or {}).get("remember_rule") or "").strip()
         if rule:
@@ -1343,6 +1375,9 @@ def confirm_ledger_todo(
         todo.confirmed_at = datetime.now()
         todo.updated_at = datetime.now()
         cdb.commit()
+        from ..ledger_sync import mirror_ledger_to_other_expense
+        for cd in created_dicts:
+            mirror_ledger_to_other_expense(cd)
         return {"ok": True, "created_ledger_ids": created_ids}
     finally:
         cdb.close()

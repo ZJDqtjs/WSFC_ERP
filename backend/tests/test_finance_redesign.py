@@ -556,6 +556,204 @@ class TestFinanceRedesign(unittest.TestCase):
             for p in patches:
                 p.stop()
 
+    def test_legacy_entries_auto_sync_to_ledger_and_rollback(self):
+        """验证入库、代发结清（含手续费）及货款回收默认同步中央管理账，且更新/撤销/删单自动回退无重复。"""
+        from sqlalchemy import select as sa_select
+        from app.models import DropshipBill
+        from app.routers.inbound import (
+            InboundIn,
+            InboundUpdate,
+            create_inbound_api,
+            delete_inbound,
+            update_inbound,
+        )
+        from app.routers.outbound import QuickRecoveryIn, quick_recovery
+        from app.routers.payables import PayBatchIn, PayIn, pay_bill, pay_bills_batch
+
+        class _U:
+            name = "boss"
+
+        with self.wh1_maker() as wh1:
+            p_veg = Product(
+                name="黑紫土豆", category="蔬菜", product_type="stock",
+                base_unit="克", default_unit="公斤", conversions={"克": 1.0, "公斤": 1000.0},
+            )
+            p_box = Product(
+                name="邮政6号箱", category="包材", product_type="stock",
+                base_unit="个", default_unit="个", conversions={"个": 1.0},
+            )
+            wh1.add_all([p_veg, p_box])
+            wh1.flush()
+            ob = Outbound(
+                code="CK2026-12-01-001", date="2026-12-01", customer="测试",
+                total_amount=200.0, total_cogs=120.0, pay_status="paid",
+            )
+            wh1.add(ob)
+            wh1.flush()
+            b1 = DropshipBill(outbound_id=ob.id, outbound_code=ob.code, date="2026-12-01", product_id=p_veg.id, product_name="黑紫土豆", spec="5斤", quantity=2, amount=60.0, pay_status="unpaid")
+            b2 = DropshipBill(outbound_id=ob.id, outbound_code=ob.code, date="2026-12-01", product_id=p_veg.id, product_name="黑紫土豆", spec="3斤", quantity=1, amount=40.0, pay_status="unpaid")
+            wh1.add_all([b1, b2])
+            wh1.commit()
+            veg_id, box_id, ds_ids = p_veg.id, p_box.id, [b1.id, b2.id]
+
+        patches = (
+            *self._patch_whs(),
+            patch("app.ledger_sync.get_warehouses", return_value=self.warehouses),
+            patch("app.ledger_sync.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
+            patch("app.ledger_sync.get_sessionmaker", side_effect=self._maker_for),
+            patch("app.routers.inbound.get_current_key", return_value="wh01"),
+            patch("app.routers.payables.get_current_key", return_value="wh01"),
+            patch("app.database.get_current_key", return_value="wh01"),
+        )
+        for p in patches:
+            p.start()
+        try:
+            with self.wh1_maker() as wh1:
+                # 1) 已付款包材入库（默认 sync_to_ledger=True）→ 写入 goods_purchase("包材采购") 500 元
+                r_box = create_inbound_api(
+                    InboundIn(product_id=box_id, unit="个", quantity=100, unit_price=5.0, date="2026-12-02", pay_status="paid", supplier="纸箱厂"),
+                    db=wh1, user=_U(),
+                )
+                self.assertTrue(r_box["ledger_synced"])
+
+                # 2) 未勾选同步的已付款入库（sync_to_ledger=False）→ 不写管理账
+                r_nosync = create_inbound_api(
+                    InboundIn(product_id=veg_id, unit="公斤", quantity=10, unit_price=8.0, date="2026-12-02", pay_status="paid", sync_to_ledger=False),
+                    db=wh1, user=_U(),
+                )
+                self.assertFalse(r_nosync["ledger_synced"])
+
+                # 3) 待付款入库 → 暂不写；去待付款点结清（含手续费 3 元）→ 自动写入 goods_purchase 200 + 转账手续费 3
+                r_unpaid = create_inbound_api(
+                    InboundIn(product_id=veg_id, unit="公斤", quantity=20, unit_price=10.0, date="2026-12-03", pay_status="unpaid", supplier="菜农老张"),
+                    db=wh1, user=_U(),
+                )
+                self.assertFalse(r_unpaid["ledger_synced"])
+                r_pay = pay_bill(
+                    PayIn(kind="inbound", id=r_unpaid["id"], paid=True, fee=3.0, date="2026-12-04", sync_to_ledger=True),
+                    db=wh1, user=_U(),
+                )
+                self.assertTrue(r_pay["ledger_synced"])
+
+                # 4) 代发批量结清（2 条共 100 元 + 手续费 5 元）→ 合并 1 条代发结款 100 + 1 条手续费 5
+                r_ds = pay_bills_batch(
+                    PayBatchIn(kind="dropship_item", ids=ds_ids, paid=True, fee=5.0, date="2026-12-05", sync_to_ledger=True),
+                    db=wh1, user=_U(),
+                )
+                self.assertTrue(r_ds["ledger_synced"])
+
+                # 5) 货款回收：现采现卖（采购 150 + 出库杂费 12）→ 写入货款回收采购 150 + 货款回收费用 12
+                r_qr = quick_recovery(
+                    QuickRecoveryIn(
+                        date="2026-12-06", product_id=veg_id, unit="公斤",
+                        in_quantity=10, in_price=15.0, out_quantity=10, out_price=20.0,
+                        out_freight=12.0, sync_to_ledger=True,
+                    ),
+                    db=wh1, user=_U(),
+                )
+                self.assertTrue(r_qr["ledger_synced"])
+
+                # 检查中央管理账精确落账情况
+                with self.central_maker() as cdb:
+                    entries = list(cdb.execute(sa_select(LedgerEntry)).scalars())
+                    gp = [e for e in entries if e.nature == "goods_purchase"]
+                    pe = [e for e in entries if e.nature == "period_expense"]
+                    self.assertEqual(len(gp), 4)  # 包材500 + 入库结清200 + 代发100 + 货款回收现采150
+                    self.assertAlmostEqual(sum(e.amount for e in gp), 950.0, places=2)
+                    self.assertAlmostEqual(sum(e.amount for e in pe), 20.0, places=2)  # 3 + 5 + 12
+
+                # 6) 删除包材入库单 + 撤销代发批量结清 → 对应同步行自动清理
+                delete_inbound(r_box["id"], db=wh1, user=_U())
+                pay_bills_batch(
+                    PayBatchIn(kind="dropship_item", ids=ds_ids, paid=False, sync_to_ledger=True),
+                    db=wh1, user=_U(),
+                )
+                # 修改入库单数量 20→15（200→150）→ 同步行跟着更新为 150
+                update_inbound(
+                    r_unpaid["id"],
+                    InboundUpdate(supplier="菜农老张", date="2026-12-03", pay_status="paid", quantity=15.0, unit_price=10.0),
+                    db=wh1, user=_U(),
+                )
+                with self.central_maker() as cdb:
+                    gp_after = list(cdb.execute(sa_select(LedgerEntry).where(LedgerEntry.nature == "goods_purchase")).scalars())
+                    # 只剩：修改后的入库(150) + 货款回收现采(150) = 300
+                    self.assertEqual(len(gp_after), 2)
+                    self.assertAlmostEqual(sum(e.amount for e in gp_after), 300.0, places=2)
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_ledger_mirror_to_other_expense_no_loop(self):
+        """验证管理账新增/修改/删除实时镜像到分仓其他收支（ref_type='ledger_sync'），且历史迁移自动跳过防循环。"""
+        from sqlalchemy import select as sa_select
+        from app.routers.ledger import (
+            create_ledger,
+            delete_ledger,
+            migrate_legacy_other_expenses,
+            update_ledger,
+        )
+
+        class _U:
+            name = "boss"
+
+        patches = (
+            *self._patch_whs(),
+            patch("app.ledger_sync.get_warehouses", return_value=self.warehouses),
+            patch("app.ledger_sync.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
+            patch("app.ledger_sync.get_sessionmaker", side_effect=self._maker_for),
+        )
+        for p in patches:
+            p.start()
+        try:
+            with self.central_maker() as cdb:
+                # 1) 新增支出（归 wh01）→ 镜像到 wh01 other_expenses（正数 +320）
+                res1 = create_ledger(
+                    LedgerEntryIn(date="2026-12-10", nature="period_expense", category="仓库电费", amount=320.0, scope_type="warehouse", warehouse_key="wh01", remark="12月电费"),
+                    db=cdb, user=_U(),
+                )
+                eid1 = res1["item"]["id"]
+
+                # 2) 新增残次品收入（归 wh01）→ 镜像到 wh01 other_expenses（负数 -600）
+                res2 = create_ledger(
+                    LedgerEntryIn(date="2026-12-11", direction="income", nature="defect_recovery", category="残次品变现", amount=600.0, scope_type="warehouse", warehouse_key="wh01", ref_product_name="土豆"),
+                    db=cdb, user=_U(),
+                )
+                eid2 = res2["item"]["id"]
+
+                with self.wh1_maker() as wh1:
+                    oes = list(wh1.execute(sa_select(OtherExpense).where(OtherExpense.ref_type == "ledger_sync")).scalars())
+                    self.assertEqual(len(oes), 2)
+                    by_ref = {o.ref_id: o for o in oes}
+                    self.assertEqual(by_ref[eid1].amount, 320.0)
+                    self.assertEqual(by_ref[eid2].amount, -600.0)
+
+                # 3) 历史迁移 dry_run 必须跳过 ledger_sync 镜像行（零循环迁移！）
+                mig = migrate_legacy_other_expenses(dry_run=1, db=cdb, user=_U())
+                self.assertEqual(mig["proposed_count"], 0)
+                self.assertGreaterEqual(mig["skipped_mirror_rows"], 2)
+
+                # 4) 编辑 eid1：改金额 320→450 且改归属 wh01→aosidi → wh01 旧镜像清除，aosidi 新镜像建立
+                update_ledger(
+                    eid1,
+                    LedgerEntryIn(date="2026-12-10", nature="period_expense", category="仓库电费", amount=450.0, scope_type="warehouse", warehouse_key="aosidi"),
+                    db=cdb, user=_U(),
+                )
+                with self.wh1_maker() as wh1:
+                    self.assertEqual(len(list(wh1.execute(sa_select(OtherExpense).where(OtherExpense.ref_type == "ledger_sync", OtherExpense.ref_id == eid1)).scalars())), 0)
+                aos_mirror = cdb.execute(sa_select(OtherExpense).where(OtherExpense.ref_type == "ledger_sync", OtherExpense.ref_id == eid1)).scalar_one_or_none()
+                self.assertIsNotNone(aos_mirror)
+                self.assertEqual(aos_mirror.amount, 450.0)
+
+                # 5) 删除 eid1 与 eid2 → 两处镜像行全部自动清理
+                delete_ledger(eid1, db=cdb, user=_U())
+                delete_ledger(eid2, db=cdb, user=_U())
+                self.assertEqual(len(list(cdb.execute(sa_select(OtherExpense).where(OtherExpense.ref_type == "ledger_sync")).scalars())), 0)
+                with self.wh1_maker() as wh1:
+                    self.assertEqual(len(list(wh1.execute(sa_select(OtherExpense).where(OtherExpense.ref_type == "ledger_sync")).scalars())), 0)
+        finally:
+            for p in patches:
+                p.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

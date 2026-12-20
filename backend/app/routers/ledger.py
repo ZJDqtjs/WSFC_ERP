@@ -325,6 +325,7 @@ def _to_dict(e: LedgerEntry) -> dict:
         "remark": e.remark or "",
         "attachments": atts,
         "source": e.source or "manual",
+        "sync_key": getattr(e, "sync_key", "") or "",
         "legacy_wh_key": e.legacy_wh_key or "",
         "legacy_oe_id": e.legacy_oe_id,
         "operator": e.operator or "",
@@ -523,10 +524,14 @@ def create_ledger(
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
+    from ..ledger_sync import mirror_ledger_to_other_expense
+
     row = create_ledger_entry_row(db, data, user.name)
     db.commit()
     db.refresh(row)
-    return {"ok": True, "item": _to_dict(row)}
+    item = _to_dict(row)
+    mirror_ledger_to_other_expense(item)
+    return {"ok": True, "item": item}
 
 
 @router.put("/ledger/{entry_id}")
@@ -536,6 +541,8 @@ def update_ledger(
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
+    from ..ledger_sync import mirror_ledger_to_other_expense
+
     row = db.get(LedgerEntry, entry_id)
     if not row:
         raise HTTPException(404, "台账记录不存在")
@@ -547,7 +554,9 @@ def update_ledger(
     row.updated_at = datetime.now()
     db.commit()
     db.refresh(row)
-    return {"ok": True, "item": _to_dict(row)}
+    item = _to_dict(row)
+    mirror_ledger_to_other_expense(item)
+    return {"ok": True, "item": item}
 
 
 @router.delete("/ledger/{entry_id}")
@@ -556,11 +565,14 @@ def delete_ledger(
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
+    from ..ledger_sync import delete_ledger_mirror_other_expense
+
     row = db.get(LedgerEntry, entry_id)
     if not row:
         raise HTTPException(404, "台账记录不存在")
     db.delete(row)
     db.commit()
+    delete_ledger_mirror_other_expense(entry_id)
     return {"ok": True}
 
 
@@ -862,10 +874,10 @@ def migrate_legacy_other_expenses(
             continue
 
         for e in rows:
-            # 跳过自动生成的单据镜像行（入库运费/装卸/抹零/出库抹零），它们已在单据或批次成本里
+            # 跳过自动生成的单据镜像行（入库运费/装卸/抹零/出库抹零/管理账镜像行），避免重复或循环迁移
             if (e.ref_type or "") in (
                 INBOUND_FEE_REF, INBOUND_FEE_PENDING_REF, INBOUND_FEE_EXPENSE_REF,
-                "inbound", "outbound",
+                "inbound", "outbound", "ledger_sync",
             ):
                 skipped_mirror += 1
                 continue
@@ -1133,6 +1145,9 @@ def ai_confirm_ledger(
             mem_info = None
 
     db.commit()
+    from ..ledger_sync import mirror_ledger_to_other_expense
+    for entry_dict in created_entries:
+        mirror_ledger_to_other_expense(entry_dict)
     return {
         "ok": True,
         "created_count": len(created_entries),

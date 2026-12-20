@@ -128,6 +128,7 @@ class QuickRecoveryIn(BaseModel):
     # 现有库存回收/转卖时的成本口径：auto=FIFO | custom=手填购入单价 | batches=勾选批次加权购入单价
     cost_mode: str = "auto"
     cost_unit_price: float | None = None
+    sync_to_ledger: bool = True  # 默认将现采货款与出库回收费用同步记入中央管理账
 
 
 class ReturnLineIn(BaseModel):
@@ -299,6 +300,50 @@ def quick_recovery(data: QuickRecoveryIn, db: Session = Depends(get_db), user: U
     except Exception:
         db.rollback()
         raise
+
+    ledger_synced = False
+    if data.sync_to_ledger:
+        from ..database import get_current_key
+        from ..ledger_sync import sync_inbound_to_ledger, sync_recovery_fee_to_ledger
+        from ..services import pay_due
+
+        wh_key = get_current_key()
+        prod = db.get(Product, data.product_id)
+        prod_name = prod.name if prod else ""
+        prod_cat = prod.category if prod else ""
+        if in_rec is not None:
+            due_in = pay_due(
+                in_rec.total_amount, getattr(in_rec, "adjust_amount", 0.0),
+                getattr(in_rec, "freight", 0.0), getattr(in_rec, "handling", 0.0), getattr(in_rec, "fee", 0.0),
+            )
+            if sync_inbound_to_ledger(
+                wh_key,
+                {
+                    "id": in_rec.id, "code": in_rec.code,
+                    "product_name": prod_name, "product_category": prod_cat,
+                    "quantity_base": in_rec.quantity_base,
+                    "due_amount": due_in, "paid_amount": due_in,
+                    "pay_status": "paid", "supplier": in_rec.supplier or "",
+                    "operator": user.name, "date": in_rec.date, "remark": in_rec.remark or "",
+                    "is_return": False,
+                },
+                operator=user.name,
+                category_override="货款回收采购",
+            ):
+                ledger_synced = True
+        if out_fees > 0:
+            if sync_recovery_fee_to_ledger(
+                wh_key,
+                outbound_id=out_rec.id,
+                outbound_code=out_rec.code,
+                out_fees=out_fees,
+                date=data.date,
+                product_name=prod_name,
+                remark=user_remark,
+                operator=user.name,
+            ):
+                ledger_synced = True
+
     revenue = data.out_quantity * data.out_price
     if data.in_quantity > 0:
         landed = (data.in_quantity * data.in_price + data.in_freight + data.in_handling) / data.in_quantity
@@ -313,6 +358,7 @@ def quick_recovery(data: QuickRecoveryIn, db: Session = Depends(get_db), user: U
         "inbound_code": in_rec.code if in_rec else "",
         "outbound_code": out_rec.code,
         "net_profit": net,
+        "ledger_synced": ledger_synced,
         "warnings": warnings,
     }
 

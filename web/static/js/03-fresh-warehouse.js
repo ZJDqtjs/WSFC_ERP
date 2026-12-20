@@ -960,6 +960,7 @@ async function submitFreshInbound(rows) {
       product_id: p.id, unit, quantity: qty, unit_price: price,
       supplier, operator, date, remark: [rowRemark, remark].filter(Boolean).join("\n"), pay_status: payStatus,
       adjust_amount: 0, freight, handling, fee,
+      sync_to_ledger: $("finSyncLedger") ? !!$("finSyncLedger").checked : true,
     });
   });
   if (bad.length) { toast(`这些商品没填单价：${bad.slice(0, 5).join("、")}${bad.length > 5 ? " 等" : ""}`); return; }
@@ -985,7 +986,7 @@ async function submitFreshInbound(rows) {
     const box = $("finSummary");
     if (box) {
       box.style.display = "block";
-      box.innerHTML = `<b>✅ 已入库 ${r.created} 张单</b>（货款 ¥${goods.toFixed(2)}${fee ? ` ＋ 运费/装卸/手续费 ¥${fee.toFixed(2)}` : ""}）`
+      box.innerHTML = `<b>✅ 已入库 ${r.created} 张单</b>（货款 ¥${goods.toFixed(2)}${fee ? ` ＋ 运费/装卸/手续费 ¥${fee.toFixed(2)}` : ""}${r.ledger_synced ? ` · 已同步 ${r.ledger_synced} 笔至管理账` : ""}）`
         + (r.failed_count ? `<div class="alert err" style="margin-top:8px;">失败 ${r.failed_count} 行：${(r.failed || []).slice(0, 5).map((f) => esc(f.reason)).join("；")}</div>` : "")
         + `<div style="margin-top:8px;"><button class="btn sm secondary" onclick="goPage('inbound');loadInbounds()">去入库列表查看</button></div>`;
     }

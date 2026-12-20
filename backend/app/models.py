@@ -644,7 +644,8 @@ class LedgerEntry(Base):
     counterparty: Mapped[str] = mapped_column(String(128), default="")  # 收付款方/供应商/平台
     remark: Mapped[str] = mapped_column(String(500), default="")
     attachments_json: Mapped[str] = mapped_column(Text, default="[]")
-    source: Mapped[str] = mapped_column(String(24), default="manual", index=True)  # manual/ai_chat/wechat/migrated
+    source: Mapped[str] = mapped_column(String(24), default="manual", index=True)  # manual/ai_chat/wechat/migrated/auto_sync
+    sync_key: Mapped[str] = mapped_column(String(128), default="", index=True)  # 业务单据同步幂等键（如 inbound:wh01:123）
     legacy_wh_key: Mapped[str] = mapped_column(String(64), default="", index=True)
     legacy_oe_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     operator: Mapped[str] = mapped_column(String(32), default="")

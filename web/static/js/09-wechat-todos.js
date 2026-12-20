@@ -611,6 +611,10 @@ function wxRenderDetail(t, prods) {
     : `
       <div class="wx-foot-sum" id="wxFootSum"></div>
       <div class="grow"></div>
+      <label class="lg-sync-chk" style="margin-right:6px;" title="已付款/部分付款时自动记入管理账（货款/包材实付）">
+        <input id="wxSyncLedger" type="checkbox" checked />
+        <span>同步记入管理账</span>
+      </label>
       ${t.status === "ignored"
         ? `<button class="btn secondary" onclick="wxReopenTodo(${t.id})">恢复为待处理</button>`
         : `<button class="btn ghost" onclick="wxIgnoreTodo(${t.id})">忽略</button>`}
@@ -717,12 +721,14 @@ async function wxConfirmTodo(todoId) {
     remark: ($("wxRemark")?.value || "").trim(),
     selected_attachments: selectedAttachments,
     lines,
+    sync_to_ledger: $("wxSyncLedger") ? !!$("wxSyncLedger").checked : true,
   };
   try {
     const r = await api(`/api/wechat/todos/${todoId}/confirm`, "POST", payload);
     const extra = (r.created_products && r.created_products.length)
       ? `（自动新建商品：${r.created_products.join("、")}）` : "";
-    toast(`已入库到【${r.warehouse_name}】，共 ${r.created_inbound_ids.length} 条${extra}`);
+    const syncTip = r.ledger_synced ? `，已同步 ${r.ledger_synced} 笔至管理账` : "";
+    toast(`已入库到【${r.warehouse_name}】，共 ${r.created_inbound_ids.length} 条${syncTip}${extra}`);
     delete WX_WH_PRODUCTS_CACHE[payload.warehouse_key];
     await refreshWxTodos(true);
     if (typeof loadDashboard === "function") loadDashboard();

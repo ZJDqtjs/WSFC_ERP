@@ -44,6 +44,7 @@ class OtherExpenseIn(BaseModel):
     pay_status: str = "paid"  # paid 已付款（默认）/ unpaid 待付款（先进「待付款账单」，支付后才计入报表）
     # expense = 支出（存正数）/ income = 收入（存负数，如供应商补偿、返利）
     kind: str = "expense"
+    sync_to_ledger: bool = True  # 默认同步到中央管理账（移动端/老客户端不传也默认同步）
 
 
 def _to_dict(e: OtherExpense) -> dict:
@@ -316,7 +317,14 @@ def create_other_expense(
     db.add(e)
     db.commit()
     db.refresh(e)
-    return {"ok": True, "item": _to_dict(e)}
+    item = _to_dict(e)
+    ledger_synced = False
+    if data.sync_to_ledger and pay == "paid":
+        from ..database import get_current_key
+        from ..ledger_sync import sync_other_expense_to_ledger
+
+        ledger_synced = bool(sync_other_expense_to_ledger(get_current_key(), item, operator=user.name))
+    return {"ok": True, "item": item, "ledger_synced": ledger_synced}
 
 
 @router.put("/other-expenses/{eid}")
@@ -335,7 +343,13 @@ def update_other_expense(
         e.paid_at = day if pay == "paid" else ""
     db.commit()
     db.refresh(e)
-    return {"ok": True, "item": _to_dict(e)}
+    item = _to_dict(e)
+    if data.sync_to_ledger:
+        from ..database import get_current_key
+        from ..ledger_sync import sync_other_expense_to_ledger
+
+        sync_other_expense_to_ledger(get_current_key(), item, operator=user.name)
+    return {"ok": True, "item": item}
 
 
 @router.delete("/other-expenses/{eid}")
@@ -350,4 +364,8 @@ def delete_other_expense(
         raise HTTPException(400, "该开支由单据自动带出，需在对应入库/出库单据中修改或删除")
     db.delete(e)
     db.commit()
+    from ..database import get_current_key
+    from ..ledger_sync import delete_synced_ledger_entries
+
+    delete_synced_ledger_entries(prefix=f"otherexp:{get_current_key()}:{eid}:")
     return {"ok": True}

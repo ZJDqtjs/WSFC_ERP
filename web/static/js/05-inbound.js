@@ -435,6 +435,7 @@ async function submitInbound() {
       if (!(paidAmount > 0)) { bad.push(`第 ${no} 行选了「部分付款」，请填已付金额（应付 ¥${due.toFixed(2)}）`); return; }
       if (paidAmount >= due - 0.005) { bad.push(`第 ${no} 行已付金额已够 ¥${due.toFixed(2)}，付款状态请选「已付款」`); return; }
     }
+    const syncToLedger = $("inSyncLedger") ? !!$("inSyncLedger").checked : true;
     items.push({
       product_id: pid, unit, quantity: q, unit_price: isNaN(price) ? 0 : price,
       supplier: ((b.querySelector(".in-supplier") || {}).value || "").trim(),
@@ -443,6 +444,7 @@ async function submitInbound() {
       pay_status: payStatus, paid_amount: paidAmount,
       adjust_amount: adjust, freight, handling, fee,
       fee_for_id: q <= 0 ? feeTarget : null,
+      sync_to_ledger: syncToLedger,
     });
     picked.push({ block: b, idx, pay_name: "inPay_" + idx });
   });
@@ -484,6 +486,7 @@ async function submitInbound() {
     const r = await api("/api/inbounds/batch", "POST", { items });
     const tips = [];
     if (r.created) tips.push(`已入库 ${r.created} 张单（货款 ¥${goods.toFixed(2)}${fee ? ` + 运费/装卸/手续费 ¥${fee.toFixed(2)}` : ""}${adj ? ` ${adj > 0 ? "+" : "-"} 调整 ¥${Math.abs(adj).toFixed(2)}` : ""}）`);
+    if (r.ledger_synced) tips.push(`已同步 ${r.ledger_synced} 笔至管理账`);
     const pf = r.pending_fees || [];
     const pfSkip = pf.filter((x) => x.mode === "skip").length;
     const pfAdd = pf.filter((x) => x.mode === "add");

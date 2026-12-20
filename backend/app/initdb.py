@@ -589,6 +589,10 @@ _EXTRA_COLUMNS = {
         ("fee_type", "VARCHAR(64) DEFAULT ''"),
         ("sender", "VARCHAR(64) DEFAULT ''"),
     ),
+    # 中央轻量管理账：业务单据同步幂等键（入库/代发/货款回收/待付款结清）
+    "ledger_entries": (
+        ("sync_key", "VARCHAR(128) DEFAULT ''"),
+    ),
 }
 
 
@@ -627,6 +631,7 @@ _EXTRA_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_ledger_entries_nature_date ON ledger_entries(nature, date)",
     "CREATE INDEX IF NOT EXISTS idx_ledger_entries_wh_month ON ledger_entries(warehouse_key, settle_month)",
     "CREATE INDEX IF NOT EXISTS idx_ledger_entries_legacy ON ledger_entries(legacy_wh_key, legacy_oe_id)",
+    "CREATE INDEX IF NOT EXISTS idx_ledger_entries_sync_key ON ledger_entries(sync_key)",
     # 快递回冲明细：按月/批次/SKU/分仓聚合
     "CREATE INDEX IF NOT EXISTS idx_express_bill_items_month_sku ON express_bill_items(settle_month, sku_code)",
     "CREATE INDEX IF NOT EXISTS idx_express_bill_items_month_wh ON express_bill_items(settle_month, warehouse_key)",

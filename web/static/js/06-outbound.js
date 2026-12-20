@@ -576,6 +576,11 @@ async function openQuickRecovery() {
     </div>
 
     <div class="modal-foot">
+      <label class="lg-sync-chk" title="现采现卖模式下将本次采购货款与回收费用同步记入管理账；卖旧库存不重复扣货款">
+        <input id="qrSyncLedger" type="checkbox" checked />
+        <span>现采货款与费用同步记入管理账</span>
+      </label>
+      <div class="grow"></div>
       <button class="btn secondary" onclick="closeModal()">取消</button>
       <button class="btn" id="qrSubmitBtn" onclick="submitQuickRecovery()">确认回收出库</button>
     </div>`);
@@ -883,12 +888,14 @@ async function submitQuickRecovery() {
       remark: finalRmk,
       cost_mode: costMode,
       cost_unit_price: costUnitPrice,
+      sync_to_ledger: $("qrSyncLedger") ? !!$("qrSyncLedger").checked : true,
     });
     closeModal();
     clearRemarkField("qrRemark");
     const warns = (r.warnings || []).length ? `\n⚠ ${r.warnings.join("；")}` : "";
     const inTip = r.inbound_code ? `入库 ${r.inbound_code} / ` : "";
-    toast(`已入账：${inTip}出库 ${r.outbound_code}，净利 ${fmtMoney(r.net_profit)}${warns}`, 4200);
+    const syncTip = r.ledger_synced ? "（已同步管理账）" : "";
+    toast(`已入账：${inTip}出库 ${r.outbound_code}，净利 ${fmtMoney(r.net_profit)}${syncTip}${warns}`, 4200);
     loadOutbounds(); loadInbounds(); loadStock();
   } catch (e) {
     toast("货款回收失败：" + e.message);

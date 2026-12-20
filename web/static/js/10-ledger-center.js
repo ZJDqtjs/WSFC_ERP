@@ -45,6 +45,7 @@ const LG_SOURCE_LABEL = {
   ai_chat: "AI 随手记",
   wechat: "微信待办",
   migrated: "历史迁移",
+  auto_sync: "业务单据同步",
   manual: "手工录入",
 };
 
@@ -228,6 +229,7 @@ function lgSwitchTab(tab) {
   if (LG_TAB === "ai") lgLoadRecentEntries();
   if (LG_TAB === "profit") lgLoadProfitStatement();
   if (LG_TAB === "entries") lgLoadEntries();
+  if (LG_TAB === "otherexp" && typeof loadOtherExpensePage === "function") loadOtherExpensePage();
   if (LG_TAB === "reconcile") { lgLoadExpressReconcile(); lgLoadStockLossPreview(); }
   if (LG_TAB === "ads") lgLoadAdsPanel();
 }
