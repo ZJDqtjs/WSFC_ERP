@@ -1,5 +1,6 @@
 /* ==================== 管理账中心（轻量管理账 + AI 随手记 + 利润表 + 快递回冲 + 盘点结转 + 本地广告） ==================== */
 let LG_META = null;
+let LG_PRODUCTS = null; // 跨分仓可同步成本的商品列表缓存
 let LG_TAB = "ai"; // ai | profit | entries | reconcile | ads
 let LG_PROFIT_MODE = "decoupled"; // decoupled | reconciled
 let LG_AI_DRAFT = null;
@@ -114,6 +115,97 @@ async function lgEnsureMeta() {
   return LG_META;
 }
 
+async function lgEnsureProducts(force = false) {
+  if (LG_PRODUCTS && !force) return LG_PRODUCTS;
+  try {
+    const res = await api("/api/ledger/products");
+    LG_PRODUCTS = (res && res.items) || [];
+  } catch (e) {
+    LG_PRODUCTS = LG_PRODUCTS || [];
+  }
+  return LG_PRODUCTS;
+}
+
+function lgProductsForWh(whKey) {
+  const list = LG_PRODUCTS || [];
+  if (!whKey || whKey === "hq") return list;
+  return list.filter((p) => p.warehouse_key === whKey);
+}
+
+function lgFindProduct(whKey, pid, name) {
+  const list = LG_PRODUCTS || [];
+  const idNum = Number(pid || 0);
+  if (idNum > 0) {
+    const hit = list.find((p) => Number(p.id) === idNum && (!whKey || whKey === "hq" || p.warehouse_key === whKey));
+    if (hit) return hit;
+  }
+  const nm = String(name || "").trim().toLowerCase();
+  if (nm) {
+    const scoped = whKey && whKey !== "hq" ? list.filter((p) => p.warehouse_key === whKey) : list;
+    return scoped.find((p) => String(p.name || "").trim().toLowerCase() === nm) || null;
+  }
+  return null;
+}
+
+function lgProdOptions(whKey, selectedPid, selectedWh) {
+  const list = lgProductsForWh(whKey);
+  const showWh = !whKey || whKey === "hq";
+  const curVal = selectedPid ? `${selectedWh || whKey || ""}|${selectedPid}` : "";
+  const opts = list.map((p) => {
+    const val = `${p.warehouse_key}|${p.id}`;
+    const selected = (selectedPid && Number(p.id) === Number(selectedPid) && (!selectedWh || selectedWh === "hq" || p.warehouse_key === selectedWh)) || val === curVal;
+    const costTxt = p.current_cost_du > 0 ? ` · 现成本 ¥${p.current_cost_du}/${p.default_unit}` : "";
+    const tag = p.is_dropship ? "[代发]" : (p.category === "包材" ? "[包材]" : "");
+    const whTxt = showWh ? ` (${p.warehouse_name})` : "";
+    return `<option value="${esc(val)}"${selected ? " selected" : ""}>${esc(tag)}${esc(p.name)}${esc(whTxt)}${esc(costTxt)}</option>`;
+  }).join("");
+  return `<option value="">不关联商品（纯财务记账）</option>${opts}`;
+}
+
+function lgUnitOptionsForProd(prod, selectedUnit) {
+  const set = new Set();
+  if (prod) {
+    if (prod.default_unit) set.add(prod.default_unit);
+    Object.keys(prod.conversions || {}).forEach((u) => { if (u) set.add(u); });
+    if (prod.base_unit) set.add(prod.base_unit);
+  }
+  ["公斤", "斤", "个", "箱", "袋", "件", "包", "瓶"].forEach((u) => set.add(u));
+  if (selectedUnit) set.add(selectedUnit);
+  const cur = selectedUnit || (prod && prod.default_unit) || "公斤";
+  return Array.from(set).map((u) => `<option value="${esc(u)}"${u === cur ? " selected" : ""}>${esc(u)}</option>`).join("");
+}
+
+function lgUnitFactor(prod, unit) {
+  if (!prod) return 1;
+  const conv = Object.assign({}, prod.conversions || {});
+  if (prod.base_unit && !conv[prod.base_unit]) conv[prod.base_unit] = 1;
+  const du = prod.default_unit || prod.base_unit || "件";
+  const u = (unit || du).trim();
+  if (conv[u] > 0) return Number(conv[u]);
+  const alias = { kg: "公斤", KG: "公斤", Kg: "公斤", 千克: "公斤", g: "克", G: "克" };
+  const un = alias[u] || u;
+  if (conv[un] > 0) return Number(conv[un]);
+  const w2g = { 克: 1, 斤: 500, 公斤: 1000 };
+  if (w2g[un]) {
+    for (const [k, v] of Object.entries(conv)) {
+      const kn = alias[k] || k;
+      if (w2g[kn] && Number(v) > 0) return Number(v) * (w2g[un] / w2g[kn]);
+    }
+  }
+  return Number(conv[du] || 1) || 1;
+}
+
+function lgCostSyncPreview(prod, unitPrice, unit) {
+  if (!prod || !(Number(unitPrice) > 0)) return "";
+  const du = prod.default_unit || prod.base_unit || unit || "单位";
+  const fU = lgUnitFactor(prod, unit || du);
+  const fDu = lgUnitFactor(prod, du);
+  const newDu = +(Number(unitPrice) * (fDu / fU)).toFixed(4);
+  const oldDu = Number(prod.current_cost_du || 0);
+  const oldTxt = oldDu > 0 ? `¥${oldDu}/${du}` : "暂无成本";
+  return `「${prod.name}」${oldTxt} → ¥${newDu}/${du}（不动库存数量）`;
+}
+
 function lgNatureOptions(selected) {
   const list = (LG_META && LG_META.natures) || [];
   return list.map((n) => `<option value="${esc(n.key)}"${n.key === selected ? " selected" : ""}>${esc(n.label)}</option>`).join("");
@@ -185,6 +277,7 @@ function lgBindEventsOnce() {
 
 async function loadLedgerCenterPage() {
   await lgEnsureMeta();
+  lgEnsureProducts();
   lgBindEventsOnce();
 
   const ym = lgDefaultMonth();
@@ -293,7 +386,7 @@ async function lgAiParseText() {
   const btn = $("lgAiParseBtn");
   if (btn) { btn.disabled = true; btn.textContent = "AI 归类中…"; }
   try {
-    await lgEnsureMeta();
+    await Promise.all([lgEnsureMeta(), lgEnsureProducts()]);
     let res;
     if (file) {
       res = await apiUpload("/api/ledger/ai-parse-image", file, { text: txt });
@@ -333,9 +426,13 @@ function lgRenderAiDraft() {
   const rows = LG_AI_DRAFT.items.map((it, idx) => {
     const cf = LG_CONF_UI[it.confidence] || LG_CONF_UI.green;
     const nui = LG_NATURE_UI[it.nature] || { text: it.nature, cls: "lg-b-muted", impact: "" };
+    const isGoods = it.nature === "goods_purchase";
     const isAmort = it.nature === "amortize";
     const isSettle = it.nature === "labor_settle" || it.nature === "express_settle";
     const isDefect = it.nature === "defect_recovery";
+    const matchedProd = isGoods ? lgFindProduct(it.warehouse_key, it.ref_product_id, it.ref_product_name) : null;
+    const canSyncCost = !!(isGoods && matchedProd && Number(it.unit_price || 0) > 0);
+    const previewTxt = canSyncCost ? lgCostSyncPreview(matchedProd, it.unit_price, it.unit) : "";
     const itemWarns = (it.warnings || []).map((w) => `<div class="lg-draft-warn">💡 ${esc(w)}</div>`).join("");
     return `<div class="lg-draft-card ${cf.cardCls}" data-lg-idx="${idx}">
       <div class="lg-draft-card-top">
@@ -352,7 +449,7 @@ function lgRenderAiDraft() {
         </div>
         <div class="lg-f">
           <label>归属总部 / 分仓</label>
-          <select onchange="lgDraftField(${idx},'warehouse_key',this.value)">${lgScopeOptions(it.warehouse_key)}</select>
+          <select onchange="lgDraftField(${idx},'warehouse_key',this.value);lgRenderAiDraft();">${lgScopeOptions(it.warehouse_key)}</select>
         </div>
         <div class="lg-f">
           <label>业务日期</label>
@@ -363,8 +460,8 @@ function lgRenderAiDraft() {
           <input type="text" value="${esc(it.category || "")}" placeholder="如 房租 / 水电费" onchange="lgDraftField(${idx},'category',this.value)" />
         </div>
         <div class="lg-f">
-          <label>金额（元）</label>
-          <input type="number" step="0.01" value="${Number(it.amount || 0)}" onchange="lgDraftField(${idx},'amount',Number(this.value||0))" style="font-weight:700;" />
+          <label>总金额（元）</label>
+          <input type="number" step="0.01" value="${Number(it.amount || 0)}" onchange="lgDraftLink(${idx},'amount',this.value)" style="font-weight:700;" />
         </div>
         ${isAmort ? `<div class="lg-f">
           <label>待摊起始月</label>
@@ -387,6 +484,36 @@ function lgRenderAiDraft() {
           <input type="text" value="${esc(it.remark || "")}" placeholder="补充备注" onchange="lgDraftField(${idx},'remark',this.value)" />
         </div>
       </div>
+      ${isGoods ? `<div class="lg-cost-box">
+        <div class="lg-cost-box-head">
+          <span>商品数量 / 单价与成本联动（选填，留空则仅记财务金额）</span>
+          <span class="hint">数量 × 单价 = 总额 自动互算</span>
+        </div>
+        <div class="lg-cost-grid">
+          <div class="lg-f">
+            <label>关联商品</label>
+            <select onchange="lgDraftPickProd(${idx}, this.value)">${lgProdOptions(it.warehouse_key, matchedProd ? matchedProd.id : it.ref_product_id, matchedProd ? matchedProd.warehouse_key : it.warehouse_key)}</select>
+          </div>
+          <div class="lg-f">
+            <label>采购数量（选填）</label>
+            <input type="number" step="any" min="0" value="${Number(it.quantity || 0) > 0 ? Number(it.quantity) : ""}" placeholder="如 500" onchange="lgDraftLink(${idx},'quantity',this.value)" />
+          </div>
+          <div class="lg-f">
+            <label>单位</label>
+            <select onchange="lgDraftField(${idx},'unit',this.value);lgRenderAiDraft();">${lgUnitOptionsForProd(matchedProd, it.unit)}</select>
+          </div>
+          <div class="lg-f">
+            <label>采购单价（元/单位）</label>
+            <input type="number" step="any" min="0" value="${Number(it.unit_price || 0) > 0 ? Number(it.unit_price) : ""}" placeholder="填数量自动算" onchange="lgDraftLink(${idx},'unit_price',this.value)" />
+          </div>
+        </div>
+        ${canSyncCost ? `<div class="lg-cost-sync-bar">
+          <label class="lg-sync-chk">
+            <input type="checkbox" ${it.sync_product_cost ? "checked" : ""} onchange="lgDraftField(${idx},'sync_product_cost',this.checked);lgRenderAiDraft();" />
+            <span>同步更新商品成本：<strong>${esc(previewTxt)}</strong></span>
+          </label>
+        </div>` : `<div class="hint" style="margin-top:6px;">选择商品并填写单价（或数量+总金额）后，入账时可一键同步更新该商品成本。</div>`}
+      </div>` : ""}
       <div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px;">
         <label style="font-size:12px;color:var(--text-secondary);display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
           <input type="checkbox" ${it.is_ad_spend ? "checked" : ""} onchange="lgDraftField(${idx},'is_ad_spend',this.checked)" />
@@ -414,14 +541,72 @@ function lgRenderAiDraft() {
 
 function lgDraftField(idx, field, val) {
   if (!LG_AI_DRAFT || !LG_AI_DRAFT.items[idx]) return;
-  LG_AI_DRAFT.items[idx][field] = val;
+  const it = LG_AI_DRAFT.items[idx];
+  it[field] = val;
   if (field === "warehouse_key") {
-    LG_AI_DRAFT.items[idx].scope_type = val === "hq" ? "hq" : "warehouse";
+    it.scope_type = val === "hq" ? "hq" : "warehouse";
+    // 切换分仓时若已选商品不属于新分仓，清空商品绑定避免跨仓错配
+    if (it.ref_product_id && val !== "hq") {
+      const p = lgFindProduct(val, it.ref_product_id, "");
+      if (!p) { it.ref_product_id = null; it.sync_product_cost = false; }
+    }
   }
   if (field === "nature" && val === "express_settle") {
-    LG_AI_DRAFT.items[idx].warehouse_key = "hq";
-    LG_AI_DRAFT.items[idx].scope_type = "hq";
+    it.warehouse_key = "hq";
+    it.scope_type = "hq";
   }
+}
+
+function lgDraftPickProd(idx, val) {
+  if (!LG_AI_DRAFT || !LG_AI_DRAFT.items[idx]) return;
+  const it = LG_AI_DRAFT.items[idx];
+  if (!val) {
+    it.ref_product_id = null;
+    it.ref_product_name = "";
+    it.sync_product_cost = false;
+    lgRenderAiDraft();
+    return;
+  }
+  const [wh, pidStr] = String(val).split("|");
+  const p = lgFindProduct(wh, Number(pidStr || 0), "");
+  if (p) {
+    it.ref_product_id = p.id;
+    it.ref_product_name = p.name;
+    it.warehouse_key = p.warehouse_key;
+    it.scope_type = "warehouse";
+    if (!it.unit) it.unit = p.default_unit || p.base_unit || "";
+    if (Number(it.unit_price || 0) > 0) it.sync_product_cost = true;
+  }
+  lgRenderAiDraft();
+}
+
+function lgDraftLink(idx, field, rawVal) {
+  if (!LG_AI_DRAFT || !LG_AI_DRAFT.items[idx]) return;
+  const it = LG_AI_DRAFT.items[idx];
+  const v = Math.max(0, Number(rawVal) || 0);
+  it[field] = v;
+  const amt = Number(it.amount || 0);
+  const qty = Number(it.quantity || 0);
+  const up = Number(it.unit_price || 0);
+  if (field === "amount") {
+    if (qty > 0 && amt > 0) it.unit_price = +(amt / qty).toFixed(4);
+  } else if (field === "quantity") {
+    if (qty > 0 && amt > 0 && (up <= 0 || it._lastLink === "amount")) {
+      it.unit_price = +(amt / qty).toFixed(4);
+    } else if (qty > 0 && up > 0) {
+      it.amount = +(qty * up).toFixed(2);
+    }
+  } else if (field === "unit_price") {
+    if (qty > 0 && up > 0) it.amount = +(qty * up).toFixed(2);
+  }
+  it._lastLink = field;
+  if (it.nature === "goods_purchase" && Number(it.unit_price || 0) > 0 && it.ref_product_id && it.sync_product_cost == null) {
+    it.sync_product_cost = true;
+  }
+  if (it.nature === "goods_purchase" && Number(it.unit_price || 0) > 0 && it.ref_product_id && field !== "sync_product_cost") {
+    it.sync_product_cost = true;
+  }
+  lgRenderAiDraft();
 }
 
 function lgRemoveDraft(idx) {
@@ -449,6 +634,11 @@ async function lgAiConfirmAll() {
       settle_month: it.settle_month || "",
       pay_status: it.pay_status || "paid",
       ref_product_name: it.ref_product_name || "",
+      ref_product_id: it.nature === "goods_purchase" && it.ref_product_id ? Number(it.ref_product_id) : null,
+      quantity: it.nature === "goods_purchase" ? Number(it.quantity || 0) : 0,
+      unit: it.nature === "goods_purchase" ? (it.unit || "") : "",
+      unit_price: it.nature === "goods_purchase" ? Number(it.unit_price || 0) : 0,
+      sync_product_cost: !!(it.nature === "goods_purchase" && it.sync_product_cost && Number(it.unit_price || 0) > 0),
       counterparty: it.counterparty || "",
       remark: it.remark || "",
       attachments: LG_AI_ATTACHMENT ? [LG_AI_ATTACHMENT] : [],
@@ -457,13 +647,18 @@ async function lgAiConfirmAll() {
     }));
     const remember_rule = ($("lgRememberRule") ? $("lgRememberRule").value : "").trim();
     const res = await api("/api/ledger/ai-confirm", "POST", { items, remember_rule });
-    toast(`已成功入账 ${res.created_count} 笔管理账${res.created_ad_ids && res.created_ad_ids.length ? "（含广告花费同步）" : ""}`);
+    const cuList = res.cost_updates || [];
+    if (cuList.length) lgEnsureProducts(true);
+    const costMsg = cuList.length
+      ? ` · 已同步更新 ${cuList.map((c) => `「${c.product_name}」¥${c.new_cost_du}/${c.unit}`).join("、")}`
+      : "";
+    toast(`已成功入账 ${res.created_count} 笔管理账${res.created_ad_ids && res.created_ad_ids.length ? "（含广告花费同步）" : ""}${costMsg}`, 4500);
     LG_AI_DRAFT = null;
     LG_AI_ATTACHMENT = "";
     lgClearAiFile();
     if ($("lgAiInput")) $("lgAiInput").value = "";
     $("lgAiDraftBox").innerHTML = `<div class="lg-banner ok" style="margin-top:14px;">
-      ✓ <span><strong>入账成功（${res.created_count} 笔）！</strong>可继续输入下一笔，或点右上角「看本月利润」查看实时利润表更新。</span>
+      ✓ <span><strong>入账成功（${res.created_count} 笔${costMsg ? esc(costMsg) : ""}）！</strong>可继续输入下一笔，或点右上角「看本月利润」查看实时利润表更新。</span>
     </div>`;
     lgLoadRecentEntries();
   } catch (e) {
@@ -1123,11 +1318,14 @@ async function lgLoadEntries() {
     box.innerHTML = `<div class="table-wrap"><table class="table">
       <thead><tr><th>日期</th><th>性质</th><th>类目</th><th>归属</th><th style="text-align:right;">金额</th><th>期间 / 核销 / 关联</th><th>备注与来源</th><th style="text-align:right;">操作</th></tr></thead>
       <tbody>${items.map((r) => {
+        const goodsMeta = r.nature === "goods_purchase" && (r.ref_product_name || r.quantity > 0 || r.unit_price > 0)
+          ? `<div><strong>${esc(r.ref_product_name || "商品采购")}</strong>${r.quantity > 0 ? ` · ${r.quantity}${esc(r.unit || "")}` : ""}${r.unit_price > 0 ? ` · ¥${r.unit_price}/${esc(r.unit || "单位")}` : ""}</div>${r.sync_product_cost ? `<span class="lg-badge lg-b-ok" style="font-size:10.5px;padding:1px 6px;margin-top:2px;">已同步成本</span>` : ""}`
+          : "";
         const span = r.nature === "amortize"
           ? `<span class="lg-badge lg-b-amort">摊 ${esc(r.amort_start_month)}~${esc(r.amort_end_month)}</span>`
           : (r.settle_month
             ? `<span class="lg-badge lg-b-labor">核销 ${esc(r.settle_month)}</span>`
-            : (r.ref_product_name ? `<span class="lg-badge lg-b-defect">品名: ${esc(r.ref_product_name)}</span>` : `<span class="hint">—</span>`));
+            : (goodsMeta || (r.ref_product_name ? `<span class="lg-badge lg-b-defect">品名: ${esc(r.ref_product_name)}</span>` : `<span class="hint">—</span>`)));
         const srcTxt = LG_SOURCE_LABEL[r.source] || r.source || "";
         const srcHtml = r.source === "auto_sync"
           ? `<span class="lg-badge lg-b-sync" style="font-size:10.5px;padding:1px 6px;">业务单同步</span>`
@@ -1157,8 +1355,10 @@ async function lgLoadEntries() {
   }
 }
 
+let LG_MODAL_LINK = { last: null, syncTouched: false };
+
 async function lgOpenEntryModal(entry) {
-  await lgEnsureMeta();
+  await Promise.all([lgEnsureMeta(), lgEnsureProducts()]);
   const isEdit = !!(entry && entry.id);
   const e = entry || {
     date: new Date().toISOString().slice(0, 10),
@@ -1173,10 +1373,17 @@ async function lgOpenEntryModal(entry) {
     amort_end_month: lgDefaultMonth(5),
     settle_month: lgDefaultMonth(),
     ref_product_name: "",
+    ref_product_id: null,
+    quantity: 0,
+    unit: "",
+    unit_price: 0,
+    sync_product_cost: false,
     counterparty: "",
     remark: "",
   };
+  LG_MODAL_LINK = { last: null, syncTouched: isEdit };
 
+  const initProd = lgFindProduct(e.warehouse_key, e.ref_product_id, e.ref_product_name);
   const isAutoSync = isEdit && e.source === "auto_sync";
   openModal(`
     <h3>
@@ -1191,7 +1398,7 @@ async function lgOpenEntryModal(entry) {
       </div>
       <div class="lg-f">
         <label>归属总部 / 分仓</label>
-        <select id="lgmScope">${lgScopeOptions(e.warehouse_key || "hq")}</select>
+        <select id="lgmScope" onchange="lgModalScopeChanged()">${lgScopeOptions(e.warehouse_key || "hq")}</select>
       </div>
       <div class="lg-f">
         <label>业务日期</label>
@@ -1199,12 +1406,44 @@ async function lgOpenEntryModal(entry) {
       </div>
       <div class="lg-f">
         <label>金额（元，填正数）</label>
-        <input id="lgmAmount" type="number" step="0.01" value="${e.amount !== "" && e.amount != null ? Number(e.amount) : ""}" placeholder="0.00" style="font-weight:700;" />
+        <input id="lgmAmount" type="number" step="0.01" value="${e.amount !== "" && e.amount != null ? Number(e.amount) : ""}" placeholder="0.00" style="font-weight:700;" oninput="lgModalLinkInput('amount')" />
       </div>
       <div class="lg-f full">
         <label>类目名称</label>
         <input id="lgmCategory" type="text" value="${esc(e.category || "")}" placeholder="如 采货货款 / 包材采购 / 房租 / 打包工资 / 残次品变现" />
         <div id="lgmPresets" class="lg-presets"></div>
+      </div>
+      <div class="lg-f full" id="lgmGoodsCostWrap" style="display:none;">
+        <div class="lg-cost-box" style="margin-top:0;">
+          <div class="lg-cost-box-head">
+            <span>商品数量 / 单价与成本联动（选填，留空则仅记财务金额）</span>
+            <span class="hint">数量 × 单价 = 金额 自动互算</span>
+          </div>
+          <div class="lg-cost-grid">
+            <div class="lg-f">
+              <label>关联商品</label>
+              <select id="lgmProdSel" onchange="lgModalProdChanged()">${lgProdOptions(e.warehouse_key || "hq", initProd ? initProd.id : e.ref_product_id, initProd ? initProd.warehouse_key : e.warehouse_key)}</select>
+            </div>
+            <div class="lg-f">
+              <label>采购数量（选填）</label>
+              <input id="lgmQty" type="number" step="any" min="0" value="${Number(e.quantity || 0) > 0 ? Number(e.quantity) : ""}" placeholder="如 500" oninput="lgModalLinkInput('qty')" />
+            </div>
+            <div class="lg-f">
+              <label>单位</label>
+              <select id="lgmUnit" onchange="lgRefreshModalCostPreview()">${lgUnitOptionsForProd(initProd, e.unit)}</select>
+            </div>
+            <div class="lg-f">
+              <label>采购单价（元/单位）</label>
+              <input id="lgmUnitPrice" type="number" step="any" min="0" value="${Number(e.unit_price || 0) > 0 ? Number(e.unit_price) : ""}" placeholder="填数量自动算" oninput="lgModalLinkInput('price')" />
+            </div>
+          </div>
+          <div class="lg-cost-sync-bar" id="lgmCostSyncBar" style="display:none;">
+            <label class="lg-sync-chk">
+              <input id="lgmSyncCost" type="checkbox" ${e.sync_product_cost ? "checked" : ""} onchange="LG_MODAL_LINK.syncTouched=true;lgRefreshModalCostPreview()" />
+              <span id="lgmCostPreview">同步更新该商品成本（不动库存数量）</span>
+            </label>
+          </div>
+        </div>
       </div>
       <div class="lg-f" id="lgmAmortStartWrap" style="display:none;">
         <label>待摊起始月份</label>
@@ -1244,11 +1483,93 @@ async function lgOpenEntryModal(entry) {
   lgSyncEntryModalFields();
 }
 
+function lgModalSelectedProd() {
+  const val = ($("lgmProdSel") && $("lgmProdSel").value) || "";
+  if (!val) return null;
+  const [wh, pidStr] = val.split("|");
+  return lgFindProduct(wh, Number(pidStr || 0), "");
+}
+
+function lgModalScopeChanged() {
+  const wh = ($("lgmScope") && $("lgmScope").value) || "hq";
+  const curProd = lgModalSelectedProd();
+  const sel = $("lgmProdSel");
+  if (sel) {
+    const keep = curProd && (wh === "hq" || curProd.warehouse_key === wh);
+    sel.innerHTML = lgProdOptions(wh, keep ? curProd.id : null, keep ? curProd.warehouse_key : wh);
+  }
+  lgRefreshModalCostPreview();
+}
+
+function lgModalProdChanged() {
+  const p = lgModalSelectedProd();
+  if (p) {
+    const scopeEl = $("lgmScope");
+    if (scopeEl && scopeEl.value !== p.warehouse_key) {
+      scopeEl.value = p.warehouse_key;
+      const sel = $("lgmProdSel");
+      if (sel) sel.innerHTML = lgProdOptions(p.warehouse_key, p.id, p.warehouse_key);
+    }
+    const unitEl = $("lgmUnit");
+    if (unitEl) unitEl.innerHTML = lgUnitOptionsForProd(p, p.default_unit || p.base_unit);
+    if (!LG_MODAL_LINK.syncTouched && Number($("lgmUnitPrice")?.value || 0) > 0 && $("lgmSyncCost")) {
+      $("lgmSyncCost").checked = true;
+    }
+  }
+  lgRefreshModalCostPreview();
+}
+
+function lgModalLinkInput(field) {
+  const nat = ($("lgmNature") && $("lgmNature").value) || "";
+  if (nat !== "goods_purchase") return;
+  const aEl = $("lgmAmount"), qEl = $("lgmQty"), pEl = $("lgmUnitPrice");
+  if (!aEl || !qEl || !pEl) return;
+  const amt = Math.max(0, parseFloat(aEl.value) || 0);
+  const qty = Math.max(0, parseFloat(qEl.value) || 0);
+  const up = Math.max(0, parseFloat(pEl.value) || 0);
+
+  if (field === "amount") {
+    if (qty > 0 && amt > 0) pEl.value = +(amt / qty).toFixed(4);
+  } else if (field === "qty") {
+    if (qty > 0 && amt > 0 && (up <= 0 || LG_MODAL_LINK.last === "amount")) {
+      pEl.value = +(amt / qty).toFixed(4);
+    } else if (qty > 0 && up > 0) {
+      aEl.value = +(qty * up).toFixed(2);
+    }
+  } else if (field === "price") {
+    if (qty > 0 && up > 0) aEl.value = +(qty * up).toFixed(2);
+  }
+  LG_MODAL_LINK.last = field;
+  if (!LG_MODAL_LINK.syncTouched && Number(pEl.value || 0) > 0 && lgModalSelectedProd() && $("lgmSyncCost")) {
+    $("lgmSyncCost").checked = true;
+  }
+  lgRefreshModalCostPreview();
+}
+
+function lgRefreshModalCostPreview() {
+  const bar = $("lgmCostSyncBar");
+  const prev = $("lgmCostPreview");
+  const chk = $("lgmSyncCost");
+  if (!bar || !prev) return;
+  const p = lgModalSelectedProd();
+  const up = Math.max(0, parseFloat($("lgmUnitPrice")?.value) || 0);
+  const unit = ($("lgmUnit") && $("lgmUnit").value) || (p && p.default_unit) || "";
+  if (p && up > 0) {
+    bar.style.display = "flex";
+    if (!LG_MODAL_LINK.syncTouched && chk) chk.checked = true;
+    prev.innerHTML = `同步更新商品成本：<strong>${esc(lgCostSyncPreview(p, up, unit))}</strong>`;
+  } else {
+    bar.style.display = "none";
+  }
+}
+
 function lgSyncEntryModalFields() {
   const nat = ($("lgmNature") && $("lgmNature").value) || "period_expense";
+  const isGoods = nat === "goods_purchase";
   const isAmort = nat === "amortize";
   const isSettle = nat === "labor_settle" || nat === "express_settle";
   const isDefect = nat === "defect_recovery";
+  if ($("lgmGoodsCostWrap")) $("lgmGoodsCostWrap").style.display = isGoods ? "" : "none";
   if ($("lgmAmortStartWrap")) $("lgmAmortStartWrap").style.display = isAmort ? "" : "none";
   if ($("lgmAmortEndWrap")) $("lgmAmortEndWrap").style.display = isAmort ? "" : "none";
   if ($("lgmSettleWrap")) $("lgmSettleWrap").style.display = isSettle ? "" : "none";
@@ -1267,31 +1588,47 @@ function lgSyncEntryModalFields() {
     const ui = LG_NATURE_UI[nat] || {};
     hintBox.innerHTML = `ℹ <span><strong>${esc(metaItem.label)}</strong>（${esc(ui.impact || "")}）：${esc(metaItem.desc || "")}</span>`;
   }
+  if (isGoods) lgRefreshModalCostPreview();
 }
 
 async function lgSaveEntryModal(entryId) {
   const nature = $("lgmNature").value;
-  const wh = $("lgmScope").value || "hq";
+  let wh = $("lgmScope").value || "hq";
   const date = $("lgmDate").value;
   const amount = Number($("lgmAmount").value || 0);
   const category = ($("lgmCategory").value || "").trim();
+  const selProd = nature === "goods_purchase" ? lgModalSelectedProd() : null;
+  if (selProd && wh === "hq") wh = selProd.warehouse_key;
+  const qty = nature === "goods_purchase" ? Math.max(0, Number($("lgmQty")?.value || 0)) : 0;
+  const unit = nature === "goods_purchase" ? (($("lgmUnit") && $("lgmUnit").value) || "").trim() : "";
+  const unitPrice = nature === "goods_purchase" ? Math.max(0, Number($("lgmUnitPrice")?.value || 0)) : 0;
+  const syncCost = !!(nature === "goods_purchase" && selProd && unitPrice > 0 && $("lgmSyncCost") && $("lgmSyncCost").checked);
+  const effAmt = amount > 0 ? amount : (qty > 0 && unitPrice > 0 ? +(qty * unitPrice).toFixed(2) : 0);
+
   if (!date) return toast("请选择业务日期");
   if (!category) return toast("请填写类目名称");
-  if (!(amount > 0)) return toast("请填写大于 0 的金额");
+  if (!(effAmt > 0)) return toast("请填写大于 0 的金额（或数量与单价）");
 
   const payload = {
     date,
     direction: nature === "defect_recovery" ? "income" : "expense",
     nature,
     category,
-    amount,
+    amount: effAmt,
     fee: Number($("lgmFee").value || 0),
     scope_type: wh === "hq" ? "hq" : "warehouse",
     warehouse_key: wh,
     amort_start_month: nature === "amortize" ? ($("lgmAmortStart").value || "") : "",
     amort_end_month: nature === "amortize" ? ($("lgmAmortEnd").value || "") : "",
     settle_month: (nature === "labor_settle" || nature === "express_settle") ? ($("lgmSettleMonth").value || "") : "",
-    ref_product_name: nature === "defect_recovery" ? ($("lgmRefProd").value || "").trim() : "",
+    ref_product_name: nature === "defect_recovery"
+      ? ($("lgmRefProd").value || "").trim()
+      : (selProd ? selProd.name : ""),
+    ref_product_id: selProd ? selProd.id : null,
+    quantity: qty,
+    unit,
+    unit_price: unitPrice,
+    sync_product_cost: syncCost,
     counterparty: ($("lgmParty").value || "").trim(),
     remark: ($("lgmRemark").value || "").trim(),
     source: "manual",
@@ -1299,13 +1636,16 @@ async function lgSaveEntryModal(entryId) {
   const btn = $("lgmSaveBtn");
   if (btn) btn.disabled = true;
   try {
+    let res;
     if (entryId) {
-      await api(`/api/ledger/${entryId}`, "PUT", payload);
-      toast("管理账记录已更新");
+      res = await api(`/api/ledger/${entryId}`, "PUT", payload);
     } else {
-      await api("/api/ledger", "POST", payload);
-      toast("已成功新增一笔管理账");
+      res = await api("/api/ledger", "POST", payload);
     }
+    const cu = res && res.cost_update;
+    if (cu && cu.updated) lgEnsureProducts(true);
+    const cuTxt = cu && cu.updated ? ` · 已同步「${cu.product_name}」成本 ¥${cu.old_cost_du} → ¥${cu.new_cost_du}/${cu.unit}` : "";
+    toast(`${entryId ? "管理账记录已更新" : "已成功新增一笔管理账"}${cuTxt}`, 4200);
     closeModal();
     if (LG_TAB === "entries") lgLoadEntries();
     if (LG_TAB === "ai") lgLoadRecentEntries();
@@ -1325,7 +1665,8 @@ async function lgDeleteEntryFromModal(id) {
   if (!confirm(msg)) return;
   try {
     await api(`/api/ledger/${id}`, "DELETE");
-    toast("已删除");
+    if (rec && rec.sync_product_cost) lgEnsureProducts(true);
+    toast(rec && rec.sync_product_cost ? "已删除，并已回退对应商品成本联动" : "已删除");
     closeModal();
     if (LG_TAB === "entries") lgLoadEntries();
     if (LG_TAB === "ai") lgLoadRecentEntries();
@@ -1341,7 +1682,8 @@ async function lgDeleteEntry(id) {
   if (!confirm(msg)) return;
   try {
     await api(`/api/ledger/${id}`, "DELETE");
-    toast("已删除");
+    if (rec && rec.sync_product_cost) lgEnsureProducts(true);
+    toast(rec && rec.sync_product_cost ? "已删除，并已回退对应商品成本联动" : "已删除");
     lgLoadEntries();
   } catch (e) { toast(e.message); }
 }

@@ -123,6 +123,11 @@ class LedgerEntryIn(BaseModel):
     settle_month: str = ""
     pay_status: str = "paid"  # paid / unpaid
     ref_product_name: str = ""
+    ref_product_id: int | None = None
+    quantity: float = 0.0
+    unit: str = ""
+    unit_price: float = 0.0
+    sync_product_cost: bool = False
     counterparty: str = ""
     remark: str = ""
     attachments: list[str] = []
@@ -321,6 +326,11 @@ def _to_dict(e: LedgerEntry) -> dict:
         "pay_status": e.pay_status or "paid",
         "paid_at": e.paid_at or "",
         "ref_product_name": e.ref_product_name or "",
+        "ref_product_id": getattr(e, "ref_product_id", None),
+        "quantity": round(float(getattr(e, "quantity", 0.0) or 0.0), 4),
+        "unit": getattr(e, "unit", "") or "",
+        "unit_price": round(float(getattr(e, "unit_price", 0.0) or 0.0), 4),
+        "sync_product_cost": bool(getattr(e, "sync_product_cost", False)),
         "counterparty": e.counterparty or "",
         "remark": e.remark or "",
         "attachments": atts,
@@ -352,10 +362,17 @@ def _clean_entry(data: LedgerEntryIn) -> dict:
         raise HTTPException(400, "类目名称过长（≤64 字）")
 
     try:
-        amount = round(float(data.amount), 2)
+        amount = round(float(data.amount or 0.0), 2)
         fee = round(float(data.fee or 0.0), 2)
+        qty = round(max(0.0, float(data.quantity or 0.0)), 4)
+        up = round(max(0.0, float(data.unit_price or 0.0)), 4)
     except (TypeError, ValueError):
-        raise HTTPException(400, "金额格式不正确")
+        raise HTTPException(400, "金额 / 数量 / 单价格式不正确")
+    # 支持三向自动补全：填了数量和单价未填总额 → 自动算总额；填了总额和数量未填单价 → 自动算单价
+    if amount <= 0 and qty > 0 and up > 0:
+        amount = round(qty * up, 2)
+    elif amount > 0 and qty > 0 and up <= 0:
+        up = round(amount / qty, 4)
     if amount <= 0:
         raise HTTPException(400, "金额必须大于 0（收入/支出用方向区分，不再填负数）")
     if fee < 0:
@@ -398,6 +415,10 @@ def _clean_entry(data: LedgerEntryIn) -> dict:
     paid_at = day if pay_status == "paid" else ""
 
     atts = [str(x).strip() for x in (data.attachments or []) if str(x or "").strip()]
+    ref_pid = int(data.ref_product_id) if data.ref_product_id and int(data.ref_product_id) > 0 else None
+    ref_pname = (data.ref_product_name or "").strip()[:128]
+    unit_clean = (data.unit or "").strip()[:32]
+    sync_pc = bool(data.sync_product_cost) and nature == "goods_purchase" and up > 0 and bool(ref_pid or ref_pname)
     return {
         "date": day,
         "direction": direction,
@@ -412,7 +433,12 @@ def _clean_entry(data: LedgerEntryIn) -> dict:
         "settle_month": settle_m,
         "pay_status": pay_status,
         "paid_at": paid_at,
-        "ref_product_name": (data.ref_product_name or "").strip()[:128],
+        "ref_product_name": ref_pname,
+        "ref_product_id": ref_pid,
+        "quantity": qty,
+        "unit": unit_clean,
+        "unit_price": up,
+        "sync_product_cost": sync_pc,
         "counterparty": (data.counterparty or "").strip()[:128],
         "remark": (data.remark or "").strip()[:500],
         "attachments_json": json.dumps(atts, ensure_ascii=False),
@@ -445,6 +471,14 @@ def ledger_meta(user: User = Depends(get_current_user)):
         ],
         "scopes": whs,
     }
+
+
+@router.get("/ledger/products")
+def ledger_products(warehouse_key: str = "", user: User = Depends(get_current_user)):
+    """返回指定分仓（或全仓）可用于管理账采购成本联动的商品列表（库存商品/包材/代发品）。"""
+    from ..ledger_sync import list_products_for_ledger
+
+    return {"items": list_products_for_ledger(warehouse_key)}
 
 
 @router.get("/ledger")
@@ -530,14 +564,15 @@ def create_ledger(
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
-    from ..ledger_sync import mirror_ledger_to_other_expense
+    from ..ledger_sync import mirror_ledger_to_other_expense, sync_ledger_product_cost
 
     row = create_ledger_entry_row(db, data, user.name)
     db.commit()
     db.refresh(row)
     item = _to_dict(row)
     mirror_ledger_to_other_expense(item)
-    return {"ok": True, "item": item}
+    cost_update = sync_ledger_product_cost(item)
+    return {"ok": True, "item": item, "cost_update": cost_update}
 
 
 @router.put("/ledger/{entry_id}")
@@ -547,7 +582,7 @@ def update_ledger(
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
-    from ..ledger_sync import mirror_ledger_to_other_expense
+    from ..ledger_sync import mirror_ledger_to_other_expense, sync_ledger_product_cost
 
     row = db.get(LedgerEntry, entry_id)
     if not row:
@@ -562,7 +597,8 @@ def update_ledger(
     db.refresh(row)
     item = _to_dict(row)
     mirror_ledger_to_other_expense(item)
-    return {"ok": True, "item": item}
+    cost_update = sync_ledger_product_cost(item)
+    return {"ok": True, "item": item, "cost_update": cost_update}
 
 
 @router.delete("/ledger/{entry_id}")
@@ -571,7 +607,7 @@ def delete_ledger(
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
-    from ..ledger_sync import delete_ledger_mirror_other_expense
+    from ..ledger_sync import delete_ledger_mirror_other_expense, rollback_ledger_product_cost
 
     row = db.get(LedgerEntry, entry_id)
     if not row:
@@ -579,6 +615,7 @@ def delete_ledger(
     db.delete(row)
     db.commit()
     delete_ledger_mirror_other_expense(entry_id)
+    rollback_ledger_product_cost(entry_id)
     return {"ok": True}
 
 
@@ -1151,13 +1188,19 @@ def ai_confirm_ledger(
             mem_info = None
 
     db.commit()
-    from ..ledger_sync import mirror_ledger_to_other_expense
+    from ..ledger_sync import mirror_ledger_to_other_expense, sync_ledger_product_cost
+
+    cost_updates: list[dict] = []
     for entry_dict in created_entries:
         mirror_ledger_to_other_expense(entry_dict)
+        cu = sync_ledger_product_cost(entry_dict)
+        if cu:
+            cost_updates.append(cu)
     return {
         "ok": True,
         "created_count": len(created_entries),
         "items": created_entries,
         "created_ad_ids": created_ad_ids,
+        "cost_updates": cost_updates,
         "memory": mem_info,
     }

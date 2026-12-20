@@ -592,6 +592,11 @@ _EXTRA_COLUMNS = {
     # 中央轻量管理账：业务单据同步幂等键（入库/代发/货款回收/待付款结清）
     "ledger_entries": (
         ("sync_key", "VARCHAR(128) DEFAULT ''"),
+        ("ref_product_id", "INTEGER"),
+        ("quantity", "FLOAT DEFAULT 0"),
+        ("unit", "VARCHAR(32) DEFAULT ''"),
+        ("unit_price", "FLOAT DEFAULT 0"),
+        ("sync_product_cost", "BOOLEAN DEFAULT 0"),
     ),
 }
 

@@ -1286,6 +1286,7 @@ function renderMvTable(res) {
     cost: '<span class="badge adjust">均价重估</span>',
     avg: '<span class="badge adjust">均价重估</span>',
     ucost: '<span class="badge adjust">成本单价</span>',
+    cost_set: '<span class="badge adjust">管理账调价</span>',
   };
 
   // 顶部紧凑汇总条

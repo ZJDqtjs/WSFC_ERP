@@ -640,7 +640,12 @@ class LedgerEntry(Base):
     settle_month: Mapped[str] = mapped_column(String(7), default="", index=True)  # YYYY-MM（核销归属月）
     pay_status: Mapped[str] = mapped_column(String(8), default="paid", index=True)  # paid / unpaid
     paid_at: Mapped[str] = mapped_column(String(10), default="")
-    ref_product_name: Mapped[str] = mapped_column(String(128), default="")  # 残次品/赔付关联品名备查
+    ref_product_name: Mapped[str] = mapped_column(String(128), default="")  # 残次品/赔付/采购关联品名
+    ref_product_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 关联分仓商品 id（选填，用于同步商品成本）
+    quantity: Mapped[float] = mapped_column(Float, default=0.0)  # 采购数量（选填，0=未填）
+    unit: Mapped[str] = mapped_column(String(32), default="")  # 采购单位（选填，如 公斤/斤/个）
+    unit_price: Mapped[float] = mapped_column(Float, default=0.0)  # 采购单价（元/所选单位，选填）
+    sync_product_cost: Mapped[bool] = mapped_column(Boolean, default=False)  # 是否已将本次采购单价同步更新商品成本
     counterparty: Mapped[str] = mapped_column(String(128), default="")  # 收付款方/供应商/平台
     remark: Mapped[str] = mapped_column(String(500), default="")
     attachments_json: Mapped[str] = mapped_column(Text, default="[]")

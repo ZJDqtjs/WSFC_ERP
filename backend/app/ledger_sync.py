@@ -21,13 +21,15 @@ from sqlalchemy.orm import Session
 
 from .database import (
     DEFAULT_WAREHOUSE_KEY,
+    current_warehouse_name,
     get_sessionmaker,
     get_warehouses,
     key_exists,
 )
-from .models import LedgerEntry, OtherExpense
+from .models import LedgerEntry, OtherExpense, Product, StockMovement
 
 LEDGER_SYNC_REF = "ledger_sync"
+LEDGER_COST_REF = "ledger_cost"
 HQ_KEY = "hq"
 
 
@@ -595,3 +597,321 @@ def delete_ledger_mirror_other_expense(entry_id: int) -> int:
         except Exception:
             continue
     return removed
+
+
+# ---------------- 方向 C：管理账采购单价 -> 分仓商品成本联动（不动库存数量，可编辑/删除回退） ----------------
+
+def _is_purchasable_product(p: Product) -> tuple[bool, bool]:
+    """返回 (是否支持采购成本同步, 是否代发订单商品)。排除停用与人工/快递服务项。"""
+    if not p or p.is_active is False:
+        return False, False
+    cat = (p.category or "").strip()
+    if cat in ("人工", "快递"):
+        return False, False
+    ptype = (p.product_type or "stock").strip()
+    if ptype == "stock":
+        return True, False
+    # 订单商品：仅代发商品（无 stock_links 且无 stock_product_id）才直接维护 unit_cost
+    links = p.stock_links or []
+    is_dropship = (not links) and (not p.stock_product_id)
+    return is_dropship, is_dropship
+
+
+def _unit_factor_for_product(p: Product, unit: str) -> tuple[float, str]:
+    """把输入单位（兼容 kg/公斤/斤/g/克）折算为商品基础单位换算系数，返回 (factor, resolved_unit)。"""
+    conv = dict(p.conversions or {})
+    bu = (p.base_unit or "").strip()
+    du = (p.default_unit or bu or "件").strip()
+    if bu and bu not in conv:
+        conv[bu] = 1.0
+    if du and du not in conv:
+        conv[du] = float(conv.get(du) or 1.0) or 1.0
+
+    u = (unit or "").strip() or du
+    if u in conv and float(conv[u] or 0) > 0:
+        return float(conv[u]), u
+
+    alias_map = {"kg": "公斤", "KG": "公斤", "Kg": "公斤", "千克": "公斤", "g": "克", "G": "克"}
+    u_norm = alias_map.get(u, u)
+    if u_norm in conv and float(conv[u_norm] or 0) > 0:
+        return float(conv[u_norm]), u_norm
+
+    # 重量单位智能推导：支持 斤 <-> 公斤 <-> 克
+    weight_to_g = {"克": 1.0, "g": 1.0, "斤": 500.0, "公斤": 1000.0, "千克": 1000.0, "kg": 1000.0}
+    if u_norm in weight_to_g:
+        for k, v in conv.items():
+            kn = alias_map.get(k, k)
+            if kn in weight_to_g and float(v or 0) > 0:
+                return round(float(v) * (weight_to_g[u_norm] / weight_to_g[kn]), 6), u_norm
+
+    return float(conv.get(du) or 1.0) or 1.0, du
+
+
+def _product_to_ledger_item(p: Product, wh_key: str, wh_name: str, is_dropship: bool) -> dict:
+    du = (p.default_unit or p.base_unit or "件").strip()
+    conv = dict(p.conversions or {})
+    if p.base_unit and p.base_unit not in conv:
+        conv[p.base_unit] = 1.0
+    f_du, _ = _unit_factor_for_product(p, du)
+    cur_base = (
+        float(p.unit_cost or 0.0)
+        if is_dropship
+        else (float(p.avg_cost or 0.0) if float(p.avg_cost or 0.0) > 0 else float(p.unit_cost or 0.0))
+    )
+    return {
+        "id": p.id,
+        "warehouse_key": wh_key,
+        "warehouse_name": wh_name,
+        "name": p.name,
+        "category": p.category or "",
+        "product_type": p.product_type or "stock",
+        "is_dropship": is_dropship,
+        "base_unit": p.base_unit or "",
+        "default_unit": du,
+        "conversions": conv,
+        "current_cost_base": round(cur_base, 6),
+        "current_cost_du": round(cur_base * f_du, 4),
+    }
+
+
+def list_products_for_ledger(warehouse_key: str = "") -> list[dict]:
+    """查询指定分仓（或全部分仓）可供管理账关联并同步成本的商品列表。"""
+    wk = (warehouse_key or "").strip()
+    whs = get_warehouses()
+    if wk and wk != HQ_KEY and key_exists(wk):
+        targets = [{"key": wk, "name": current_warehouse_name(wk)}]
+    else:
+        targets = [{"key": w["key"], "name": w.get("name") or w["key"]} for w in whs if w.get("key")]
+        if not targets:
+            targets = [{"key": DEFAULT_WAREHOUSE_KEY, "name": current_warehouse_name(DEFAULT_WAREHOUSE_KEY)}]
+
+    out: list[dict] = []
+    for t in targets:
+        k, nm = t["key"], t["name"]
+        try:
+            with get_sessionmaker(k)() as wdb:
+                rows = list(wdb.execute(select(Product).order_by(Product.name)).scalars())
+                for p in rows:
+                    ok, is_ds = _is_purchasable_product(p)
+                    if ok:
+                        out.append(_product_to_ledger_item(p, k, nm, is_ds))
+        except Exception:
+            continue
+    out.sort(key=lambda x: (x["warehouse_key"], 0 if x["product_type"] == "stock" else 1, x["name"]))
+    return out
+
+
+def match_product_for_ledger(query: str, warehouse_key: str = "") -> dict | None:
+    """按品名或口语文本智能匹配分仓商品（优先目标仓，其次全仓；精确优先于最长包含）。"""
+    q = (query or "").strip()
+    if not q:
+        return None
+    q_low = q.lower()
+
+    def _pick(cands: list[dict]) -> dict | None:
+        if not cands:
+            return None
+        for p in cands:
+            if (p["name"] or "").strip().lower() == q_low:
+                return p
+        # 文本包含商品名（取最长商品名，避免「纸箱」抢了「10号纸箱」）
+        contained = [p for p in cands if len((p["name"] or "").strip()) >= 2 and p["name"].strip().lower() in q_low]
+        if contained:
+            contained.sort(key=lambda x: (-len(x["name"].strip()), 0 if x["product_type"] == "stock" else 1))
+            return contained[0]
+        # 商品名包含查询词（仅当查询词本身足够短且具体，如用户输入「彩椒」匹配「红彩椒」）
+        if 2 <= len(q_low) <= 12:
+            super_matches = [p for p in cands if q_low in (p["name"] or "").strip().lower()]
+            if super_matches:
+                super_matches.sort(key=lambda x: (len(x["name"].strip()), 0 if x["product_type"] == "stock" else 1))
+                return super_matches[0]
+        return None
+
+    wk = (warehouse_key or "").strip()
+    if wk and wk != HQ_KEY and key_exists(wk):
+        hit = _pick(list_products_for_ledger(wk))
+        if hit:
+            return hit
+    return _pick(list_products_for_ledger(""))
+
+
+def _invalidate_open_cost_cache() -> None:
+    try:
+        from .routers import open_api
+        open_api._CACHE.clear()
+    except Exception:
+        pass
+
+
+def rollback_ledger_product_cost(entry_id: int) -> int:
+    """回退某条管理账写入的商品成本锚点（编辑/删除管理账前先调用，保证完全幂等可逆）。"""
+    if not entry_id:
+        return 0
+    from .services import recompute_product
+
+    removed = 0
+    for wk in _all_wh_keys_for_mirror():
+        try:
+            with get_sessionmaker(wk)() as wdb:
+                rows = list(
+                    wdb.execute(
+                        select(StockMovement).where(
+                            StockMovement.ref_type == LEDGER_COST_REF,
+                            StockMovement.ref_id == int(entry_id),
+                        )
+                    ).scalars()
+                )
+                if not rows:
+                    continue
+                affected_pids: set[int] = set()
+                for m in rows:
+                    affected_pids.add(m.product_id)
+                    if m.move_type == "ucost" and m.amount:
+                        p = wdb.get(Product, m.product_id)
+                        if p:
+                            p.unit_cost = max(round(float(p.unit_cost or 0.0) - float(m.amount or 0.0), 6), 0.0)
+                    wdb.delete(m)
+                wdb.flush()
+                for pid in affected_pids:
+                    p = wdb.get(Product, pid)
+                    if p:
+                        recompute_product(wdb, pid)
+                wdb.commit()
+                removed += len(rows)
+        except Exception as exc:
+            print(f"[ledger_sync] rollback cost #{entry_id} ({wk}) 失败（已忽略）: {exc}")
+            continue
+    if removed:
+        _invalidate_open_cost_cache()
+    return removed
+
+
+def sync_ledger_product_cost(entry_dict: dict) -> dict | None:
+    """将管理账（goods_purchase）中的采购单价同步更新到目标商品成本（不动库存数量，不影响历史出库）。"""
+    entry_id = int(entry_dict.get("id") or 0)
+    if entry_id <= 0:
+        return None
+    # 先清理该条管理账此前生成的成本锚点，确保编辑/改品/取消勾选完全幂等
+    rollback_ledger_product_cost(entry_id)
+
+    if not entry_dict.get("sync_product_cost"):
+        return None
+    if str(entry_dict.get("nature") or "") != "goods_purchase":
+        return None
+    unit_price = float(entry_dict.get("unit_price") or 0.0)
+    if unit_price <= 0:
+        return None
+
+    wh_key = str(entry_dict.get("warehouse_key") or "").strip()
+    pid = int(entry_dict.get("ref_product_id") or 0)
+    pname = str(entry_dict.get("ref_product_name") or "").strip()
+    if (not wh_key or wh_key == HQ_KEY or not key_exists(wh_key) or pid <= 0) and pname:
+        matched = match_product_for_ledger(pname, wh_key)
+        if matched:
+            wh_key = matched["warehouse_key"]
+            pid = int(matched["id"])
+    if not wh_key or wh_key == HQ_KEY or not key_exists(wh_key) or pid <= 0:
+        return None
+
+    from .services import recompute_product
+
+    day = str(entry_dict.get("date") or _date.today().isoformat())[:10]
+    operator = str(entry_dict.get("operator") or "")[:32]
+    in_unit = str(entry_dict.get("unit") or "").strip()
+
+    try:
+        with get_sessionmaker(wh_key)() as wdb:
+            p = wdb.get(Product, pid)
+            ok, is_dropship = _is_purchasable_product(p)
+            if not ok or not p:
+                return None
+
+            du = (p.default_unit or p.base_unit or "件").strip()
+            f_u, resolved_u = _unit_factor_for_product(p, in_unit or du)
+            f_du, _ = _unit_factor_for_product(p, du)
+            new_cost_base = round(unit_price / f_u, 6)
+            if new_cost_base <= 0:
+                return None
+
+            old_cost_base = (
+                float(p.unit_cost or 0.0)
+                if is_dropship
+                else (float(p.avg_cost or 0.0) if float(p.avg_cost or 0.0) > 0 else float(p.unit_cost or 0.0))
+            )
+            old_cost_du = round(old_cost_base * f_du, 4)
+            new_cost_du = round(new_cost_base * f_du, 4)
+
+            if is_dropship:
+                delta = round(new_cost_base - float(p.unit_cost or 0.0), 6)
+                p.unit_cost = new_cost_base
+                wdb.add(StockMovement(
+                    product_id=p.id,
+                    move_type="ucost",
+                    quantity_base=0.0,
+                    amount=delta,
+                    ref_type=LEDGER_COST_REF,
+                    ref_id=entry_id,
+                    date=day,
+                    operator=operator,
+                    remark=f"管理账 #{entry_id} 更新代发成本 ¥{unit_price:g}/{resolved_u}"[:250],
+                ))
+            else:
+                wdb.add(StockMovement(
+                    product_id=p.id,
+                    move_type="cost_set",
+                    quantity_base=0.0,
+                    amount=new_cost_base,
+                    ref_type=LEDGER_COST_REF,
+                    ref_id=entry_id,
+                    date=day,
+                    operator=operator,
+                    remark=f"管理账 #{entry_id} 更新商品成本 ¥{unit_price:g}/{resolved_u}"[:250],
+                ))
+                # 仅当不会回溯改写历史无入库出库成本时，同步刷新参考成本 unit_cost
+                has_prior_in = wdb.execute(
+                    select(StockMovement.id).where(
+                        StockMovement.product_id == p.id,
+                        StockMovement.move_type == "in",
+                        StockMovement.quantity_base > 0,
+                    ).limit(1)
+                ).first() is not None
+                has_prior_out = wdb.execute(
+                    select(StockMovement.id).where(
+                        StockMovement.product_id == p.id,
+                        StockMovement.move_type.in_(["out", "pack_out"]),
+                        StockMovement.date < day,
+                    ).limit(1)
+                ).first() is not None
+                if has_prior_in or not has_prior_out:
+                    uc_delta = round(new_cost_base - float(p.unit_cost or 0.0), 6)
+                    if abs(uc_delta) > 1e-9:
+                        p.unit_cost = new_cost_base
+                        wdb.add(StockMovement(
+                            product_id=p.id,
+                            move_type="ucost",
+                            quantity_base=0.0,
+                            amount=uc_delta,
+                            ref_type=LEDGER_COST_REF,
+                            ref_id=entry_id,
+                            date=day,
+                            operator=operator,
+                            remark=f"管理账 #{entry_id} 同步参考成本 ¥{unit_price:g}/{resolved_u}"[:250],
+                        ))
+                wdb.flush()
+                recompute_product(wdb, p.id)
+
+            wdb.commit()
+            _invalidate_open_cost_cache()
+            return {
+                "updated": True,
+                "product_id": p.id,
+                "product_name": p.name,
+                "warehouse_key": wh_key,
+                "warehouse_name": current_warehouse_name(wh_key),
+                "old_cost_du": old_cost_du,
+                "new_cost_du": new_cost_du,
+                "unit": du,
+            }
+    except Exception as exc:
+        print(f"[ledger_sync] sync cost #{entry_id} -> {wh_key}:{pid} 失败（已忽略）: {exc}")
+        return None

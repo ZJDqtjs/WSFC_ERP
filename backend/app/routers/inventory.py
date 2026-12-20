@@ -239,8 +239,8 @@ def list_movements(
 
 
 # 柱状图口径：只统计真实库存进出。
-# work = 人工/快递工作量（quantity_base 是「单」数，不是库存），avg / ucost = 成本流水（数量恒为 0）。
-CHART_EXCLUDE_TYPES = ("work", "avg", "ucost")
+# work = 人工/快递工作量（quantity_base 是「单」数，不是库存），avg / cost_set / ucost = 成本流水（数量恒为 0）。
+CHART_EXCLUDE_TYPES = ("work", "avg", "cost_set", "ucost")
 
 # 基础单位 → 展示单位（含换算系数）：算到同一个展示单位的组合并成一组。
 # 重量类统一按「公斤」显示（与商品列表、明细表的口径一致），
