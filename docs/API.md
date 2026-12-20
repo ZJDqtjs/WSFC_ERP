@@ -782,15 +782,18 @@ data: {"done": true}
 
 | 字段 | 含义与来源 |
 | --- | --- |
-| `supply` | **京东结算给我们的单件金额**（出库明细 `amount` ÷ 件数；入仓品为入仓收入 ÷ 袋数）。注意不是我方买货成本 |
-| `supplyGross` | 扣点前的单件金额（`gross_sales` ÷ 件数 / 入仓采购价） |
+| `supply` | **最近一个有效结算日**的京东结算给我们的单件金额（出库取 `_priceDate` 当日正向成交 `amount` ÷ 件数，排除退货红冲与非正数量；入仓品取最近有效入仓日收入 ÷ 袋数；无有效正向成交或仅有资料价 `_period=spec` 时回落区间/全量均价）。注意不是我方买货成本 |
+| `supplyGross` | **最近一个有效结算日**的扣点前单件金额（口径同 `supply`，无有效正向成交或仅有资料价时回落区间/全量均价） |
+| `avgSupply` | 区间（或全量兜底）加权均价（扣点后，保留原区间均值口径供对账） |
+| `avgSupplyGross` | 区间（或全量兜底）加权均价（扣点前，保留原区间均值口径供对账） |
 | `price` | 固定 `null`，请继续用报表里的真实客单价 |
 | `shipping` | 单件快递运费（出库关联结算的快递费 ÷ 件数；入仓品为入仓运费 ÷ 袋数） |
 | `package` | 单件包材耗材 |
 | `labor` | 单件打包人工（入仓品恒为 0） |
-| `platformRate` | 扣点比例。导入时已按店铺扣点从销售额里扣掉，这里按 `1 − amount ÷ gross_sales` 反推 |
+| `platformRate` | 扣点比例，与 `supply` / `supplyGross` 同取价口径（出库按 `1 − supply ÷ supplyGross` 反推；入仓品取最近有效入仓日扣点） |
 | `returnRate` | 固定 `null`，ERP 不记退货率，回落到 `default` |
-| `_period` | 成本口径：`range` = 所选区间均值；`all` = 区间内没卖，用了全量历史兜底 |
+| `_period` | 成本口径：`range` = 所选区间；`all` = 区间内没卖，用了全量历史兜底；`spec` = 仅有入仓品资料 |
+| `_priceDate` | `supply` / `supplyGross` 实际取自哪个结算日 / 入仓日（`YYYY-MM-DD`；资料价或回落均价时为空串） |
 
 * `null` 字段由对方回落到 `default`（可在 `backend/json/sku_cost_defaults.json` 维护）。
 * `_` 前缀的是附带信息（名称、销量、我方买货成本、毛利率、数据日期），对方可忽略。
@@ -803,12 +806,12 @@ data: {"done": true}
   "updatedAt": "2026-10-07",
   "default": { "shipping": 5.0, "platformRate": 0.0, "package": 0.0, "labor": 0.0, "returnRate": 0.05 },
   "skus": {
-    "100284897924": { "supply": 18.47, "supplyGross": 19.0, "price": null, "shipping": 0.0,
-                      "package": 0.6, "labor": 0.4, "platformRate": 0.0278, "returnRate": null,
-                      "_name": "牛奶芋头4.5斤50g＋", "_source": "sale", "_qty": 1405.0 },
-    "100024877397": { "supply": 23.5, "supplyGross": 25.0, "price": null, "shipping": 1.5,
-                      "package": 0.0, "labor": 0.0, "platformRate": 0.06, "returnRate": null,
-                      "_name": "白拇指玉米", "_source": "warehouse", "_marginRate": 36.16 }
+    "100284897924": { "supply": 18.47, "supplyGross": 19.0, "avgSupply": 18.55, "avgSupplyGross": 19.08,
+                      "price": null, "shipping": 0.0, "package": 0.6, "labor": 0.4, "platformRate": 0.0278, "returnRate": null,
+                      "_name": "牛奶芋头4.5斤50g＋", "_source": "sale", "_qty": 1405.0, "_priceDate": "2026-10-06" },
+    "100024877397": { "supply": 23.5, "supplyGross": 25.0, "avgSupply": 23.5, "avgSupplyGross": 25.0,
+                      "price": null, "shipping": 1.5, "package": 0.0, "labor": 0.0, "platformRate": 0.06, "returnRate": null,
+                      "_name": "白拇指玉米", "_source": "warehouse", "_marginRate": 36.16, "_priceDate": "2026-10-05" }
   },
   "meta": { "sku_count": 15, "sale_sku_count": 7, "warehouse_sku_count": 8, "failed": [] }
 }

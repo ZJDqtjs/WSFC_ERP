@@ -81,7 +81,7 @@
     <summary>SKU 明细（<span id="cnt"></span>）</summary>
     <div class="scroll"><table id="tbl"><thead><tr>
       <th class="l">skuId</th><th class="l">名称</th><th class="l">来源</th>
-      <th>supply<br>结算单价</th><th>supplyGross<br>扣点前</th><th>platformRate<br>扣点率</th>
+      <th>supply<br>结算单价(最近日)</th><th>supplyGross<br>扣点前(最近日)</th><th>platformRate<br>扣点率</th>
       <th>shipping<br>运费</th><th>package<br>包材</th><th>labor<br>人工</th>
       <th>销量</th><th>成交额</th><th>数据日期</th><th>毛利率<br>（我方）</th>
     </tr></thead><tbody></tbody></table></div>
@@ -146,6 +146,15 @@
     }
     return '<span class="tag">出库·区间</span>';
   }
+  function priceTip(r, avgField) {
+    var parts = [];
+    if (r._priceDate) parts.push("取价日 " + r._priceDate);
+    else parts.push("回落区间/全量均价");
+    if (r[avgField] !== undefined && r[avgField] !== null) {
+      parts.push("区间均价 " + num(r[avgField]));
+    }
+    return parts.join("；");
+  }
   function dateTxt(r) {
     if (r._firstDate && r._lastDate) {
       return r._firstDate === r._lastDate ? r._firstDate : r._firstDate + " ~ " + r._lastDate;
@@ -205,8 +214,8 @@ var rows = ids.map(function (id) {
         + '<td class="l mono">' + esc(id) + "</td>"
         + '<td class="l">' + esc(r._name || "—") + "</td>"
         + '<td class="l">' + srcTag(r) + "</td>"
-        + '<td class="num">' + num(r.supply) + "</td>"
-        + '<td class="num">' + num(r.supplyGross) + "</td>"
+        + '<td class="num" title="' + esc(priceTip(r, "avgSupply")) + '">' + num(r.supply) + "</td>"
+        + '<td class="num" title="' + esc(priceTip(r, "avgSupplyGross")) + '">' + num(r.supplyGross) + "</td>"
         + '<td class="num">' + pct(r.platformRate) + "</td>"
         + '<td class="num">' + num(r.shipping) + "</td>"
         + '<td class="num">' + num(r.package) + "</td>"

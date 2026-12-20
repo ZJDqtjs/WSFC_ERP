@@ -1,0 +1,459 @@
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.database import Base
+from app.initdb import ensure_columns
+from app.models import Deduction, Outbound, OutboundLine, Product, WarehouseIn, WarehouseProduct
+from app.routers import open_api
+from app.services import seed_units
+
+
+def _make_sessionmaker():
+    eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=eng)
+    ensure_columns(eng)
+    sm = sessionmaker(bind=eng, autoflush=False, autocommit=False)
+    db = sm()
+    seed_units(db)
+    db.commit()
+    db.close()
+    return sm
+
+
+def _add_sale(
+    db,
+    product: Product,
+    *,
+    code: str,
+    dt: str,
+    qty: float,
+    amount: float,
+    gross_sales: float | None = None,
+    customer: str = "测试店",
+    is_return: bool = False,
+    pay_status: str = "paid",
+    factor: float = 1.0,
+):
+    ob = Outbound(
+        code=code,
+        customer=customer,
+        operator="测试",
+        date=dt,
+        total_amount=amount,
+        pay_status=pay_status,
+        is_return=is_return,
+    )
+    db.add(ob)
+    db.flush()
+    db.add(
+        OutboundLine(
+            outbound_id=ob.id,
+            product_id=product.id,
+            line_type="sale",
+            unit=product.default_unit or product.base_unit,
+            quantity=qty,
+            quantity_base=qty * factor,
+            unit_price=round(amount / qty, 6) if qty else 0.0,
+            amount=amount,
+            gross_sales=amount if gross_sales is None else gross_sales,
+            cogs=0.0,
+        )
+    )
+    db.commit()
+
+
+def _make_product(
+    db,
+    *,
+    name: str,
+    code: str,
+    base_unit: str = "单",
+    default_unit: str = "单",
+    conversions: dict | None = None,
+    multi_code: bool = False,
+    codes: list | None = None,
+) -> Product:
+    p = Product(
+        name=name,
+        code=code,
+        category="蔬菜",
+        product_type="order" if base_unit == "单" else "stock",
+        base_unit=base_unit,
+        default_unit=default_unit,
+        conversions=conversions or {base_unit: 1},
+        multi_code=multi_code,
+        codes=codes or [],
+        is_active=True,
+    )
+    db.add(p)
+    db.commit()
+    db.refresh(p)
+    return p
+
+
+def _reset_caches():
+    open_api._CACHE.clear()
+    open_api._SUMMARY_CACHE.clear()
+
+
+def test_price_change_latest_day_4117360():
+    """复现 SKU 4117360：12-07~12-15 共 142 件均价 22.7521，12-19 共 24 件 22.3（净 22.17）。"""
+    sm = _make_sessionmaker()
+    db = sm()
+    try:
+        p = _make_product(db, name="红彩椒净重4.5斤", code="4117360")
+        old_gross = round(142 * 22.7521, 2)
+        old_amt = round(142 * 22.62, 2)
+        _add_sale(db, p, code="CK01", dt="2026-12-12", qty=142, amount=old_amt, gross_sales=old_gross)
+        new_gross = round(24 * 22.3, 2)
+        new_amt = round(24 * 22.17, 2)
+        _add_sale(db, p, code="CK02", dt="2026-12-19", qty=24, amount=new_amt, gross_sales=new_gross)
+
+        rows = open_api._sku_rows_sale(db, "2026-10-22", "2026-12-20", "wh01")
+        d = rows["4117360"]
+        item = open_api._sale_item(d, "range", d["_qty"], d["_amount"], d["_qty"], d["_amount"])
+
+        assert item["supply"] == 22.17, item
+        assert item["supplyGross"] == 22.3, item
+        assert item["avgSupplyGross"] == 22.6867, item
+        assert item["avgSupply"] == round((old_amt + new_amt) / 166, 4), item
+        assert item["platformRate"] == round((22.3 - 22.17) / 22.3, 6), item
+        assert item["_priceDate"] == "2026-12-19", item
+        assert item["_lastDate"] == "2026-12-19", item
+    finally:
+        db.close()
+
+
+def test_returns_and_zero_price_boundaries():
+    """退货日跳过、同日退货不污染、0元赠品日跳过、无正向有效成交回落均价。"""
+    sm = _make_sessionmaker()
+    db = sm()
+    try:
+        # 1) 最新日只有退货红冲单 → 跳过退货日，取前一有效销售日
+        p1 = _make_product(db, name="退货日测试", code="SKU_RET_DAY")
+        _add_sale(db, p1, code="R1", dt="2026-12-15", qty=10, amount=200.0, gross_sales=210.0)
+        _add_sale(db, p1, code="R2", dt="2026-12-19", qty=-2, amount=-45.6, gross_sales=-45.6, is_return=True)
+
+        # 2) 最新日既有正常销售（22.3）又有旧价退货（-22.8）→ 不受旧价退货污染
+        p2 = _make_product(db, name="同日退货测试", code="SKU_SAME_DAY_RET")
+        _add_sale(db, p2, code="S1", dt="2026-12-10", qty=5, amount=114.0, gross_sales=114.0)
+        _add_sale(db, p2, code="S2", dt="2026-12-19", qty=10, amount=223.0, gross_sales=223.0)
+        _add_sale(db, p2, code="S3", dt="2026-12-19", qty=-2, amount=-45.6, gross_sales=-45.6, is_return=True)
+
+        # 3) 最新日只有 0 元赠品单 → 跳过 0 元日，取前一有价日
+        p3 = _make_product(db, name="赠品日测试", code="SKU_ZERO_DAY")
+        _add_sale(db, p3, code="Z1", dt="2026-12-16", qty=5, amount=100.0, gross_sales=105.0)
+        _add_sale(db, p3, code="Z2", dt="2026-12-19", qty=1, amount=0.0, gross_sales=0.0)
+
+        # 4) 区间内无正向有效成交（仅旧退货）→ 回落区间均价且不报错
+        p4 = _make_product(db, name="纯退货测试", code="SKU_ONLY_RET")
+        _add_sale(db, p4, code="O1", dt="2026-12-18", qty=-2, amount=-40.0, gross_sales=-40.0, is_return=True)
+
+        # 5) 仅 0 元单 → 回落均价 0 且 _priceDate 为空
+        p5 = _make_product(db, name="纯零元测试", code="SKU_ONLY_ZERO")
+        _add_sale(db, p5, code="O2", dt="2026-12-18", qty=3, amount=0.0, gross_sales=0.0)
+
+        rows = open_api._sku_rows_sale(db, "2026-12-01", "2026-12-20", "wh01")
+
+        d1 = rows["SKU_RET_DAY"]
+        it1 = open_api._sale_item(d1, "range", d1["_qty"], d1["_amount"], d1["_qty"], d1["_amount"])
+        assert it1["supply"] == 20.0 and it1["supplyGross"] == 21.0, it1
+        assert it1["_priceDate"] == "2026-12-15", it1
+        assert it1["_lastDate"] == "2026-12-19", it1
+
+        d2 = rows["SKU_SAME_DAY_RET"]
+        it2 = open_api._sale_item(d2, "range", d2["_qty"], d2["_amount"], d2["_qty"], d2["_amount"])
+        assert it2["supply"] == 22.3 and it2["supplyGross"] == 22.3, it2
+        assert it2["_priceDate"] == "2026-12-19", it2
+
+        d3 = rows["SKU_ZERO_DAY"]
+        it3 = open_api._sale_item(d3, "range", d3["_qty"], d3["_amount"], d3["_qty"], d3["_amount"])
+        assert it3["supply"] == 20.0 and it3["supplyGross"] == 21.0, it3
+        assert it3["_priceDate"] == "2026-12-16", it3
+
+        d4 = rows["SKU_ONLY_RET"]
+        it4 = open_api._sale_item(d4, "range", d4["_qty"], d4["_amount"], d4["_qty"], d4["_amount"])
+        assert it4["supply"] == 20.0 and it4["supplyGross"] == 20.0, it4
+        assert it4["avgSupply"] == 20.0 and it4["avgSupplyGross"] == 20.0, it4
+        assert it4["_priceDate"] == "", it4
+
+        d5 = rows["SKU_ONLY_ZERO"]
+        it5 = open_api._sale_item(d5, "range", d5["_qty"], d5["_amount"], d5["_qty"], d5["_amount"])
+        assert it5["supply"] == 0.0 and it5["supplyGross"] == 0.0, it5
+        assert it5["_priceDate"] == "", it5
+
+        # 6) 历史 gross_sales 为 0.0（而非 NULL）时回退到 amount
+        p6 = _make_product(db, name="零gross回退", code="SKU_GROSS0")
+        _add_sale(db, p6, code="G1", dt="2026-12-19", qty=2, amount=44.6, gross_sales=0.0)
+        rows2 = open_api._sku_rows_sale(db, "2026-12-01", "2026-12-20", "wh01")
+        d6 = rows2["SKU_GROSS0"]
+        it6 = open_api._sale_item(d6, "range", d6["_qty"], d6["_amount"], d6["_qty"], d6["_amount"])
+        assert it6["supply"] == 22.3 and it6["supplyGross"] == 22.3, it6
+        assert it6["_priceDate"] == "2026-12-19", it6
+    finally:
+        db.close()
+
+
+def test_multi_code_shops():
+    """多端商品：同一商品在店铺 A 与店铺 B 分别取自己店铺最近结算日价格。"""
+    sm = _make_sessionmaker()
+    db = sm()
+    try:
+        p = _make_product(
+            db,
+            name="多端彩椒",
+            code="SKU_A",
+            multi_code=True,
+            codes=[{"code": "SKU_A", "shop": "店铺甲"}, {"code": "SKU_B", "shop": "店铺乙"}],
+        )
+        _add_sale(db, p, code="M1", dt="2026-12-10", qty=10, amount=250.0, gross_sales=250.0, customer="店铺甲自营专区")
+        _add_sale(db, p, code="M2", dt="2026-12-19", qty=5, amount=111.5, gross_sales=111.5, customer="店铺甲自营专区")
+        _add_sale(db, p, code="M3", dt="2026-12-15", qty=8, amount=192.0, gross_sales=192.0, customer="店铺乙旗舰店")
+
+        rows = open_api._sku_rows_sale(db, "2026-12-01", "2026-12-20", "wh01")
+        ia = open_api._sale_item(rows["SKU_A"], "range", 15, 361.5, 15, 361.5)
+        ib = open_api._sale_item(rows["SKU_B"], "range", 8, 192.0, 8, 192.0)
+
+        assert ia["supplyGross"] == 22.3 and ia["_priceDate"] == "2026-12-19", ia
+        assert ia["avgSupplyGross"] == round(361.5 / 15, 4), ia
+        assert ib["supplyGross"] == 24.0 and ib["_priceDate"] == "2026-12-15", ib
+    finally:
+        db.close()
+
+
+def test_unit_conversion_jin():
+    """单位换算：base_unit=克、default_unit=斤（500克），单价按默认单位「斤」计算。"""
+    sm = _make_sessionmaker()
+    db = sm()
+    try:
+        p = _make_product(
+            db,
+            name="散装彩椒",
+            code="SKU_JIN",
+            base_unit="克",
+            default_unit="斤",
+            conversions={"克": 1, "斤": 500, "公斤": 1000},
+        )
+        _add_sale(db, p, code="J1", dt="2026-12-10", qty=10, amount=100.0, gross_sales=100.0, factor=500.0)
+        _add_sale(db, p, code="J2", dt="2026-12-19", qty=4, amount=48.0, gross_sales=50.0, factor=500.0)
+
+        rows = open_api._sku_rows_sale(db, "2026-12-01", "2026-12-20", "wh01")
+        d = rows["SKU_JIN"]
+        it = open_api._sale_item(d, "range", d["_qty"], d["_amount"], d["_qty"], d["_amount"])
+        assert it["supply"] == 12.0, it
+        assert it["supplyGross"] == 12.5, it
+        assert it["avgSupplyGross"] == round(150.0 / 14.0, 4), it
+        assert it["_priceDate"] == "2026-12-19", it
+    finally:
+        db.close()
+
+
+def test_merge_into_across_warehouses():
+    """跨分仓合并：不同日取较新日；同日按量额加权合并；字符串 _priceDate 不报错。"""
+    # 不同日期
+    dst = {
+        "SKU_X": {
+            "_qty": 10.0, "_amount": 228.0, "_gross": 228.0, "_labor": 0.0,
+            "_material": 0.0, "_express": 0.0, "_cogs": 0.0, "_name": "测试品",
+            "_source": "sale", "_firstDate": "2026-12-15", "_lastDate": "2026-12-15",
+            "_priceDate": "2026-12-15", "_latestQty": 10.0, "_latestAmount": 228.0, "_latestGross": 228.0,
+        }
+    }
+    src = {
+        "SKU_X": {
+            "_qty": 5.0, "_amount": 111.5, "_gross": 111.5, "_labor": 0.0,
+            "_material": 0.0, "_express": 0.0, "_cogs": 0.0, "_name": "测试品",
+            "_source": "sale", "_firstDate": "2026-12-19", "_lastDate": "2026-12-19",
+            "_priceDate": "2026-12-19", "_latestQty": 5.0, "_latestAmount": 111.5, "_latestGross": 111.5,
+        }
+    }
+    open_api._merge_into(dst, src)
+    it = open_api._sale_item(dst["SKU_X"], "range", 15, 339.5, 15, 339.5)
+    assert it["supplyGross"] == 22.3 and it["_priceDate"] == "2026-12-19", it
+    assert it["avgSupplyGross"] == round(339.5 / 15, 4), it
+
+    # 同日加权合并
+    dst_same = {
+        "SKU_Y": {
+            "_qty": 10.0, "_amount": 200.0, "_gross": 200.0, "_labor": 0.0,
+            "_material": 0.0, "_express": 0.0, "_cogs": 0.0, "_name": "同日品",
+            "_source": "sale", "_firstDate": "2026-12-19", "_lastDate": "2026-12-19",
+            "_priceDate": "2026-12-19", "_latestQty": 10.0, "_latestAmount": 200.0, "_latestGross": 200.0,
+        }
+    }
+    src_same = {
+        "SKU_Y": {
+            "_qty": 10.0, "_amount": 240.0, "_gross": 240.0, "_labor": 0.0,
+            "_material": 0.0, "_express": 0.0, "_cogs": 0.0, "_name": "同日品",
+            "_source": "sale", "_firstDate": "2026-12-19", "_lastDate": "2026-12-19",
+            "_priceDate": "2026-12-19", "_latestQty": 10.0, "_latestAmount": 240.0, "_latestGross": 240.0,
+        }
+    }
+    open_api._merge_into(dst_same, src_same)
+    it_same = open_api._sale_item(dst_same["SKU_Y"], "range", 20, 440.0, 20, 440.0)
+    assert it_same["supplyGross"] == 22.0 and it_same["_priceDate"] == "2026-12-19", it_same
+
+    # 入仓品跨仓合并：保留最新日价与扣点
+    wh_dst = {
+        "WH_M": {
+            "_qty": 10.0, "_amount": 235.0, "_gross": 250.0, "_freight": 0.0, "_freightFallback": 2.0,
+            "_pack": 0.0, "_fixed": 0.0, "_cogs": 100.0, "_profit": 135.0, "_deduction": 0.06,
+            "_name": "入仓合并", "_source": "warehouse", "_lastDate": "2026-11-10",
+            "_priceDate": "2026-11-10", "_latestQty": 10.0, "_latestAmount": 235.0,
+            "_latestGross": 250.0, "_latestDeduction": 0.06,
+        }
+    }
+    wh_src = {
+        "WH_M": {
+            "_qty": 5.0, "_amount": 105.925, "_gross": 111.5, "_freight": 0.0, "_freightFallback": 2.0,
+            "_pack": 0.0, "_fixed": 0.0, "_cogs": 50.0, "_profit": 55.925, "_deduction": 0.05,
+            "_name": "入仓合并", "_source": "warehouse", "_lastDate": "2026-12-19",
+            "_priceDate": "2026-12-19", "_latestQty": 5.0, "_latestAmount": 105.925,
+            "_latestGross": 111.5, "_latestDeduction": 0.05,
+        }
+    }
+    open_api._merge_into(wh_dst, wh_src)
+    it_wh = open_api._warehouse_item(wh_dst["WH_M"])
+    assert it_wh["supplyGross"] == 22.3 and it_wh["platformRate"] == 0.05, it_wh
+    assert it_wh["_priceDate"] == "2026-12-19" and it_wh["_lastDate"] == "2026-12-19", it_wh
+
+
+def test_warehouse_items_latest_and_spec_only():
+    """入仓品：多日调价取最近有效入仓日单日价与扣点；仅有资料价回落资料价且 _priceDate 为空。"""
+    sm = _make_sessionmaker()
+    db = sm()
+    try:
+        db.add(Deduction(category="入仓品", percent=5.0))
+        wp1 = WarehouseProduct(name="入仓测试品", sku="WH_REC", purchase_price=25.0, freight=1.5, is_active=True)
+        wp2 = WarehouseProduct(name="资料价测试品", sku="WH_SPEC", purchase_price=30.0, freight=2.0, is_active=True)
+        db.add_all([wp1, wp2])
+        db.flush()
+
+        db.add_all([
+            WarehouseIn(
+                code="RC1", product_id=wp1.id, product_name=wp1.name,
+                quantity=10, unit_price=25.0, deduction_percent=6.0,
+                amount=round(10 * 25.0 * 0.94, 2), cogs=100.0, profit=135.0,
+                date="2026-11-10", pay_status="paid",
+            ),
+            WarehouseIn(
+                code="RC2", product_id=wp1.id, product_name=wp1.name,
+                quantity=20, unit_price=22.3, deduction_percent=5.0,
+                amount=round(20 * 22.3 * 0.95, 2), cogs=200.0, profit=223.7,
+                date="2026-12-19", pay_status="paid",
+            ),
+        ])
+        db.commit()
+
+        rows = open_api._sku_rows_warehouse(db)
+        it1 = open_api._warehouse_item(rows["WH_REC"])
+        assert it1["supplyGross"] == 22.3, it1
+        assert it1["supply"] == round(22.3 * 0.95, 4), it1
+        assert it1["platformRate"] == 0.05, it1
+        assert it1["avgSupplyGross"] == round((250.0 + 446.0) / 30.0, 4), it1
+        assert it1["_priceDate"] == "2026-12-19", it1
+
+        it2 = open_api._warehouse_item(rows["WH_SPEC"])
+        assert it2["_period"] == "spec", it2
+        assert it2["supplyGross"] == 30.0 and it2["avgSupplyGross"] == 30.0, it2
+        assert it2["supply"] == 28.5 and it2["avgSupply"] == 28.5, it2
+        assert it2["_priceDate"] == "", it2
+    finally:
+        db.close()
+
+
+def test_sku_costs_endpoint_fallback_and_refresh():
+    """完整 sku_costs 端到端：区间过滤、_period=all 兜底也取最新结算日、refresh=1 清缓存生效。"""
+    sm = _make_sessionmaker()
+    db = sm()
+    try:
+        # SKU 区间内调价
+        p_rng = _make_product(db, name="区间品", code="RNG_1")
+        _add_sale(db, p_rng, code="E1", dt="2026-12-01", qty=10, amount=228.0, gross_sales=228.0)
+        _add_sale(db, p_rng, code="E2", dt="2026-12-19", qty=5, amount=111.5, gross_sales=111.5)
+
+        # SKU 区间外有历史成交 → _period=all 兜底同样取历史最近结算日价
+        p_all = _make_product(db, name="历史品", code="ALL_1")
+        _add_sale(db, p_all, code="E3", dt="2026-09-01", qty=10, amount=300.0, gross_sales=300.0)
+        _add_sale(db, p_all, code="E4", dt="2026-10-15", qty=2, amount=50.0, gross_sales=50.0)
+    finally:
+        db.close()
+
+    orig_wh = open_api.get_warehouses
+    orig_sm = open_api.get_sessionmaker
+    orig_tok = open_api._configured_token
+    orig_lock = open_api.guard.locked_left
+    orig_fail = open_api.guard.record_fail
+    orig_reset = open_api.guard.reset
+
+    open_api.get_warehouses = lambda: [{"key": "mock_wh", "name": "测试仓"}]
+    open_api.get_sessionmaker = lambda key: sm
+    open_api._configured_token = lambda: "test-token"
+    open_api.guard.locked_left = lambda *a: 0
+    open_api.guard.record_fail = lambda *a: 0
+    open_api.guard.reset = lambda *a: None
+    _reset_caches()
+
+    req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers={})
+    try:
+        res1 = open_api.sku_costs(
+            req, date_from="2026-12-01", date_to="2026-12-20", refresh=0,
+            x_api_token="test-token", authorization="",
+        )
+        s_rng = res1["skus"]["RNG_1"]
+        assert s_rng["_period"] == "range"
+        assert s_rng["supplyGross"] == 22.3 and s_rng["_priceDate"] == "2026-12-19", s_rng
+        assert s_rng["avgSupplyGross"] == round((228.0 + 111.5) / 15.0, 4), s_rng
+
+        s_all = res1["skus"]["ALL_1"]
+        assert s_all["_period"] == "all"
+        assert s_all["_qty"] == 0.0
+        assert s_all["supplyGross"] == 25.0 and s_all["_priceDate"] == "2026-10-15", s_all
+        assert s_all["avgSupplyGross"] == round(350.0 / 12.0, 4), s_all
+
+        # 写入新成交后，refresh=0 命中缓存仍为 22.3，refresh=1 返回新价 21.0
+        db2 = sm()
+        try:
+            p_rng = db2.query(Product).filter_by(code="RNG_1").one()
+            _add_sale(db2, p_rng, code="E5", dt="2026-12-20", qty=3, amount=63.0, gross_sales=63.0)
+        finally:
+            db2.close()
+
+        res_cached = open_api.sku_costs(
+            req, date_from="2026-12-01", date_to="2026-12-20", refresh=0,
+            x_api_token="test-token", authorization="",
+        )
+        assert res_cached["skus"]["RNG_1"]["supplyGross"] == 22.3
+
+        res_fresh = open_api.sku_costs(
+            req, date_from="2026-12-01", date_to="2026-12-20", refresh=1,
+            x_api_token="test-token", authorization="",
+        )
+        assert res_fresh["skus"]["RNG_1"]["supplyGross"] == 21.0
+        assert res_fresh["skus"]["RNG_1"]["_priceDate"] == "2026-12-20"
+        assert "最近一个有效结算日" in res_fresh["meta"]["note"]
+    finally:
+        open_api.get_warehouses = orig_wh
+        open_api.get_sessionmaker = orig_sm
+        open_api._configured_token = orig_tok
+        open_api.guard.locked_left = orig_lock
+        open_api.guard.record_fail = orig_fail
+        open_api.guard.reset = orig_reset
+        _reset_caches()
+
+
+if __name__ == "__main__":
+    test_price_change_latest_day_4117360()
+    test_returns_and_zero_price_boundaries()
+    test_multi_code_shops()
+    test_unit_conversion_jin()
+    test_merge_into_across_warehouses()
+    test_warehouse_items_latest_and_spec_only()
+    test_sku_costs_endpoint_fallback_and_refresh()
+    print("OK: all 7 sku-costs tests passed")
