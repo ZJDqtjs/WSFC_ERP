@@ -7,7 +7,7 @@
         <div class="stat danger"><div class="label">待付款（应付）</div><div class="value">{{ fmtMoney(total.payables_amount) }}</div><div class="sub">要付出去的钱</div></div>
         <div class="stat accent"><div class="label">待收款（应收）</div><div class="value">{{ fmtMoney(total.receivables_amount) }}</div><div class="sub">要收进来的钱</div></div>
         <div class="stat warn"><div class="label">待结清笔数</div><div class="value">{{ total.unpaid_count || 0 }}</div><div class="sub">合计 {{ fmtMoney((total.payables_amount || 0) + (total.receivables_amount || 0)) }}</div></div>
-        <div class="stat"><div class="label">最近已结清</div><div class="value">{{ total.paid_count || 0 }}</div><div class="sub">最近 30 天内（可撤销）</div></div>
+        <div class="stat"><div class="label">最近已结清</div><div class="value">{{ total.paid_count || 0 }}</div><div class="sub">应付 {{ fmtMoney(total.paid_payables_amount) }} / 应收 {{ fmtMoney(total.paid_receivables_amount) }}</div></div>
       </div>
 
       <!-- 页签：账单 / 代发 -->
@@ -102,9 +102,10 @@
             <button type="button" class="chip-btn" :class="{ active: dsView === 'unpaid' }" @click="setDsView('unpaid')">待结清</button>
             <button type="button" class="chip-btn" :class="{ active: dsView === 'all' }" @click="setDsView('all')">含已结清</button>
             <HelpTip title="代发应付说明" text="按「商品 + 规格 + 出库日期」分行，按天核对单价 × 单量 = 代发成本；日期区间在服务端过滤。" />
-            <van-button size="small" plain type="primary" icon="balance-list-o" style="margin-left:auto;" @click="openReconcile">对账</van-button>
+            <van-button size="small" plain type="primary" icon="balance-list-o" style="margin-left:auto;" @click="$router.push('/reconcile')">代发核对</van-button>
+            <van-button size="small" plain icon="down" @click="exportDropship">导出</van-button>
           </div>
-          <van-field v-model="dsKw" placeholder="搜索商品 / 规格 / 操作员…" class="m-input" />
+          <van-field v-model="dsKw" placeholder="搜索商品 / 规格 / 店铺 / 操作员…" class="m-input" />
           <div class="row wrap mt8" style="gap:6px;align-items:center;">
             <div class="date-pick" :class="{ 'has-value': dsFrom }">
               <van-field v-model="dsFrom" type="date" class="m-date" @update:model-value="loadDs" />
@@ -123,7 +124,7 @@
 
         <div class="pay-sum">
           <div class="row">
-            <span class="muted">{{ dsFiltered ? '筛选结果' : '当前列表' }} <b>{{ dsRows.length }}</b> 行 / {{ dsDays }} 天 / {{ dsOrders }} 单</span>
+            <span class="muted">{{ dsFiltered ? '筛选结果' : '当前列表' }} <b>{{ dsRows.length }}</b> 行 / {{ dsDays }} 天 / {{ dsOrders }} 单 / 单量 {{ fmtNum(dsQtySum) }}</span>
             <span class="grow"></span>
             <span>合计 <b class="sum">{{ fmtMoney(dsSum) }}</b></span>
           </div>
@@ -145,13 +146,14 @@
           </div>
           <div
             v-for="(g, i) in dsRows"
-            :key="g.product_id + '-' + (g.spec || '') + '-' + (g.unit || '') + '-' + (g.date || '')"
+            :key="(g.product_id || '') + '-' + (g.spec || '') + '-' + (g.unit || '') + '-' + (g.date || '') + '-' + (g.customer || '')"
             class="list-item"
             :style="g.pay_status === 'unpaid' ? '' : 'opacity:.55;'"
           >
             <div class="row">
               <van-checkbox :model-value="dsSelected.includes(i)" style="margin-right:8px;" @click="dsToggle(i)" />
               <span class="grow item-title ellipsis">
+                <van-tag v-if="g.customer" type="primary" plain size="mini" style="margin-right:4px;">{{ g.customer }}</van-tag>
                 {{ g.product_name || '代发商品' }}
                 <span v-if="g.spec && !(g.product_name || '').includes(g.spec)" class="muted"> · {{ g.spec }}</span>
               </span>
@@ -188,84 +190,17 @@
             <template #button><span class="muted">元</span></template>
           </van-field>
           <van-field v-model="payForm.date" label="手续费日期" type="date" />
+          <van-cell title="同步记入管理账">
+            <template #right-icon><van-switch v-model="payForm.sync_to_ledger" size="20" /></template>
+          </van-cell>
         </van-cell-group>
         <div class="muted" style="font-size:12px;padding:6px 4px 8px;">
-          填了会自动记一笔「其他收支 → 手续费」（已付款），计入财务报表期间费用；不收手续费留空即可。
+          开启后自动同步到「管理账中心」（撤销时一并撤回）；填了手续费会同步记一笔转账手续费。
         </div>
         <div class="sheet-foot">
           <van-button block plain @click="payShow = false">取消</van-button>
           <van-button block type="success" :loading="paySubmitting" @click="confirmPayModal">确认已支付</van-button>
         </div>
-      </div>
-    </van-popup>
-    <!-- 代发对账：上传代发方的对账单，与系统代发成本逐项比对 -->
-    <van-popup v-model:show="rcShow" position="bottom" round :style="{ height: '92%' }">
-      <div class="sheet-body">
-        <div class="sheet-title">代发对账</div>
-        <div class="muted" style="margin-bottom:8px;line-height:1.5;">
-          上传代发方给的对账单（Excel / CSV / 文本 / 图片），或直接粘贴文本；系统按「商品 + 单位 + 日期」与代发成本逐项比对。
-        </div>
-
-        <div class="row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-          <van-button size="small" plain type="primary" icon="upgrade" @click="rcFile && rcFile.click()">选择文件</van-button>
-          <input ref="rcFile" type="file" accept=".xlsx,.xls,.csv,.txt,image/*" style="display:none" @change="onRcFile" />
-          <span class="muted ellipsis" style="flex:1;min-width:80px;">{{ rcFileName || '未选择文件' }}</span>
-          <van-button v-if="rcFileName" size="small" plain @click="clearRcFile">清除</van-button>
-        </div>
-
-        <van-field
-          v-model="rcText"
-          type="textarea"
-          rows="3"
-          autosize
-          placeholder="或粘贴对账单文本（商品 数量 金额…）"
-          style="background:var(--m-bg-soft);border-radius:6px;"
-        />
-
-        <div class="row wrap" style="gap:6px;margin-top:8px;align-items:center;">
-          <van-field v-model="rcFrom" type="date" style="max-width:132px;background:var(--m-bg-soft);border-radius:6px;padding:6px 10px;" />
-          <van-field v-model="rcTo" type="date" style="max-width:132px;background:var(--m-bg-soft);border-radius:6px;padding:6px 10px;" />
-          <van-checkbox v-model="rcOnlySys" shape="square">仅系统代发项</van-checkbox>
-        </div>
-
-        <van-button block type="primary" style="margin-top:10px;" :loading="rcBusy" @click="runReconcile">开始核对</van-button>
-
-        <template v-if="rcResult">
-          <div class="divider"></div>
-          <div class="pay-sum">
-            <div class="row">
-              <span class="grow">单据 {{ rcResult.summary.doc_rows || 0 }} 行</span>
-              <b>{{ fmtMoney(rcResult.summary.doc_total) }}</b>
-            </div>
-            <div class="muted" style="font-size:12px;margin-top:2px;">
-              系统代发成本 {{ fmtMoney(rcResult.summary.system_total) }}
-              · 匹配单量差异 {{ fmtNum(rcResult.summary.matched_qty_diff) }}
-              · 匹配金额差异 {{ fmtMoney(rcResult.summary.matched_diff) }}
-            </div>
-            <div class="muted" style="font-size:12px;">
-              差异 {{ rcResult.summary.diff_groups || 0 }} · 仅单据 {{ rcResult.summary.only_doc || 0 }}
-              · 仅系统 {{ rcResult.summary.only_system || 0 }} · 一致 {{ rcResult.summary.same || 0 }}
-            </div>
-          </div>
-
-          <div v-for="(r, i) in rcResult.rows || []" :key="i" class="list-item">
-            <div class="row">
-              <van-tag :type="r.status === '一致' ? 'success' : (r.status === '金额差异' ? 'danger' : 'warning')" plain>{{ r.status }}</van-tag>
-              <span class="grow item-title ellipsis" style="margin-left:6px;">{{ (r.doc_names || []).join('、') || '—' }}</span>
-              <span class="muted">{{ r.date }}</span>
-            </div>
-            <div class="item-meta">
-              单据 {{ fmtNum(r.doc_quantity) }}{{ r.doc_unit }} / {{ fmtMoney(r.doc_amount) }}
-              · 系统 {{ r.system_name || '—' }}{{ r.system_spec ? ' · ' + r.system_spec : '' }}
-              {{ fmtNum(r.system_quantity) }}{{ r.system_unit }} / {{ fmtMoney(r.system_amount) }}
-            </div>
-            <div class="item-meta">
-              单量差异 <b :class="Math.abs(num(r.qty_diff)) <= 1e-6 ? 'up' : 'down'">{{ fmtNum(r.qty_diff) }}</b>
-              · 金额差异 <b :class="Math.abs(num(r.amount_diff)) <= 0.02 ? 'up' : 'down'">{{ fmtMoney(r.amount_diff) }}</b>
-            </div>
-          </div>
-          <div v-if="!(rcResult.rows || []).length" class="empty">没有可核对的数据</div>
-        </template>
       </div>
     </van-popup>
   </div>
@@ -275,7 +210,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast, showConfirmDialog } from 'vant'
-import api, { upload } from '../api'
+import api, { postDownload } from '../api'
 import { fmtMoney, fmtNum, num, todayStr } from '../utils/format'
 
 const router = useRouter()
@@ -346,7 +281,7 @@ function pay(r) {
     note: r.partial
       ? '这是该单未付的余额；确认后按原日期计入财务报表，未付余额结清。'
       : '确认后这笔将按原日期计入财务报表。',
-    onOk: (fee, date) => submitPay({ kind: r.kind, id: r.id, paid: true, fee, date }, '已标记已支付'),
+    onOk: (fee, date, sync) => submitPay({ kind: r.kind, id: r.id, paid: true, fee, date, sync_to_ledger: sync }, '已标记已支付'),
   })
 }
 
@@ -355,7 +290,8 @@ async function submitPay(body, okText = '已标记已支付') {
   let ok = true
   try {
     const res = await api('/api/payables/pay', 'POST', body)
-    showToast(okText + (res && res.fee ? `；手续费 ${fmtMoney(res.fee)} 已记「其他收支」` : ''))
+    const ledTip = res && res.ledger_synced ? '（已同步管理账）' : ''
+    showToast(okText + ledTip + (res && res.fee ? `；手续费 ${fmtMoney(res.fee)}` : ''))
     await load()
   } catch (e) { ok = false; showToast(e.message || '操作失败') }
   paying.value = ''
@@ -366,10 +302,10 @@ async function revoke(r) {
   try {
     await showConfirmDialog({
       title: '撤销已支付',
-      message: `${r.source}「${r.title}」${fmtMoney(r.amount)}\n撤销后它会移出财务报表，回到待付款账单。`,
+      message: `${r.source}「${r.title}」${fmtMoney(r.amount)}\n撤销后它会移出财务报表并撤回已同步的管理账，回到待付款账单。`,
     })
   } catch (e) { return }
-  await submitPay({ kind: r.kind, id: r.id, paid: false, fee: 0, date: '' }, '已撤销，已移出财务报表')
+  await submitPay({ kind: r.kind, id: r.id, paid: false, fee: 0, date: '', sync_to_ledger: true }, '已撤销，已移出财务报表并撤回管理账')
 }
 
 /* ---------- 账单页签：勾选批量结清 / 撤销 ---------- */
@@ -401,11 +337,11 @@ async function batchPay(paid) {
     title: '批量标记已支付',
     label: `${list.length} 笔账单，合计 ${fmtMoney(amount)}`,
     note: '确认后这些将按原日期计入财务报表。整批只记一笔手续费。',
-    onOk: (fee, date) => submitBatch(list, true, fee, date),
+    onOk: (fee, date, sync) => submitBatch(list, true, fee, date, sync),
   })
 }
 
-async function submitBatch(list, paid, fee, date) {
+async function submitBatch(list, paid, fee, date, sync = true) {
   batchPaying.value = true
   let ok = true
   try {
@@ -414,17 +350,18 @@ async function submitBatch(list, paid, fee, date) {
       if (!byKind.has(r.kind)) byKind.set(r.kind, [])
       byKind.get(r.kind).push(r.id)
     })
-    let updated = 0, missing = 0, feeTotal = 0, feeLeft = fee
+    let updated = 0, missing = 0, feeTotal = 0, ledTotal = 0, feeLeft = fee
     for (const [kind, ids] of byKind) {
-      // 手续费只随第一组提交一次（后端每收到一次就记一笔其他收支）
-      const res = await api('/api/payables/pay-batch', 'POST', { kind, ids, paid, fee: feeLeft, date })
+      const res = await api('/api/payables/pay-batch', 'POST', { kind, ids, paid, fee: feeLeft, date, sync_to_ledger: sync })
       feeLeft = 0
       updated += res.updated || 0
       missing += res.missing || 0
       feeTotal += res.fee || 0
+      ledTotal += res.ledger_synced || 0
     }
     showToast(`已处理 ${updated} 笔${missing ? `，${missing} 笔已不存在` : ''}`
-      + (feeTotal ? `；手续费 ${fmtMoney(feeTotal)} 已记「其他收支」` : ''))
+      + (ledTotal ? `（同步管理账 ${ledTotal} 笔）` : '')
+      + (feeTotal ? `；手续费 ${fmtMoney(feeTotal)}` : ''))
     picked.value = []
     await load()
   } catch (e) { ok = false; showToast(e.message || '批量操作失败') }
@@ -432,14 +369,14 @@ async function submitBatch(list, paid, fee, date) {
   return ok
 }
 
-/* ---------- 已支付确认弹窗：可顺手记一笔转账手续费 → 其他收支 ---------- */
+/* ---------- 已支付确认弹窗：手续费 + 同步管理账 ---------- */
 const payShow = ref(false)
 const paySubmitting = ref(false)
-const payForm = reactive({ title: '', label: '', note: '', fee: '', date: todayStr() })
+const payForm = reactive({ title: '', label: '', note: '', fee: '', date: todayStr(), sync_to_ledger: true })
 let payAction = null
 
 function openPayModal(cfg) {
-  Object.assign(payForm, { title: '', label: '', note: '', fee: '', date: todayStr() }, cfg)
+  Object.assign(payForm, { title: '', label: '', note: '', fee: '', date: todayStr(), sync_to_ledger: true }, cfg)
   payAction = cfg.onOk
   payShow.value = true
 }
@@ -450,14 +387,13 @@ async function confirmPayModal() {
   if (!payAction) return
   paySubmitting.value = true
   try {
-    const ok = await payAction(fee, payForm.date || todayStr())
+    const ok = await payAction(fee, payForm.date || todayStr(), !!payForm.sync_to_ledger)
     if (ok !== false) payShow.value = false
   } finally { paySubmitting.value = false }
 }
 
 function goSource(r) {
-  // 移动端没有独立的入仓页，未登记路径的单据不跳转
-  const path = { inbound: '/inbound', outbound: '/outbound', otherexp: '/otherexp', finance: '/report' }[r.kind]
+  const path = { inbound: '/inbound', outbound: '/outbound', otherexp: '/otherexp', finance: '/report', warehouse_in: '/warehouse-in' }[r.kind]
   if (path) router.push(path)
 }
 
@@ -500,16 +436,34 @@ const dsRows = computed(() => {
   const s = (dsKw.value || '').trim().toLowerCase()
   if (!s) return dsGroups.value
   return dsGroups.value.filter((g) =>
-    [g.product_name, g.spec, g.unit, g.operator].join(' ').toLowerCase().includes(s)
+    [g.product_name, g.spec, g.unit, g.customer, g.operator].join(' ').toLowerCase().includes(s)
   )
 })
 const dsFiltered = computed(() => !!(dsKw.value.trim() || dsFrom.value || dsTo.value))
 const dsSum = computed(() => dsRows.value.reduce((s, g) => s + num(g.amount), 0))
+const dsQtySum = computed(() => dsRows.value.reduce((s, g) => s + num(g.quantity), 0))
 const dsPendingAmount = computed(() =>
   dsRows.value.filter((g) => g.pay_status === 'unpaid').reduce((s, g) => s + num(g.amount), 0)
 )
 const dsOrders = computed(() => dsRows.value.reduce((s, g) => s + (g.order_count || 0), 0))
 const dsDays = computed(() => new Set(dsRows.value.map((g) => g.date).filter(Boolean)).size)
+
+function exportDropship() {
+  postDownload('/api/payables/dropship/export', {
+    rows: dsRows.value.map((g) => ({
+      date: g.date,
+      product_name: g.product_name,
+      spec: g.spec || '',
+      unit_price: num(g.unit_price),
+      quantity: num(g.quantity),
+      amount: num(g.amount),
+      pay_status: g.pay_status,
+    })),
+    date_from: dsFrom.value,
+    date_to: dsTo.value,
+    keyword: dsKw.value.trim(),
+  }, `代发应付_${todayStr()}.xlsx`).catch((e) => showToast('导出失败：' + e.message))
+}
 
 function dsToggle(i) {
   dsSelected.value = dsSelected.value.includes(i)
@@ -517,38 +471,38 @@ function dsToggle(i) {
     : [...dsSelected.value, i]
 }
 
-/** 代发成本付款提交：手续费 >0 时后端自动记一笔「其他收支 → 手续费」 */
-async function submitDs(ids, paid, fee, date) {
+/** 代发成本付款提交 */
+async function submitDs(ids, paid, fee, date, sync = true) {
   let ok = true
   try {
-    const r = await api('/api/payables/pay-batch', 'POST', { kind: 'dropship_item', ids, paid, fee, date })
-    showToast((paid ? '已标记代发成本已支付' : '已撤销')
-      + (r && r.fee ? `；手续费 ${fmtMoney(r.fee)} 已记「其他收支」` : ''))
+    const r = await api('/api/payables/pay-batch', 'POST', { kind: 'dropship_item', ids, paid, fee, date, sync_to_ledger: sync })
+    showToast((paid ? '已标记代发成本已支付' : '已撤销（已撤回管理账）')
+      + (r && r.ledger_synced ? `（同步管理账 ${r.ledger_synced} 笔）` : '')
+      + (r && r.fee ? `；手续费 ${fmtMoney(r.fee)}` : ''))
     await loadDs()
     await load()
   } catch (e) { ok = false; showToast(e.message || '操作失败') }
   return ok
 }
 
-/** 标记某款商品规格（可能跨多张出库单）的代发成本已付/撤销 */
 async function dsPay(g, i, paid) {
   const plain = `${g.product_name}${g.spec ? ' · ' + g.spec : ''}（${g.order_count} 单，代发成本 ${fmtMoney(g.amount)}）`
   if (!paid) {
     try {
-      await showConfirmDialog({ title: '撤销已付标记', message: `${plain}\n只影响代发付款核对，不影响财务报表。` })
+      await showConfirmDialog({ title: '撤销已付标记', message: `${plain}\n撤销后将一并撤回已同步的管理账。` })
     } catch (e) { return }
     dsPayingOne.value = i
-    await submitDs(g.bill_ids || [], false, 0, '')
+    await submitDs(g.bill_ids || [], false, 0, '', true)
     dsPayingOne.value = -1
     return
   }
   openPayModal({
     title: '代发成本已支付',
     label: plain,
-    note: '只影响代发付款核对，不影响报表的收入成本；手续费照常记入「其他收支」。',
-    onOk: async (fee, date) => {
+    note: '可选同步记入「管理账中心」（代发结款）；手续费一并记入。',
+    onOk: async (fee, date, sync) => {
       dsPayingOne.value = i
-      const ok = await submitDs(g.bill_ids || [], true, fee, date)
+      const ok = await submitDs(g.bill_ids || [], true, fee, date, sync)
       dsPayingOne.value = -1
       return ok
     },
@@ -565,21 +519,21 @@ async function dsBatchPay(paid) {
     try {
       await showConfirmDialog({
         title: '批量撤销',
-        message: `${picked.length} 款商品规格 / ${orders} 张出库单，代发成本合计 ${fmtMoney(amount)}？\n（只撤销付款核对标记，不影响财务报表）`,
+        message: `${picked.length} 款商品规格 / ${orders} 张出库单，代发成本合计 ${fmtMoney(amount)}？\n将一并撤回已同步的管理账。`,
       })
     } catch (e) { return }
     dsPaying.value = true
-    await submitDs(ids, false, 0, '')
+    await submitDs(ids, false, 0, '', true)
     dsPaying.value = false
     return
   }
   openPayModal({
     title: '批量标记代发成本已支付',
     label: `${picked.length} 款商品规格 / ${orders} 张出库单，代发成本合计 ${fmtMoney(amount)}`,
-    note: '只影响代发付款核对，不影响报表的收入成本；整批只记一笔手续费。',
-    onOk: async (fee, date) => {
+    note: '开启同步管理账时合并为一条代发结款记录；整批只记一笔手续费。',
+    onOk: async (fee, date, sync) => {
       dsPaying.value = true
-      const ok = await submitDs(ids, true, fee, date)
+      const ok = await submitDs(ids, true, fee, date, sync)
       dsPaying.value = false
       return ok
     },
@@ -587,47 +541,6 @@ async function dsBatchPay(paid) {
 }
 
 onMounted(load)
-
-/* ---------- 代发对账：上传/粘贴代发方对账单，按「商品 + 单位 + 日期」与代发成本比对 ---------- */
-const rcShow = ref(false)
-const rcBusy = ref(false)
-const rcFile = ref(null)
-const rcFileObj = ref(null)
-const rcFileName = ref('')
-const rcText = ref('')
-const rcFrom = ref('')
-const rcTo = ref('')
-const rcOnlySys = ref(false)
-const rcResult = ref(null)
-
-function openReconcile() { rcShow.value = true }
-function onRcFile(e) {
-  const f = e.target.files && e.target.files[0]
-  e.target.value = ''
-  if (!f) return
-  rcFileObj.value = f
-  rcFileName.value = f.name
-}
-function clearRcFile() {
-  rcFileObj.value = null
-  rcFileName.value = ''
-}
-async function runReconcile() {
-  if (!rcFileObj.value && !(rcText.value || '').trim()) { showToast('请选择对账单文件或粘贴文本'); return }
-  rcBusy.value = true
-  rcResult.value = null
-  try {
-    const d = await upload('/api/reconcile/dropship', rcFileObj.value, {
-      text: (rcText.value || '').trim(),
-      date_from: rcFrom.value,
-      date_to: rcTo.value,
-      include_only_system: rcOnlySys.value ? '1' : '0',
-    })
-    rcResult.value = d
-    if (!((d && d.rows) || []).length) showToast('没有可核对的数据')
-  } catch (e) { showToast('核对失败：' + e.message) }
-  rcBusy.value = false
-}
 </script>
 
 <style scoped>
@@ -668,9 +581,9 @@ async function runReconcile() {
 /* 代发页签 */
 .batch-bar {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  background: #fff7e6; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px;
+  background: var(--m-amber-light); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px;
 }
 .alert { border-radius: 8px; padding: 8px 10px; font-size: 12px; margin-top: 8px; }
-.alert.warn { background: #fffbe8; color: #ed6a0c; }
+.alert.warn { background: var(--m-amber-light); color: var(--m-amber); }
 .down-text { color: #d13438; }
 </style>

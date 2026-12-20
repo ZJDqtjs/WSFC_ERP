@@ -21,6 +21,9 @@
             allow-partial
             hint="待付款：先进「待付款账单」，点「已支付」后才计入财务报表；部分付款：已付部分计入报表，未付余额留在待付款账单"
           />
+          <van-cell title="同步记入管理账">
+            <template #right-icon><van-switch v-model="form.sync_to_ledger" size="20" /></template>
+          </van-cell>
           <AttachmentField v-model="form.remark" />
         </van-cell-group>
 
@@ -48,8 +51,19 @@
             <van-field v-model="r.price" type="number" label="单价" @update:model-value="calcRow(r)" />
             <div class="io-amount">{{ fmtMoney(rowAmount(r)) }}</div>
           </div>
-          <div v-if="r.product_id" class="row mt8">
+          <div v-if="r.product_id" class="row mt8" style="gap:6px;">
             <van-field v-model="r.adjust" type="number" label="调整" placeholder="0.00" @update:model-value="calcRow(r)" />
+            <van-field v-model="r.fee" type="number" label="手续费" placeholder="0" />
+          </div>
+          <div v-if="r.product_id" class="row mt8" style="gap:6px;">
+            <van-field v-model="r.freight" type="number" label="运费" placeholder="0" />
+            <van-field v-model="r.handling" type="number" label="装卸" placeholder="0" />
+          </div>
+          <div v-if="r.product_id && num(r.qty) === 0 && (num(r.freight) > 0 || num(r.handling) > 0 || num(r.fee) > 0)" class="row mt8">
+            <van-button size="mini" plain type="primary" @click="openFeeTargetPick(i)">
+              {{ r.fee_for_id ? `并入 ${r._fee_for_code || ('单#' + r.fee_for_id)}` : '纯运费单：选择并入批次（留空=待摊）' }}
+            </van-button>
+            <van-icon v-if="r.fee_for_id" name="cross" @click="r.fee_for_id = null; r._fee_for_code = ''" />
           </div>
           <div v-if="form.pay_status === 'partial' && r.product_id" class="row mt8 partial-row">
             <van-field v-model="r.paid" type="number" label="已付" placeholder="0.00" />
@@ -86,7 +100,10 @@
           <button type="button" class="chip-btn" @click="quick(7)">近7天</button>
           <button type="button" class="chip-btn" @click="quick(null)">全部</button>
         </div>
-        <van-field v-model="kw" placeholder="搜索单号 / 商品 / 供应商…" class="m-input mt8" />
+        <van-field v-model="kw" placeholder="搜索单号 / 商品 / 供应商 / #分类…" class="m-input mt8" />
+        <div class="row mt8" style="justify-content:flex-end;">
+          <van-button size="mini" plain type="danger" @click="openCrossReturn">跨批采购退货</van-button>
+        </div>
 
         <!-- 筛选实时汇总：笔数 / 数量（按单位分组）/ 应付 / 已付 / 未付 / 货款与附加费用 -->
         <div v-if="filteredList.length" class="io-sum">
@@ -128,12 +145,18 @@
                 @click="toggleSel(r.id)"
               />
               <span class="grow item-title">{{ r.product_name }}</span>
+              <van-tag v-if="r.is_return" type="danger" plain style="margin-right:4px;">退货</van-tag>
+              <van-tag v-if="r.fee_pending" type="warning" plain style="margin-right:4px;">待摊运费</van-tag>
+              <van-tag v-else-if="r.fee_for_code" type="success" plain style="margin-right:4px;">并入{{ r.fee_for_code }}</van-tag>
+              <van-tag v-else-if="r.fee_skipped" plain style="margin-right:4px;">已跳过重复费</van-tag>
               <van-tag v-if="r.pay_status === 'partial'" type="warning" plain style="margin-right:6px;">部分付款</van-tag>
               <van-tag v-else-if="r.pay_status === 'unpaid'" type="warning" plain style="margin-right:6px;">待付款</van-tag>
               <span class="bold">{{ fmtMoney(finalOf(r)) }}</span>
             </div>
             <div class="item-meta">
               {{ r.code }} · {{ fmtNum(r.quantity) }}{{ r.unit }} × {{ fmtMoney(r.unit_price) }} · {{ r.date }}
+              <template v-if="num(r.returned_qty) > 0"> · 已退 {{ fmtNum(r.returned_qty) }}</template>
+              <template v-if="r.return_of_code"> · 原单 {{ r.return_of_code }}</template>
             </div>
             <div v-if="num(r.adjust_amount)" class="item-meta" style="color:#ed6a0c;">
               调整 {{ num(r.adjust_amount) > 0 ? '+' : '−' }}{{ fmtMoney(Math.abs(num(r.adjust_amount))) }} · 商品金额 {{ fmtMoney(r.total_amount) }}
@@ -250,6 +273,9 @@
           <van-field v-model="editForm.compensation" type="number" label="供应商补偿" placeholder="0.00">
             <template #button><span class="muted">元</span></template>
           </van-field>
+          <van-field v-model="editForm.freight" type="number" label="运费" placeholder="0.00" @update:model-value="onEditChanged" />
+          <van-field v-model="editForm.handling" type="number" label="装卸费" placeholder="0.00" @update:model-value="onEditChanged" />
+          <van-field v-model="editForm.fee" type="number" label="转账手续费" placeholder="0.00" />
           <div class="muted io-note" style="padding:0 16px 8px;">
             选填：供应商退的钱 / 赔偿。保存后自动记一笔负数的「其他收支 → 供应商补偿」冲减期间费用；填 0 或清空即取消。不改货款与批次成本。
           </div>
@@ -281,7 +307,8 @@
             v-model="rtForm.quantity"
             type="number"
             :label="`退货数量（${rtInfo.unit || ''}）`"
-            @update:model-value="rtCalc"
+            @update:model-value="rtOnQty"
+            @blur="rtClampQty"
           />
           <div class="muted io-note" style="padding:0 16px 8px;">
             还能退 {{ fmtNum(rtInfo.remaining) }}{{ rtInfo.unit || '' }}（原入库 {{ fmtNum(rtInfo.quantity) }}，已退 {{ fmtNum(rtInfo.returned) }}）
@@ -290,10 +317,23 @@
             v-model="rtForm.unit_price"
             type="number"
             :label="`退货单价（元/${rtInfo.unit || ''}）`"
-            @update:model-value="rtCalc"
+            @update:model-value="rtOnPrice"
           />
           <div class="muted io-note" style="padding:0 16px 8px;">默认原进价；次货按约定折价退时改这里</div>
+          <van-field
+            v-model="rtForm.total"
+            type="number"
+            label="退货总金额"
+            placeholder="自动计算，可手改反算"
+            @update:model-value="rtOnTotal"
+          />
           <van-field v-model="rtForm.date" label="退货日期" type="date" />
+          <van-cell title="同步记入管理账">
+            <template #right-icon><van-switch v-model="rtForm.sync_to_ledger" size="20" /></template>
+          </van-cell>
+          <div v-if="rtInfo.pay_status === 'unpaid'" class="muted io-note" style="padding:0 16px 8px;color:var(--m-amber);">
+            原单待付款/赊账，默认不勾：直接冲减待付款余额，避免重复记退款收入。
+          </div>
           <van-field v-model="rtForm.remark" label="备注" placeholder="如：次货 / 破损 / 规格不符" />
         </van-cell-group>
 
@@ -352,6 +392,65 @@
         </div>
       </div>
     </van-popup>
+
+    <!-- 选择并入批次（零数量运费单） -->
+    <van-popup v-model:show="feeTargetShow" position="bottom" round :style="{ maxHeight: '72%' }">
+      <div class="sheet-body">
+        <div class="sheet-title">选择要并入的入库单</div>
+        <div class="picker-item" @click="pickFeeTarget(null)"><span class="muted">不并入（留作待摊，下次同品入库自动并入）</span></div>
+        <div v-for="t in feeTargetList" :key="t.id" class="picker-item" @click="pickFeeTarget(t)">
+          <div class="grow">
+            <div class="bold">{{ t.code }} · {{ t.date }}</div>
+            <div class="muted">{{ fmtNum(t.quantity) }}{{ t.unit }} × ¥{{ t.unit_price }} · 现有运费 ¥{{ t.freight || 0 }}</div>
+          </div>
+        </div>
+        <div v-if="!feeTargetList.length" class="empty">暂无可并入的历史入库单</div>
+      </div>
+    </van-popup>
+
+    <!-- 跨批采购退货 -->
+    <van-popup v-model:show="crtShow" position="bottom" round :style="{ height: '90%' }">
+      <div class="sheet-body">
+        <div class="sheet-title">跨批采购退货</div>
+        <van-cell-group inset>
+          <van-cell title="商品" :value="crtForm.product_name || '点击选择'" is-link @click="openCrtProductPick" />
+          <van-field v-model="crtForm.date" type="date" label="退货日期" />
+          <van-field v-model="crtForm.supplier" label="供应商" placeholder="可选" />
+          <van-field v-model="crtForm.quantity" type="number" :label="`退货数量(${crtForm.unit || ''})`" @update:model-value="crtOnQty" />
+          <van-field v-model="crtForm.unit_price" type="number" label="退货单价" @update:model-value="crtOnPrice" />
+          <van-field v-model="crtForm.total" type="number" label="退货总金额" placeholder="自动或手改反算" @update:model-value="crtOnTotal" />
+          <van-cell title="成本核销方式">
+            <template #right-icon>
+              <div class="chip-row">
+                <button type="button" class="chip-btn" :class="{ active: crtForm.cost_mode === 'auto' }" @click="crtForm.cost_mode = 'auto'">FIFO</button>
+                <button type="button" class="chip-btn" :class="{ active: crtForm.cost_mode === 'batches' }" @click="crtForm.cost_mode = 'batches'">选批次</button>
+                <button type="button" class="chip-btn" :class="{ active: crtForm.cost_mode === 'custom' }" @click="crtForm.cost_mode = 'custom'">手填</button>
+              </div>
+            </template>
+          </van-cell>
+          <van-field v-if="crtForm.cost_mode === 'custom'" v-model="crtForm.cost_unit_price" type="number" label="原采购单价" />
+          <van-cell title="同步记入管理账">
+            <template #right-icon><van-switch v-model="crtForm.sync_to_ledger" size="20" /></template>
+          </van-cell>
+          <van-field v-model="crtForm.remark" label="备注" placeholder="可选" />
+        </van-cell-group>
+        <div v-if="crtForm.cost_mode === 'batches' && crtBatches.length" class="card mt8" style="padding:10px;">
+          <div class="muted" style="margin-bottom:4px;">勾选原批次（按剩余量加权）</div>
+          <div v-for="b in crtBatches" :key="b.id" class="list-item row" @click="toggleCrtBatch(b.id)">
+            <van-checkbox :model-value="crtBatchIds.includes(b.id)" />
+            <div class="grow" style="margin-left:6px;">
+              <div class="bold">{{ b.code }} · {{ b.date }}</div>
+              <div class="muted">剩 {{ fmtNum(b.remain_du) }}{{ crtForm.unit }} · 含运 ¥{{ b.landed_per_du }}/{{ crtForm.unit }}</div>
+            </div>
+          </div>
+        </div>
+        <div v-if="crtAvgDu > 0" class="muted" style="padding:6px 4px;">参考均价：{{ fmtMoney(crtAvgDu) }}/{{ crtForm.unit }} · 现有库存：{{ fmtNum(crtStockDu) }}{{ crtForm.unit }}</div>
+        <div class="sheet-foot">
+          <van-button block plain @click="crtShow = false">取消</van-button>
+          <van-button block type="danger" :loading="crtSaving" @click="submitCrossReturn">确认跨批退货</van-button>
+        </div>
+      </div>
+    </van-popup>
   </div>
 </template>
 
@@ -366,17 +465,18 @@ import OperatorField from '../components/OperatorField.vue'
 import PayStatusField from '../components/PayStatusField.vue'
 import { ensureUserName } from '../utils/user'
 import { fmtMoney, fmtNum, num, defaultUnit, unitFactor, todayStr } from '../utils/format'
+import { splitSearchKeywords, prodCatsOf, searchHit } from '../utils/search'
 
 const tab = ref('new')
 const refreshing = ref(false)
 
 // ---------- 新增 ----------
-const form = reactive({ date: todayStr(), supplier: '', operator: '', remark: '', pay_status: 'paid' })
+const form = reactive({ date: todayStr(), supplier: '', operator: '', remark: '', pay_status: 'paid', sync_to_ledger: true })
 const rows = ref([newRow()])
 const saving = ref(false)
 
 function newRow() {
-  return { product_id: '', name: '', unit: '', qty: '1', price: '0', adjust: '', paid: '' }
+  return { product_id: '', name: '', unit: '', qty: '1', price: '0', adjust: '', paid: '', freight: '', handling: '', fee: '', fee_for_id: null, _fee_for_code: '' }
 }
 const round2 = (v) => Math.round((+v || 0) * 100) / 100
 const totalAmount = computed(() => rows.value.reduce((s, r) => s + rowAmount(r), 0))
@@ -420,10 +520,11 @@ async function submit() {
   const lines = rows.value.filter((r) => r.product_id)
   if (!lines.length) { showToast('请至少选择一条商品'); return }
   for (const r of lines) {
-    if (!(num(r.qty) > 0)) { showToast(`「${r.name}」数量必须大于 0`); return }
+    const q = num(r.qty)
+    const hasFee = num(r.freight) > 0 || num(r.handling) > 0 || num(r.fee) > 0
+    if (q < 0 || (q === 0 && !hasFee)) { showToast(`「${r.name}」数量必须大于 0（或填写运费/装卸/手续费作纯费用单）`); return }
   }
   const partial = form.pay_status === 'partial'
-  // 部分付款：已付金额必须大于 0 且小于应付合计（等于 0 / 填满都该选「待付款」/「已付款」）
   if (partial) {
     for (const [i, r] of lines.entries()) {
       const due = rowDue(r)
@@ -432,33 +533,59 @@ async function submit() {
       if (paid >= due - 0.005) { showToast(`第 ${i + 1} 行已付已够 ${fmtMoney(due)}，付款状态请选「已付款」`); return }
     }
   }
-  // 单价与最近一次入库价不同：先让用户确认（价格录错会连带批次成本与毛利）
   await ensureProducts()
   if (!(await confirmPriceWarnings(lines))) return
+  // 待摊运费冲突检查
+  const pfModes = new Map()
+  for (const [i, r] of lines.entries()) {
+    if (num(r.qty) > 0) {
+      try {
+        const pf = await api(`/api/inbounds/pending-fees?product_id=${r.product_id}&date=${encodeURIComponent(form.date)}&own_fee=${round2(num(r.freight) + num(r.handling))}`)
+        if (pf && pf.count > 0) {
+          try {
+            await showConfirmDialog({
+              title: '检测到待摊运费',
+              message: `「${r.name}」已有 ${pf.count} 笔待摊运费（合计 ${fmtMoney(pf.total)}）。点「确认」累加并入本次入库；点「取消」跳过待摊。`,
+            })
+            pfModes.set(i, 'add')
+          } catch (_) {
+            pfModes.set(i, 'skip')
+          }
+        }
+      } catch (_) {}
+    }
+  }
   saving.value = true
   try {
-    const adjustTotal = lines.reduce((s, r) => s + num(r.adjust), 0)
-    for (const r of lines) {
-      const paidAmount = partial ? round2(num(r.paid)) : 0
-      await api('/api/inbounds', 'POST', {
-        product_id: +r.product_id,
-        unit: r.unit || '个',
-        quantity: num(r.qty),
-        unit_price: num(r.price),
-        supplier: form.supplier,
-        operator: form.operator,
-        date: form.date,
-        remark: form.remark,
-        pay_status: form.pay_status,
-        paid_amount: paidAmount,        // 部分付款：已付部分计入报表，余额进待付款账单
-        adjust_amount: num(r.adjust),   // 抹零/凑整：差额自动记「金额调整」其他收支
-      })
+    const items = lines.map((r, i) => ({
+      product_id: +r.product_id,
+      unit: r.unit || '个',
+      quantity: num(r.qty),
+      unit_price: num(r.price),
+      supplier: form.supplier,
+      operator: form.operator,
+      date: form.date,
+      remark: form.remark,
+      pay_status: form.pay_status,
+      paid_amount: partial ? round2(num(r.paid)) : 0,
+      adjust_amount: num(r.adjust),
+      freight: num(r.freight),
+      handling: num(r.handling),
+      fee: num(r.fee),
+      fee_for_id: r.fee_for_id || null,
+      pending_fee_mode: pfModes.get(i) || '',
+      sync_to_ledger: !!form.sync_to_ledger,
+    }))
+    const res = await api('/api/inbounds/batch', 'POST', { items })
+    if (res.failed_count > 0 && !res.created) {
+      throw new Error((res.failed || []).map((x) => x.reason || x.error).join('；') || '入库失败')
     }
+    const adjustTotal = lines.reduce((s, r) => s + num(r.adjust), 0)
     showToast(
-      '入库成功'
-      + (adjustTotal ? `（调整 ${adjustTotal > 0 ? '+' : '−'}${Math.abs(adjustTotal).toFixed(2)}，已记其他收支）` : '')
-      + (form.pay_status === 'unpaid' ? '（待付款，已进待付款账单）' : '')
-      + (partial ? `（已付 ${fmtMoney(totalPaid)}，未付 ${fmtMoney(totalUnpaid)} 已进待付款账单）` : '')
+      `已入库 ${res.created} 条`
+      + (res.ledger_synced ? `（同步管理账 ${res.ledger_synced} 条）` : '')
+      + (adjustTotal ? `（调整 ${adjustTotal > 0 ? '+' : '−'}${Math.abs(adjustTotal).toFixed(2)}）` : '')
+      + (form.pay_status === 'unpaid' ? '（待付款）' : '')
     )
     clearRows()
     form.pay_status = 'paid'
@@ -499,8 +626,10 @@ function priceWarnings(lines) {
     const f = num(r._factor) || unitFactor(p, unit) || 1
     const last = lastBase * f
     if (Math.abs(cur - last) <= 1e-4) continue
+    const ratio = last > 0 ? cur / last : 1
+    const mismatch = ratio >= 3 || ratio <= 1 / 3 ? '【⚠ 疑似单位未换算】' : ''
     const pct = last ? ((cur - last) / last) * 100 : 0
-    out.push(`${p.name}：最近入库 ${fmtMoney(last)}/${unit}（${p.last_in_date || '日期未知'}）`
+    out.push(`${mismatch}${p.name}：最近入库 ${fmtMoney(last)}/${unit}（${p.last_in_date || '日期未知'}）`
       + ` → 本次 ${fmtMoney(cur)}/${unit}（${pct >= 0 ? '涨' : '降'} ${Math.abs(pct).toFixed(1)}%）`)
   }
   return out
@@ -520,12 +649,19 @@ async function confirmPriceWarnings(lines) {
     return true
   } catch (e) { return false }
 }
+let crtPickMode = false
 async function openPicker(i) {
+  crtPickMode = false
   pickIndex = i
   await ensureProducts()
   pickerShow.value = true
 }
 function onPick(p) {
+  if (crtPickMode) {
+    crtPickMode = false
+    onCrtProductPicked(p)
+    return
+  }
   const r = rows.value[pickIndex]
   r.product_id = p.id
   r.name = p.name
@@ -533,6 +669,11 @@ function onPick(p) {
   r._factor = unitFactor(p, r.unit)
   r._base_unit = p.base_unit
   r._conversions = p.conversions || {}
+  r.fee_for_id = null
+  r._fee_for_code = ''
+  const autoPrice = num(p.last_in_price) > 0 ? num(p.last_in_price) * r._factor
+    : (num(p.unit_cost) > 0 ? num(p.unit_cost) * r._factor : 0)
+  if (autoPrice > 0) r.price = String(+(autoPrice.toFixed(4)))
 }
 
 const unitShow = ref(false)
@@ -548,9 +689,36 @@ function openUnit(i) {
 }
 function onUnitSelect(a) {
   const r = rows.value[unitIndex]
+  const fOld = num(r._factor) || 1
+  const fNew = num((r._conversions || {})[a.value]) || 1
+  if (num(r.price) > 0 && fOld !== fNew) {
+    r.price = String(+((num(r.price) / fOld * fNew).toFixed(4)))
+  }
   r.unit = a.value
-  r._factor = num((r._conversions || {})[a.value]) || 1
+  r._factor = fNew
   unitShow.value = false
+}
+
+/* 零数量纯费用单选择并入批次 */
+const feeTargetShow = ref(false)
+const feeTargetList = ref([])
+let feeTargetIdx = -1
+async function openFeeTargetPick(i) {
+  const r = rows.value[i]
+  if (!r || !r.product_id) return
+  feeTargetIdx = i
+  try {
+    feeTargetList.value = await api(`/api/inbounds/fee-targets?product_id=${r.product_id}`)
+    feeTargetShow.value = true
+  } catch (e) { showToast(e.message) }
+}
+function pickFeeTarget(t) {
+  const r = rows.value[feeTargetIdx]
+  if (r) {
+    r.fee_for_id = t ? t.id : null
+    r._fee_for_code = t ? t.code : ''
+  }
+  feeTargetShow.value = false
 }
 
 /* ---------- 记录 ---------- */
@@ -559,21 +727,22 @@ const kw = ref('')
 const filter = reactive({ from: '', to: '' })
 const selected = ref([])
 
-/* ---------- 采购退货（退给供应商）：生成负数入库单，库存按 FIFO 出库 ---------- */
+/* ---------- 采购退货（单笔 + 三向联动 + sync_to_ledger + 偏离确认） ---------- */
 const rtShow = ref(false)
 const rtSaving = ref(false)
 const rtId = ref(0)
 const rtInfo = ref({})
-const rtForm = reactive({ quantity: '', unit_price: '', date: todayStr(), remark: '' })
+const rtForm = reactive({ quantity: '', unit_price: '', total: '', date: todayStr(), remark: '', sync_to_ledger: true })
+let rtLastEdit = 'qty' // 'qty' | 'price'
 const rtHint = computed(() => {
   const q = num(rtForm.quantity)
   const price = num(rtForm.unit_price)
-  const refund = Math.round(q * price * 100) / 100
-  const base = Math.round(q * num(rtInfo.value.unit_price) * 100) / 100
-  const diff = Math.round((refund - base) * 100) / 100
+  const refund = rtForm.total !== '' ? num(rtForm.total) : round2(q * price)
+  const base = round2(q * num(rtInfo.value.unit_price))
+  const diff = round2(refund - base)
   return `退款 ${fmtMoney(refund)}（= ${fmtNum(q)}${rtInfo.value.unit || ''} × ${fmtMoney(price)}）`
-    + (Math.abs(diff) > 0.005 ? `，比按原进价退少收 ${fmtMoney(Math.abs(diff))}（次货折价）` : '')
-    + '。库存按 FIFO 出库，报表「采购 / 支出」自动按净额。'
+    + (Math.abs(diff) > 0.005 ? `，与原进价差额 ${fmtMoney(diff)}` : '')
+    + '。库存按 FIFO 出库。'
 })
 
 async function openReturn(r) {
@@ -582,45 +751,188 @@ async function openReturn(r) {
     if (!(num(info.remaining) > 0)) { showToast('这张入库单已经退完了'); return }
     rtId.value = r.id
     rtInfo.value = info || {}
+    const up = info.unit_price != null ? String(info.unit_price) : ''
     Object.assign(rtForm, {
       quantity: String(info.remaining),
-      unit_price: info.unit_price != null ? String(info.unit_price) : '',
+      unit_price: up,
+      total: '',
       date: todayStr(),
       remark: '',
+      sync_to_ledger: (info.pay_status || r.pay_status || 'paid') !== 'unpaid',
     })
+    rtLastEdit = 'qty'
     rtShow.value = true
   } catch (e) { showToast('读取可退信息失败：' + e.message) }
 }
-/** 退货数量 / 单价变化：数量不能超过还能退的 */
-function rtCalc() {
+function rtOnQty() {
+  rtLastEdit = 'qty'
+  const q = num(rtForm.quantity)
+  const p = num(rtForm.unit_price)
+  if (q > 0 && p >= 0) rtForm.total = String(round2(q * p))
+}
+function rtClampQty() {
   const remain = num(rtInfo.value.remaining)
-  if (num(rtForm.quantity) > remain) rtForm.quantity = String(remain)
+  if (num(rtForm.quantity) > remain) {
+    rtForm.quantity = String(remain)
+    showToast(`超出可退上限，已截断为 ${remain}`)
+    rtOnQty()
+  }
+}
+function rtOnPrice() {
+  rtLastEdit = 'price'
+  const q = num(rtForm.quantity)
+  const p = num(rtForm.unit_price)
+  if (q > 0 && p >= 0) rtForm.total = String(round2(q * p))
+}
+function rtOnTotal() {
+  const tot = num(rtForm.total)
+  const q = num(rtForm.quantity)
+  const p = num(rtForm.unit_price)
+  if (tot <= 0) return
+  if (rtLastEdit === 'price' && p > 0) {
+    const nq = Math.min(num(rtInfo.value.remaining) || Infinity, +(tot / p).toFixed(4))
+    rtForm.quantity = String(nq)
+  } else if (q > 0) {
+    rtForm.unit_price = String(+(tot / q).toFixed(4))
+  }
 }
 async function rtSubmit() {
+  rtClampQty()
   const qty = num(rtForm.quantity)
   const price = num(rtForm.unit_price)
   if (!(qty > 0)) { showToast('请填写退货数量'); return }
   if (price < 0) { showToast('退货单价不能为负数'); return }
   if (!rtForm.date) { showToast('请选择退货日期'); return }
+  const origP = num(rtInfo.value.unit_price)
+  if (origP > 0 && price > 0 && (price / origP < 0.3 || price / origP > 3)) {
+    try {
+      await showConfirmDialog({
+        title: '退货单价异常提醒',
+        message: `退货单价 ${fmtMoney(price)} 与原进价 ${fmtMoney(origP)} 偏离超过 3 倍或低于 30%，仍确认退货？`,
+      })
+    } catch (e) { return }
+  }
   rtSaving.value = true
   try {
     const r = await api(`/api/inbounds/${rtId.value}/return`, 'POST', {
-      quantity: qty, unit_price: price, date: rtForm.date, remark: (rtForm.remark || '').trim(),
+      quantity: qty,
+      unit_price: price,
+      date: rtForm.date,
+      remark: (rtForm.remark || '').trim(),
+      sync_to_ledger: !!rtForm.sync_to_ledger,
     })
     rtShow.value = false
-    showToast(`已退货，生成 ${r.code}：退款 ${fmtMoney(-num(r.total_amount))}（库存已按 FIFO 出库）`)
+    showToast(`已退货 ${r.code}：退款 ${fmtMoney(-num(r.total_amount))}` + (r.ledger_synced ? '（已同步管理账）' : ''))
     loadList()
   } catch (e) { showToast('退货失败：' + e.message) }
   rtSaving.value = false
 }
 
+/* ---------- 跨批采购退货 ---------- */
+const crtShow = ref(false)
+const crtSaving = ref(false)
+const crtBatches = ref([])
+const crtBatchIds = ref([])
+const crtAvgDu = ref(0)
+const crtStockDu = ref(0)
+let crtLastEdit = 'qty'
+const crtForm = reactive({
+  product_id: null, product_name: '', unit: '', date: todayStr(), supplier: '',
+  quantity: '', unit_price: '', total: '', cost_mode: 'auto', cost_unit_price: '',
+  sync_to_ledger: true, remark: '',
+})
+async function openCrossReturn() {
+  await ensureProducts()
+  Object.assign(crtForm, {
+    product_id: null, product_name: '', unit: '', date: todayStr(), supplier: '',
+    quantity: '', unit_price: '', total: '', cost_mode: 'auto', cost_unit_price: '',
+    sync_to_ledger: true, remark: '',
+  })
+  crtBatches.value = []
+  crtBatchIds.value = []
+  crtAvgDu.value = 0
+  crtStockDu.value = 0
+  crtShow.value = true
+}
+function openCrtProductPick() { crtPickMode = true; pickerShow.value = true }
+async function onCrtProductPicked(p) {
+  crtForm.product_id = p.id
+  crtForm.product_name = p.name
+  crtForm.unit = defaultUnit(p)
+  try {
+    const res = await api(`/api/inbounds/batches?product_id=${p.id}&limit=40`)
+    crtBatches.value = res.batches || []
+    crtAvgDu.value = num(res.avg_cost_du)
+    crtStockDu.value = num(res.stock_du)
+    crtForm.unit = res.default_unit || crtForm.unit
+    if (crtAvgDu.value > 0) crtForm.unit_price = String(+(crtAvgDu.value.toFixed(4)))
+  } catch (e) { showToast(e.message) }
+}
+function toggleCrtBatch(id) {
+  const i = crtBatchIds.value.indexOf(id)
+  if (i >= 0) crtBatchIds.value.splice(i, 1)
+  else crtBatchIds.value.push(id)
+}
+function crtOnQty() {
+  crtLastEdit = 'qty'
+  if (num(crtForm.quantity) > 0 && num(crtForm.unit_price) >= 0) crtForm.total = String(round2(num(crtForm.quantity) * num(crtForm.unit_price)))
+}
+function crtOnPrice() {
+  crtLastEdit = 'price'
+  if (num(crtForm.quantity) > 0 && num(crtForm.unit_price) >= 0) crtForm.total = String(round2(num(crtForm.quantity) * num(crtForm.unit_price)))
+}
+function crtOnTotal() {
+  const tot = num(crtForm.total)
+  if (tot <= 0) return
+  if (crtLastEdit === 'price' && num(crtForm.unit_price) > 0) crtForm.quantity = String(+(tot / num(crtForm.unit_price)).toFixed(4))
+  else if (num(crtForm.quantity) > 0) crtForm.unit_price = String(+(tot / num(crtForm.quantity)).toFixed(4))
+}
+async function submitCrossReturn() {
+  if (!crtForm.product_id) { showToast('请选择商品'); return }
+  const qty = num(crtForm.quantity)
+  const price = num(crtForm.unit_price)
+  if (!(qty > 0)) { showToast('请填写退货数量'); return }
+  if (crtAvgDu.value > 0 && price > 0 && (price / crtAvgDu.value < 0.3 || price / crtAvgDu.value > 3)) {
+    try {
+      await showConfirmDialog({
+        title: '退货单价异常提醒',
+        message: `退货单价 ${fmtMoney(price)} 与参考均价 ${fmtMoney(crtAvgDu.value)} 偏离较大，仍确认跨批退货？`,
+      })
+    } catch (e) { return }
+  }
+  let costUnit = null
+  if (crtForm.cost_mode === 'custom') costUnit = num(crtForm.cost_unit_price)
+  else if (crtForm.cost_mode === 'batches' && crtBatchIds.value.length) {
+    const chosen = crtBatches.value.filter((b) => crtBatchIds.value.includes(b.id))
+    const wSum = chosen.reduce((s, b) => s + num(b.remain_du), 0)
+    if (wSum > 0) costUnit = chosen.reduce((s, b) => s + num(b.remain_du) * num(b.landed_per_du), 0) / wSum
+  }
+  crtSaving.value = true
+  try {
+    const res = await api('/api/inbounds/purchase-return', 'POST', {
+      product_id: crtForm.product_id,
+      unit: crtForm.unit,
+      quantity: qty,
+      unit_price: price,
+      date: crtForm.date || todayStr(),
+      supplier: crtForm.supplier.trim(),
+      remark: crtForm.remark.trim(),
+      cost_mode: crtForm.cost_mode,
+      cost_unit_price: costUnit,
+      sync_to_ledger: !!crtForm.sync_to_ledger,
+    })
+    crtShow.value = false
+    showToast(`跨批退货成功：退款 ${fmtMoney(res.refund_amount)}` + (res.ledger_synced ? '（已同步管理账）' : ''))
+    loadList()
+  } catch (e) { showToast('跨批退货失败：' + e.message) }
+  crtSaving.value = false
+}
+
 const filteredList = computed(() => {
-  const s = (kw.value || '').trim().toLowerCase()
-  if (!s) return list.value
+  const kws = splitSearchKeywords(kw.value)
+  if (!kws.length) return list.value
   return list.value.filter((r) =>
-    (r.code || '').toLowerCase().includes(s) ||
-    (r.product_name || '').toLowerCase().includes(s) ||
-    (r.supplier || '').toLowerCase().includes(s)
+    searchHit(`${r.code || ''} ${r.product_name || ''} ${r.supplier || ''} ${r.remark || ''}`, kws, prodCatsOf(r, PRODUCTS.value))
   )
 })
 /** 筛选结果实时汇总：数量按单位分组（公斤/箱/袋不能直接相加），金额按应付口径 */
@@ -717,7 +1029,7 @@ const editShow = ref(false)
 const editSaving = ref(false)
 const editForm = reactive({
   id: null, code: '', product_name: '', total_amount: 0, adjust_amount: 0,
-  quantity: '', unit_price: '', unit: '',
+  quantity: '', unit_price: '', unit: '', freight: '0', handling: '0', fee: '0', fee_for_id: null,
   supplier: '', date: todayStr(), pay_status: 'paid', paid_amount: '', compensation: '',
 })
 // 修改前的影响范围评估（后端 /api/inbounds/{id}/impact，不落库）
@@ -743,9 +1055,10 @@ function onEditChanged() {
 async function previewImpact(silent) {
   const qty = num(editForm.quantity)
   const price = num(editForm.unit_price)
-  if (!(qty > 0)) {
+  const hasFee = num(editForm.freight) > 0 || num(editForm.handling) > 0 || num(editForm.fee) > 0
+  if (qty < 0 || (qty === 0 && !hasFee)) {
     editImpact.value = null
-    editImpactError.value = '数量必须大于 0'
+    editImpactError.value = '数量必须大于 0（纯费用单需填运费/装卸/手续费）'
     return null
   }
   if (price < 0) {
@@ -793,6 +1106,10 @@ function openEdit(r) {
     quantity: String(num(r.quantity)),
     unit_price: String(num(r.unit_price)),
     unit: r.unit || '',
+    freight: String(num(r.freight)),
+    handling: String(num(r.handling)),
+    fee: String(num(r.fee)),
+    fee_for_id: r.fee_for_id || null,
     supplier: r.supplier || '',
     date: r.date || todayStr(),
     pay_status: ['paid', 'partial', 'unpaid'].includes(r.pay_status) ? r.pay_status : 'paid',
@@ -813,7 +1130,8 @@ async function saveEdit() {
   if (!editForm.date) { showToast('请选择入库日期'); return }
   const qty = num(editForm.quantity)
   const price = num(editForm.unit_price)
-  if (!(qty > 0)) { showToast('数量必须大于 0'); return }
+  const hasFee = num(editForm.freight) > 0 || num(editForm.handling) > 0 || num(editForm.fee) > 0
+  if (qty < 0 || (qty === 0 && !hasFee)) { showToast('数量必须大于 0（纯费用单需填费用）'); return }
   if (price < 0) { showToast('单价不能为负数'); return }
   const compensation = round2(num(editForm.compensation))
   if (compensation < 0) { showToast('供应商补偿不能为负数'); return }
@@ -854,6 +1172,9 @@ async function saveEdit() {
       pay_status: editForm.pay_status,
       paid_amount: paidAmount,
       compensation,
+      freight: num(editForm.freight),
+      handling: num(editForm.handling),
+      fee: num(editForm.fee),
     }
     if (qtyChanged) {
       payload.quantity = qty
@@ -975,7 +1296,7 @@ onActivated(() => { if (tab.value === 'list') loadList() })
 .impact .muted { color: inherit; opacity: 0.85; }
 .batch-bar {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  background: #fff7e6; border-radius: 8px; padding: 8px 10px; margin-top: 8px;
+  background: var(--m-amber-light); border-radius: 8px; padding: 8px 10px; margin-top: 8px;
 }
 .alert { border-radius: 8px; padding: 8px 10px; font-size: 12px; margin-top: 8px; }
 .alert.err { background: #fff1f0; color: #ee0a24; }

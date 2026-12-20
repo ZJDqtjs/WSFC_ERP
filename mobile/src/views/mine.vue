@@ -12,16 +12,20 @@
     </div>
 
     <van-cell-group inset title="业务管理">
+      <van-cell title="待办中心" :value="todoCount ? `待处理 ${todoCount}` : '无待办'" icon="bell-o" is-link to="/eva" />
+      <van-cell title="入仓" value="贴单导入 / 运费" icon="shop-collect-o" is-link to="/warehouse-in" />
       <van-cell title="商品管理" icon="goods-collect-o" is-link to="/products" />
       <van-cell title="一单多货" value="打包规则" icon="logistics" is-link to="/packrules" />
       <van-cell title="鲜货现采" icon="bag-o" is-link to="/fresh" />
     </van-cell-group>
 
     <van-cell-group inset title="经营分析">
+      <van-cell title="管理账中心" value="AI随手记 / 利润 / 回冲" icon="balance-o" is-link to="/ledger" />
       <van-cell title="财务报表" icon="bar-chart-o" is-link to="/report" />
       <van-cell title="广告利润" value="含广告费" icon="chart-trending-o" is-link to="/adprofit" />
-      <van-cell title="其他收支" icon="balance-list-o" is-link to="/otherexp" />
+      <van-cell title="代发核对" value="异步对账" icon="orders-o" is-link to="/reconcile" />
       <van-cell title="待付款账单" icon="bill-o" is-link to="/payables" />
+      <van-cell title="其他收支" value="只读归档" icon="balance-list-o" is-link to="/otherexp" />
       <van-cell title="库存管理" :value="lowStockCount ? `缺货 ${lowStockCount} 项` : '正常'" icon="shopping-cart-o" is-link to="/stock" />
     </van-cell-group>
 
@@ -54,7 +58,8 @@ import api from '../api'
 const router = useRouter()
 const user = ref({})
 const lowStockCount = ref(0)
-const version = '0.3.0'
+const todoCount = ref(0)
+const version = '0.4.0'
 
 const roleText = computed(() => (user.value.role === 'admin' ? '管理员' : '业务员'))
 
@@ -70,6 +75,19 @@ onMounted(async () => {
   try {
     const d = await api('/api/dashboard')
     lowStockCount.value = (d.low_stock || []).length
+  } catch (e) {}
+  try {
+    const [sys, wx, jst, pop] = await Promise.all([
+      api('/api/todos?status=pending').catch(() => null),
+      api('/api/wechat/todos?status=pending').catch(() => null),
+      api('/api/jst-auto/pending').catch(() => null),
+      api('/api/pop-auto/settings').catch(() => null),
+    ])
+    todoCount.value =
+      (sys && Number(sys.pending_count) || 0) +
+      (wx && Number(wx.pending_count) || 0) +
+      (jst && Number(jst.count) || 0) +
+      (pop && Number(pop.pending_count) || 0)
   } catch (e) {}
 })
 

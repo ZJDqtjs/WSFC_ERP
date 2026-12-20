@@ -42,14 +42,22 @@ export const fmtCost = (p, field = 'avg_cost') => {
   return `${fmtMoney(num(p && p[field]) * f)}/${du}`
 }
 
+/** 人工（服务类）商品以手填参考成本为准，其余商品优先库存均价 */
+export const refCostPrimary = (p) => {
+  if (!p) return 0
+  const avg = num(p.avg_cost)
+  const unit = num(p.unit_cost)
+  if (p.category === '人工') return unit > 0 ? unit : avg
+  return avg > 0 ? avg : unit
+}
+
 /** 商品在某单位下的售价（基础单位单价 × 换算系数） */
 export const priceOf = (p, unit) => {
   if (!p) return 0
   const f = unitFactor(p, unit)
   if (num(p.sale_price) > 0) return num(p.sale_price) * f
-  if (num(p.avg_cost) > 0) return num(p.avg_cost) * f
-  if (num(p.unit_cost) > 0) return num(p.unit_cost) * f
-  return 0
+  const c = refCostPrimary(p)
+  return c > 0 ? c * f : 0
 }
 
 export const pad2 = (n) => String(n).padStart(2, '0')
@@ -60,6 +68,24 @@ export const todayStr = () => {
 }
 
 export const monthStartStr = () => todayStr().slice(0, 8) + '01'
+
+export const curMonthStr = () => todayStr().slice(0, 7)
+
+export const shiftMonth = (ym, delta) => {
+  const [y, m] = String(ym || curMonthStr()).split('-').map(Number)
+  const d = new Date(y || new Date().getFullYear(), (m || 1) - 1 + delta, 1)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`
+}
+
+export const lastMonthRangeStr = () => {
+  const d = new Date()
+  const first = new Date(d.getFullYear(), d.getMonth() - 1, 1)
+  const last = new Date(d.getFullYear(), d.getMonth(), 0)
+  return [
+    `${first.getFullYear()}-${pad2(first.getMonth() + 1)}-${pad2(first.getDate())}`,
+    `${last.getFullYear()}-${pad2(last.getMonth() + 1)}-${pad2(last.getDate())}`,
+  ]
+}
 
 export const daysAgoStr = (n) => {
   const d = new Date()
@@ -74,6 +100,19 @@ export const yesterdayStr = () => daysAgoStr(1)
 export const isRelAdjust = (s) => /^[+-]\d+(\.\d+)?$/.test((s || '').trim())
 
 export const moveTypeLabel = (t) =>
-  ({ in: '入库', out: '出库', pack_out: '关联扣减', adjust: '盘点', cost: '均价重估', avg: '均价重估', ucost: '成本单价' }[t] || t || '')
+  ({
+    in: '入库',
+    out: '出库',
+    pack_out: '关联扣减',
+    adjust: '盘点',
+    cost: '均价重估',
+    avg: '均价重估',
+    ucost: '成本单价',
+    cost_set: '成本校准',
+    transfer: '分仓转移',
+    work: '工作量',
+    warehouse_in: '入仓',
+    warehouse_in_goods: '入仓出货',
+  }[t] || t || '')
 
 export const shrink = (arr) => [...new Set((arr || []).filter(Boolean))]

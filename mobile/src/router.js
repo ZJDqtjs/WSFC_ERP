@@ -16,6 +16,10 @@ import Deduction from './views/deduction.vue'
 import Express from './views/express.vue'
 import Settings from './views/settings.vue'
 import Mine from './views/mine.vue'
+import Ledger from './views/ledger.vue'
+import WarehouseIn from './views/warehousein.vue'
+import WinGroup from './views/wingroup.vue'
+import Reconcile from './views/reconcile.vue'
 
 const routes = [
   { path: '/login', component: Login, meta: { title: '登录' } },
@@ -38,6 +42,10 @@ const routes = [
   { path: '/eva', component: Eva, meta: { title: '待办中心' } },
   { path: '/otherexp', component: OtherExp, meta: { title: '其他收支' } },
   { path: '/payables', component: Payables, meta: { title: '待付款账单' } },
+  { path: '/ledger', component: Ledger, meta: { title: '管理账中心' } },
+  { path: '/warehouse-in', component: WarehouseIn, meta: { title: '入仓' } },
+  { path: '/wingroup/:key', component: WinGroup, meta: { title: '入仓批次明细' } },
+  { path: '/reconcile', component: Reconcile, meta: { title: '代发核对' } },
   { path: '/deduction', component: Deduction, meta: { title: '扣点设置' } },
   { path: '/express', component: Express, meta: { title: '快递费规则' } },
   { path: '/settings', component: Settings, meta: { title: '设置' } },

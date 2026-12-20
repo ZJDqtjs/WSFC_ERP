@@ -28,8 +28,10 @@ const batchState = {
         <div class="card-title">
           <span class="grow">新增出库 / 销售单 <HelpTip title="出库说明" text="卖商品会自动结转关联包装材料、打包人工与快递费。" /></span>
           <van-button size="mini" plain icon="cash-back-record" @click="openQuickRecovery">货款回收</van-button>
+          <van-button size="mini" plain @click="openDiscount">优惠折让</van-button>
           <van-button size="mini" plain type="primary" icon="down" @click="openBatch('jushuitan')">聚水潭</van-button>
-          <van-button size="mini" plain icon="exchange" @click="openBatch('brush')">刷单</van-button>
+          <van-button size="mini" plain icon="exchange" @click="openBatch('brush')">导入刷单</van-button>
+          <van-button size="mini" plain icon="edit" @click="openManualBrush">手动刷单</van-button>
           <van-button size="mini" plain icon="down" @click="openBatch('outbound')">批量</van-button>
         </div>
         <van-cell-group inset>
@@ -212,7 +214,7 @@ const batchState = {
           <van-button size="small" plain @click="quick(7)">近7天</van-button>
           <van-button size="small" plain @click="quick(null)">全部</van-button>
         </div>
-        <van-field v-model="kw" placeholder="筛选单号 / 客户" style="background:var(--m-bg-soft);border-radius:6px;margin-top:8px;" />
+        <van-field v-model="kw" placeholder="筛选单号 / 客户 / #分类" style="background:var(--m-bg-soft);border-radius:6px;margin-top:8px;" />
 
         <div v-if="selectedIds.length" class="batch-bar">
           <span class="muted">已选 {{ selectedIds.length }} 单</span>
@@ -230,6 +232,7 @@ const batchState = {
               <span class="grow item-title ellipsis">
                 {{ e.code }}
                 <van-tag v-if="e.isGroup" type="primary" plain style="margin-left:4px;">批次</van-tag>
+                <van-tag v-else-if="e.rec.is_price_discount" type="primary" plain style="margin-left:4px;">优惠折让</van-tag>
                 <van-tag v-else-if="e.rec.is_return" type="danger" plain style="margin-left:4px;">退货</van-tag>
                 <van-tag v-else-if="e.rec.is_multi" type="warning" plain style="margin-left:4px;">一单多货</van-tag>
               </span>
@@ -316,7 +319,8 @@ const batchState = {
           <div class="row">
             <span class="grow item-title">
               {{ o.code }}
-              <van-tag v-if="o.is_return" type="danger" plain style="margin-left:4px;">退货</van-tag>
+              <van-tag v-if="o.is_price_discount" type="primary" plain style="margin-left:4px;">优惠折让</van-tag>
+              <van-tag v-else-if="o.is_return" type="danger" plain style="margin-left:4px;">退货</van-tag>
             </span>
             <span class="bold">{{ fmtMoney(finalOf(o)) }}</span>
           </div>
@@ -334,12 +338,13 @@ const batchState = {
       </div>
     </van-popup>
 
-    <!-- 货款回收：同一商品快速入库 + 按销售价出库，实时算这一笔的净利 -->
+    <!-- 货款回收 / 二次转卖：双模式 + 三向联动 + 锁成本 + sync_to_ledger -->
     <van-popup v-model:show="qrShow" position="bottom" round :style="{ height: '92%' }">
       <div class="sheet-body">
-        <div class="sheet-title">货款回收</div>
-        <div class="muted" style="margin-bottom:8px;line-height:1.5;">
-          同一商品先入库（采购）再按销售价出库，实时算这一笔的净利；入库数量填 0 = 本次不采购，只卖现有库存（成本按库存 FIFO 算）。
+        <div class="sheet-title">货款回收 / 二次转卖</div>
+        <div class="seg" style="margin-bottom:8px;">
+          <button type="button" class="seg-item" :class="{ active: qr.mode === 'stock' }" @click="qr.mode = 'stock'; qr.inQty = '0'; qrCalc()">从库存转卖/回收</button>
+          <button type="button" class="seg-item" :class="{ active: qr.mode === 'buy_sell' }" @click="qr.mode = 'buy_sell'; if (num(qr.inQty) <= 0) qr.inQty = qr.outQty || '1'; qrCalc()">现采现卖</button>
         </div>
 
         <van-cell-group inset>
@@ -347,23 +352,53 @@ const batchState = {
           <van-field :model-value="qrProductName" readonly label="商品" placeholder="点击选择" @click="openQrPicker" />
           <van-field :model-value="qr.unit" readonly label="单位" placeholder="点击选择" @click="openQrUnit" />
           <van-field v-model="qr.customer" label="客户" placeholder="可不填" />
+          <van-cell title="同步记入管理账">
+            <template #right-icon><van-switch v-model="qr.sync_to_ledger" size="20" /></template>
+          </van-cell>
         </van-cell-group>
 
-        <div class="divider"></div>
-        <div class="bold">入库（采购）</div>
-        <van-cell-group inset>
-          <van-field v-model="qr.inQty" type="number" label="数量" @update:model-value="qrCalc" />
-          <van-field v-model="qr.inPrice" type="number" label="单价" placeholder="0.00" @update:model-value="qrCalc" />
-          <van-field v-model="qr.inFreight" type="number" label="运费" placeholder="0" @update:model-value="qrCalc" />
-          <van-field v-model="qr.inHandling" type="number" label="装卸费" placeholder="0" @update:model-value="qrCalc" />
-          <van-field v-model="qr.inAdjust" type="number" label="调整" placeholder="正=多付，负=少付" @update:model-value="qrCalc" />
-        </van-cell-group>
+        <template v-if="qr.mode === 'buy_sell'">
+          <div class="divider"></div>
+          <div class="bold">入库（现采）</div>
+          <van-cell-group inset>
+            <van-field v-model="qr.inQty" type="number" label="数量" @update:model-value="qrInOnQty" />
+            <van-field v-model="qr.inPrice" type="number" label="单价" placeholder="0.00" @update:model-value="qrInOnPrice" />
+            <van-field v-model="qr.inTotal" type="number" label="采购总额" placeholder="自动或手改反算" @update:model-value="qrInOnTotal" />
+            <van-field v-model="qr.inFreight" type="number" label="运费" placeholder="0" @update:model-value="qrCalc" />
+            <van-field v-model="qr.inHandling" type="number" label="装卸费" placeholder="0" @update:model-value="qrCalc" />
+            <van-field v-model="qr.inAdjust" type="number" label="调整" placeholder="正=多付，负=少付" @update:model-value="qrCalc" />
+          </van-cell-group>
+        </template>
+        <template v-else>
+          <div class="divider"></div>
+          <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+            <span class="bold">库存成本方式</span>
+            <div class="chip-row">
+              <button type="button" class="chip-btn" :class="{ active: qr.cost_mode === 'auto' }" @click="qr.cost_mode = 'auto'; qrCalc()">FIFO</button>
+              <button type="button" class="chip-btn" :class="{ active: qr.cost_mode === 'batches' }" @click="qr.cost_mode = 'batches'">选批次</button>
+              <button type="button" class="chip-btn" :class="{ active: qr.cost_mode === 'custom' }" @click="qr.cost_mode = 'custom'">锁单价</button>
+            </div>
+          </div>
+          <van-cell-group v-if="qr.cost_mode === 'custom'" inset>
+            <van-field v-model="qr.cost_unit_price" type="number" :label="`成本单价(元/${qr.unit})`" placeholder="锁定本次出库成本" />
+          </van-cell-group>
+          <div v-if="qr.cost_mode === 'batches' && qrBatches.length" class="card" style="padding:8px;">
+            <div v-for="b in qrBatches" :key="b.id" class="list-item row" @click="toggleQrBatch(b.id)">
+              <van-checkbox :model-value="qrBatchIds.includes(b.id)" />
+              <div class="grow" style="margin-left:6px;">
+                <div class="bold">{{ b.code }} · {{ b.date }}</div>
+                <div class="muted">剩 {{ fmtNum(b.remain_du) }}{{ qr.unit }} · 含运 ¥{{ b.landed_per_du }}</div>
+              </div>
+            </div>
+          </div>
+        </template>
 
         <div class="divider"></div>
-        <div class="bold">出库（销售）</div>
+        <div class="bold">出库（回收/转卖）</div>
         <van-cell-group inset>
-          <van-field v-model="qr.outQty" type="number" label="数量" @update:model-value="qrCalc" />
-          <van-field v-model="qr.outPrice" type="number" label="单价" placeholder="0.00" @update:model-value="qrCalc" />
+          <van-field v-model="qr.outQty" type="number" label="数量" @update:model-value="qrOutOnQty" />
+          <van-field v-model="qr.outPrice" type="number" label="单价" placeholder="0.00" @update:model-value="qrOutOnPrice" />
+          <van-field v-model="qr.outTotal" type="number" label="回款总额" placeholder="自动或手改反算" @update:model-value="qrOutOnTotal" />
           <van-field v-model="qr.outFreight" type="number" label="运费" placeholder="0" @update:model-value="qrCalc" />
           <van-field v-model="qr.outHandling" type="number" label="装卸费" placeholder="0" @update:model-value="qrCalc" />
           <van-field v-model="qr.outFee" type="number" label="手续费" placeholder="0" @update:model-value="qrCalc" />
@@ -377,6 +412,78 @@ const batchState = {
         <div class="row" style="gap:8px;margin-top:12px;">
           <van-button block plain @click="qrShow = false">取消</van-button>
           <van-button block type="success" :loading="qrSaving" @click="qrSubmit">确认回收</van-button>
+        </div>
+      </div>
+    </van-popup>
+
+    <!-- 线下优惠 / 价格折让 -->
+    <van-popup v-model:show="discShow" position="bottom" round :style="{ maxHeight: '82%' }">
+      <div class="sheet-body">
+        <div class="sheet-title">线下优惠 / 价格折让</div>
+        <div class="muted" style="margin-bottom:8px;">生成 YH 零数量折让单，仅冲减收入与利润，不动库存（无需再记管理账）。</div>
+        <div class="seg" style="margin-bottom:8px;">
+          <button type="button" class="seg-item" :class="{ active: disc.mode === 'total' }" @click="disc.mode = 'total'">按总额折让</button>
+          <button type="button" class="seg-item" :class="{ active: disc.mode === 'by_qty' }" @click="disc.mode = 'by_qty'">按件折让</button>
+        </div>
+        <van-cell-group inset>
+          <van-cell title="商品" :value="disc.product_name || '点击选择'" is-link @click="openDiscPick" />
+          <van-field v-model="disc.date" type="date" label="日期" />
+          <van-field v-if="disc.mode === 'total'" v-model="disc.discount_amount" type="number" label="折让总额" placeholder="元" />
+          <template v-else>
+            <van-field v-model="disc.qty" type="number" label="折让件数" placeholder="件" />
+            <van-field v-model="disc.per_unit_discount" type="number" label="单件折让" placeholder="元/件" />
+          </template>
+          <van-field v-model="disc.customer" label="客户/店铺" placeholder="可选" />
+          <van-field v-model="disc.remark" label="原因备注" placeholder="可选" />
+        </van-cell-group>
+        <div class="sheet-foot">
+          <van-button block plain @click="discShow = false">取消</van-button>
+          <van-button block type="primary" :loading="discSaving" @click="submitDiscount">确认折让</van-button>
+        </div>
+      </div>
+    </van-popup>
+
+    <!-- 手动刷单出库（含按净重自动算快递费 & 跨仓原单冲销） -->
+    <van-popup v-model:show="mbShow" position="bottom" round :style="{ height: '90%' }">
+      <div class="sheet-body">
+        <div class="sheet-title">手动刷单出库</div>
+        <van-cell-group inset>
+          <van-cell title="商品" :value="mb.product_name || '点击选择'" is-link @click="openMbPick" />
+          <van-field v-model="mb.date" type="date" label="日期" />
+          <van-field v-model="mb.order_count" type="number" label="刷单单数" placeholder="1" />
+          <van-field v-model="mb.qty_per_order" type="number" label="每单数量" placeholder="1" />
+          <van-field v-model="mb.warehouse_party" label="仓储方" placeholder="如 沛沛佳pop" />
+        </van-cell-group>
+        <van-button block plain type="primary" size="small" style="margin:8px 0;" :loading="mbPreviewing" @click="previewManualBrush">
+          预览快递费 &amp; 查找可冲销原单
+        </van-button>
+
+        <template v-if="mbPrev">
+          <div class="alert ok">
+            单件净重 {{ mbPrev.per_order_weight_kg || 0 }}kg · {{ mbPrev.carrier_name || '默认快递' }}
+            预估每单运费 {{ fmtMoney(mbPrev.per_order_express_fee) }} · 模式：{{ mbPrev.mode }}
+          </div>
+          <van-cell-group inset style="margin-top:8px;">
+            <van-field v-model="mb.unit_price" type="number" label="结算单价" />
+            <van-field v-model="mb.unit_brush_cost" type="number" label="单笔刷单费" />
+            <van-field v-model="mb.per_order_express_fee" type="number" label="每单快递费" />
+            <van-field v-model="mb.remark" label="备注" placeholder="可选" />
+          </van-cell-group>
+          <div v-if="(mbPrev.candidates || []).length" class="card mt8" style="padding:8px;">
+            <div class="bold" style="margin-bottom:4px;">勾选要回冲的同日正常单（{{ mbRevertKeys.length }}/{{ mbPrev.candidates.length }}）</div>
+            <div v-for="c in mbPrev.candidates" :key="`${c.wh_key}:${c.outbound_id}`" class="list-item row" @click="toggleMbRevert(c)">
+              <van-checkbox :model-value="mbRevertKeys.includes(`${c.wh_key}:${c.outbound_id}`)" />
+              <div class="grow" style="margin-left:6px;">
+                <div class="bold">{{ c.code }} · {{ c.wh_name }}</div>
+                <div class="muted">{{ c.date }} · {{ c.customer || '—' }} · {{ fmtNum(c.qty) }}{{ c.unit }} · {{ fmtMoney(c.total_amount) }}</div>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <div class="sheet-foot">
+          <van-button block plain @click="mbShow = false">取消</van-button>
+          <van-button block type="primary" :disabled="!mbPrev" :loading="mbSaving" @click="confirmManualBrush">确认手动刷单</van-button>
         </div>
       </div>
     </van-popup>
@@ -457,9 +564,18 @@ const batchState = {
           <van-field v-model="editForm.customer" label="客户" placeholder="可留空" />
           <van-field v-model="editForm.date" label="日期" type="date" />
           <PayStatusField v-model="editForm.pay_status" hint="待付款：先进「待付款账单」，点「已支付」后才计入财务报表" />
+          <van-field label="代收结算">
+            <template #input>
+              <div class="chip-row">
+                <button v-for="op in SETTLE_OPTS" :key="op.key" type="button" class="chip-btn" :class="{ active: editForm.settle_cats.includes(op.key) }" @click="toggleEditSettle(op.key)">
+                  {{ op.label }}
+                </button>
+              </div>
+            </template>
+          </van-field>
         </van-cell-group>
         <div class="muted" style="font-size:12px;line-height:1.5;margin:8px 4px;">
-          只能修改以上三项；保存后操作员记为当前登录账号。商品 / 数量 / 价格如需更正，请删除后重新出库。
+          保存后操作员记为当前登录账号。商品 / 数量 / 价格如需更正，请删除后重新出库。
         </div>
         <div class="row" style="gap:8px;">
           <van-button block plain @click="editShow = false">取消</van-button>
@@ -666,6 +782,8 @@ import OperatorField from '../components/OperatorField.vue'
 import PayStatusField from '../components/PayStatusField.vue'
 import { ensureUserName } from '../utils/user'
 import { fmtMoney, fmtNum, num, defaultUnit, unitFactor, priceOf, todayStr, daysAgoStr } from '../utils/format'
+import { exprFee } from '../utils/express'
+import { splitSearchKeywords, prodCatsOf, searchHit } from '../utils/search'
 
 const router = useRouter()
 const tab = ref('new')
@@ -701,14 +819,6 @@ function outCarrierId() {
   if (expressCarrier.value) return expressCarrier.value
   const row = (preview.value?.pack_lines || []).find((p) => p.express_weight != null)
   return (row && row._carrier) || null
-}
-/** 与后端 compute_express_fee 口径一致（换公司时本地即时重算） */
-function exprFee(cfg, w) {
-  if (!cfg) return 0
-  if (cfg.mode === 'flat') return Math.round(num(w) * num(cfg.rate_per_kg) * 100) / 100
-  let over = Math.max(0, num(w) - 1)
-  if (cfg.round_up && over > 0) over = Math.ceil(over)
-  return Math.round((num(cfg.first_kg_fee) + over * num(cfg.per_extra_kg)) * 100) / 100
 }
 /** 是否「按整单毛重自动算出的快递费行」（只有这种行能切快递公司 / 手改费用） */
 function isAutoExpressRow(pl) { return !!(pl && pl.express_weight != null) }
@@ -941,7 +1051,13 @@ async function submit() {
   // 自动算出来的「快递费」行不提交：后端会按整单毛重自己结算（提交会被算两遍）
   const packLines = (preview.value?.pack_lines || [])
     .filter((l) => num(l.quantity) > 0 && !isAutoExpressLine(l))
-    .map((l) => ({ product_id: l.product_id, unit: l.unit, quantity: num(l.quantity) }))
+    .map((l) => ({
+      product_id: l.product_id,
+      unit: l.unit,
+      quantity: num(l.quantity),
+      is_labor: !!l.is_labor,
+      sale_product_id: l.sale_product_id != null ? l.sale_product_id : null,
+    }))
   saving.value = true
   try {
     const adjust = num(form.adjust)   // 抹零/凑整：差额自动记「金额调整」其他收支
@@ -990,15 +1106,167 @@ const qrUnitShow = ref(false)
 const qrUnitActions = ref([])
 const qrProduct = ref(null)
 const qr = reactive({
+  mode: 'stock', cost_mode: 'auto', cost_unit_price: '', sync_to_ledger: true,
   date: todayStr(), customer: '', unit: '',
-  inQty: '1', inPrice: '', inFreight: '', inHandling: '', inAdjust: '',
-  outQty: '1', outPrice: '', outFreight: '', outHandling: '', outFee: '', outAdjust: '',
+  inQty: '0', inPrice: '', inTotal: '', inFreight: '', inHandling: '', inAdjust: '',
+  outQty: '1', outPrice: '', outTotal: '', outFreight: '', outHandling: '', outFee: '', outAdjust: '',
   remark: '',
 })
+const qrBatches = ref([])
+const qrBatchIds = ref([])
+let qrInLast = 'qty'
+let qrOutLast = 'qty'
 const qrFifoCost = ref(null)
 const qrFifoWarn = ref('')
 let qrTimer = null
 let qrSeq = 0
+
+function qrInOnQty() {
+  qrInLast = 'qty'
+  if (num(qr.inQty) > 0 && num(qr.inPrice) >= 0) qr.inTotal = String(round2(num(qr.inQty) * num(qr.inPrice)))
+  qrCalc()
+}
+function qrInOnPrice() {
+  qrInLast = 'price'
+  if (num(qr.inQty) > 0 && num(qr.inPrice) >= 0) qr.inTotal = String(round2(num(qr.inQty) * num(qr.inPrice)))
+  qrCalc()
+}
+function qrInOnTotal() {
+  const t = num(qr.inTotal)
+  if (t <= 0) return
+  if (qrInLast === 'price' && num(qr.inPrice) > 0) qr.inQty = String(+(t / num(qr.inPrice)).toFixed(4))
+  else if (num(qr.inQty) > 0) qr.inPrice = String(+(t / num(qr.inQty)).toFixed(4))
+  qrCalc()
+}
+function qrOutOnQty() {
+  qrOutLast = 'qty'
+  if (num(qr.outQty) > 0 && num(qr.outPrice) >= 0) qr.outTotal = String(round2(num(qr.outQty) * num(qr.outPrice)))
+  qrCalc()
+}
+function qrOutOnPrice() {
+  qrOutLast = 'price'
+  if (num(qr.outQty) > 0 && num(qr.outPrice) >= 0) qr.outTotal = String(round2(num(qr.outQty) * num(qr.outPrice)))
+  qrCalc()
+}
+function qrOutOnTotal() {
+  const t = num(qr.outTotal)
+  if (t <= 0) return
+  if (qrOutLast === 'price' && num(qr.outPrice) > 0) qr.outQty = String(+(t / num(qr.outPrice)).toFixed(4))
+  else if (num(qr.outQty) > 0) qr.outPrice = String(+(t / num(qr.outQty)).toFixed(4))
+  qrCalc()
+}
+function toggleQrBatch(id) {
+  const i = qrBatchIds.value.indexOf(id)
+  if (i >= 0) qrBatchIds.value.splice(i, 1)
+  else qrBatchIds.value.push(id)
+}
+
+/* 线下优惠 / 价格折让 */
+const discShow = ref(false)
+const discSaving = ref(false)
+const disc = reactive({ mode: 'total', product_id: null, product_name: '', date: todayStr(), discount_amount: '', qty: '', per_unit_discount: '', customer: '', remark: '' })
+let qrPickTarget = 'qr'
+function openDiscount() {
+  ensureProducts().then(() => {
+    Object.assign(disc, { mode: 'total', product_id: null, product_name: '', date: todayStr(), discount_amount: '', qty: '', per_unit_discount: '', customer: '', remark: '' })
+    discShow.value = true
+  })
+}
+function openDiscPick() { qrPickTarget = 'disc'; ensureProducts().then(() => { qrPickerShow.value = true }) }
+async function submitDiscount() {
+  if (!disc.product_id) { showToast('请选择商品'); return }
+  const body = {
+    product_id: disc.product_id,
+    date: disc.date || todayStr(),
+    customer: disc.customer.trim(),
+    remark: disc.remark.trim(),
+    discount_amount: disc.mode === 'total' ? num(disc.discount_amount) : 0,
+    qty: disc.mode === 'by_qty' ? num(disc.qty) : 0,
+    per_unit_discount: disc.mode === 'by_qty' ? num(disc.per_unit_discount) : 0,
+  }
+  if (disc.mode === 'total' && body.discount_amount <= 0) { showToast('请填写折让总额'); return }
+  if (disc.mode === 'by_qty' && (body.qty <= 0 || body.per_unit_discount <= 0)) { showToast('请填写件数与单件折让'); return }
+  discSaving.value = true
+  try {
+    const r = await api('/api/outbounds/price-discount', 'POST', body)
+    discShow.value = false
+    showToast(`已生成优惠折让单 ${(r.order && r.order.code) || ''}`)
+    loadList()
+  } catch (e) { showToast('提交失败：' + e.message) }
+  discSaving.value = false
+}
+
+/* 手动刷单出库 */
+const mbShow = ref(false)
+const mbPreviewing = ref(false)
+const mbSaving = ref(false)
+const mbPrev = ref(null)
+const mbRevertKeys = ref([])
+const mb = reactive({
+  product_id: null, product_name: '', date: todayStr(), order_count: '1', qty_per_order: '1',
+  warehouse_party: '', unit_price: '', unit_brush_cost: '', per_order_express_fee: '', remark: '',
+})
+async function openManualBrush() {
+  await ensureProducts()
+  mbPrev.value = null
+  mbRevertKeys.value = []
+  try {
+    const opts = await api('/api/brush-out/manual/options')
+    if (opts.default_brush_fee != null) mb.unit_brush_cost = String(opts.default_brush_fee)
+    if (!mb.warehouse_party && (opts.brush_warehouses || []).length) mb.warehouse_party = opts.brush_warehouses[0]
+  } catch (e) {}
+  mbShow.value = true
+}
+function openMbPick() { qrPickTarget = 'mb'; ensureProducts().then(() => { qrPickerShow.value = true }) }
+async function previewManualBrush() {
+  if (!mb.product_id) { showToast('请选择商品'); return }
+  mbPreviewing.value = true
+  try {
+    const r = await api('/api/brush-out/manual/preview', 'POST', {
+      product_id: mb.product_id,
+      date: mb.date || todayStr(),
+      order_count: num(mb.order_count) || 1,
+      qty_per_order: num(mb.qty_per_order) || 1,
+      warehouse_party: mb.warehouse_party.trim(),
+    })
+    mbPrev.value = r
+    mb.unit_price = String(r.default_price || 0)
+    mb.per_order_express_fee = String(r.per_order_express_fee || 0)
+    mbRevertKeys.value = (r.recommended || []).map((x) => `${x.wh_key}:${x.outbound_id}`)
+  } catch (e) { showToast('预览失败：' + e.message) }
+  mbPreviewing.value = false
+}
+function toggleMbRevert(c) {
+  const k = `${c.wh_key}:${c.outbound_id}`
+  const i = mbRevertKeys.value.indexOf(k)
+  if (i >= 0) mbRevertKeys.value.splice(i, 1)
+  else mbRevertKeys.value.push(k)
+}
+async function confirmManualBrush() {
+  mbSaving.value = true
+  try {
+    const targets = mbRevertKeys.value.map((k) => {
+      const [wh_key, oid] = k.split(':')
+      return { wh_key, outbound_id: +oid }
+    })
+    const r = await api('/api/brush-out/manual/confirm', 'POST', {
+      product_id: mb.product_id,
+      date: mb.date || todayStr(),
+      order_count: num(mb.order_count) || 1,
+      qty_per_order: num(mb.qty_per_order) || 1,
+      unit_price: num(mb.unit_price),
+      unit_brush_cost: num(mb.unit_brush_cost),
+      per_order_express_fee: num(mb.per_order_express_fee),
+      warehouse_party: mb.warehouse_party.trim(),
+      revert_targets: targets,
+      remark: mb.remark.trim(),
+    })
+    mbShow.value = false
+    showToast(`手动刷单已入账 ${r.created || 0} 单，净利 ${fmtMoney(r.net_profit)}`)
+    loadList()
+  } catch (e) { showToast('提交失败：' + e.message) }
+  mbSaving.value = false
+}
 
 const qrProductName = computed(() => (qrProduct.value ? qrProduct.value.name : ''))
 const qrOutFees = computed(() => num(qr.outFreight) + num(qr.outHandling) + num(qr.outFee))
@@ -1023,11 +1291,18 @@ const qrProfitText = computed(() => {
 function openQuickRecovery() {
   ensureProducts().then(() => { qrShow.value = true })
 }
-function openQrPicker() { ensureProducts().then(() => { qrPickerShow.value = true }) }
-function onQrPick(p) {
+function openQrPicker() { qrPickTarget = 'qr'; ensureProducts().then(() => { qrPickerShow.value = true }) }
+async function onQrPick(p) {
+  if (qrPickTarget === 'disc') { disc.product_id = p.id; disc.product_name = p.name; qrPickTarget = 'qr'; return }
+  if (qrPickTarget === 'mb') { mb.product_id = p.id; mb.product_name = p.name; mb.warehouse_party = p.warehouse_party || mb.warehouse_party; mbPrev.value = null; qrPickTarget = 'qr'; return }
   qrProduct.value = p
   qr.unit = defaultUnit(p)
   fillQrPrice()
+  qrBatchIds.value = []
+  try {
+    const b = await api(`/api/inbounds/batches?product_id=${p.id}&limit=40`)
+    qrBatches.value = b.batches || []
+  } catch (e) { qrBatches.value = [] }
   qrCalc()
 }
 /** 入库单价自动带出：最近入库价 → 参考成本（按所选单位换算），可手改 */
@@ -1080,10 +1355,20 @@ function qrCalc() {
 async function qrSubmit() {
   const p = qrProduct.value
   if (!p) { showToast('请选择商品'); return }
-  const inQty = num(qr.inQty), outQty = num(qr.outQty)
+  const inQty = qr.mode === 'buy_sell' ? num(qr.inQty) : 0
+  const outQty = num(qr.outQty)
   if (!qr.unit) { showToast('请选择单位'); return }
-  if (inQty < 0 || !(outQty > 0)) { showToast('出库数量要大于 0；入库数量可填 0'); return }
+  if (inQty < 0 || !(outQty > 0)) { showToast('出库数量要大于 0'); return }
   if (inQty > 0 && outQty > inQty + 1e-9) { showToast('出库数量不能大于本次入库数量'); return }
+  let costUnit = null
+  if (qr.mode === 'stock') {
+    if (qr.cost_mode === 'custom') costUnit = num(qr.cost_unit_price)
+    else if (qr.cost_mode === 'batches' && qrBatchIds.value.length) {
+      const chosen = qrBatches.value.filter((b) => qrBatchIds.value.includes(b.id))
+      const wSum = chosen.reduce((s, b) => s + num(b.remain_du), 0)
+      if (wSum > 0) costUnit = chosen.reduce((s, b) => s + num(b.remain_du) * num(b.landed_per_du), 0) / wSum
+    }
+  }
   qrSaving.value = true
   try {
     const r = await api('/api/outbounds/quick-recovery', 'POST', {
@@ -1095,13 +1380,16 @@ async function qrSubmit() {
       out_quantity: outQty, out_price: num(qr.outPrice),
       out_freight: num(qr.outFreight), out_handling: num(qr.outHandling), out_fee: num(qr.outFee),
       out_adjust: num(qr.outAdjust),
+      cost_mode: qr.mode === 'stock' ? qr.cost_mode : 'auto',
+      cost_unit_price: costUnit,
+      sync_to_ledger: !!qr.sync_to_ledger,
       customer: (qr.customer || '').trim(),
       remark: qr.remark || '',
     })
     qrShow.value = false
     const warns = (r.warnings || []).length ? `\n⚠ ${r.warnings.join('；')}` : ''
-    const inTip = r.inbound_code ? `入库 ${r.inbound_code} / ` : '（只出库）'
-    showToast(`货款回收已入账：${inTip}出库 ${r.outbound_code}，净利 ${fmtMoney(r.net_profit)}${warns}`)
+    const inTip = r.inbound_code ? `入库 ${r.inbound_code} / ` : '（库存转卖）'
+    showToast(`货款回收已入账：${inTip}出库 ${r.outbound_code}，净利 ${fmtMoney(r.net_profit)}${r.ledger_synced ? '（已同步管理账）' : ''}${warns}`)
     loadList()
   } catch (e) { showToast('货款回收失败：' + e.message) }
   qrSaving.value = false
@@ -1223,12 +1511,20 @@ const entries = computed(() => {
       multiRule: '',
     })
   }
-  const filtered = s
+  const kws = splitSearchKeywords(s)
+  const filtered = kws.length
     ? out.filter((e) => {
+        const recs = e.isGroup ? e.records : [e.rec]
         const hay = e.isGroup
-          ? [e.code, e.customer, e.date, ...e.records.map((r) => r.code), ...e.records.map((r) => r.customer || '')]
-          : [e.code, e.customer || '']
-        return hay.join(' ').toLowerCase().includes(s)
+          ? [e.code, e.customer, e.date, ...recs.map((r) => `${r.code} ${r.customer || ''} ${(r.lines || []).map((l) => l.product_name).join(' ')}`)]
+          : [e.code, e.customer || '', (e.rec.lines || []).map((l) => l.product_name).join(' ')]
+        const cats = []
+        for (const r of recs) {
+          for (const l of r.lines || []) {
+            for (const c of prodCatsOf(l, PRODUCTS.value)) if (!cats.includes(c)) cats.push(c)
+          }
+        }
+        return searchHit(hay.join(' '), kws, cats)
       })
     : out
   return filtered.sort((a, b) => (b.ids[0] || 0) - (a.ids[0] || 0))
@@ -1337,8 +1633,14 @@ const groupEditShow = ref(false)
 const groupEditRecs = ref([])
 const editForm = reactive({
   id: null, code: '', total_amount: 0, adjust_amount: 0,
-  customer: '', date: todayStr(), pay_status: 'paid',
+  customer: '', date: todayStr(), pay_status: 'paid', settle_cats: [],
 })
+
+function toggleEditSettle(k) {
+  const i = editForm.settle_cats.indexOf(k)
+  if (i >= 0) editForm.settle_cats.splice(i, 1)
+  else editForm.settle_cats.push(k)
+}
 
 function openGroupEdit(e) {
   groupEditRecs.value = e.records || []
@@ -1355,6 +1657,7 @@ function openEdit(o) {
     customer: o.customer || '',
     date: o.date || todayStr(),
     pay_status: o.pay_status === 'unpaid' ? 'unpaid' : 'paid',
+    settle_cats: Array.isArray(o.settle_cats) ? [...o.settle_cats] : [],
   })
   editShow.value = true
 }
@@ -1367,6 +1670,7 @@ async function saveEdit() {
       customer: (editForm.customer || '').trim(),
       date: editForm.date,
       pay_status: editForm.pay_status,
+      settle_cats: editForm.settle_cats,
     })
     editShow.value = false
     showToast('已保存，操作员记为当前登录账号')

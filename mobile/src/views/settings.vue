@@ -207,9 +207,11 @@ const batchStore = {
         <div class="card">
           <div class="card-title">自动出库设置（聚水潭定时导出 + 导入当前分仓）</div>
           <div class="muted" style="margin-bottom:8px;">
-            当前分仓：<b>{{ jst.warehouse_name || '—' }}</b>。
-            账号 / 密码 / Cookie / 执行分仓 / 待办通知等高级项请在电脑端「设置 → 自动出库设置」配置；
-            这里用于查看状态、开关定时与手动跑一次。
+            当前分仓：<b>{{ jst.warehouse_name || '—' }}</b>
+            <template v-if="jst.status && jst.status.scheduler === false"> · <span style="color:var(--m-red);">⚠ 调度器未运行</span></template>
+          </div>
+          <div v-if="jst.status && jst.status.running" class="alert warn" style="margin-bottom:8px;">
+            正在执行中：{{ jst.status.step || jst.status.trigger || '运行中…' }}
           </div>
           <div class="row" style="gap:10px;align-items:center;">
             <span class="lbl">启用定时</span>
@@ -224,28 +226,73 @@ const batchStore = {
             </select>
           </div>
           <div v-if="windowHelpText" class="muted">{{ windowHelpText }}</div>
-          <div class="form-row">
-            <span class="lbl">定时浮动（分钟）</span>
-            <div class="grow"></div>
-            <van-field v-model="jstWh.jitter_minutes" type="number" style="width:80px;background:var(--m-bg-soft);border-radius:6px;" />
-          </div>
+          <van-cell-group inset style="margin-top:8px;">
+            <van-field v-model="jstWh.schedule" label="定时时间" placeholder="逗号分隔如 09:00,19:00" />
+            <van-field v-model="jstWh.jitter_minutes" type="number" label="定时浮动(分)" />
+            <van-field v-model="jstWh.operator" label="记账操作员" placeholder="默认系统" />
+            <template v-if="jstWh.window === 'fixed'">
+              <van-field v-model="jstWh.fixed_from" label="固定起时" placeholder="YYYY-MM-DD HH:MM" />
+              <van-field v-model="jstWh.fixed_to" label="固定止时" placeholder="YYYY-MM-DD HH:MM" />
+            </template>
+          </van-cell-group>
           <div class="row" style="gap:10px;align-items:center;margin-top:6px;">
-            <span class="lbl">执行后自动导入出库单</span>
-            <div class="grow"></div>
+            <span class="lbl">执行后自动导入出库单</span><div class="grow"></div>
             <van-switch v-model="jstWh.auto_import" size="20" />
           </div>
           <div class="row" style="gap:10px;align-items:center;margin-top:6px;">
-            <span class="lbl">跳过已导入单据</span>
-            <div class="grow"></div>
+            <span class="lbl">跳过已导入单据</span><div class="grow"></div>
             <van-switch v-model="jstWh.skip_imported" size="20" />
+          </div>
+          <div v-if="jstTargetOptions.length" class="mt8">
+            <div class="muted" style="margin-bottom:4px;">执行目标仓（勾选要同步的聚水潭仓）</div>
+            <div class="chip-row">
+              <button
+                v-for="tw in jstTargetOptions"
+                :key="tw.co_id"
+                type="button"
+                class="chip-btn"
+                :class="{ active: jstSelectedCoIds.includes(String(tw.co_id)) }"
+                @click="toggleJstTarget(tw)"
+              >{{ tw.name }}</button>
+            </div>
           </div>
           <div class="muted" style="margin-top:8px;">
             下次执行：{{ (jst.next_runs || []).join('、') || (jstWh.enabled ? '（未设定时时间，不会自动跑）' : '未启用定时（仍可手动执行）') }}
           </div>
           <div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap;">
             <van-button size="small" type="primary" :loading="jstSaving" @click="saveJst">保存设置</van-button>
-            <van-button size="small" type="success" :loading="jstRunning" @click="runJst">立即执行一次</van-button>
+            <van-button size="small" plain :loading="jstChecking" @click="checkJstLogin">检测登录</van-button>
+            <van-button size="small" plain @click="fetchJstWhs">拉取目标仓</van-button>
+            <van-button size="small" type="success" :loading="jstRunning" @click="runJst(false)">立即执行</van-button>
             <van-button size="small" plain icon="replay" @click="loadJst">刷新</van-button>
+          </div>
+          <details class="m-fold mt8">
+            <summary>全局账号 / Cookie / 通知（可选）</summary>
+            <van-cell-group inset style="margin-top:6px;">
+              <van-field v-model="jstGlobal.account" label="账号" placeholder="留空不改" />
+              <van-field v-model="jstGlobal.password" type="password" label="密码" placeholder="留空不改" />
+              <van-field v-model="jstGlobal.cookie" type="textarea" rows="2" label="Cookie" placeholder="留空不改" />
+              <van-field v-model="jstGlobal.notify_webhook" label="Webhook" placeholder="留空不改" />
+            </van-cell-group>
+            <van-button size="mini" type="primary" plain style="margin-top:6px;" @click="saveJstGlobals">仅保存全局配置</van-button>
+          </details>
+        </div>
+
+        <!-- 聚水潭按日期补导入 -->
+        <div class="card">
+          <div class="card-title">按日期补导入（Backfill）</div>
+          <div class="chip-row" style="margin-bottom:8px;">
+            <button type="button" class="chip-btn" @click="jstBfQuick(1)">昨天</button>
+            <button type="button" class="chip-btn" @click="jstBfQuick(3)">近3天</button>
+            <button type="button" class="chip-btn" @click="jstBfQuick(7)">近7天</button>
+          </div>
+          <van-cell-group inset>
+            <van-field v-model="jstBfStart" label="开始时间" placeholder="YYYY-MM-DD HH:MM" />
+            <van-field v-model="jstBfEnd" label="结束时间" placeholder="YYYY-MM-DD HH:MM" />
+          </van-cell-group>
+          <div class="row" style="gap:8px;margin-top:8px;">
+            <van-button size="small" plain class="grow" :loading="jstRunning" @click="runJstBackfill(false)">只导出试跑</van-button>
+            <van-button size="small" type="primary" class="grow" :loading="jstRunning" @click="runJstBackfill(true)">补导入出库单</van-button>
           </div>
         </div>
 
@@ -254,14 +301,21 @@ const batchStore = {
           <div v-if="!(jstHistory || []).length" class="empty">暂无执行记录</div>
           <div v-for="(h, i) in jstHistory" :key="i" class="list-item">
             <div class="row">
-              <span class="grow">{{ h.started_at || h.time || h.at || '—' }}</span>
+              <span class="grow">{{ h.at || h.started_at || '—' }}</span>
+              <van-tag v-if="h.trigger" plain size="mini" style="margin-right:4px;">{{ h.trigger }}</van-tag>
               <van-tag :type="h.ok === false ? 'danger' : 'success'" plain>{{ h.ok === false ? '失败' : '成功' }}</van-tag>
             </div>
             <div class="item-meta">
               {{ h.window || '' }}
-              <template v-if="h.downloaded != null"> · 下载 {{ h.downloaded }} 份</template>
-              <template v-if="h.imported != null"> · 导入 {{ h.imported }} 单</template>
+              <template v-if="h.stats">
+                · 建单 {{ h.stats.created || 0 }}
+                · 跳过重复 {{ h.stats.duplicate_skipped || 0 }}
+                <template v-if="h.stats.unmapped"> · 未关联 {{ h.stats.unmapped }}</template>
+                <template v-if="h.stats.failed"> · 失败 {{ h.stats.failed }}</template>
+              </template>
+              <template v-else-if="h.count != null"> · {{ h.count }} 单</template>
             </div>
+            <div v-if="(h.files || []).length" class="item-meta ellipsis">文件：{{ h.files.join('、') }}</div>
             <div v-if="h.message" class="item-meta">{{ h.message }}</div>
           </div>
         </div>
@@ -271,8 +325,15 @@ const batchStore = {
           <!-- 京麦 POP 店：定时导入并出库 -->
           <div class="card">
             <div class="card-title">京麦 · POP 店定时导入并出库</div>
+            <div v-if="pop.owner && pop.owner.key && pop.owner.key !== pop.current_warehouse_key" class="alert warn" style="margin-bottom:8px;">
+              当前 POP 调度归属分仓：<b>{{ pop.owner.name || pop.owner.key }}</b>
+            </div>
             <div class="muted" style="margin-bottom:8px;">
-              当前分仓：<b>{{ pop.warehouse_name || '—' }}</b>。按「店铺名 = 仓储方」在本仓建单；找不到 / 多仓命中的单据进「待办中心」。
+              当前分仓：<b>{{ pop.warehouse_name || '—' }}</b>
+              <template v-if="pop.scheduler_alive === false"> · <span style="color:var(--m-red);">⚠ 调度器未运行</span></template>
+            </div>
+            <div v-if="pop.status && pop.status.running" class="alert warn" style="margin-bottom:8px;">
+              正在导入中：{{ pop.status.step || '运行中…' }}
             </div>
             <van-cell-group inset>
               <van-field v-model="popCfg.service_url" label="数据源地址" placeholder="默认 127.0.0.1:18011" />
@@ -282,13 +343,39 @@ const batchStore = {
                 rows="2"
                 autosize
                 label="店铺账号"
-                placeholder="每行：账号=店铺名"
+                placeholder="每行：账号=店铺名 或 账号=店铺名|仓储方标记"
               />
+              <van-field label="价格口径">
+                <template #input>
+                  <select class="pick" v-model="popCfg.price_mode">
+                    <option v-for="pm in pop.price_modes || [{ value: 'supply', label: '供货价' }, { value: 'pay', label: '实付价' }]" :key="pm.value" :value="pm.value">{{ pm.label }}</option>
+                  </select>
+                </template>
+              </van-field>
+              <van-field v-model="popCfg.operator" label="记账操作员" placeholder="默认系统" />
               <van-field v-model="popCfg.days" type="number" label="窗口天数" />
               <van-field v-model="popCfg.day_cutoff_hour" type="number" label="日切时间(点)" />
               <van-field v-model="popCfg.schedule" label="定时规则" placeholder="多个时间用逗号分隔" />
               <van-field v-model="popCfg.jitter_minutes" type="number" label="定时浮动(分钟)" />
             </van-cell-group>
+            <div v-if="((pop.warehouse && pop.warehouse.accounts) || []).some((a) => a.deduction)" class="mt8">
+              <div v-for="a in (pop.warehouse.accounts || []).filter((x) => x.deduction)" :key="a.account" class="muted" style="font-size:11.5px;">
+                {{ a.customer || a.account }}：扣点 {{ a.deduction.percent }}%（{{ a.deduction.matched ? '已匹配' : '未匹配' }}）
+              </div>
+            </div>
+            <div v-if="(pop.statuses || []).length" class="mt8">
+              <div class="muted" style="margin-bottom:4px;">纳入订单状态</div>
+              <div class="chip-row">
+                <button
+                  v-for="st in pop.statuses"
+                  :key="st.value"
+                  type="button"
+                  class="chip-btn"
+                  :class="{ active: popStatuses.includes(Number(st.value)) }"
+                  @click="togglePopStatus(Number(st.value))"
+                >{{ st.label }}</button>
+              </div>
+            </div>
             <div class="row" style="gap:10px;align-items:center;margin-top:8px;">
               <span class="lbl">启用定时</span><div class="grow"></div>
               <van-switch v-model="popCfg.enabled" size="20" />
@@ -315,15 +402,36 @@ const batchStore = {
             </div>
           </div>
 
+          <!-- POP 按日期补导入 -->
+          <div class="card">
+            <div class="card-title">按日期补导入（Backfill）</div>
+            <van-cell-group inset>
+              <van-field v-model="popBfStart" type="date" label="开始日期" />
+              <van-field v-model="popBfEnd" type="date" label="结束日期" />
+              <van-field v-model="popBfAccount" label="指定账号" placeholder="留空 = 全部店铺" />
+              <van-cell title="试跑（不落库）">
+                <template #right-icon><van-switch v-model="popBfDry" size="20" /></template>
+              </van-cell>
+            </van-cell-group>
+            <van-button block size="small" type="primary" style="margin-top:8px;" :loading="popRunning" @click="runPopBackfill">
+              {{ popBfDry ? '试跑核对' : '执行补导入' }}
+            </van-button>
+          </div>
+
           <div class="card">
             <div class="card-title">最近执行记录</div>
             <div v-if="!popHistory.length" class="empty">暂无执行记录</div>
             <div v-for="(h, i) in popHistory" :key="i" class="list-item">
               <div class="row">
-                <span class="grow">{{ h.at || h.started_at || h.time || '—' }}</span>
+                <span class="grow">{{ h.at || h.started_at || '—' }}</span>
                 <van-tag plain :type="h.ok === false ? 'danger' : 'success'">{{ h.ok === false ? '失败' : '成功' }}</van-tag>
               </div>
-              <div class="muted">{{ h.message || h.summary || '' }}</div>
+              <div v-if="h.stats" class="item-meta">
+                建单 {{ h.stats.created || 0 }} · 重复 {{ h.stats.duplicate_skipped || 0 }} · 冲销 {{ h.stats.reversed || 0 }} · 未关联 {{ h.stats.unmapped || 0 }}
+                <van-tag v-if="h.stats.dry_run" plain size="mini">试跑</van-tag>
+              </div>
+              <div v-if="h.message || h.error" class="muted">{{ h.error || h.message }}</div>
+              <div v-for="(w, wi) in h.warnings || []" :key="wi" class="item-meta" style="color:var(--m-amber);">⚠ {{ w }}</div>
             </div>
           </div>
         </template>
@@ -527,15 +635,41 @@ function switchPanel(k) {
 
 /* ==================== 自动出库设置（聚水潭定时导出 + 导入当前分仓） ==================== */
 const jst = ref({})
-const jstWh = reactive({ enabled: false, window: '', jitter_minutes: 0, auto_import: true, skip_imported: true })
+const jstWh = reactive({
+  enabled: false, window: '', schedule: '', fixed_from: '', fixed_to: '',
+  operator: '', jitter_minutes: 0, auto_import: true, skip_imported: true,
+})
+const jstGlobal = reactive({ account: '', password: '', cookie: '', notify_webhook: '' })
+const jstTargetOptions = ref([])
+const jstSelectedCoIds = ref([])
+const jstBfStart = ref('')
+const jstBfEnd = ref('')
 const jstSaving = ref(false)
+const jstChecking = ref(false)
 const jstRunning = ref(false)
 const jstHistory = ref([])
+let jstPollTimer = null
 const windowHelpText = computed(() => {
   const help = jst.value.window_help
   if (!help) return ''
   return typeof help === 'string' ? help : (help[jstWh.window] || '')
 })
+
+function pad2Local(n) { return String(n).padStart(2, '0') }
+function jstBfQuick(days) {
+  const end = new Date()
+  const start = new Date()
+  start.setDate(start.getDate() - days)
+  const fmtD = (d) => `${d.getFullYear()}-${pad2Local(d.getMonth() + 1)}-${pad2Local(d.getDate())}`
+  jstBfStart.value = `${fmtD(start)} 00:00`
+  jstBfEnd.value = days === 1 ? `${fmtD(start)} 23:59` : `${fmtD(end)} 23:59`
+}
+function toggleJstTarget(tw) {
+  const id = String(tw.co_id)
+  const i = jstSelectedCoIds.value.indexOf(id)
+  if (i >= 0) jstSelectedCoIds.value.splice(i, 1)
+  else jstSelectedCoIds.value.push(id)
+}
 
 async function loadJst() {
   try {
@@ -544,30 +678,81 @@ async function loadJst() {
     const wh = d.warehouse || {}
     jstWh.enabled = !!wh.enabled
     jstWh.window = wh.window || ''
+    jstWh.schedule = Array.isArray(wh.schedule) ? wh.schedule.join(',') : (wh.schedule || '')
+    jstWh.fixed_from = wh.fixed_from || ''
+    jstWh.fixed_to = wh.fixed_to || ''
+    jstWh.operator = wh.operator || ''
     jstWh.jitter_minutes = wh.jitter_minutes ?? 0
     jstWh.auto_import = wh.auto_import !== false
     jstWh.skip_imported = wh.skip_imported !== false
+    if (Array.isArray(wh.targets) && wh.targets.length) {
+      jstTargetOptions.value = wh.targets
+      jstSelectedCoIds.value = wh.targets.map((t) => String(t.co_id))
+    }
+    if (d.status && d.status.running) pollJstStatus()
     await loadJstHistory()
   } catch (e) { showToast('加载自动出库设置失败：' + e.message) }
 }
+async function pollJstStatus() {
+  clearTimeout(jstPollTimer)
+  try {
+    const st = await api('/api/jst-auto/status')
+    if (jst.value) jst.value.status = st
+    if (st && st.running) jstPollTimer = setTimeout(pollJstStatus, 3000)
+    else loadJstHistory()
+  } catch (e) {}
+}
 async function loadJstHistory() {
   try {
-    const d = await api('/api/jst-auto/history')
-    // 只列最近 10 条，且新的在上面
-    jstHistory.value = (d.history || d.runs || []).slice(-10).reverse()
+    const d = await api('/api/jst-auto/history?limit=15')
+    // 后端 runs 已按最新在前返回，不要再 reverse
+    jstHistory.value = (d.runs || d.history || []).slice(0, 15)
   } catch (e) { jstHistory.value = [] }
 }
-/** 只提交当前分仓的设置（globals 不传 = 不动账号 / Cookie 等全局项） */
+async function checkJstLogin() {
+  jstChecking.value = true
+  try {
+    const r = await api('/api/jst-auto/check', 'POST', {})
+    showToast(r.message || (r.ok ? '登录有效' : '需要重新登录'))
+  } catch (e) { showToast('检测失败：' + e.message) }
+  jstChecking.value = false
+}
+async function fetchJstWhs() {
+  try {
+    const r = await api('/api/jst-auto/jst-warehouses', 'POST', {})
+    jstTargetOptions.value = r.warehouses || []
+    showToast(`获取到 ${jstTargetOptions.value.length} 个仓库`)
+  } catch (e) { showToast('拉取失败：' + e.message) }
+}
+async function saveJstGlobals() {
+  const globals = {}
+  if (jstGlobal.account.trim()) globals.account = jstGlobal.account.trim()
+  if (jstGlobal.password) globals.password = jstGlobal.password
+  if (jstGlobal.cookie.trim()) globals.cookie = jstGlobal.cookie.trim()
+  if (jstGlobal.notify_webhook.trim()) globals.notify_webhook = jstGlobal.notify_webhook.trim()
+  if (!Object.keys(globals).length) { showToast('未填写要更新的全局项'); return }
+  try {
+    await api('/api/jst-auto/settings', 'POST', { globals })
+    showToast('全局配置已更新')
+    jstGlobal.password = ''; jstGlobal.cookie = ''
+  } catch (e) { showToast('保存失败：' + e.message) }
+}
 async function saveJst() {
   jstSaving.value = true
   try {
+    const targets = jstTargetOptions.value.filter((t) => jstSelectedCoIds.value.includes(String(t.co_id)))
     await api('/api/jst-auto/settings', 'POST', {
       warehouse: {
         enabled: jstWh.enabled,
         window: jstWh.window,
+        schedule: String(jstWh.schedule || '').split(',').map((s) => s.trim()).filter(Boolean),
+        fixed_from: jstWh.fixed_from.trim(),
+        fixed_to: jstWh.fixed_to.trim(),
+        operator: jstWh.operator.trim(),
         jitter_minutes: num(jstWh.jitter_minutes),
         auto_import: jstWh.auto_import,
         skip_imported: jstWh.skip_imported,
+        targets,
       },
     })
     showToast('已保存')
@@ -582,8 +767,24 @@ async function runJst() {
   jstRunning.value = true
   try {
     await api('/api/jst-auto/run', 'POST', {})
-    showToast('已开始执行，稍后点「刷新」查看结果')
+    showToast('已开始执行')
+    pollJstStatus()
   } catch (e) { showToast('执行失败：' + e.message) }
+  jstRunning.value = false
+}
+async function runJstBackfill(doImport) {
+  if (!jstBfStart.value || !jstBfEnd.value) { showToast('请先填写开始和结束时间'); return }
+  jstRunning.value = true
+  try {
+    await api('/api/jst-auto/run', 'POST', {
+      start: jstBfStart.value.trim(),
+      end: jstBfEnd.value.trim(),
+      targets: jstSelectedCoIds.value.length ? jstSelectedCoIds.value : undefined,
+      do_import: !!doImport,
+    })
+    showToast(doImport ? '已开始后台补导入' : '已开始试跑导出')
+    pollJstStatus()
+  } catch (e) { showToast('补导入失败：' + e.message) }
   jstRunning.value = false
 }
 
@@ -591,21 +792,35 @@ async function runJst() {
 const autoModule = ref('jst')
 const pop = ref({})
 const popCfg = reactive({
-  service_url: '', days: 7, day_cutoff_hour: 16, schedule: '', jitter_minutes: 10,
+  service_url: '', price_mode: 'supply', operator: '',
+  days: 7, day_cutoff_hour: 16, schedule: '', jitter_minutes: 10,
   enabled: false, auto_express: true, auto_reverse: true, skip_imported: true,
 })
+const popStatuses = ref([])
 const popAccountsText = ref('')
+const popBfStart = ref('')
+const popBfEnd = ref('')
+const popBfAccount = ref('')
+const popBfDry = ref(false)
 const popSaving = ref(false)
 const popChecking = ref(false)
 const popRunning = ref(false)
 const popHistory = ref([])
+let popPollTimer = null
+
+function togglePopStatus(v) {
+  const i = popStatuses.value.indexOf(v)
+  if (i >= 0) popStatuses.value.splice(i, 1)
+  else popStatuses.value.push(v)
+}
 
 function parsePopAccounts(text) {
   return String(text || '').split('\n').map((s) => s.trim()).filter(Boolean).map((line) => {
-    const parts = line.split(/[=＝]/)
+    const [left, marker = ''] = line.split(/[|｜]/)
+    const parts = left.split(/[=＝]/)
     const account = (parts[0] || '').trim()
     const customer = (parts[1] || '').trim()
-    return { account, customer: customer || account, label: customer || account }
+    return { account, customer: customer || account, label: customer || account, marker: marker.trim() }
   }).filter((x) => x.account)
 }
 
@@ -615,6 +830,8 @@ async function loadPop() {
     pop.value = d
     const wh = d.warehouse || {}
     popCfg.service_url = d.service_url || ''
+    popCfg.price_mode = wh.price_mode || 'supply'
+    popCfg.operator = wh.operator || ''
     popCfg.days = wh.days ?? 7
     popCfg.day_cutoff_hour = wh.day_cutoff_hour ?? 16
     popCfg.schedule = (wh.schedule || []).join(',')
@@ -623,29 +840,39 @@ async function loadPop() {
     popCfg.auto_express = wh.auto_express !== false
     popCfg.auto_reverse = wh.auto_reverse !== false
     popCfg.skip_imported = wh.skip_imported !== false
+    popStatuses.value = (wh.statuses || []).map(Number)
     popAccountsText.value = (wh.accounts || [])
-      .map((a) => `${a.account}=${a.customer || a.label || ''}`)
+      .map((a) => `${a.account}=${a.customer || a.label || ''}${a.marker ? '|' + a.marker : ''}`)
       .join('\n')
+    if (d.status && d.status.running) pollPopStatus()
     await loadPopHistory()
   } catch (e) { showToast('加载京麦设置失败：' + e.message) }
 }
+async function pollPopStatus() {
+  clearTimeout(popPollTimer)
+  try {
+    const st = await api('/api/pop-auto/status')
+    if (pop.value) pop.value.status = st
+    if (st && st.running) popPollTimer = setTimeout(pollPopStatus, 3000)
+    else loadPopHistory()
+  } catch (e) {}
+}
 async function loadPopHistory() {
   try {
-    const d = await api('/api/pop-auto/history')
-    popHistory.value = (d.items || d.history || d.runs || []).slice(0, 10)
+    const d = await api('/api/pop-auto/history?limit=15')
+    popHistory.value = (d.runs || d.items || d.history || []).slice(0, 15)
   } catch (e) { popHistory.value = [] }
 }
 function openPopAuto() { autoModule.value = 'pop'; loadPop() }
 
 function popPayload() {
-  const wh = pop.value.warehouse || {}
   return {
     service_url: (popCfg.service_url || '').trim(),
     enabled: !!popCfg.enabled,
     accounts: parsePopAccounts(popAccountsText.value),
-    price_mode: wh.price_mode || 'supply',
-    // 移动端不逐项勾选状态，保留电脑端已配置的状态（避免误清空）
-    statuses: (wh.statuses || []).map(Number),
+    price_mode: popCfg.price_mode || 'supply',
+    operator: popCfg.operator.trim(),
+    statuses: popStatuses.value.map(Number),
     day_cutoff_hour: num(popCfg.day_cutoff_hour),
     days: num(popCfg.days) || 7,
     schedule: String(popCfg.schedule || '').split(',').map((s) => s.trim()).filter(Boolean),
@@ -667,7 +894,7 @@ async function savePop() {
 async function checkPop() {
   popChecking.value = true
   try {
-    const r = await api('/api/pop-auto/check', 'POST', {})
+    const r = await api('/api/pop-auto/check', 'POST', { service_url: popCfg.service_url.trim() })
     showToast(r && r.message ? r.message : '数据源连接正常')
   } catch (e) { showToast('检查失败：' + e.message) }
   popChecking.value = false
@@ -679,9 +906,24 @@ async function runPop() {
   popRunning.value = true
   try {
     const r = await api('/api/pop-auto/run', 'POST', {})
-    showToast(r && r.message ? r.message : '已开始导入，稍后刷新查看结果')
-    await loadPop()
+    showToast(r && r.message ? r.message : '已开始导入')
+    pollPopStatus()
   } catch (e) { showToast('导入失败：' + e.message) }
+  popRunning.value = false
+}
+async function runPopBackfill() {
+  if (!popBfStart.value || !popBfEnd.value) { showToast('请选择开始与结束日期'); return }
+  popRunning.value = true
+  try {
+    const r = await api('/api/pop-auto/run', 'POST', {
+      start: popBfStart.value,
+      end: popBfEnd.value,
+      account: popBfAccount.value.trim() || undefined,
+      dry_run: !!popBfDry.value,
+    })
+    showToast(r && r.message ? r.message : (popBfDry.value ? '已开始试跑' : '已开始补导入'))
+    pollPopStatus()
+  } catch (e) { showToast('补导入失败：' + e.message) }
   popRunning.value = false
 }
 

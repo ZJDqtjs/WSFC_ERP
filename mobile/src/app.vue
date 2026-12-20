@@ -26,6 +26,15 @@
           </div>
           <div class="m-header-right">
             <button
+              type="button"
+              class="todo-btn"
+              title="待办中心"
+              @click="$router.push('/eva')"
+            >
+              <van-icon name="bell-o" size="16" />
+              <span v-if="todoCount > 0" class="todo-dot">{{ todoCount > 99 ? '99+' : todoCount }}</span>
+            </button>
+            <button
               v-if="warehouse"
               type="button"
               class="wh-chip"
@@ -167,12 +176,34 @@ function onNoticeResize() {
 }
 
 const warehouse = ref('')
+const todoCount = ref(0)
+
+async function refreshTodoBadge() {
+  try {
+    const [sys, wx, jst, pop] = await Promise.all([
+      api('/api/todos?status=pending').catch(() => null),
+      api('/api/wechat/todos?status=pending').catch(() => null),
+      api('/api/jst-auto/pending').catch(() => null),
+      api('/api/pop-auto/settings').catch(() => null),
+    ])
+    todoCount.value =
+      (sys && Number(sys.pending_count) || 0) +
+      (wx && Number(wx.pending_count) || 0) +
+      (jst && Number(jst.count) || 0) +
+      (pop && Number(pop.pending_count) || 0)
+  } catch (e) {}
+}
+
 onMounted(async () => {
   window.addEventListener('resize', onNoticeResize)
   try {
     const me = await api('/api/auth/me')
     if (me && me.warehouse && me.warehouse.name) warehouse.value = me.warehouse.name
   } catch (e) {}
+  refreshTodoBadge()
+})
+watch(() => route.fullPath, () => {
+  if (route.path === '/home' || route.path === '/mine') refreshTodoBadge()
 })
 
 const keepAlive = ['home']
@@ -257,7 +288,9 @@ body {
   color: var(--m-primary);
   cursor: pointer;
 }
-.theme-btn {
+.theme-btn,
+.todo-btn {
+  position: relative;
   width: 30px; height: 30px;
   border-radius: 50%;
   border: 1px solid var(--m-border);
@@ -265,6 +298,14 @@ body {
   color: var(--m-text-sec);
   display: inline-flex; align-items: center; justify-content: center;
   cursor: pointer;
+}
+.todo-dot {
+  position: absolute; top: -4px; right: -5px;
+  min-width: 15px; height: 15px; padding: 0 4px;
+  border-radius: 999px;
+  background: var(--m-red); color: #fff;
+  font-size: 9.5px; font-weight: 700; line-height: 15px;
+  text-align: center;
 }
 .m-main { padding: 12px 12px 20px; }
 

@@ -13,11 +13,15 @@
     <!-- ============ 库存总览 ============ -->
     <template v-if="tab === 'overview'">
       <div class="card">
-        <van-search v-model="kw" placeholder="搜索商品名称 / 分类" shape="round" style="padding:0 0 8px;" />
+        <van-search v-model="kw" placeholder="搜索名称 / #分类（；隔开多词）" shape="round" style="padding:0 0 8px;" />
         <div class="chip-row" style="margin-bottom:8px;">
           <button type="button" class="chip-btn" :class="{ active: sortDir === 'desc' }" @click="sortDir = 'desc'">库存多→少</button>
           <button type="button" class="chip-btn" :class="{ active: sortDir === 'asc' }" @click="sortDir = 'asc'">库存少→多</button>
           <button type="button" class="chip-btn" :class="{ active: onlyLow }" @click="onlyLow = !onlyLow">仅看缺货</button>
+        </div>
+        <div v-if="stockCats.length" class="chip-row" style="margin-bottom:8px;">
+          <button type="button" class="chip-btn" :class="{ active: catFilter === '' }" @click="catFilter = ''">全部分类</button>
+          <button v-for="c in stockCats" :key="c" type="button" class="chip-btn" :class="{ active: catFilter === c }" @click="catFilter = c">{{ c }}</button>
         </div>
         <div class="row" style="justify-content:space-between;margin:6px 0;">
           <span class="muted">共 {{ filtered.length }} 项 · 总值 {{ fmtMoney(totalValue) }}</span>
@@ -31,7 +35,12 @@
               <span class="stock-num" :class="{ low: num(p.stock) <= 1e-6 }">{{ p.stock_display || fmtStock(p) }}</span>
             </div>
             <div class="item-meta">
-              {{ p.category || '—' }} · 均价 {{ fmtMoney(costOf(p)) }}/{{ p.default_unit || p.base_unit }} · 价值 {{ fmtMoney(p.stock_value) }}
+              {{ p.category || '—' }}
+              · 均价 {{ fmtMoney(costOf(p)) }}/{{ defaultUnit(p) }}
+              <template v-if="num(p.current_cost) > 0">
+                · 最近 {{ fmtMoney(curCostOf(p)) }}({{ curCostLabel(p.current_cost_source) }})
+              </template>
+              · 价值 {{ fmtMoney(p.stock_value) }}
             </div>
           </div>
         </van-pull-refresh>
@@ -47,11 +56,13 @@
           <van-field v-model="adjFilter.to" type="date" placeholder="止" style="max-width:130px;background:var(--m-bg-soft);border-radius:6px;padding:6px 10px;" />
           <van-button size="small" type="primary" @click="loadAdjustments">查询</van-button>
         </div>
+        <van-search v-model="adjKw" placeholder="筛选品名 / 原因 / 备注 / #分类" shape="round" style="padding:8px 0 0;" />
         <van-pull-refresh v-model="refreshing" @refresh="loadAdjustments">
-          <div v-if="!adjList.length" class="empty">暂无盘点记录</div>
-          <div v-for="a in adjList" :key="a.id" class="list-item">
+          <div v-if="!filteredAdj.length" class="empty">暂无盘点记录</div>
+          <div v-for="a in filteredAdj" :key="a.id" class="list-item">
             <div class="row">
               <span class="grow item-title">{{ a.product_name }}</span>
+              <van-tag :type="adjReasonTag(a.adjust_reason)" plain size="mini" style="margin-right:4px;">{{ a.adjust_reason_label || adjReasonLabel(a.adjust_reason) }}</van-tag>
               <van-button size="mini" plain type="danger" @click="delAdjust(a)">删除回退</van-button>
             </div>
             <div class="item-meta">
@@ -226,13 +237,27 @@
         </div>
 
         <van-cell-group inset style="margin-top:10px;">
-          <van-field v-model="adjForm.quantity" label="调整数量" placeholder="如 +100 / -100，留空不调整" />
+          <van-field v-model="adjForm.quantity" label="调整数量" placeholder="如 +100 / -100，留空不调整" @update:model-value="onAdjQtyInput" />
           <van-field v-model="adjForm.avg_cost_adj" label="平均成本±" placeholder="如 +2 / -1，留空不调整" />
           <van-field v-model="adjForm.unit_cost_adj" label="成本单价±" placeholder="如 +2 / -1，留空不调整" />
           <van-field v-model="adjForm.date" label="日期" type="date" />
+          <van-field label="调整原因">
+            <template #input>
+              <div class="chip-row">
+                <button type="button" class="chip-btn" :class="{ active: adjForm.adjust_reason === 'real_loss' }" @click="adjForm.adjust_reason = 'real_loss'; adjReasonTouched = true">真实损耗/报废</button>
+                <button type="button" class="chip-btn" :class="{ active: adjForm.adjust_reason === 'book_correction' }" @click="adjForm.adjust_reason = 'book_correction'; adjReasonTouched = true">账务纠错/漏入库</button>
+              </div>
+            </template>
+          </van-field>
           <OperatorField v-model="adjForm.operator" />
-          <van-field v-model="adjForm.remark" label="原因" placeholder="如：盘点差异 / 损耗" />
+          <AttachmentField v-model="adjForm.remark" placeholder="如：盘点差异 / 损耗 / 漏录采购" />
         </van-cell-group>
+        <div v-if="adjForm.adjust_reason === 'book_correction'" class="alert ok">
+          账务纠错/漏入库：不会计入月度损益结转，并屏蔽漏入库告警。
+        </div>
+        <div v-else class="alert warn">
+          真实损耗/报废：将计入「管理账中心 → 月度盘点损益结转」。
+        </div>
         <div class="muted" style="padding:8px 4px;">
           数量/均价/成本单价均为「相对当前值」调整，必须以 + 或 - 开头；均留空则不产生任何变更。
         </div>
@@ -261,7 +286,9 @@ import { showToast, showConfirmDialog } from 'vant'
 import api from '../api'
 import ProductPicker from '../components/ProductPicker.vue'
 import OperatorField from '../components/OperatorField.vue'
-import { fmtMoney, fmtNum, fmtSign, fmtStock, num, unitFactor, defaultUnit, moveTypeLabel, todayStr } from '../utils/format'
+import AttachmentField from '../components/AttachmentField.vue'
+import { fmtMoney, fmtNum, fmtSign, fmtStock, num, unitFactor, defaultUnit, moveTypeLabel, todayStr, shrink } from '../utils/format'
+import { splitSearchKeywords, prodCatsOf, searchHit } from '../utils/search'
 import { userName, ensureUserName } from '../utils/user'
 
 const route = useRoute()
@@ -278,10 +305,12 @@ const refreshing = ref(false)
 const PRODUCTS = ref([])
 const STOCK = ref([])
 const kw = ref('')
+const catFilter = ref('')
 const sortDir = ref('desc')
 const onlyLow = ref(false)
 
 const adjList = ref([])
+const adjKw = ref('')
 const adjFilter = reactive({ product_id: '', from: '', to: '' })
 const mvList = ref([])
 const mvFilter = reactive({ product_id: '', from: '', to: '', keyword: '', mergeOut: true })
@@ -312,21 +341,34 @@ const adjShow = ref(false)
 const adjSaving = ref(false)
 const adjPicked = ref(null)
 const adjPickedName = ref('')
-const adjForm = reactive({ quantity: '', avg_cost_adj: '', unit_cost_adj: '', date: todayStr(), operator: '', remark: '' })
+const adjForm = reactive({ quantity: '', avg_cost_adj: '', unit_cost_adj: '', date: todayStr(), operator: '', remark: '', adjust_reason: 'real_loss' })
+const adjReasonTouched = ref(false)
 
+const stockCats = computed(() => shrink(STOCK.value.map((p) => p.category)))
 const totalValue = computed(() => STOCK.value.reduce((s, p) => s + num(p.stock_value), 0))
 const filtered = computed(() => {
-  const s = (kw.value || '').trim().toLowerCase()
+  const kws = splitSearchKeywords(kw.value)
   let list = STOCK.value.filter((p) =>
-    (!s || (p.name || '').toLowerCase().includes(s) || (p.category || '').toLowerCase().includes(s)) &&
+    searchHit(`${p.name || ''} ${p.category || ''}`, kws, prodCatsOf(p, STOCK.value)) &&
+    (!catFilter.value || p.category === catFilter.value) &&
     (!onlyLow.value || num(p.stock) <= 1e-6)
   )
   const dir = sortDir.value === 'asc' ? 1 : -1
   return list.sort((a, b) => (stockInUnit(a) - stockInUnit(b)) * dir)
 })
+const filteredAdj = computed(() => {
+  const kws = splitSearchKeywords(adjKw.value)
+  return adjList.value.filter((a) =>
+    searchHit(`${a.product_name || ''} ${a.adjust_reason_label || ''} ${a.remark || ''} ${a.operator || ''}`, kws, prodCatsOf(a, PRODUCTS.value))
+  )
+})
 
 const stockInUnit = (p) => num(p.stock) / unitFactor(p, defaultUnit(p))
 const costOf = (p) => num(p.avg_cost) * unitFactor(p, defaultUnit(p))
+const curCostOf = (p) => num(p.current_cost) * unitFactor(p, defaultUnit(p))
+const curCostLabel = (s) => ({ fifo: 'FIFO', latest: '最近', ref: '参考', none: '无' }[s] || s || '')
+const adjReasonLabel = (r) => ({ real_loss: '真实损耗', book_correction: '账务纠错', fresh_daily: '鲜货日清' }[r] || '历史未分类')
+const adjReasonTag = (r) => ({ real_loss: 'danger', book_correction: 'primary', fresh_daily: 'success' }[r] || 'default')
 
 /* ---------- 总览 ---------- */
 async function loadStock() {
@@ -374,6 +416,8 @@ async function openAdjust(pid = 0) {
   adjForm.date = todayStr()
   adjForm.operator = await ensureUserName()   // 操作员固定为当前登录账号
   adjForm.remark = ''
+  adjForm.adjust_reason = 'real_loss'
+  adjReasonTouched.value = false
   const p = pid ? PRODUCTS.value.find((x) => x.id === +pid) : null
   adjPicked.value = p || null
   adjPickedName.value = p ? p.name : ''
@@ -440,6 +484,13 @@ const adjAfterUcText = computed(() => {
   return `${fmtMoney(Math.max(now + parseFloat(raw), 0))}/${du}`
 })
 
+function onAdjQtyInput(val) {
+  if (adjReasonTouched.value) return
+  const s = String(val || '').trim()
+  if (s.startsWith('+')) adjForm.adjust_reason = 'book_correction'
+  else if (s.startsWith('-')) adjForm.adjust_reason = 'real_loss'
+}
+
 async function submitAdjust() {
   const p = adjPicked.value
   if (!p) { showToast('请选择商品'); return }
@@ -460,6 +511,7 @@ async function submitAdjust() {
       date: adjForm.date,
       operator: adjForm.operator || userName.value,
       remark: adjForm.remark,
+      adjust_reason: adjForm.adjust_reason || 'real_loss',
     })
     adjShow.value = false
     showToast(r && r.message ? r.message : (raw || araw || uraw ? '调整成功' : '未做调整'))
@@ -601,7 +653,7 @@ onActivated(() => { if (tab.value === 'overview') loadStock() })
 }
 
 /* ---------- 库存流水：图表 / 分页 ---------- */
-.mv-merged { background: #fafcff; }
+.mv-merged { background: var(--m-primary-light); }
 .mv-group { margin-bottom: 12px; }
 .mv-group:last-child { margin-bottom: 0; }
 .mv-unit { font-size: 12px; color: var(--m-text-sec); margin-bottom: 4px; }

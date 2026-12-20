@@ -11,7 +11,7 @@
       <van-icon name="cross" size="18" @click="emit('update:show', false)" />
     </div>
 
-    <van-search v-model="kw" placeholder="搜索商品名称 / 分类" />
+    <van-search v-model="kw" placeholder="搜索名称 / 编码 / #分类（；隔开多词）" />
 
     <van-tabs v-if="typeTabs" v-model:active="ptype" shrink>
       <van-tab title="全部" name="" />
@@ -42,6 +42,8 @@
           <div class="muted">
             {{ p.category || '—' }} · 单位 {{ p.default_unit || p.base_unit || '—' }}
             <template v-if="noteStock"> · 库存 {{ stockText(p) }}</template>
+            <template v-if="costHint(p)"> · {{ costHint(p) }}</template>
+            <template v-if="p.warehouse_party"> · {{ p.warehouse_party }}</template>
             <template v-if="p.stock_product_name"> · 扣库存：{{ p.stock_product_name }}×{{ p.multiplier }}</template>
           </div>
         </div>
@@ -54,7 +56,8 @@
 
 <script setup>
 import { ref, computed } from 'vue'
-import { fmtNum, defaultUnit, unitFactor, shrink } from '../utils/format'
+import { fmtNum, fmtMoney, defaultUnit, unitFactor, shrink, refCostPrimary, num } from '../utils/format'
+import { splitSearchKeywords, prodCatsOf, prodSearchHay, searchHit } from '../utils/search'
 
 const props = defineProps({
   show: { type: Boolean, default: false },
@@ -71,13 +74,24 @@ const pcat = ref('')
 
 const cats = computed(() => shrink(props.products.map((p) => p.category)))
 const filtered = computed(() => {
-  const s = (kw.value || '').trim().toLowerCase()
+  const kws = splitSearchKeywords(kw.value)
   return props.products.filter((p) =>
-    (!s || (p.name || '').toLowerCase().includes(s) || (p.category || '').toLowerCase().includes(s)) &&
+    searchHit(prodSearchHay(p), kws, prodCatsOf(p, props.products)) &&
     (!ptype.value || p.product_type === ptype.value) &&
     (!pcat.value || p.category === pcat.value)
   )
 })
+
+function costHint(p) {
+  if (!p) return ''
+  const du = defaultUnit(p)
+  const f = unitFactor(p, du)
+  if (p.category === '人工' && num(p.unit_cost) > 0) return `人工 ${fmtMoney(num(p.unit_cost) * f)}/${du}`
+  if (num(p.last_in_price) > 0) return `上次 ${fmtMoney(p.last_in_price)}/${p.last_in_unit || du}`
+  const c = refCostPrimary(p)
+  if (c > 0) return `参考 ${fmtMoney(c * f)}/${du}`
+  return ''
+}
 
 function stockText(p) {
   const du = defaultUnit(p)
@@ -96,11 +110,11 @@ function onPick(p) {
 .pk-cats { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 16px; max-height: 76px; overflow-y: auto; }
 .pk-cats .van-tag { cursor: pointer; }
 .pk-list { height: calc(100% - 160px); overflow-y: auto; padding: 0 4px 24px; }
-.pk-item { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid #f5f5f5; }
-.pk-item:active { background: #f5f6f7; }
+.pk-item { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--m-border-light); }
+.pk-item:active { background: var(--m-bg-soft); }
 .pk-info { min-width: 0; }
-.pk-name { font-weight: 600; font-size: 14px; margin-bottom: 2px; word-break: break-all; }
-.pk-badge { display: inline-block; font-size: 10px; font-weight: 500; padding: 1px 5px; border-radius: 4px; vertical-align: 1px; }
-.pk-badge.is-stock { background: #e8f3ff; color: #1989fa; }
-.pk-badge.is-order { background: #fff3e8; color: #ff8f1f; }
+.pk-name { font-weight: 600; font-size: 14px; margin-bottom: 2px; word-break: break-all; color: var(--m-text); }
+.pk-badge { display: inline-block; font-size: 10px; font-weight: 500; padding: 1px 5px; border-radius: 4px; vertical-align: 1px; margin-right: 4px; }
+.pk-badge.is-stock { background: var(--m-primary-light); color: var(--m-primary); }
+.pk-badge.is-order { background: var(--m-amber-light); color: var(--m-amber); }
 </style>

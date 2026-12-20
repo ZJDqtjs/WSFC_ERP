@@ -27,11 +27,15 @@ function onUnauthorized() {
 
 async function readError(res, fallback = '请求失败') {
   let msg = fallback
+  let detail = null
   try {
     const j = await res.json()
-    if (j && j.detail) msg = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail)
+    if (j && j.detail) {
+      detail = j.detail
+      msg = typeof j.detail === 'string' ? j.detail : (j.detail.message || JSON.stringify(j.detail))
+    }
   } catch (e) {}
-  return msg
+  return { msg, detail }
 }
 
 /** JSON 请求：api('/api/products', 'GET' | 'POST' | 'PUT' | 'DELETE', body) */
@@ -43,7 +47,13 @@ async function api(path, method = 'GET', body) {
   }
   const res = await fetch(apiPath(path), opt)
   if (res.status === 401) { onUnauthorized(); throw new Error('未登录') }
-  if (!res.ok) throw new Error(await readError(res))
+  if (!res.ok) {
+    const { msg, detail } = await readError(res)
+    const err = new Error(msg)
+    err.status = res.status
+    err.detail = detail
+    throw err
+  }
   if (res.status === 204) return {}
   return res.json()
 }
@@ -64,7 +74,7 @@ export async function login(username, privateKey) {
     const fallback = res.status === 400
       ? '私钥文件无法解析，请确认为 Ed25519 私钥'
       : '用户名或私钥不匹配'
-    throw new Error(await readError(res, fallback))
+    throw new Error((await readError(res, fallback)).msg)
   }
   return res.json()
 }
@@ -79,7 +89,7 @@ export async function upload(path, file, fields = {}, method = 'POST') {
   })
   const res = await fetch(apiPath(path), { method, body: fd })
   if (res.status === 401) { onUnauthorized(); throw new Error('未登录') }
-  if (!res.ok) throw new Error(await readError(res))
+  if (!res.ok) throw new Error((await readError(res)).msg)
   return res.json()
 }
 
@@ -87,12 +97,47 @@ export async function upload(path, file, fields = {}, method = 'POST') {
 export async function downloadFile(path, filename) {
   const res = await fetch(apiPath(path))
   if (res.status === 401) { onUnauthorized(); throw new Error('未登录') }
-  if (!res.ok) throw new Error(await readError(res, '下载失败'))
+  if (!res.ok) throw new Error((await readError(res, '下载失败')).msg)
   const blob = await res.blob()
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
   a.download = filename || path.split('/').pop() || 'download'
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+/** multipart/form-data 多文件上传（fields 中每个值直接 append；files 逐个以 'files' 字段附加）。 */
+export async function uploadMulti(path, files, fields = {}, method = 'POST') {
+  const fd = new FormData()
+  ;(Array.from(files || [])).forEach((f) => {
+    if (f) fd.append('files', f)
+  })
+  Object.entries(fields || {}).forEach(([k, v]) => {
+    if (v !== undefined && v !== null) fd.append(k, v)
+  })
+  const res = await fetch(apiPath(path), { method, body: fd })
+  if (res.status === 401) { onUnauthorized(); throw new Error('未登录') }
+  if (!res.ok) throw new Error((await readError(res)).msg)
+  return res.json()
+}
+
+/** POST JSON 并下载后端返回的二进制文件流（导出 Excel 等）。 */
+export async function postDownload(path, body, filename) {
+  const res = await fetch(apiPath(path), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  })
+  if (res.status === 401) { onUnauthorized(); throw new Error('未登录') }
+  if (!res.ok) throw new Error((await readError(res, '导出失败')).msg)
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename || 'export.xlsx'
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
@@ -119,14 +164,14 @@ export function downloadJson(obj, filename) {
  * @param onStage 阶段提示回调（如「正在调用大模型识别…」）
  * 返回最终 result；formData 传 FormData 则按 multipart 上传。
  */
-export async function aiStream(path, body, onDelta, formData, signal, onThink, onStage) {
+export async function aiStream(path, body, onDelta, formData, signal, onThink, onStage, onMemory, onImageUrl) {
   const opt = { method: 'POST' }
   if (signal) opt.signal = signal
   if (formData) opt.body = formData
   else { opt.headers = { 'Content-Type': 'application/json' }; opt.body = JSON.stringify(body) }
   const res = await fetch(apiPath(path), opt)
   if (res.status === 401) { onUnauthorized(); throw new Error('未登录') }
-  if (!res.ok) throw new Error(await readError(res))
+  if (!res.ok) throw new Error((await readError(res)).msg)
   const reader = res.body.getReader()
   const decoder = new TextDecoder('utf-8')
   let buf = '', result = null
@@ -145,6 +190,8 @@ export async function aiStream(path, body, onDelta, formData, signal, onThink, o
       try { obj = JSON.parse(data) } catch (e) { continue }
       if (obj.think) onThink && onThink(obj.think)
       else if (obj.stage) onStage && onStage(obj.stage)
+      else if (obj.memory) onMemory && onMemory(obj.memory)
+      else if (obj.image_url) onImageUrl && onImageUrl(obj.image_url)
       else if (obj.delta) onDelta && onDelta(obj.delta)
       // 本地快速识别（quick）优先于大模型精修（llm）覆盖
       else if (obj.result) { if (!result || obj.source === 'quick') result = obj.result }
