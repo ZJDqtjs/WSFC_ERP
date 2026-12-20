@@ -66,24 +66,24 @@ AD_ACCOUNT_WH_FILE = DATA_DIR / "ad_account_wh.json"
 
 
 def load_account_warehouses() -> dict[str, str]:
-    """读取店铺账号 → 分仓 key 对照表；文件缺失/格式不对时返回空表。
-
-    以 `_` 开头的键是说明性元数据（如 `_associations` 记录某店铺关联了哪几个仓），
-    不参与金额分摊，读取时跳过。
-    """
+    """读取店铺账号 → 分仓 key 对照表：优先读中央库 ad_account_configs，其次兼容旧文件 ad_account_wh.json。"""
+    out: dict[str, str] = {}
+    try:
+        from .ad_local import db_account_warehouses
+        out.update(db_account_warehouses())
+    except Exception:  # noqa: BLE001
+        pass
     try:
         data = json.loads(AD_ACCOUNT_WH_FILE.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001 - 未配置属正常情况
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    out: dict[str, str] = {}
-    for k, v in data.items():
-        key, wh = str(k or "").strip(), str(v or "").strip()
-        if not key or key.startswith("_"):
-            continue
-        if key and wh:
-            out[key] = wh
+        data = None
+    if isinstance(data, dict):
+        for k, v in data.items():
+            key, wh = str(k or "").strip(), str(v or "").strip()
+            if not key or key.startswith("_"):
+                continue
+            if key and wh and key not in out:
+                out[key] = wh
     return out
 
 
@@ -1040,7 +1040,12 @@ def _profit_month(month_start: date, month_end: date, refresh: bool) -> tuple[di
     if not refresh and hit and now - hit[0] < _PROFIT_TTL:
         return hit[1]["rows"], hit[1]["warnings"], hit[1]["meta"]
 
-    accounts = ["main", "b"]
+    try:
+        accounts = [str(a.get("key")) for a in _load_accounts(False) if a.get("key")]
+    except Exception:  # noqa: BLE001
+        accounts = []
+    if not accounts:
+        accounts = ["main", "b"]
     rows: dict[str, dict] = {}
     warnings: list[str] = []
     used_ranges: list[str] = []

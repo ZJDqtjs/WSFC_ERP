@@ -88,6 +88,14 @@ function openAdjust(pid = 0) {
       <div class="field" style="grid-column:1/-1;"><label>商品 *</label><select id="adjProduct" onchange="adjPreview()">${opts}</select></div>
       <div class="field" style="grid-column:1/-1;"><span class="muted">当前库存：<b id="adjNow">—</b></span>　→　<span class="muted">调整后：<b id="adjAfter" style="color:var(--primary)">—</b></span></div>
       <div class="field" style="grid-column:1/-1;"><label>调整数量 *（相对当前库存，必带 +/-）</label><input id="adjQty" oninput="adjPreview()" placeholder="如 +100 增加 / -100 减少；留空则不调整" style="width:100%;" /></div>
+      <div class="field" style="grid-column:1/-1;">
+        <label>调整性质（决定是否进入月度管理利润表）</label>
+        <select id="adjReason" onchange="this.dataset.userTouched='1';adjPreview()">
+          <option value="real_loss">真实损耗 / 腐烂报废 / 次品转出（盘亏计入月度损耗结转）</option>
+          <option value="book_correction">账务纠错 / 漏入库 / 期初校正（仅改库存，永不进利润表）</option>
+        </select>
+        <div id="adjReasonHint" class="muted" style="font-size:12px;margin-top:4px;"></div>
+      </div>
       <div class="field"><label>平均成本（相对现均价，必带 +/-）</label><input id="adjAvgCost" oninput="adjPreview()" placeholder="如 +2 / -1；留空则不调整" /></div>
       <div class="field"><label>成本单价（相对现参考成本，必带 +/-）</label><input id="adjUnitCost" oninput="adjPreview()" placeholder="如 +2 / -1；留空则不调整" /></div>
       <div class="field"><label>日期</label><input id="adjDate" type="date" value="${today()}" /></div>
@@ -123,9 +131,22 @@ function adjPreview() {
   const now = p.stock / f;
   nowEl.textContent = `${fmtNum(now)} ${unit}`;
   const raw = ($("adjQty")?.value || "").trim();
+  const rSel = $("adjReason"), rHint = $("adjReasonHint");
   if (!raw) afterEl.textContent = `${fmtNum(now)} ${unit}（不调整）`;
   else if (!/^[+-]\d+(\.\d+)?$/.test(raw)) afterEl.textContent = "⚠ 需以 + 或 - 开头，如 +100 / -100";
-  else afterEl.textContent = `${fmtNum(now + parseFloat(raw))} ${unit}`;
+  else {
+    const dv = parseFloat(raw);
+    afterEl.textContent = `${fmtNum(now + dv)} ${unit}`;
+    if (rSel && !rSel.dataset.userTouched) {
+      rSel.value = dv > 0 ? "book_correction" : "real_loss";
+    }
+    if (rHint) {
+      if (dv > 0) rHint.innerHTML = `<span style="color:#b45309;">提示：盘盈多为漏录采购入库，建议优先补录采购入库单；默认归入「账务纠错」不计入利润。</span>`;
+      else rHint.innerHTML = rSel && rSel.value === "book_correction"
+        ? `仅修正账面库存，不计入月度管理利润表。`
+        : `将作为真实库存损耗，可在月底与「残次品变现收入」自动对冲。`;
+    }
+  }
 
   const avg = (p.avg_cost || 0) * f;
   nowAvg.textContent = avg > 0 ? `${fmtMoney(avg)}/${unit}` : "—（无均价）";
@@ -161,6 +182,7 @@ async function submitAdjust() {
       unit: p.default_unit || p.base_unit,
       avg_cost_adj: araw,
       unit_cost_adj: uraw,
+      adjust_reason: ($("adjReason") && $("adjReason").value) || "",
       date: $("adjDate").value,
       operator: $("adjOperator").value,
       remark: remarkValue("adjRemark"),   // 纯文本 + 附件路径（图片/PDF），与其它单据备注同一格式
@@ -202,6 +224,7 @@ function renderAdjustments() {
   t.innerHTML = `<thead><tr>
     <th data-key="date">日期${sortArrow("adjRecordTable", "date")}</th>
     <th data-key="product_name">商品${sortArrow("adjRecordTable", "product_name")}</th>
+    <th data-key="adjust_reason">调整性质${sortArrow("adjRecordTable", "adjust_reason")}</th>
     <th data-key="quantity" class="num">库存变动${sortArrow("adjRecordTable", "quantity")}</th>
     <th data-key="avg_cost_delta" class="num">均价调整${sortArrow("adjRecordTable", "avg_cost_delta")}</th>
     <th data-key="unit_cost_delta" class="num">成本单价${sortArrow("adjRecordTable", "unit_cost_delta")}</th>
@@ -210,9 +233,17 @@ function renderAdjustments() {
     <th>操作</th></tr></thead><tbody>` +
     rows.map((r) => {
       const deltaHtml = (v, unit) => v ? (v > 0 ? "+" : "") + fmtNum(v) + "元/" + esc(unit) : "—";
+      const rBadge = (() => {
+        const k = r.adjust_reason || "";
+        if (k === "real_loss") return `<span class="badge out">真实损耗</span>`;
+        if (k === "book_correction") return `<span class="badge adjust">账务纠错</span>`;
+        if (k === "fresh_daily") return `<span class="badge income">鲜货日清</span>`;
+        return `<span class="muted" style="font-size:12px;">历史未分类</span>`;
+      })();
       return `<tr>
         <td class="mono">${esc(r.date)}<div class="muted" style="font-size:11px">${esc(r.created_at)}</div></td>
         <td><b>${esc(r.product_name)}</b></td>
+        <td>${rBadge}</td>
         <td class="num">${r.quantity ? (r.quantity > 0 ? "+" : "") + fmtNum(r.quantity) + " " + esc(r.unit) : "—"}</td>
         <td class="num mono" style="color:${r.avg_cost_delta ? (r.avg_cost_delta > 0 ? "var(--green)" : "var(--red)") : ""}">${deltaHtml(r.avg_cost_delta, r.unit)}</td>
         <td class="num mono" style="color:${r.unit_cost_delta ? (r.unit_cost_delta > 0 ? "var(--green)" : "var(--red)") : ""}">${deltaHtml(r.unit_cost_delta, r.unit)}</td>
@@ -3189,7 +3220,7 @@ function refreshEvaBadge() {
 let EVA_TAB = "all";
 let EVA_AI_LAST = "ai";                       // 回到「AI 识别」时停在上次的二级页
 const EVA_AI_TABS = ["ai", "in", "out", "st", "exp"];
-const EVA_TABS = ["all", "jst", "pop", "wx", ...EVA_AI_TABS];
+const EVA_TABS = ["all", "sys", "jst", "pop", "wx", ...EVA_AI_TABS];
 /** 任意入口跳转到待办中心的某一页（工作台 / 出库页 / 设置页 / 登录弹窗都走这里） */
 function goTodo(tab) { EVA_TAB = EVA_TABS.includes(tab) ? tab : "all"; goPage("eva"); }
 function evaTab(tab) {
@@ -3200,6 +3231,7 @@ function evaTab(tab) {
   document.querySelectorAll("#evaSubSeg .seg-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === EVA_TAB));
   const show = (id, on) => { const el = $(id); if (el) el.style.display = on ? "" : "none"; };
   show("evaPanelAll", group === "all");
+  show("evaPanelSys", group === "sys");
   show("evaAiWrap", group === "ai");
   show("evaPanelJst", group === "jst");
   show("evaPanelPop", group === "pop");
@@ -3208,6 +3240,7 @@ function evaTab(tab) {
     .forEach(([k, id]) => show(id, group === "ai" && k === EVA_TAB));
   if (EVA_TAB === "ai") evaRenderLive(); else { const c = $("evaLiveCard"); if (c) c.style.display = "none"; }
   if (group === "all") renderEvaOverview();
+  if (group === "sys") refreshSysTodos(true);
   if (group === "wx" && typeof wxOnTabOpen === "function") wxOnTabOpen();
 }
 function loadEva() {
@@ -3216,9 +3249,10 @@ function loadEva() {
   loadAiMemories(true);     // 「AI 记忆」（别名 / 装箱换算）
   renderJstPending();       // 聚水潭待办（内联渲染到 #jstPendingList）
   refreshPopPending();      // 京东 POP SKU 未匹配
+  refreshSysTodos();
   if (typeof refreshWxTodos === "function") refreshWxTodos();
 }
-function evaRefresh() { renderEva(); refreshEvaBadge(); aiQueueTick(); loadAiMemories(true); renderJstPending(); refreshPopPending(); if (typeof refreshWxTodos === "function") refreshWxTodos(true); }
+function evaRefresh() { renderEva(); refreshEvaBadge(); aiQueueTick(); loadAiMemories(true); renderJstPending(); refreshPopPending(); refreshSysTodos(true); if (typeof refreshWxTodos === "function") refreshWxTodos(true); }
 function evaRunQueue() {
   const waiting = AI_QUEUE.filter((j) => j.status === "waiting").length;
   toast(waiting ? `队列里还有 ${waiting} 项，继续识别…` : "队列已全部识别完");
@@ -3232,7 +3266,8 @@ function evaCounts() {
   const jst = (typeof JST_PENDING_N === "number" ? JST_PENDING_N : 0) || 0;
   const pop = (typeof POP_PENDING_N === "number" ? POP_PENDING_N : 0) || 0;
   const wx = (typeof WX_PENDING_N === "number" ? WX_PENDING_N : 0) || 0;
-  return { ai, jst, pop, wx, total: ai + jst + pop + wx };
+  const sys = (typeof SYS_TODO_PENDING_N === "number" ? SYS_TODO_PENDING_N : 0) || 0;
+  return { ai, jst, pop, wx, sys, total: ai + jst + pop + wx + sys };
 }
 /** 同步所有角标：侧边栏 / 顶部页签 / 出库页入口按钮；待办中心打开着就顺带刷新概览 */
 function evaSyncBadges() {
@@ -3240,6 +3275,7 @@ function evaSyncBadges() {
   const setBadge = (id, n) => { const el = $(id); if (!el) return; el.textContent = n ? String(n) : ""; el.style.display = n ? "" : "none"; };
   setBadge("evaNavBadge", c.total);
   setBadge("evaTabAll", c.total);
+  setBadge("evaTabSys", c.sys);
   setBadge("evaTabAi", c.ai);
   setBadge("evaTabJst", c.jst);
   setBadge("evaTabPop", c.pop);
@@ -3260,12 +3296,22 @@ function renderEvaOverview() {
        <div class="todo-card-top"><svg class="ic"><use href="#${ico}"/></svg><span>${title}</span></div>
        <div class="todo-card-n">${n}</div><div class="todo-card-sub">${sub}</div></button>`;
   box.innerHTML =
+    card("accent", "i-todo", "系统待办", c.sys, "财务核对 / 库存事项 / 手动待办", "sys") +
     card("warn", "i-ai", "AI 识别", c.ai, `待审核 ${aiDone} · 识别中/排队 ${aiRun} · 失败 ${aiErr}`, EVA_AI_LAST) +
     card("accent", "i-in", "微信群", c.wx, "包材送货 / 票据自动识别", "wx") +
     card("danger", "i-todo", "聚水潭", c.jst, "新商品没规则 / 要验证码", "jst") +
     card("warn", "i-todo", "京东 POP", c.pop, "SKU 未匹配", "pop");
 
   const rows = [];
+  (typeof SYS_TODO_PENDING_LIST !== "undefined" ? SYS_TODO_PENDING_LIST : []).forEach((t) => rows.push({
+    lv: t.priority === "high" ? 0.5 : 1.8,
+    tag: `系统·${t.category_label || "待办"}`,
+    cls: t.priority === "high" ? "danger" : "accent",
+    title: t.title || "系统待办",
+    meta: [t.warehouse_name, t.due_date ? `截止 ${t.due_date}` : "", t.created_at].filter(Boolean).join(" · "),
+    btn: t.link_page ? "去处理" : "查看",
+    act: t.link_page ? `evaTab('sys')` : `evaTab('sys')`,
+  }));
   (typeof WX_PENDING_LIST !== "undefined" ? WX_PENDING_LIST : []).forEach((t) => rows.push({
     lv: 1.5, tag: `微信·${t.warehouse_name || t.warehouse_key}`, cls: "accent",
     title: t.title || `${t.group_name} 包材入库待办`,
@@ -4158,4 +4204,172 @@ function removeRemarkAttachment(textareaId, index) {
   if (index >= 0 && index < list.length) list.splice(index, 1);
   renderRemarkAttachments(textareaId);
 }
+
+/* ==================== 系统与财务待办（中央库 /api/todos） ==================== */
+let SYS_TODO_PENDING_N = 0;
+let SYS_TODO_PENDING_LIST = [];
+let SYS_TODO_LIST = [];
+let SYS_TODO_STATUS = "pending";
+
+function sysTodoFilterStatus(st) {
+  SYS_TODO_STATUS = st || "pending";
+  document.querySelectorAll("#sysTodoStatusSeg .seg-item").forEach((b) => {
+    b.classList.toggle("active", b.dataset.status === SYS_TODO_STATUS);
+  });
+  refreshSysTodos(true);
+}
+
+async function refreshSysTodos(forceRender) {
+  try {
+    const cat = ($("sysTodoCatFilter") && $("sysTodoCatFilter").value) || "";
+    const qs = `?status=${encodeURIComponent(SYS_TODO_STATUS)}&category=${encodeURIComponent(cat)}&limit=100`;
+    const d = await api(`/api/todos${qs}`);
+    SYS_TODO_PENDING_N = Number(d.pending_count || 0);
+    SYS_TODO_LIST = Array.isArray(d.items) ? d.items : [];
+    if (SYS_TODO_STATUS === "pending" && !cat) {
+      SYS_TODO_PENDING_LIST = SYS_TODO_LIST.slice();
+    } else if (SYS_TODO_PENDING_N > 0) {
+      try {
+        const dp = await api("/api/todos?status=pending&limit=30");
+        SYS_TODO_PENDING_LIST = Array.isArray(dp.items) ? dp.items : [];
+      } catch (e) {}
+    } else {
+      SYS_TODO_PENDING_LIST = [];
+    }
+    evaSyncBadges();
+    const panel = $("evaPanelSys");
+    if (forceRender || (panel && panel.style.display !== "none")) {
+      renderSysTodos();
+    }
+  } catch (e) {
+    // 静默忽略未登录或网络抖动
+  }
+}
+
+function renderSysTodos() {
+  const box = $("evaSysList");
+  if (!box) return;
+  if (!SYS_TODO_LIST.length) {
+    box.innerHTML = `<div class="empty" style="padding:28px;">${SYS_TODO_STATUS === "pending" ? "当前没有待处理的系统待办 🎉（可点右上角「＋ 新建待办」随手记录）" : "暂无该状态下的待办记录"}</div>`;
+    return;
+  }
+  const prioCls = { high: "danger", normal: "accent", low: "" };
+  const prioTxt = { high: "高优先", normal: "普通", low: "低" };
+  box.innerHTML = SYS_TODO_LIST.map((t) => {
+    const detailHtml = t.detail
+      ? `<div class="muted" style="margin-top:6px;white-space:pre-wrap;line-height:1.55;font-size:13px;">${esc(t.detail)}</div>`
+      : "";
+    const metaParts = [
+      t.warehouse_name,
+      t.due_date ? `截止 ${t.due_date}` : "",
+      t.operator ? `创建人 ${t.operator}` : "",
+      t.created_at,
+      t.resolved_at ? `处理于 ${t.resolved_at}（${t.resolved_by || ""}）` : "",
+    ].filter(Boolean);
+    const jumpBtn = t.link_page
+      ? `<button class="btn sm secondary" onclick="goPage('${esc(t.link_page)}')">去处理 →</button>`
+      : "";
+    const actBtns = t.status === "pending"
+      ? `${jumpBtn}
+         <button class="btn sm green" onclick="sysTodoSetStatus(${t.id}, 'done')">✓ 完成</button>
+         <button class="btn sm secondary" onclick="openSysTodoModal(${t.id})">编辑</button>
+         <button class="btn sm ghost" onclick="sysTodoSetStatus(${t.id}, 'ignored')">忽略</button>`
+      : `<button class="btn sm secondary" onclick="sysTodoSetStatus(${t.id}, 'pending')">重开</button>
+         <button class="btn sm danger" onclick="sysTodoDelete(${t.id})">删除</button>`;
+    return `<div style="padding:12px 14px;border:1px solid var(--border);border-radius:10px;margin-bottom:10px;background:#fff;">
+      <div style="display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+        <span class="todo-tag ${prioCls[t.priority] || ""}">${esc(t.category_label)} · ${prioTxt[t.priority] || "普通"}</span>
+        <div style="flex:1;min-width:220px;">
+          <div style="font-weight:600;font-size:14px;">${esc(t.title)}</div>
+          <div class="muted" style="font-size:12px;margin-top:2px;">${esc(metaParts.join(" · "))}</div>
+          ${detailHtml}
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">${actBtns}</div>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function openSysTodoModal(editId) {
+  const t = editId ? SYS_TODO_LIST.find((x) => x.id === Number(editId)) : null;
+  const whOpts = [{ key: "hq", name: "公司总部" }, ...((typeof WX_WAREHOUSES !== "undefined" && WX_WAREHOUSES.length) ? WX_WAREHOUSES : [])];
+  openModal(`
+    <h3>${t ? "编辑系统待办" : "新建系统待办"} <button class="close" onclick="closeModal()">✕</button></h3>
+    <div class="form-grid">
+      <div class="field" style="grid-column:1/-1;"><label>标题 *</label><input id="stTitle" value="${esc(t ? t.title : "")}" placeholder="例：核对本月临时工资归类 / 补录某批入库单" /></div>
+      <div class="field"><label>分类</label>
+        <select id="stCategory">
+          <option value="finance" ${t && t.category === "finance" ? "selected" : ""}>财务核对</option>
+          <option value="stock" ${t && t.category === "stock" ? "selected" : ""}>库存盘点</option>
+          <option value="fresh" ${t && t.category === "fresh" ? "selected" : ""}>鲜货现采</option>
+          <option value="general" ${!t || t.category === "general" ? "selected" : ""}>日常待办</option>
+        </select>
+      </div>
+      <div class="field"><label>优先级</label>
+        <select id="stPriority">
+          <option value="high" ${t && t.priority === "high" ? "selected" : ""}>高优先</option>
+          <option value="normal" ${!t || t.priority === "normal" ? "selected" : ""}>普通</option>
+          <option value="low" ${t && t.priority === "low" ? "selected" : ""}>低</option>
+        </select>
+      </div>
+      <div class="field"><label>快捷跳转页</label>
+        <select id="stLinkPage">
+          <option value="" ${!t || !t.link_page ? "selected" : ""}>无跳转</option>
+          <option value="ledger" ${t && t.link_page === "ledger" ? "selected" : ""}>管理账中心</option>
+          <option value="fresh" ${t && t.link_page === "fresh" ? "selected" : ""}>鲜货现采</option>
+          <option value="stock" ${t && t.link_page === "stock" ? "selected" : ""}>库存管理</option>
+          <option value="inbound" ${t && t.link_page === "inbound" ? "selected" : ""}>入库管理</option>
+          <option value="report" ${t && t.link_page === "report" ? "selected" : ""}>经营报表</option>
+        </select>
+      </div>
+      <div class="field"><label>截止日期（选填）</label><input id="stDueDate" type="date" value="${esc(t ? t.due_date : "")}" /></div>
+      <div class="field" style="grid-column:1/-1;"><label>详细说明 / 核对线索</label><textarea id="stDetail" rows="4" placeholder="可粘贴涉及单号、金额、待确认问题等">${esc(t ? t.detail : "")}</textarea></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn secondary" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="saveSysTodo(${t ? t.id : 0})">保存</button>
+    </div>`);
+}
+
+async function saveSysTodo(editId) {
+  const title = ($("stTitle") && $("stTitle").value || "").trim();
+  if (!title) return toast("请填写待办标题");
+  const payload = {
+    title,
+    detail: ($("stDetail") && $("stDetail").value || "").trim(),
+    category: ($("stCategory") && $("stCategory").value) || "general",
+    priority: ($("stPriority") && $("stPriority").value) || "normal",
+    link_page: ($("stLinkPage") && $("stLinkPage").value) || "",
+    due_date: ($("stDueDate") && $("stDueDate").value) || "",
+  };
+  try {
+    if (editId) {
+      await api(`/api/todos/${editId}`, "PATCH", payload);
+      toast("待办已更新");
+    } else {
+      await api("/api/todos", "POST", payload);
+      toast("已新建待办");
+    }
+    closeModal();
+    refreshSysTodos(true);
+  } catch (e) { toast("保存失败：" + e.message); }
+}
+
+async function sysTodoSetStatus(id, status) {
+  try {
+    await api(`/api/todos/${id}`, "PATCH", { status });
+    toast(status === "done" ? "已标记完成" : status === "ignored" ? "已忽略" : "已重新打开");
+    refreshSysTodos(true);
+  } catch (e) { toast("操作失败：" + e.message); }
+}
+
+async function sysTodoDelete(id) {
+  if (!(await uiConfirm("确认永久删除这条系统待办？"))) return;
+  try {
+    await api(`/api/todos/${id}`, "DELETE");
+    toast("已删除");
+    refreshSysTodos(true);
+  } catch (e) { toast("删除失败：" + e.message); }
+}
+
 

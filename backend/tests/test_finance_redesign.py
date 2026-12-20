@@ -1,0 +1,561 @@
+"""Phase 1~4 轻量管理账、快递 SKU 回冲、本地广告与 AI 防重护栏综合单元测试。"""
+import io
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.database import Base
+from app.ledger_ai import normalize_and_guard_ledger_items, quick_rule_parse_ledger_text
+from app.models import (
+    AdAccountConfig,
+    AdDailySpend,
+    AdWalletSnapshot,
+    FinanceMonthAdjust,
+    LedgerEntry,
+    OtherExpense,
+    Outbound,
+    OutboundLine,
+    Product,
+    StockLossClosure,
+    StockMovement,
+    WarehouseIn,
+    WarehouseProduct,
+)
+from app.routers.ad_local import local_ad_spend_for_range, local_wallet_balances_as_of
+from app.routers.express_reconcile import (
+    _parse_express_table,
+    express_reconciliation_for_month,
+    reconcile_express_rows,
+)
+from app.routers.ledger import (
+    FinanceMonthAdjustIn,
+    LedgerEntryIn,
+    _classify_legacy_other_expense,
+    amortization_schedule,
+    amortized_amount_in_range,
+    create_ledger_entry_row,
+    get_finance_month_adjust,
+    save_finance_month_adjust,
+)
+from app.routers.report import compute_management_profit_statement
+
+
+def _make_memory_sessionmaker():
+    eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=eng)
+    return sessionmaker(bind=eng, autoflush=False, autocommit=False)
+
+
+class TestFinanceRedesign(unittest.TestCase):
+    def setUp(self):
+        self.central_maker = _make_memory_sessionmaker()
+        self.wh1_maker = _make_memory_sessionmaker()
+        self.wh2_maker = _make_memory_sessionmaker()
+        self.warehouses = [
+            {"key": "aosidi", "name": "一号干货仓"},
+            {"key": "wh01", "name": "二号蔬菜仓"},
+        ]
+
+    def _maker_for(self, key: str):
+        if key == "aosidi":
+            return self.central_maker
+        if key == "wh01":
+            return self.wh1_maker
+        return self.wh2_maker
+
+    def _patch_whs(self):
+        return (
+            patch("app.routers.ledger.get_warehouses", return_value=self.warehouses),
+            patch("app.routers.ledger.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
+            patch("app.routers.ledger.get_sessionmaker", side_effect=self._maker_for),
+            patch("app.routers.ledger.current_warehouse_name", side_effect=lambda k: {"aosidi": "一号干货仓", "wh01": "二号蔬菜仓"}.get(k, k)),
+            patch("app.routers.express_reconcile.get_warehouses", return_value=self.warehouses),
+            patch("app.routers.express_reconcile.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
+            patch("app.routers.express_reconcile.get_sessionmaker", side_effect=self._maker_for),
+            patch("app.routers.express_reconcile.current_warehouse_name", side_effect=lambda k: {"aosidi": "一号干货仓", "wh01": "二号蔬菜仓"}.get(k, k)),
+            patch("app.routers.report.get_warehouses", return_value=self.warehouses),
+            patch("app.routers.report.get_sessionmaker", side_effect=self._maker_for),
+            patch("app.routers.report.current_warehouse_name", side_effect=lambda k: {"aosidi": "一号干货仓", "wh01": "二号蔬菜仓"}.get(k, k)),
+            patch("app.ledger_ai.get_warehouses", return_value=self.warehouses),
+            patch("app.ledger_ai.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
+            patch("app.ledger_ai.current_warehouse_name", side_effect=lambda k: {"aosidi": "一号干货仓", "wh01": "二号蔬菜仓"}.get(k, k)),
+        )
+
+    # ---------------- Phase 1: 跨期摊销 & 历史数据智能分类 ----------------
+    def test_amortization_exact_sum_and_range(self):
+        sched = amortization_schedule(1000.0, "2026-09", "2026-11")
+        self.assertEqual(len(sched), 3)
+        self.assertEqual([r["amount"] for r in sched], [333.33, 333.33, 333.34])
+        self.assertAlmostEqual(sum(r["amount"] for r in sched), 1000.0, places=2)
+
+        e = LedgerEntry(
+            date="2026-09-15", direction="expense", nature="amortize",
+            category="房租", amount=1000.0, amort_start_month="2026-09", amort_end_month="2026-11",
+        )
+        self.assertEqual(amortized_amount_in_range(e, "2026-09-01", "2026-09-30"), 333.33)
+        self.assertEqual(amortized_amount_in_range(e, "2026-11-01", "2026-11-30"), 333.34)
+        self.assertEqual(amortized_amount_in_range(e, "2026-12-01", "2026-12-31"), 0.0)
+
+    def test_legacy_other_expense_classifier_real_cases(self):
+        # 1) 仓库房租 14150（6个月房租+1个月押金+水电费150）→ 精确拆成 3 条且总和=14150
+        oe_rent = OtherExpense(
+            id=1, date="2026-09-15", category="仓库房租", amount=14150.0,
+            remark="6个月房租+1个月押金+水电费150", pay_status="paid",
+        )
+        items = _classify_legacy_other_expense("aosidi", oe_rent)
+        self.assertEqual(len(items), 3)
+        self.assertAlmostEqual(sum(x["amount"] for x in items), 14150.0, places=2)
+        by_nat = {x["nature"]: x for x in items}
+        self.assertEqual(by_nat["amortize"]["amount"], 12000.0)
+        self.assertEqual(by_nat["amortize"]["amort_start_month"], "2026-09")
+        self.assertEqual(by_nat["amortize"]["amort_end_month"], "2027-02")
+        self.assertEqual(by_nat["asset_transfer"]["amount"], 2000.0)
+        self.assertEqual(by_nat["period_expense"]["amount"], 150.0)
+
+        # 2) 广告费充值 → asset_transfer (hq)
+        oe_ad = OtherExpense(id=2, date="2026-11-27", category="广告费充值", amount=20000.0, remark="")
+        ad_items = _classify_legacy_other_expense("wh01", oe_ad)
+        self.assertEqual(ad_items[0]["nature"], "asset_transfer")
+        self.assertEqual(ad_items[0]["warehouse_key"], "hq")
+
+        # 3) 9月快递费 88000 → express_settle (hq, 2026-09)
+        oe_exp = OtherExpense(id=3, date="2026-09-30", category="9月快递费", amount=88000.0, remark="")
+        exp_items = _classify_legacy_other_expense("wh01", oe_exp)
+        self.assertEqual(exp_items[0]["nature"], "express_settle")
+        self.assertEqual(exp_items[0]["settle_month"], "2026-09")
+        self.assertEqual(exp_items[0]["warehouse_key"], "hq")
+
+        # 4) 源头直发工资 → labor_settle (wh01)
+        oe_lab = OtherExpense(id=4, date="2026-10-31", category="源头直发工资", amount=6500.0, remark="")
+        lab_items = _classify_legacy_other_expense("wh01", oe_lab)
+        self.assertEqual(lab_items[0]["nature"], "labor_settle")
+        self.assertEqual(lab_items[0]["warehouse_key"], "wh01")
+
+        # 5) 历史负数收入（次品土豆 -1000）→ defect_recovery（正数 income，免重量单价）
+        oe_def = OtherExpense(id=5, date="2026-10-28", category="土豆", amount=-1000.0, remark="")
+        def_items = _classify_legacy_other_expense("wh01", oe_def)
+        self.assertEqual(def_items[0]["nature"], "defect_recovery")
+        self.assertEqual(def_items[0]["direction"], "income")
+        self.assertEqual(def_items[0]["amount"], 1000.0)
+        self.assertEqual(def_items[0]["ref_product_name"], "土豆")
+
+        # 6) 跨月仓库房租（10.21到12月20日）→ amortize
+        oe_nf = OtherExpense(id=6, date="2026-10-31", category="仓库房租", amount=6000.0, remark="10.21到12月20日仓库房租")
+        nf_items = _classify_legacy_other_expense("wh01", oe_nf)
+        self.assertEqual(nf_items[0]["nature"], "amortize")
+        self.assertEqual(nf_items[0]["amort_start_month"], "2026-11")
+        self.assertEqual(nf_items[0]["amort_end_month"], "2026-12")
+
+    # ---------------- Phase 2 + 3 + 1 联动：快递 SKU 回冲 + 人工调差 + 盘点结转 + 本地广告 + 利润表 ----------------
+    def test_end_to_end_profit_statement_no_double_counting(self):
+        # 在 wh01 造出库单（含商品成本、自动快递 ¥3.6、自动打包人工 ¥2.0）及盘点损耗 ¥2000
+        with self.wh1_maker() as wh1:
+            p_sale = Product(
+                code="1008899", name="牛奶芋头5斤", category="蔬菜", product_type="order",
+                base_unit="单", default_unit="单", conversions={"单": 1},
+            )
+            p_exp = Product(
+                code="", name="快递费(自动)", category="快递", product_type="stock",
+                base_unit="单", default_unit="单", conversions={"单": 1},
+            )
+            p_lab = Product(
+                code="", name="牛奶芋头打包", category="人工", product_type="stock",
+                base_unit="单", default_unit="单", conversions={"单": 1},
+            )
+            wh1.add_all([p_sale, p_exp, p_lab])
+            wh1.flush()
+
+            ob = Outbound(
+                code="CK2026-10-10-001", date="2026-10-10", customer="示例自营店",
+                remark="聚水潭导入 单1000001 京东快递JDVA00000000001",
+                total_amount=100.0, total_cogs=55.6, total_fee=0.0, pay_status="paid",
+            )
+            wh1.add(ob)
+            wh1.flush()
+            wh1.add_all([
+                OutboundLine(
+                    outbound_id=ob.id, product_id=p_sale.id, line_type="sale",
+                    unit="单", quantity=1, quantity_base=1, unit_price=100.0, amount=100.0, cogs=50.0,
+                ),
+                OutboundLine(
+                    outbound_id=ob.id, product_id=p_exp.id, line_type="pack",
+                    unit="单", quantity=1, quantity_base=1, cogs=3.6,
+                ),
+                OutboundLine(
+                    outbound_id=ob.id, product_id=p_lab.id, line_type="pack",
+                    unit="单", quantity=1, quantity_base=1, cogs=2.0, is_labor=True,
+                ),
+            ])
+            # 盘点盘亏 2000 元
+            wh1.add(StockMovement(
+                product_id=p_sale.id, move_type="adjust", ref_type="manual",
+                quantity_base=-200, amount=2000.0, date="2026-10-31", remark="月底盘亏",
+            ))
+            wh1.commit()
+
+        # 构造京东快递月结账单 CSV（运单号命中 + 一条未匹配保价费）
+        csv_bytes = (
+            "运单号,SKU,商品名称,实付运费\n"
+            "JDVA00000000001,1008899,示例蔬菜5斤,5.00\n"
+            "JDVA99999999999,,退件拦截费,10.00\n"
+        ).encode("utf-8")
+        parsed_rows = _parse_express_table("jd_202610.csv", csv_bytes)
+        self.assertEqual(len(parsed_rows), 2)
+
+        patches = self._patch_whs()
+        for p in patches:
+            p.start()
+        try:
+            with self.central_maker() as cdb:
+                # 1) 导入京东快递月结账单回冲：总实付 15.0，系统预估 3.6 → 净调差 +11.4
+                batch = reconcile_express_rows(cdb, "2026-10", "京东快递", "jd_202610.csv", parsed_rows, "admin")
+                self.assertEqual(batch["total_actual"], 15.0)
+                self.assertEqual(batch["matched_actual"], 5.0)
+                self.assertEqual(batch["unmatched_actual"], 10.0)
+                self.assertEqual(batch["system_estimated"], 3.6)
+                self.assertEqual(batch["diff_amount"], 11.4)
+
+                # 2) 中央台账写入：
+                #    - 打包工资实发 3.0（系统预估 2.0 → 调差 +1.0，不重复扣 3.0！）
+                #    - 残次品变现收入 400.0（与盘亏 2000 对冲 → 净损耗 -1600）
+                #    - 广告费充值 20000.0（资产划转，绝不扣利润！）
+                #    - 总部期间费用 100.0 + 跨期房租 6000（6个月：2026-10~2027-03，本月摊 1000.0）
+                for payload in (
+                    LedgerEntryIn(date="2026-10-31", nature="labor_settle", category="打包工资", amount=3.0, scope_type="warehouse", warehouse_key="wh01", settle_month="2026-10"),
+                    LedgerEntryIn(date="2026-10-28", nature="defect_recovery", category="残次品变现", amount=400.0, scope_type="warehouse", warehouse_key="wh01", ref_product_name="牛奶芋头"),
+                    LedgerEntryIn(date="2026-10-15", nature="asset_transfer", category="广告费充值", amount=20000.0, scope_type="hq", warehouse_key="hq"),
+                    LedgerEntryIn(date="2026-10-20", nature="period_expense", category="财务代理费", amount=100.0, scope_type="hq", warehouse_key="hq"),
+                    LedgerEntryIn(date="2026-10-01", nature="amortize", category="仓库房租", amount=6000.0, scope_type="warehouse", warehouse_key="wh01", amort_start_month="2026-10", amort_end_month="2027-03"),
+                ):
+                    create_ledger_entry_row(cdb, payload, "boss")
+
+                # 3) 盘点损益结转（净亏 2000）
+                cdb.add(StockLossClosure(month="2026-10", warehouse_key="wh01", gain_value=0.0, loss_value=2000.0, net_loss=2000.0, status="closed"))
+
+                # 4) 本地广告日表（京准通 12.0 + 线下推广 8.0 = 20.0）
+                cdb.add_all([
+                    AdAccountConfig(account_key="main", label="主店", platform="jd", warehouse_key="wh01"),
+                    AdDailySpend(date="2026-10-10", account_key="main", account_label="主店", channel="jzt", warehouse_key="wh01", spend=12.0),
+                    AdDailySpend(date="2026-10-12", account_key="offline", account_label="线下推广", channel="offline", warehouse_key="hq", spend=8.0),
+                    AdWalletSnapshot(date="2026-10-31", account_key="main", account_label="主店", warehouse_key="wh01", balance=19988.0),
+                ])
+                cdb.commit()
+
+                # 校验本地广告聚合 & 余额快照
+                ad_sum = local_ad_spend_for_range(cdb, "2026-10-01", "2026-10-31")
+                self.assertEqual(ad_sum["total"], 20.0)
+                wbal = local_wallet_balances_as_of(cdb, "2026-10-31")
+                self.assertEqual(wbal["total_balance"], 19988.0)
+
+                # 校验全公司合并月度管理利润表：
+                # 收入 100 - 成本 55.6 = 预估毛利 44.4
+                # 估实调差：人工差 +1.0，快递差 +11.4 → 调整后毛利 = 44.4 - 1.0 - 11.4 = 32.0
+                # 库存净损耗：残次品 +400 - 盘亏 2000 = -1600.0
+                # 广告消耗：-20.0（20000 充值绝不扣减！）
+                # 期间费用：-100.0（总部），本月摊销：-1000.0（6000/6）
+                # 真实净利 = 32.0 - 1600.0 - 20.0 - 100.0 - 1000.0 = -2688.0
+                stmt = compute_management_profit_statement(
+                    cdb, None, "all", "2026-10-01", "2026-10-31", include_ads=True, mode="reconciled"
+                )
+                self.assertEqual(stmt["mode"], "reconciled")
+                self.assertEqual(stmt["operating"]["gross_profit_estimated"], 44.4)
+                self.assertEqual(stmt["reconciliations"]["labor_diff"], 1.0)
+                self.assertEqual(stmt["reconciliations"]["express_diff"], 11.4)
+                self.assertEqual(stmt["reconciliations"]["gross_profit_adjusted"], 32.0)
+                self.assertEqual(stmt["inventory_loss"]["stock_net_impact"], -1600.0)
+                self.assertEqual(stmt["ads"]["spend_total"], 20.0)
+                self.assertEqual(stmt["expenses"]["period_total"], 100.0)
+                self.assertEqual(stmt["expenses"]["amortized_total"], 1000.0)
+                self.assertEqual(stmt["excluded_memo"]["asset_transfer_total"], 20000.0)
+                self.assertEqual(stmt["net_profit"], -2688.0)
+        finally:
+            for p in patches:
+                p.stop()
+
+    # ---------------- Phase 4: AI 随手记防重护栏与金额守恒 ----------------
+    def test_ai_ledger_guardrails_and_conservation(self):
+        patches = self._patch_whs()
+        for p in patches:
+            p.start()
+        try:
+            with self.central_maker() as cdb:
+                # 场景 A：LLM 错把广告费充值、9月快递费标成 period_expense → 确定性护栏强纠偏
+                res = normalize_and_guard_ledger_items(
+                    [
+                        {"date": "2026-10-15", "nature": "period_expense", "category": "广告费充值", "amount": 20000.0},
+                        {"date": "2026-09-30", "nature": "period_expense", "category": "9月快递费", "amount": 88000.0},
+                        {"date": "2026-10-28", "direction": "income", "nature": "defect_recovery", "category": "残次品变现", "amount": 1000.0, "ref_product_name": "示例土豆"},
+                    ],
+                    default_wh_key="wh01",
+                    central_db=cdb,
+                )
+                self.assertEqual(res["items"][0]["nature"], "asset_transfer")
+                self.assertEqual(res["items"][0]["warehouse_key"], "hq")
+                self.assertEqual(res["items"][1]["nature"], "express_settle")
+                self.assertEqual(res["items"][1]["settle_month"], "2026-09")
+                self.assertEqual(res["items"][2]["nature"], "defect_recovery")
+                self.assertEqual(res["items"][2]["direction"], "income")
+
+                # 场景 B：规则引擎直接解析复合房租+押金+水电，且金额守恒
+                raw = quick_rule_parse_ledger_text("今天付了仓库房租14150元，含6个月房租+1个月押金+水电费150", "2026-09-15", "aosidi")
+                guarded = normalize_and_guard_ledger_items(raw, source_text="今天付了仓库房租14150元，含6个月房租+1个月押金+水电费150", expected_total=14150.0, central_db=cdb)
+                self.assertTrue(guarded["amount_balanced"])
+                self.assertEqual(len(guarded["items"]), 3)
+                self.assertAlmostEqual(guarded["total_amount"], 14150.0, places=2)
+
+                # 场景 C：拆单总金额不等于原始总金额 → 触发红牌金额守恒预警
+                bad = normalize_and_guard_ledger_items(
+                    [{"date": "2026-10-01", "nature": "period_expense", "category": "水电费", "amount": 100.0}],
+                    expected_total=500.0,
+                    central_db=cdb,
+                )
+                self.assertFalse(bad["amount_balanced"])
+                self.assertEqual(bad["items"][0]["confidence"], "red")
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_jd_multi_bill_coexistence_and_purchase_no_match(self):
+        """验证同月多份京东物流账单（收派+入仓冷链TC+TC仓储）按结算单号并存、幂等重导及采购单号100%回冲。"""
+        with self.wh1_maker() as wh1:
+            wp = WarehouseProduct(name="脱皮玉米粒", sku="100112233", purchase_price=20.0, freight=1.0)
+            wh1.add(wp)
+            wh1.flush()
+            wh1.add(WarehouseIn(
+                code="RC2026-11-01-001", product_id=wp.id, product_name="脱皮玉米粒",
+                purchase_no="160000000000001", quantity=100, amount=2000.0,
+                freight=1.0, freight_total=100.0, freight_source="actual", date="2026-11-01", pay_status="paid",
+            ))
+            wh1.commit()
+
+        patches = self._patch_whs()
+        for p in patches:
+            p.start()
+        try:
+            with self.central_maker() as cdb:
+                # 1) 入仓冷链TC账单（同一采购单3行子费用：装卸+保价+转运费 = 100.0，与入仓 freight_total=100.0 刚好差额 0！）
+                b1 = reconcile_express_rows(
+                    cdb, "2026-11", "京东物流", "冷链TC.xlsx",
+                    [
+                        {"purchase_no": "160000000000001", "waybill_no": "JDV000000000001", "fee_type": "冷链TC装卸费", "actual_fee": 2.5},
+                        {"purchase_no": "160000000000001", "waybill_no": "JDV000000000001", "fee_type": "冷链TC保价", "actual_fee": 15.0},
+                        {"purchase_no": "160000000000001", "waybill_no": "JDV000000000001", "fee_type": "冷链TC转运费", "actual_fee": 82.5},
+                    ],
+                    "admin", bill_no="BR_TC_001", bill_type="transfer", subject_name="运输转运费-冷链TC",
+                )
+                self.assertEqual(b1["match_rate"], 100.0)
+                self.assertEqual(b1["total_actual"], 100.0)
+                self.assertEqual(b1["system_estimated"], 100.0)
+                self.assertEqual(b1["diff_amount"], 0.0)
+                cdb.commit()
+
+                # 2) 同月再导入仓储服务费账单（不同 bill_no → 并存不覆盖！）
+                b2 = reconcile_express_rows(
+                    cdb, "2026-11", "京东物流", "仓储费.xlsx",
+                    [{"sku_code": "100112233", "product_name": "脱皮玉米粒", "fee_type": "TC集货仓存储费", "actual_fee": 221.82}],
+                    "admin", bill_no="BR_ST_002", bill_type="storage", subject_name="仓储服务费-通用",
+                )
+                self.assertEqual(b2["total_actual"], 221.82)
+                self.assertEqual(b2["diff_amount"], 221.82)
+                cdb.commit()
+
+                # 3) 重导同 bill_no 的仓储账单 → 幂等覆盖，仍保持 2 份 active 账单
+                reconcile_express_rows(
+                    cdb, "2026-11", "京东物流", "仓储费.xlsx",
+                    [{"sku_code": "100112233", "product_name": "脱皮玉米粒", "fee_type": "TC集货仓存储费", "actual_fee": 221.82}],
+                    "admin", bill_no="BR_ST_002", bill_type="storage", subject_name="仓储服务费-通用",
+                )
+                cdb.commit()
+
+                ms = express_reconciliation_for_month(cdb, "2026-11")
+                self.assertEqual(ms["batch_count"], 2)
+                self.assertEqual(ms["actual_express"], 321.82)
+                self.assertEqual(ms["system_estimated"], 100.0)
+                self.assertEqual(ms["diff_amount"], 221.82)
+        finally:
+            for p in patches:
+                p.stop()
+
+    # ---------------- Decoupled Finance (Option ①) Tests ----------------
+    def test_decoupled_profit_statement_end_to_end(self):
+        # 在 wh01 造出库单（收入 1000，故意设很高的假 FIFO/BOM 成本 800）+ 盘点亏损 5000，
+        # 验证默认 mode="decoupled" 完全不受库存/FIFO/盘点结转干扰。
+        with self.wh1_maker() as wh1:
+            p_sale = Product(
+                code="2001001", name="示例蔬菜礼盒", category="蔬菜", product_type="order",
+                base_unit="单", default_unit="单", conversions={"单": 1},
+            )
+            p_exp = Product(
+                code="", name="快递费(自动)", category="快递", product_type="stock",
+                base_unit="单", default_unit="单", conversions={"单": 1},
+            )
+            p_lab = Product(
+                code="", name="礼盒打包", category="人工", product_type="stock",
+                base_unit="单", default_unit="单", conversions={"单": 1},
+            )
+            p_mat = Product(
+                code="", name="邮政6号箱", category="包材", product_type="stock",
+                base_unit="个", default_unit="个", conversions={"个": 1},
+            )
+            wh1.add_all([p_sale, p_exp, p_lab, p_mat])
+            wh1.flush()
+
+            ob = Outbound(
+                code="CK2026-10-15-001", date="2026-10-15", customer="测试店",
+                remark="JDVA20000000001",
+                total_amount=1000.0, total_cogs=800.0, total_fee=0.0, pay_status="paid",
+            )
+            wh1.add(ob)
+            wh1.flush()
+            wh1.add_all([
+                OutboundLine(outbound_id=ob.id, product_id=p_sale.id, line_type="sale", unit="单", quantity=10, quantity_base=10, unit_price=100.0, amount=1000.0, cogs=650.0),
+                OutboundLine(outbound_id=ob.id, product_id=p_mat.id, line_type="pack", unit="个", quantity=10, quantity_base=10, cogs=50.0),
+                OutboundLine(outbound_id=ob.id, product_id=p_exp.id, line_type="pack", unit="单", quantity=10, quantity_base=10, cogs=60.0),
+                OutboundLine(outbound_id=ob.id, product_id=p_lab.id, line_type="pack", unit="单", quantity=10, quantity_base=10, cogs=40.0, is_labor=True),
+            ])
+            wh1.commit()
+
+        patches = self._patch_whs()
+        for p in patches:
+            p.start()
+        try:
+            class _User:
+                name = "boss"
+
+            with self.central_maker() as cdb:
+                # 1) 录入 2026-10 台账：货款 300 + 包材 40 = 340；分仓工资 50 + 总部工资 25 = 75；
+                #    残次变现 +80；期间费用 30；待摊房租 600(6个月 -> 本月摊 100)；
+                #    广告充值 10000（asset_transfer 不进利润）；同月 express_settle 999（有京东账单时必须自动跳过防重！）
+                for payload in (
+                    LedgerEntryIn(date="2026-10-05", nature="goods_purchase", category="采货货款", amount=300.0, scope_type="warehouse", warehouse_key="wh01"),
+                    LedgerEntryIn(date="2026-10-08", nature="goods_purchase", category="包材采购", amount=40.0, scope_type="warehouse", warehouse_key="wh01"),
+                    LedgerEntryIn(date="2026-10-28", nature="labor_settle", category="打包月结工资", amount=50.0, scope_type="warehouse", warehouse_key="wh01", settle_month="2026-10"),
+                    LedgerEntryIn(date="2026-10-28", nature="labor_settle", category="总部/运营工资", amount=25.0, scope_type="hq", warehouse_key="hq", settle_month="2026-10"),
+                    LedgerEntryIn(date="2026-10-25", nature="defect_recovery", category="残次品变现", amount=80.0, scope_type="warehouse", warehouse_key="wh01", ref_product_name="土豆"),
+                    LedgerEntryIn(date="2026-10-20", nature="period_expense", category="财务代理费", amount=30.0, scope_type="hq", warehouse_key="hq"),
+                    LedgerEntryIn(date="2026-10-01", nature="amortize", category="仓库房租", amount=600.0, scope_type="warehouse", warehouse_key="wh01", amort_start_month="2026-10", amort_end_month="2027-03"),
+                    LedgerEntryIn(date="2026-10-12", nature="asset_transfer", category="广告费充值", amount=10000.0, scope_type="hq", warehouse_key="hq"),
+                    LedgerEntryIn(date="2026-10-30", nature="express_settle", category="京东快递月结", amount=999.0, scope_type="hq", warehouse_key="hq", settle_month="2026-10"),
+                    # 2026-11 没有京东账单，验证回退到 ledger express_settle
+                    LedgerEntryIn(date="2026-11-30", nature="express_settle", category="京东快递月结", amount=120.0, scope_type="hq", warehouse_key="hq", settle_month="2026-11"),
+                ):
+                    create_ledger_entry_row(cdb, payload, "boss")
+
+                # 故意写入一条 2026-10 盘点损益结转 5000，验证解耦模式下绝不扣减！
+                cdb.add(StockLossClosure(month="2026-10", warehouse_key="wh01", gain_value=0.0, loss_value=5000.0, net_loss=5000.0, status="closed"))
+                # 本地广告消耗 45
+                cdb.add(AdDailySpend(date="2026-10-15", account_key="main", account_label="主店", channel="jzt", warehouse_key="wh01", spend=45.0))
+                cdb.commit()
+                # 导入 2026-10 京东账单（实付合计 70.0，覆盖同月 express_settle 999.0）
+                reconcile_express_rows(
+                    cdb, "2026-10", "京东快递", "jd_oct.csv",
+                    [{"waybill_no": "JDVA20000000001", "sku_code": "2001001", "product_name": "示例蔬菜礼盒", "actual_fee": 70.0}],
+                    "admin", bill_no="BR_OCT_001", bill_type="delivery", subject_name="收派服务费",
+                )
+                cdb.commit()
+
+                # 可选月度存货人工估调：保存 +60.0，并校验 GET/upsert
+                saved_adj = save_finance_month_adjust(
+                    FinanceMonthAdjustIn(month="2026-10", warehouse_key="all", amount=60.0, remark="月底囤纸箱"),
+                    db=cdb, user=_User(),
+                )
+                self.assertEqual(saved_adj["amount"], 60.0)
+                got_adj = get_finance_month_adjust(month="2026-10", warehouse_key="all", db=cdb, user=_User())
+                self.assertEqual(got_adj["remark"], "月底囤纸箱")
+
+                # 校验默认 mode="decoupled"：
+                # 1000(收入) + 80(残次) - 340(货款包材) - 70(京东账单，跳过999!) - 75(分仓50+总部25)
+                # - 45(广告) - 30(期间) - 100(待摊) + 60(存货估调) = 480.0
+                stmt = compute_management_profit_statement(cdb, None, "all", "2026-10-01", "2026-10-31", include_ads=True)
+                self.assertEqual(stmt["mode"], "decoupled")
+                fin = stmt["finance"]
+                self.assertEqual(fin["goods_purchase_total"], 340.0)
+                self.assertEqual(fin["logistics_source"], "express_bill")
+                self.assertEqual(fin["logistics_actual"], 70.0)
+                self.assertEqual(len(fin["logistics_overlap_memo"]), 1)
+                self.assertEqual(fin["logistics_overlap_memo"][0]["skipped_ledger_amount"], 999.0)
+                self.assertEqual(fin["labor_actual"], 75.0)
+                self.assertEqual(fin["inventory_adjust"], 60.0)
+                self.assertEqual(fin["net_profit"], 480.0)
+                self.assertEqual(stmt["net_profit"], 480.0)
+                self.assertEqual(stmt["excluded_memo"]["asset_transfer_total"], 10000.0)
+
+                # 双轨镜像核对恒等式
+                cmp = stmt["comparison"]
+                self.assertAlmostEqual(
+                    cmp["gap_vs_operating"],
+                    round(cmp["goods_gap"] + cmp["logistics_gap"] + cmp["labor_gap"] + cmp["other_pack_cogs"], 2),
+                    places=2,
+                )
+
+                # 校验 2026-11（无京东账单）自动回退到台账 express_settle=120.0
+                stmt_nov = compute_management_profit_statement(cdb, None, "all", "2026-11-01", "2026-11-30", include_ads=True)
+                self.assertEqual(stmt_nov["finance"]["logistics_source"], "ledger_settle")
+                self.assertEqual(stmt_nov["finance"]["logistics_actual"], 120.0)
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_ai_and_migration_goods_purchase(self):
+        patches = self._patch_whs()
+        for p in patches:
+            p.start()
+        try:
+            with self.central_maker() as cdb:
+                # 1) 规则解析 + 护栏识别采货货款 & 包材采购
+                raw = quick_rule_parse_ledger_text("给菜农转了3万采货货款，顺便付了纸箱包材款4800元", "2026-10-18", "wh01")
+                guarded = normalize_and_guard_ledger_items(raw, source_text="给菜农转了3万采货货款，顺便付了纸箱包材款4800元", central_db=cdb)
+                self.assertEqual(len(guarded["items"]), 2)
+                self.assertEqual(guarded["items"][0]["nature"], "goods_purchase")
+                self.assertEqual(guarded["items"][0]["amount"], 30000.0)
+                self.assertEqual(guarded["items"][1]["nature"], "goods_purchase")
+                self.assertEqual(guarded["items"][1]["amount"], 4800.0)
+
+                # 2) 总部工资不再标红拦截
+                hq_lab = normalize_and_guard_ledger_items(
+                    [{"date": "2026-10-28", "nature": "labor_settle", "category": "总部运营工资", "amount": 6000.0, "warehouse_key": "hq"}],
+                    default_wh_key="hq",
+                    central_db=cdb,
+                )
+                self.assertEqual(hq_lab["items"][0]["nature"], "labor_settle")
+                self.assertEqual(hq_lab["items"][0]["warehouse_key"], "hq")
+                self.assertNotEqual(hq_lab["items"][0]["confidence"], "red")
+
+                # 3) 当月已导京东账单时，AI 录入 express_settle 提示防重
+                reconcile_express_rows(
+                    cdb, "2026-10", "京东快递", "jd_warn.csv",
+                    [{"sku_code": "100999", "product_name": "测试", "actual_fee": 500.0}],
+                    "admin", bill_no="BR_WARN_001", bill_type="delivery", subject_name="收派服务费",
+                )
+                cdb.commit()
+                ov_exp = normalize_and_guard_ledger_items(
+                    [{"date": "2026-10-30", "nature": "period_expense", "category": "10月京东快递费", "amount": 5000.0}],
+                    default_wh_key="hq",
+                    central_db=cdb,
+                )
+                self.assertEqual(ov_exp["items"][0]["nature"], "express_settle")
+                self.assertTrue(any("已导入京东物流账单" in w for w in ov_exp["items"][0]["warnings"]))
+
+                # 4) 历史迁移分类：包材/货款 → goods_purchase，废纸箱收入仍保持 defect_recovery
+                m1 = _classify_legacy_other_expense("wh01", OtherExpense(id=10, date="2026-10-10", category="新鲜百合包材", amount=1200.0, remark=""))
+                self.assertEqual(m1[0]["nature"], "goods_purchase")
+                m2 = _classify_legacy_other_expense("wh01", OtherExpense(id=11, date="2026-10-11", category="菜农货款", amount=8500.0, remark=""))
+                self.assertEqual(m2[0]["nature"], "goods_purchase")
+                m3 = _classify_legacy_other_expense("wh01", OtherExpense(id=12, date="2026-10-12", category="废纸箱", amount=-155.0, remark=""))
+                self.assertEqual(m3[0]["nature"], "defect_recovery")
+        finally:
+            for p in patches:
+                p.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3051,3 +3051,487 @@ def delete_finance(fid: int, db: Session = Depends(get_db), user: User = Depends
     db.delete(f)
     db.commit()
     return {"ok": True}
+
+
+# ---------------- 新版：公司级 & 分仓级月度管理利润表（轻量管理账口径） ----------------
+
+def _months_in_range(date_from: str, date_to: str) -> list[str]:
+    from .ledger import month_list
+
+    if not date_from or not date_to:
+        return []
+    return month_list(date_from[:7], date_to[:7])
+
+
+def compute_management_profit_statement(
+    central_db: Session,
+    wh_db: Session | None,
+    wh_key: str,
+    date_from: str,
+    date_to: str,
+    include_ads: bool = True,
+    mode: str = "decoupled",
+) -> dict:
+    """双轨月度/区间管理利润表：
+    - mode='decoupled'（默认）：财务净利与库存表彻底解耦（仅认实付货款/包材/代发、实付物流、实发人工、广告实际消耗、期间+摊销、残次变现、可选存货人工估调），零双算、不依赖入库与盘点；
+    - mode='reconciled'（兼容旧版）：基于库存 FIFO/BOM 成本叠加人工/快递估实调差与盘点损益结转。
+    无论选择哪种口径，均同时返回 operating（运营单品轨）、finance（财务解耦轨）与 comparison（双轨交叉核对）。
+    """
+    from ..models import ExpressBillBatch, ExpressBillItem, FinanceMonthAdjust, LedgerEntry, StockLossClosure
+    from .ad_local import local_ad_spend_for_range
+    from .express_reconcile import express_reconciliation_for_month
+    from .ledger import (
+        HQ_KEY,
+        amortized_amount_in_range,
+        labor_reconciliation_for_month,
+    )
+
+    eff_mode = "reconciled" if mode == "reconciled" else "decoupled"
+    is_all = wh_key == ALL_WH
+    months = _months_in_range(date_from, date_to)
+
+    # 1) 业务毛利层（Track A 运营单品轨）：固定 exclude_other=True（彻底隔离旧 other_expenses）
+    if is_all:
+        base = _summary_all(date_from, date_to, exclude_other=True)
+    else:
+        sess = wh_db or get_sessionmaker(wh_key)()
+        try:
+            base = _summary_of(sess, date_from, date_to, wh_key, exclude_other=True)
+        finally:
+            if wh_db is None:
+                sess.close()
+
+    revenue = round(float(base.get("revenue") or 0.0), 2)
+    cogs = round(float(base.get("cogs") or 0.0), 2)
+    goods_cogs = round(float(base.get("goods_cogs") or 0.0), 2)
+    brush_cost = round(float(base.get("brush_cost") or 0.0), 2)
+    packs = base.get("pack_costs") or {}
+    est_labor_cogs = round(float(packs.get("人工打包费") or 0.0), 2)
+    est_material_cogs = round(float(packs.get("包材耗材") or 0.0), 2)
+    est_express_cogs = round(
+        float(packs.get("快递运费") or 0.0) + float(base.get("warehouse_in_freight") or 0.0), 2
+    )
+    gross_estimated = round(revenue - cogs - brush_cost, 2)
+
+    # 2) 中央轻量管理账读取（只含已付款 paid）
+    all_ledger = list(
+        central_db.execute(
+            select(LedgerEntry).where(func.coalesce(LedgerEntry.pay_status, "paid") != "unpaid")
+        ).scalars()
+    )
+
+    def _scope_match(e: LedgerEntry) -> bool:
+        if is_all:
+            return True
+        return e.warehouse_key == wh_key
+
+    goods_purchase_total = 0.0
+    goods_purchase_by_cat: dict[str, float] = {}
+    goods_purchase_items: list[dict] = []
+    labor_actual_decoupled = 0.0
+    labor_items: list[dict] = []
+    period_by_cat: dict[str, float] = {}
+    period_hq = 0.0
+    period_wh = 0.0
+    period_items: list[dict] = []
+    amort_total = 0.0
+    amort_items: list[dict] = []
+    defect_income = 0.0
+    defect_items: list[dict] = []
+    asset_memo_total = 0.0
+    asset_memo_by_cat: dict[str, float] = {}
+
+    for e in all_ledger:
+        if not _scope_match(e):
+            continue
+        amt = round(float(e.amount or 0.0), 2)
+        in_date = (not date_from or e.date >= date_from) and (not date_to or e.date <= date_to)
+        eff_month = (e.settle_month or (e.date or "")[:7]).strip()
+        in_months = (eff_month in months) if months else in_date
+
+        if e.nature == "goods_purchase" and in_date:
+            goods_purchase_total = round(goods_purchase_total + amt, 2)
+            goods_purchase_by_cat[e.category] = round(goods_purchase_by_cat.get(e.category, 0.0) + amt, 2)
+            goods_purchase_items.append({
+                "id": e.id, "date": e.date, "category": e.category, "amount": amt,
+                "warehouse_key": e.warehouse_key,
+                "warehouse_name": "公司总部" if e.warehouse_key == HQ_KEY else current_warehouse_name(e.warehouse_key),
+                "counterparty": e.counterparty or "",
+                "remark": e.remark or "",
+            })
+        elif e.nature == "labor_settle" and in_months:
+            labor_actual_decoupled = round(labor_actual_decoupled + amt, 2)
+            labor_items.append({
+                "id": e.id, "date": e.date, "settle_month": eff_month, "category": e.category, "amount": amt,
+                "warehouse_key": e.warehouse_key,
+                "warehouse_name": "公司总部" if e.warehouse_key == HQ_KEY else current_warehouse_name(e.warehouse_key),
+                "remark": e.remark or "",
+            })
+        elif e.nature == "period_expense" and in_date:
+            period_by_cat[e.category] = round(period_by_cat.get(e.category, 0.0) + amt, 2)
+            if e.warehouse_key == HQ_KEY:
+                period_hq = round(period_hq + amt, 2)
+            else:
+                period_wh = round(period_wh + amt, 2)
+            period_items.append({
+                "id": e.id, "date": e.date, "category": e.category, "amount": amt,
+                "warehouse_key": e.warehouse_key,
+                "warehouse_name": "公司总部" if e.warehouse_key == HQ_KEY else current_warehouse_name(e.warehouse_key),
+                "remark": e.remark or "",
+            })
+        elif e.nature == "amortize":
+            share = amortized_amount_in_range(e, date_from, date_to)
+            if share > 0:
+                amort_total = round(amort_total + share, 2)
+                amort_items.append({
+                    "id": e.id, "date": e.date, "category": e.category,
+                    "original_amount": amt, "month_share": share,
+                    "amort_range": f"{e.amort_start_month}~{e.amort_end_month}",
+                    "warehouse_key": e.warehouse_key,
+                    "warehouse_name": "公司总部" if e.warehouse_key == HQ_KEY else current_warehouse_name(e.warehouse_key),
+                    "remark": e.remark or "",
+                })
+        elif e.nature == "defect_recovery" and in_date:
+            defect_income = round(defect_income + amt, 2)
+            defect_items.append({
+                "id": e.id, "date": e.date, "category": e.category, "amount": amt,
+                "ref_product_name": e.ref_product_name or "",
+                "warehouse_key": e.warehouse_key,
+                "warehouse_name": "公司总部" if e.warehouse_key == HQ_KEY else current_warehouse_name(e.warehouse_key),
+                "remark": e.remark or "",
+            })
+        elif e.nature == "asset_transfer" and in_date:
+            asset_memo_total = round(asset_memo_total + amt, 2)
+            asset_memo_by_cat[e.category] = round(asset_memo_by_cat.get(e.category, 0.0) + amt, 2)
+
+    period_total = round(period_hq + period_wh, 2)
+
+    # 3) 打包人工估实调差（兼容旧版 reconciled 口径，按分仓 × 月份）
+    target_whs = [w["key"] for w in get_warehouses()] if is_all else [wh_key]
+    labor_details: list[dict] = []
+    labor_diff_total = 0.0
+    labor_actual_total = 0.0
+    for ym in months:
+        for wk in target_whs:
+            rec = labor_reconciliation_for_month(central_db, wk, ym)
+            if rec["has_settlement"]:
+                labor_details.append(rec)
+                labor_diff_total = round(labor_diff_total + rec["diff_amount"], 2)
+                labor_actual_total = round(labor_actual_total + rec["actual_labor"], 2)
+
+    # 4) 快递月结估实调差（旧口径） + 解耦实付物流（新口径：优先京东账单，无账单回退台账 express_settle，防重复）
+    express_details: list[dict] = []
+    express_diff_total = 0.0
+    express_actual_total = 0.0
+    logistics_actual_decoupled = 0.0
+    logistics_details: list[dict] = []
+    logistics_overlap_memo: list[dict] = []
+    logistics_sources: set[str] = set()
+
+    if is_all:
+        for ym in months:
+            erec = express_reconciliation_for_month(central_db, ym)
+            if erec["has_settlement"]:
+                express_details.append(erec)
+                express_diff_total = round(express_diff_total + erec["diff_amount"], 2)
+                express_actual_total = round(express_actual_total + erec["actual_express"], 2)
+
+            batches_m = list(
+                central_db.execute(
+                    select(ExpressBillBatch).where(
+                        ExpressBillBatch.settle_month == ym,
+                        ExpressBillBatch.status == "active",
+                    )
+                ).scalars()
+            )
+            exp_rows_m = [
+                e for e in all_ledger
+                if e.nature == "express_settle"
+                and (e.settle_month or (e.date or "")[:7]).strip() == ym
+            ]
+            if batches_m:
+                actual_m = round(sum(float(b.total_actual or 0.0) for b in batches_m), 2)
+                logistics_actual_decoupled = round(logistics_actual_decoupled + actual_m, 2)
+                logistics_details.append({
+                    "month": ym,
+                    "source": "express_bill",
+                    "actual": actual_m,
+                    "batch_count": len(batches_m),
+                })
+                logistics_sources.add("express_bill")
+                if exp_rows_m:
+                    skipped_amt = round(sum(float(e.amount or 0.0) for e in exp_rows_m), 2)
+                    logistics_overlap_memo.append({
+                        "month": ym,
+                        "skipped_ledger_amount": skipped_amt,
+                        "bill_amount": actual_m,
+                        "note": f"{ym} 已导入京东物流账单 ¥{actual_m:.2f}，台账同月快递实付 ¥{skipped_amt:.2f} 已自动跳过防重复扣减",
+                    })
+            elif exp_rows_m:
+                actual_m = round(sum(float(e.amount or 0.0) for e in exp_rows_m), 2)
+                logistics_actual_decoupled = round(logistics_actual_decoupled + actual_m, 2)
+                logistics_details.append({
+                    "month": ym,
+                    "source": "ledger_settle",
+                    "actual": actual_m,
+                    "entries_count": len(exp_rows_m),
+                })
+                logistics_sources.add("ledger_settle")
+            else:
+                logistics_details.append({
+                    "month": ym,
+                    "source": "unsettled",
+                    "actual": 0.0,
+                })
+    else:
+        # 单仓视角：汇总该月全部 active 账单中已精准归属到本仓的快递/转运实付
+        for ym in months:
+            b_ids = list(
+                central_db.execute(
+                    select(ExpressBillBatch.id)
+                    .where(ExpressBillBatch.settle_month == ym, ExpressBillBatch.status == "active")
+                ).scalars()
+            )
+            if not b_ids:
+                logistics_details.append({"month": ym, "source": "unsettled", "actual": 0.0})
+                continue
+            act_v, est_v, diff_v = central_db.execute(
+                select(
+                    func.coalesce(func.sum(ExpressBillItem.actual_fee), 0.0),
+                    func.coalesce(func.sum(ExpressBillItem.estimated_fee), 0.0),
+                    func.coalesce(func.sum(ExpressBillItem.diff_fee), 0.0),
+                ).where(
+                    ExpressBillItem.batch_id.in_(b_ids),
+                    ExpressBillItem.warehouse_key == wh_key,
+                )
+            ).one()
+            if float(act_v or 0.0) > 0:
+                act_m = round(float(act_v or 0.0), 2)
+                express_diff_total = round(express_diff_total + float(diff_v or 0.0), 2)
+                express_actual_total = round(express_actual_total + act_m, 2)
+                express_details.append({
+                    "month": ym, "source": "express_bill_wh", "batch_ids": b_ids,
+                    "has_settlement": True,
+                    "system_estimated": round(float(est_v or 0.0), 2),
+                    "actual_express": act_m,
+                    "diff_amount": round(float(diff_v or 0.0), 2),
+                })
+                logistics_actual_decoupled = round(logistics_actual_decoupled + act_m, 2)
+                logistics_details.append({"month": ym, "source": "express_bill_wh", "actual": act_m})
+                logistics_sources.add("express_bill_wh")
+            else:
+                logistics_details.append({"month": ym, "source": "unsettled", "actual": 0.0})
+
+    if "express_bill" in logistics_sources and "ledger_settle" in logistics_sources:
+        logistics_source = "mixed"
+    elif "express_bill" in logistics_sources:
+        logistics_source = "express_bill"
+    elif "express_bill_wh" in logistics_sources:
+        logistics_source = "express_bill_wh"
+    elif "ledger_settle" in logistics_sources:
+        logistics_source = "ledger_settle"
+    else:
+        logistics_source = "unsettled"
+
+    gross_adjusted = round(gross_estimated - labor_diff_total - express_diff_total, 2)
+
+    # 5) 盘点损益月度结转（仅旧版 reconciled 口径使用，解耦模式完全不强绑）
+    closure_q = select(StockLossClosure).where(StockLossClosure.status == "closed")
+    if months:
+        closure_q = closure_q.where(StockLossClosure.month.in_(months))
+    if not is_all:
+        closure_q = closure_q.where(StockLossClosure.warehouse_key == wh_key)
+    closures = list(central_db.execute(closure_q).scalars())
+    stock_loss_closed = round(sum(float(c.net_loss or 0.0) for c in closures), 2)
+    stock_net_impact = round(defect_income - stock_loss_closed, 2)
+
+    # 6) 广告实际消耗（本地 ad_daily_spends，不含充值）
+    ad_info = local_ad_spend_for_range(
+        central_db, date_from, date_to, "" if is_all else wh_key
+    ) if include_ads else {"has_data": False, "total": 0.0, "by_channel": {}, "by_account": []}
+    ad_spend_total = round(float(ad_info.get("total") or 0.0), 2)
+
+    # 7) 可选：月度存货人工估调（零库存表依赖）
+    adj_rows: list[FinanceMonthAdjust] = []
+    if months:
+        adj_wh = ALL_WH if is_all else wh_key
+        adj_rows = list(
+            central_db.execute(
+                select(FinanceMonthAdjust).where(
+                    FinanceMonthAdjust.month.in_(months),
+                    FinanceMonthAdjust.warehouse_key == adj_wh,
+                )
+            ).scalars()
+        )
+    inventory_adjust_total = round(sum(float(a.amount or 0.0) for a in adj_rows), 2)
+    inventory_adjust_remark = "；".join(a.remark.strip() for a in adj_rows if (a.remark or "").strip())
+
+    # 8) Track B（解耦财务实付净利）
+    finance_net_profit = round(
+        revenue
+        + defect_income
+        - goods_purchase_total
+        - logistics_actual_decoupled
+        - labor_actual_decoupled
+        - brush_cost
+        - ad_spend_total
+        - period_total
+        - amort_total
+        + inventory_adjust_total,
+        2,
+    )
+    finance_net_margin = round(finance_net_profit / revenue * 100, 2) if revenue else 0.0
+
+    finance_warnings: list[str] = []
+    if revenue > 0 and goods_purchase_total == 0:
+        finance_warnings.append("本期尚未录入货款/包材/代发实付，财务净利可能偏高（请通过 AI 随手记补录本月采购实付）")
+    if revenue > 0 and logistics_source == "unsettled":
+        finance_warnings.append(f"本期尚未导入京东物流账单或录入快递实付（运营估单快递参考 ¥{est_express_cogs:.2f}）")
+    if revenue > 0 and labor_actual_decoupled == 0 and est_labor_cogs > 0:
+        finance_warnings.append(f"本期尚未录入实发工资/人工（运营估单打包人工参考 ¥{est_labor_cogs:.2f}）")
+    for ov in logistics_overlap_memo:
+        finance_warnings.append(ov["note"])
+
+    # 9) 双轨交叉核对（运营单品预估参考净利 vs 财务实付净利润）
+    operating_ref_net = round(gross_estimated - ad_spend_total - period_total - amort_total, 2)
+    other_pack_cogs = round(cogs - goods_cogs - est_material_cogs - est_express_cogs - est_labor_cogs, 2)
+    goods_gap = round((goods_cogs + est_material_cogs) - (goods_purchase_total - defect_income - inventory_adjust_total), 2)
+    logistics_gap = round(est_express_cogs - logistics_actual_decoupled, 2)
+    labor_gap = round(est_labor_cogs - labor_actual_decoupled, 2)
+    gap_vs_operating = round(finance_net_profit - operating_ref_net, 2)
+
+    # 10) 旧口径兼容净利 & 当前生效净利
+    reconciled_net_profit = round(
+        gross_adjusted + stock_net_impact - ad_spend_total - period_total - amort_total, 2
+    )
+    final_net = reconciled_net_profit if eff_mode == "reconciled" else finance_net_profit
+
+    return {
+        "ok": True,
+        "mode": eff_mode,
+        "range": {"date_from": date_from, "date_to": date_to, "months": months},
+        "warehouse": {"key": wh_key, "name": "全公司合并（含总部）" if is_all else current_warehouse_name(wh_key)},
+        "is_all": is_all,
+        "finance": {
+            "revenue": revenue,
+            "defect_recovery": defect_income,
+            "defect_items": defect_items,
+            "goods_purchase_total": goods_purchase_total,
+            "goods_purchase_by_category": [
+                {"category": k, "amount": v}
+                for k, v in sorted(goods_purchase_by_cat.items(), key=lambda kv: -kv[1])
+            ],
+            "goods_purchase_items": goods_purchase_items,
+            "logistics_actual": logistics_actual_decoupled,
+            "logistics_source": logistics_source,
+            "logistics_details": logistics_details,
+            "logistics_overlap_memo": logistics_overlap_memo,
+            "labor_actual": labor_actual_decoupled,
+            "labor_items": labor_items,
+            "brush_cost": brush_cost,
+            "ad_spend": ad_spend_total,
+            "period_expense": period_total,
+            "amortized_expense": amort_total,
+            "inventory_adjust": inventory_adjust_total,
+            "inventory_adjust_remark": inventory_adjust_remark,
+            "net_profit": finance_net_profit,
+            "net_margin": finance_net_margin,
+            "warnings": finance_warnings,
+        },
+        "comparison": {
+            "operating_ref_net": operating_ref_net,
+            "finance_net_profit": finance_net_profit,
+            "gap_vs_operating": gap_vs_operating,
+            "goods_gap": goods_gap,
+            "logistics_gap": logistics_gap,
+            "labor_gap": labor_gap,
+            "other_pack_cogs": other_pack_cogs,
+        },
+        "operating": {
+            "revenue": revenue,
+            "cogs": cogs,
+            "goods_cogs": goods_cogs,
+            "material_cogs": est_material_cogs,
+            "estimated_express_cogs": est_express_cogs,
+            "estimated_labor_cogs": est_labor_cogs,
+            "brush_cost": brush_cost,
+            "gross_profit_estimated": gross_estimated,
+            "order_count": int(base.get("order_count") or 0),
+        },
+        "reconciliations": {
+            "labor_diff": labor_diff_total,
+            "labor_actual_settled": labor_actual_total,
+            "labor_details": labor_details,
+            "express_diff": express_diff_total,
+            "express_actual_settled": express_actual_total,
+            "express_details": express_details,
+            "gross_profit_adjusted": gross_adjusted,
+        },
+        "inventory_loss": {
+            "defect_recovery_income": defect_income,
+            "defect_items": defect_items,
+            "stock_loss_closed": stock_loss_closed,
+            "closures_count": len(closures),
+            "stock_net_impact": stock_net_impact,
+        },
+        "ads": {
+            "included": bool(include_ads),
+            "has_local_data": bool(ad_info.get("has_data")),
+            "spend_total": ad_spend_total,
+            "by_channel": ad_info.get("by_channel") or {},
+            "by_account": ad_info.get("by_account") or [],
+        },
+        "expenses": {
+            "period_total": period_total,
+            "period_hq": period_hq,
+            "period_wh": period_wh,
+            "period_by_category": [
+                {"category": k, "amount": v}
+                for k, v in sorted(period_by_cat.items(), key=lambda kv: -kv[1])
+            ],
+            "period_items": period_items,
+            "amortized_total": amort_total,
+            "amortized_items": amort_items,
+            "total_operating_expense": round(period_total + amort_total, 2),
+        },
+        "excluded_memo": {
+            "asset_transfer_total": asset_memo_total,
+            "by_category": [
+                {"category": k, "amount": v}
+                for k, v in sorted(asset_memo_by_cat.items(), key=lambda kv: -kv[1])
+            ],
+            "note": "押金、广告费充值、内部划转等资产项已自动排除，不扣减本期利润",
+        },
+        "reconciled_net_profit": reconciled_net_profit,
+        "net_profit": final_net,
+        "net_margin": round(final_net / revenue * 100, 2) if revenue else 0.0,
+    }
+
+
+@router.get("/report/profit-statement")
+def profit_statement(
+    month: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    wh: str = "",
+    include_ads: int = 1,
+    mode: str = "decoupled",
+    db: Session = Depends(get_db_wh),
+    user: User = Depends(get_current_user),
+):
+    """新版双轨管理账「月度/区间管理利润表」（默认 mode=decoupled 解耦财务净利，可选 reconciled 兼容旧口径）。"""
+    from datetime import date as _date
+    from ..database import DEFAULT_WAREHOUSE_KEY
+    from .ledger import MONTH_RE
+
+    if month and MONTH_RE.match(month):
+        d_from, d_to = f"{month}-01", f"{month}-31"
+    else:
+        today = _date.today()
+        d_from = (date_from or "").strip() or today.replace(day=1).isoformat()
+        d_to = (date_to or "").strip() or today.isoformat()
+    wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
+    with get_sessionmaker(DEFAULT_WAREHOUSE_KEY)() as central_db:
+        return compute_management_profit_statement(
+            central_db, None if wh_key == ALL_WH else db, wh_key, d_from, d_to, bool(include_ads), mode=mode
+        )

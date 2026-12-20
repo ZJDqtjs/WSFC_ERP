@@ -82,6 +82,7 @@
         <button class="nav-item" data-page="deduction"><span class="nav-ico"><svg class="ic"><use href="#i-coins"/></svg></span><span class="nav-label">扣点规则</span></button>
 
         <div class="nav-group">经营分析</div>
+        <button class="nav-item" data-page="ledger"><span class="nav-ico"><svg class="ic"><use href="#i-wallet"/></svg></span><span class="nav-label">管理账中心</span></button>
         <button class="nav-item" data-page="report"><span class="nav-ico"><svg class="ic"><use href="#i-chart"/></svg></span><span class="nav-label">财务报表</span></button>
         <button class="nav-item" data-page="adprofit"><span class="nav-ico"><svg class="ic"><use href="#i-megaphone"/></svg></span><span class="nav-label">广告利润</span></button>
         <button class="nav-item" data-page="otherexp"><span class="nav-ico"><svg class="ic"><use href="#i-wallet"/></svg></span><span class="nav-label">其他收支</span></button>
@@ -191,6 +192,7 @@
           <div class="page-subbar">
             <div class="seg eva-seg" id="evaSeg">
               <button class="seg-item active" data-group="all" onclick="evaTab('all')">全部待办<span class="badge" id="evaTabAll"></span></button>
+              <button class="seg-item" data-group="sys" onclick="evaTab('sys')">系统待办<span class="badge" id="evaTabSys"></span></button>
               <button class="seg-item" data-group="ai" onclick="evaTab(EVA_AI_LAST)">AI 识别<span class="badge" id="evaTabAi"></span></button>
               <button class="seg-item" data-group="jst" onclick="evaTab('jst')">聚水潭<span class="badge" id="evaTabJst"></span></button>
               <button class="seg-item" data-group="pop" onclick="evaTab('pop')">京东 POP<span class="badge" id="evaTabPop"></span></button>
@@ -208,6 +210,29 @@
               <div class="card-head"><h3><svg class="ic"><use href="#i-todo"/></svg> 需要你处理</h3><div class="grow"></div><span class="hint" id="evaAllHint"></span></div>
               <div id="evaAllList"></div>
             </div>
+          </div>
+
+          <!-- 系统待办：财务/库存核对项 + 手动记待办（跨分仓共享） -->
+          <div class="card eva-panel" id="evaPanelSys" style="display:none;">
+            <div class="card-head">
+              <h3><svg class="ic"><use href="#i-todo"/></svg> 系统与财务待办</h3>
+              <div class="grow"></div>
+              <select id="sysTodoCatFilter" onchange="refreshSysTodos(true)" style="width:120px;">
+                <option value="">全部分类</option>
+                <option value="finance">财务核对</option>
+                <option value="stock">库存盘点</option>
+                <option value="fresh">鲜货现采</option>
+                <option value="general">日常待办</option>
+              </select>
+              <div class="seg" id="sysTodoStatusSeg" style="margin:0;">
+                <button class="seg-item active" data-status="pending" onclick="sysTodoFilterStatus('pending')">待处理</button>
+                <button class="seg-item" data-status="done" onclick="sysTodoFilterStatus('done')">已完成</button>
+                <button class="seg-item" data-status="ignored" onclick="sysTodoFilterStatus('ignored')">已忽略</button>
+              </div>
+              <button class="btn sm primary" onclick="openSysTodoModal()">＋ 新建待办</button>
+              <button class="btn sm secondary" onclick="refreshSysTodos(true)"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
+            </div>
+            <div id="evaSysList"></div>
           </div>
 
           <!-- AI 识别：二级切换 队列 / 入库 / 出库 / 盘点 -->
@@ -782,6 +807,261 @@
         </section>
 
         <!-- ==================== 财务报表 ==================== -->
+        <section id="page-ledger" class="page">
+          <div class="lg-hero">
+            <div class="lg-hero-top">
+              <div class="lg-hero-title">
+                <div class="lg-hero-ico"><svg class="ic"><use href="#i-receipt"/></svg></div>
+                <div>
+                  <h2>管理账中心 <span class="lg-badge lg-b-hq">公司总部 + 全部分仓</span></h2>
+                  <div class="lg-hero-sub">财务与库存彻底解耦 · AI 随手记防重入账 · 双轨月度利润表 · 京东物流 SKU 回冲 · 本地广告日表</div>
+                </div>
+              </div>
+              <div class="lg-hero-actions">
+                <button class="btn secondary sm" onclick="lgSwitchTab('profit')"><svg class="ic"><use href="#i-chart"/></svg> 看本月利润</button>
+                <button class="btn sm" onclick="lgOpenEntryModal()"><svg class="ic"><use href="#i-plus"/></svg> 手工记一笔</button>
+              </div>
+            </div>
+            <div class="lg-tabs" id="lgTabSeg" role="tablist">
+              <button class="lg-tab active" data-tab="ai" onclick="lgSwitchTab('ai')"><svg class="ic"><use href="#i-ai"/></svg> AI 随手记</button>
+              <button class="lg-tab" data-tab="profit" onclick="lgSwitchTab('profit')"><svg class="ic"><use href="#i-chart"/></svg> 月度管理利润表</button>
+              <button class="lg-tab" data-tab="entries" onclick="lgSwitchTab('entries')"><svg class="ic"><use href="#i-list"/></svg> 公司台账明细</button>
+              <button class="lg-tab" data-tab="reconcile" onclick="lgSwitchTab('reconcile')"><svg class="ic"><use href="#i-truck"/></svg> 快递回冲 &amp; 盘点结转</button>
+              <button class="lg-tab" data-tab="ads" onclick="lgSwitchTab('ads')"><svg class="ic"><use href="#i-activity"/></svg> 本地广告</button>
+            </div>
+          </div>
+
+          <!-- Tab 1: AI 随手记 -->
+          <div class="lg-panel" data-panel="ai">
+            <div class="lg-ai-layout">
+              <div class="card">
+                <div class="card-head compact">
+                  <h3><svg class="ic"><use href="#i-ai"/></svg> 像发微信一样随手记账</h3>
+                  <span class="lg-badge lg-b-ok">自动拦截重复扣减 · 残次品免填重量</span>
+                </div>
+                <div class="lg-examples">
+                  <button class="lg-ex-btn" onclick="lgFillExample('给菜农转了3万采货货款，顺便付了蔬菜仓纸箱包材款4800元')">采货/包材实付</button>
+                  <button class="lg-ex-btn" onclick="lgFillExample('今天卖了残次土豆收了1000元')">残次品变现</button>
+                  <button class="lg-ex-btn" onclick="lgFillExample('今天付了仓库房租14150元，含6个月房租+1个月押金+水电费150')">房租+押金+水电拆单</button>
+                  <button class="lg-ex-btn" onclick="lgFillExample('发了蔬菜仓11月打包工资8000元')">实发工资/人工</button>
+                  <button class="lg-ex-btn" onclick="lgFillExample('给京准通充了2万广告费，顺便付了总部办公室电费150元')">广告充值+总部杂费</button>
+                </div>
+                <div class="lg-composer" id="lgAiComposer">
+                  <textarea id="lgAiInput" rows="3" placeholder="直接输入一笔或多笔款项与事由（支持 Ctrl+V 直接粘贴转账/收据截图，Ctrl+Enter 立即归类）…&#10;例如：今天卖了次品土豆收了1000，付了2个月仓库房租6000"></textarea>
+                  <div class="lg-composer-foot">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <input id="lgAiFile" type="file" accept="image/*" style="display:none;" onchange="lgOnAiFileChange()" />
+                      <button type="button" class="btn secondary sm" onclick="$('lgAiFile').click()"><svg class="ic"><use href="#i-camera"/></svg> 上传 / 粘贴截图</button>
+                      <div id="lgAiImgPreview"></div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px;">
+                      <span class="hint">Ctrl+Enter 提交</span>
+                      <button class="btn" id="lgAiParseBtn" onclick="lgAiParseText()"><svg class="ic"><use href="#i-ai"/></svg> AI 实时归类</button>
+                    </div>
+                  </div>
+                </div>
+                <div id="lgAiDraftBox">
+                  <div class="lg-empty" style="margin-top:14px;padding:28px 18px;">
+                    <div class="lg-empty-title">输入款项或粘贴转账截图，AI 自动归类并校验防重</div>
+                    <div class="lg-empty-sub">复合账单自动拆单（如房租待摊 + 押金不进利润 + 当期水电），确认前每一项都可随时微调</div>
+                  </div>
+                </div>
+              </div>
+
+              <div style="display:flex;flex-direction:column;gap:14px;">
+                <div class="card" style="margin-bottom:0;">
+                  <div class="card-head compact">
+                    <h3>7 种记账性质速查</h3>
+                    <span class="hint">决定如何进利润表</span>
+                  </div>
+                  <div class="lg-guide-list">
+                    <div class="lg-guide-row"><span class="lg-badge lg-b-goods">货款/包材/代发实付</span><span>采货/代发/纸箱包材实付，<strong>解耦库存直接计入成本</strong></span></div>
+                    <div class="lg-guide-row"><span class="lg-badge lg-b-period">当期期间费用</span><span>水电/办公/税费/零星杂费，直接计入当月费用</span></div>
+                    <div class="lg-guide-row"><span class="lg-badge lg-b-amort">跨期待摊费用</span><span>多月房租/软件年费，系统按起止月自动均摊</span></div>
+                    <div class="lg-guide-row"><span class="lg-badge lg-b-asset">押金/预付/划转</span><span>广告充值、房租押金等资产项，<strong>不扣减利润</strong></span></div>
+                    <div class="lg-guide-row"><span class="lg-badge lg-b-labor">实发工资/人工</span><span>分仓或总部工资，<strong>解耦模式实发全额进利润</strong></span></div>
+                    <div class="lg-guide-row"><span class="lg-badge lg-b-express">物流/快递实付</span><span>无京东账单时进利润；导入账单后自动跳过防重</span></div>
+                    <div class="lg-guide-row"><span class="lg-badge lg-b-defect">残次品/其他收入</span><span>免填公斤和单价，<strong>直接增加财务净利</strong></span></div>
+                  </div>
+                </div>
+
+                <div class="card" style="margin-bottom:0;">
+                  <div class="card-head compact">
+                    <h3>最近入账记录</h3>
+                    <button class="btn-link" onclick="lgSwitchTab('entries')">查看全部 →</button>
+                  </div>
+                  <div id="lgRecentBox" class="lg-recent-list"><div class="hint">加载中…</div></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: 月度管理利润表 -->
+          <div class="lg-panel" data-panel="profit" style="display:none;">
+            <div class="card filter-card">
+              <div class="lg-bar" style="margin-bottom:10px;">
+                <div class="lg-mstep">
+                  <button type="button" title="上个月" onclick="lgStepMonth('lgProfitMonth', -1, lgLoadProfitStatement)">◀</button>
+                  <input id="lgProfitMonth" type="month" onchange="lgLoadProfitStatement()" />
+                  <button type="button" title="下个月" onclick="lgStepMonth('lgProfitMonth', 1, lgLoadProfitStatement)">▶</button>
+                </div>
+                <button class="btn sm secondary" onclick="lgQuickMonth('lgProfitMonth', 0, lgLoadProfitStatement)">本月</button>
+                <button class="btn sm secondary" onclick="lgQuickMonth('lgProfitMonth', -1, lgLoadProfitStatement)">上月</button>
+                <div class="lg-bar-grow"></div>
+                <div class="lg-mode-seg" id="lgProfitModeSeg" role="tablist">
+                  <button type="button" class="lg-mode-btn active" data-mode="decoupled" onclick="lgSetProfitMode('decoupled')">解耦财务口径（推荐）</button>
+                  <button type="button" class="lg-mode-btn" data-mode="reconciled" onclick="lgSetProfitMode('reconciled')">旧版库存对冲口径</button>
+                </div>
+                <button class="btn sm" onclick="lgLoadProfitStatement()"><svg class="ic"><use href="#i-refresh"/></svg> 刷新核算</button>
+              </div>
+              <div class="lg-pills" id="lgProfitWhPills"></div>
+              <select id="lgProfitWh" style="display:none;" onchange="lgLoadProfitStatement()"></select>
+            </div>
+            <div id="lgProfitBox"></div>
+          </div>
+
+          <!-- Tab 3: 公司台账明细 -->
+          <div class="lg-panel" data-panel="entries" style="display:none;">
+            <div class="card filter-card">
+              <div class="lg-bar" style="margin-bottom:10px;">
+                <div class="lg-mstep">
+                  <button type="button" title="上个月" onclick="lgStepMonth('lgEntryMonth', -1, lgLoadEntries)">◀</button>
+                  <input id="lgEntryMonth" type="month" onchange="LG_ENTRY_ALL_MONTH=false;lgSyncAllMonthBtn();lgLoadEntries()" />
+                  <button type="button" title="下个月" onclick="lgStepMonth('lgEntryMonth', 1, lgLoadEntries)">▶</button>
+                </div>
+                <button class="btn sm secondary" id="lgEntryAllMonthBtn" onclick="lgToggleAllMonths()">全部月份</button>
+                <select id="lgEntryScope" onchange="lgLoadEntries()"></select>
+                <select id="lgEntryNature" style="display:none;" onchange="lgLoadEntries()"></select>
+                <input id="lgEntryKw" type="text" placeholder="搜索类目 / 备注 / 关联商品 / 往来方…" oninput="lgDebouncedEntries()" style="min-width:220px;flex:1;max-width:320px;" />
+                <div class="lg-bar-grow"></div>
+                <button class="btn sm secondary" onclick="lgMigrateLegacy(true)"><svg class="ic"><use href="#i-refresh"/></svg> 预览/迁移旧收支</button>
+                <button class="btn sm" onclick="lgOpenEntryModal()"><svg class="ic"><use href="#i-plus"/></svg> 新增一笔</button>
+              </div>
+              <div class="lg-pills" id="lgEntryNaturePills"></div>
+            </div>
+            <div id="lgEntryKpis"></div>
+            <div class="card" style="padding:14px 16px;">
+              <div id="lgEntryTable"></div>
+            </div>
+          </div>
+
+          <!-- Tab 4: 快递回冲 & 盘点结转 -->
+          <div class="lg-panel" data-panel="reconcile" style="display:none;">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3><svg class="ic"><use href="#i-truck"/></svg> 京东物流月结账单 · 按 SKU 回冲调差</h3>
+                  <div class="hint" style="margin-top:2px;">同时用于「运营 SKU 单利回冲」与「财务实付利润表物流总额」（导入后自动覆盖同月台账快递实付，零重复扣减）</div>
+                </div>
+                <div class="lg-mstep">
+                  <button type="button" title="上个月" onclick="lgStepMonth('lgExpMonth', -1, lgLoadExpressReconcile)">◀</button>
+                  <input id="lgExpMonth" type="month" onchange="lgLoadExpressReconcile()" />
+                  <button type="button" title="下个月" onclick="lgStepMonth('lgExpMonth', 1, lgLoadExpressReconcile)">▶</button>
+                </div>
+              </div>
+
+              <div class="lg-drop" id="lgExpDrop">
+                <div class="lg-drop-inner">
+                  <label class="lg-drop-left" for="lgExpFile">
+                    <span class="lg-drop-ico"><svg class="ic"><use href="#i-download"/></svg></span>
+                    <div>
+                      <div style="font-weight:600;color:var(--text);">点击选择或拖拽京东月结账单到此处（支持多选 .xlsx / .csv）</div>
+                      <div class="hint">自动识别结算月份与费用科目，按运单号 / 采购单号 / SKU 回冲，重导同单号自动幂等覆盖</div>
+                    </div>
+                  </label>
+                  <input id="lgExpFile" type="file" accept=".xlsx,.csv" multiple style="display:none;" onchange="lgOnExpFilesChange()" />
+                  <button class="btn" id="lgExpImportBtn" onclick="lgImportExpressBill()">批量上传账单并回冲</button>
+                </div>
+                <div id="lgExpFileList" class="lg-file-list" style="display:none;"></div>
+              </div>
+              <div id="lgExpBox"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3><svg class="ic"><use href="#i-sliders"/></svg> 月度盘点损益一键结转 <span class="lg-badge lg-b-muted" style="margin-left:6px;">可选 · 仅旧版库存口径使用</span></h3>
+                  <div class="hint" style="margin-top:2px;">财务解耦模式下不再强制要求盘点结转；可作为仓库日常损耗体检工具按需使用（仅结转「真实损耗/报废」与「鲜货日清盘亏」）</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <div class="lg-mstep">
+                    <button type="button" title="上个月" onclick="lgStepMonth('lgLossMonth', -1, lgLoadStockLossPreview)">◀</button>
+                    <input id="lgLossMonth" type="month" onchange="lgLoadStockLossPreview()" />
+                    <button type="button" title="下个月" onclick="lgStepMonth('lgLossMonth', 1, lgLoadStockLossPreview)">▶</button>
+                  </div>
+                  <button class="btn sm secondary" onclick="lgLoadStockLossPreview()"><svg class="ic"><use href="#i-refresh"/></svg> 刷新预览</button>
+                </div>
+              </div>
+              <div id="lgLossBox"></div>
+            </div>
+          </div>
+
+          <!-- Tab 5: 本地广告 -->
+          <div class="lg-panel" data-panel="ads" style="display:none;">
+            <div class="card filter-card">
+              <div class="lg-bar" style="margin-bottom:0;">
+                <div class="lg-mstep">
+                  <button type="button" title="上个月" onclick="lgStepMonth('lgAdMonth', -1, lgLoadAdsPanel)">◀</button>
+                  <input id="lgAdMonth" type="month" onchange="lgLoadAdsPanel()" />
+                  <button type="button" title="下个月" onclick="lgStepMonth('lgAdMonth', 1, lgLoadAdsPanel)">▶</button>
+                </div>
+                <button class="btn sm secondary" onclick="lgQuickMonth('lgAdMonth', 0, lgLoadAdsPanel)">本月</button>
+                <button class="btn sm secondary" onclick="lgQuickMonth('lgAdMonth', -1, lgLoadAdsPanel)">上月</button>
+                <div class="lg-bar-grow"></div>
+                <button class="btn sm" id="lgAdSyncBtn" onclick="lgSyncJdfenxi()"><svg class="ic"><use href="#i-refresh"/></svg> 一键从 jdfenxi 同步本月</button>
+              </div>
+            </div>
+
+            <div id="lgAdKpis"></div>
+
+            <div class="grid-2" style="margin-bottom:14px;">
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-head compact">
+                  <h3>各店铺消耗占比</h3>
+                  <span class="hint">按京准通 / CPS / 线下拆解</span>
+                </div>
+                <div id="lgAdStoreChart"></div>
+              </div>
+
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-head compact">
+                  <h3>店铺广告账号 → 分仓归属</h3>
+                  <span class="hint">下拉即实时保存</span>
+                </div>
+                <div id="lgAdAccList"></div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);">
+                  <input id="lgAdAccKey" type="text" placeholder="新账号 key（如 acct6）" style="width:130px;" />
+                  <input id="lgAdAccLabel" type="text" placeholder="店铺名称" style="flex:1;min-width:110px;" />
+                  <select id="lgAdAccWh" style="min-width:120px;"></select>
+                  <button class="btn sm" onclick="lgSaveAdAccount()"><svg class="ic"><use href="#i-plus"/></svg> 添加</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head compact">
+                <h3>本地广告消耗日表 &amp; 线下推广补录</h3>
+                <div class="lg-pills" id="lgAdChannelPills"></div>
+              </div>
+              <div class="lg-banner" style="flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:14px;">
+                <strong style="font-size:12.5px;color:var(--text);">快速补录：</strong>
+                <input id="lgAdManualDate" type="date" style="width:135px;" />
+                <select id="lgAdManualChannel" style="width:110px;">
+                  <option value="offline">线下推广</option>
+                  <option value="jzt">京准通</option>
+                  <option value="cps">团长CPS</option>
+                  <option value="other">其他投放</option>
+                </select>
+                <select id="lgAdManualWh" style="min-width:130px;"></select>
+                <input id="lgAdManualAmt" type="number" step="0.01" placeholder="金额(元)" style="width:110px;" />
+                <input id="lgAdManualRemark" type="text" placeholder="事由（如 CPS线下推广 / 好评卡片）" style="flex:1;min-width:180px;" />
+                <button class="btn sm green" onclick="lgAddManualAdSpend()"><svg class="ic"><use href="#i-plus"/></svg> 记一笔</button>
+              </div>
+              <div id="lgAdSpendList"></div>
+            </div>
+          </div>
+        </section>
+
         <section id="page-report" class="page">
           <div class="rep-loading" id="repLoading" style="display:none;">
             <div class="rep-loading-box">
@@ -1836,19 +2116,46 @@
         <!-- ==================== 鲜货现采 ==================== -->
         <section id="page-fresh" class="page">
           <div class="card">
-            <div class="card-head">
+            <div class="card-head" style="flex-wrap:wrap;gap:8px;">
               <h3>
                 鲜货现采
-                <button type="button" class="help-btn" data-help="展示鲜货库存，导入今日订单可预演算消耗需求（仅采购参考，不实际扣减库存）。">?</button>
+                <button type="button" class="help-btn" data-help="点击「同步聚水潭订单」直接拉取「芳谊昆明自持打单仓」当日出库单生成早上采货表；在表内填入剩余「库存/公斤」（留空=昨日已清零），点击「同步昨日盘点」即可实时完成昨日库存盘点（排除白名单保护）。">?</button>
               </h3>
               <div class="grow"></div>
+              <input type="date" id="freshSyncDate" title="拉取哪一天的聚水潭出库单（默认今天）" style="width:138px;" onchange="freshOnDateChange()" />
+              <button class="btn primary" id="freshSyncJstBtn" onclick="freshSyncJst()">🔄 同步聚水潭订单</button>
+              <button class="btn green" id="freshSyncBtn" onclick="openFreshStocktakePreview()" style="display:none;">✓ 同步昨日盘点</button>
+              <button class="btn secondary" onclick="$('freshFile').click()"><svg class="ic"><use href="#i-download"/></svg> 手动导入订单</button>
+              <input type="file" id="freshFile" accept=".xlsx" style="display:none;" onchange="freshImportOrders()" />
+              <button class="btn secondary" onclick="$('freshSheetFile').click()">📥 导入采货表</button>
+              <input type="file" id="freshSheetFile" accept=".xlsx" style="display:none;" onchange="freshImportSheet()" />
+              <button class="btn secondary" id="freshExportBtn" onclick="freshExportExcel()" style="display:none;">📤 导出 Excel</button>
+              <button class="btn sm secondary" onclick="openFreshSettingsModal()">🛡 白名单 & 设置</button>
               <button class="btn sm secondary" onclick="openFreshConfig()"><svg class="ic"><use href="#i-sliders"/></svg> 管理商品</button>
               <button class="btn sm ghost" onclick="loadFresh()" title="刷新"><svg class="ic"><use href="#i-refresh"/></svg></button>
-              <button class="btn green" onclick="$('freshFile').click()"><svg class="ic"><use href="#i-download"/></svg> 导入今日订单</button>
-              <input type="file" id="freshFile" accept=".xlsx" style="display:none;" onchange="freshPlan()" />
             </div>
             <div class="fresh-summary" id="freshSummary" style="display:none;"></div>
-            <div class="table-wrap"><table id="freshTable"></table></div>
+            <div class="seg" id="freshViewSeg" style="margin-bottom:10px;display:none;">
+              <button class="seg-item active" data-view="order" onclick="freshSwitchView('order')">订货单（可填库存）</button>
+              <button class="seg-item" data-view="spec" onclick="freshSwitchView('spec')">规格明细</button>
+              <button class="seg-item" data-view="void" onclick="freshSwitchView('void')">作废单<span class="badge" id="freshVoidBadge"></span></button>
+              <button class="seg-item" data-view="stock" onclick="freshSwitchView('stock')">鲜货库存总览</button>
+            </div>
+            <div id="freshOrderPane" style="display:none;">
+              <div class="muted" style="font-size:12px;margin-bottom:8px;">
+                提示：在「<b>库存/公斤</b>」中仅填写今日早上还有剩余的品（留空代表昨日已清零，点击「同步昨日盘点」时会先弹窗预览全部差异，排除白名单商品绝不会被清零）。
+              </div>
+              <div class="table-wrap"><table id="freshOrderTable"></table></div>
+            </div>
+            <div id="freshSpecPane" style="display:none;">
+              <div class="table-wrap"><table id="freshSpecTable"></table></div>
+            </div>
+            <div id="freshVoidPane" style="display:none;">
+              <div class="table-wrap"><table id="freshVoidTable"></table></div>
+            </div>
+            <div id="freshStockPane">
+              <div class="table-wrap"><table id="freshTable"></table></div>
+            </div>
           </div>
         </section>
 
@@ -1986,5 +2293,6 @@
   <script src="js/07-finance.js"></script>
   <script src="js/08-integrations.js"></script>
   <script src="js/09-wechat-todos.js"></script>
+  <script src="js/10-ledger-center.js"></script>
 </body>
 </html>

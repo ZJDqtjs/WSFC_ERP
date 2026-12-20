@@ -351,3 +351,10 @@ google-services.json
 /send.ps1
 /shot*.ps1
 /shot_*.png
+
+# 真实快递/物流月结账单与财务对账原始导出文件（含客户姓名、手机号、运单号、结算单号，绝不可提交）
+/docs/*账单*/
+/docs/*快递*/
+/docs/**/*.xlsx
+/docs/**/*.xls
+/docs/**/*.csv
