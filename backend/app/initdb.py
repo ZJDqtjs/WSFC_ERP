@@ -688,6 +688,7 @@ def init_warehouse(key: str, copy_users_from: str | None = None, seed_catalog: b
     _migrate_warehouse_bag_weight(maker, key)
     _link_fee_only_inbounds_once(maker, key)
     _migrate_order_labor_once(maker, key)
+    _clean_count_conversions_once(maker, key)
 
 
 # 历史「数量 0 只记运费」入库单 → 并入同商品最近一张有数量入库单一事，只跑一次。
@@ -876,6 +877,76 @@ def _migrate_order_labor_once(maker: sessionmaker, key: str) -> None:
             pass
     except Exception as e:  # 迁移失败不影响启动，下次启动重试
         print("[迁移] 关联结算人工规则迁移失败:", e)
+        db.rollback()
+    finally:
+        db.close()
+
+
+_COUNT_CONV_CLEAN_VERSION = "v1"
+
+
+def clean_count_conversions(db: Session) -> int:
+    """清理存量计数类商品 conversions 中多余的 1:1 脏单位（如 包/张/箱/卷 全被写成 1）。
+
+    保留：base_unit、default_unit、所有系数 != 1 的真实换算项、以及该商品历史入库/出库单实际用过的单位。
+    避免 AI 识别到不同计数单位（如 1000 张 vs 包）时误判为可 1:1 换算并直接混入库。
+    """
+    used_units: dict[int, set[str]] = {}
+    for pid, u in db.execute(select(Inbound.product_id, Inbound.unit).distinct()).all():
+        if pid and u:
+            used_units.setdefault(pid, set()).add(u)
+    for pid, u in db.execute(select(OutboundLine.product_id, OutboundLine.unit).distinct()).all():
+        if pid and u:
+            used_units.setdefault(pid, set()).add(u)
+
+    cleaned = 0
+    for p in db.execute(select(Product).where(Product.product_type == "stock")).scalars():
+        if (p.base_unit or "") in ("克", "g") or (p.category or "") in ("人工", "快递"):
+            continue
+        conv = dict(p.conversions or {})
+        if len(conv) <= 1:
+            continue
+        keep = {u for u in (p.base_unit, p.default_unit) if u}
+        keep |= used_units.get(p.id, set())
+        new_conv = {}
+        for u, f in conv.items():
+            try:
+                nf = float(f)
+            except (TypeError, ValueError):
+                continue
+            if nf <= 0:
+                continue
+            if u in keep or abs(nf - 1.0) > 1e-6:
+                new_conv[u] = nf
+        if not new_conv and p.base_unit:
+            new_conv[p.base_unit] = 1.0
+        if new_conv != conv:
+            p.conversions = new_conv
+            cleaned += 1
+    db.flush()
+    return cleaned
+
+
+def _clean_count_conversions_once(maker: sessionmaker, key: str) -> None:
+    """按分仓执行一次：清理计数商品多余的 1:1 单位换算项（幂等）。"""
+    marker = DATA_DIR / f".clean_count_conv_{_COUNT_CONV_CLEAN_VERSION}_{key or 'default'}"
+    if marker.exists():
+        return
+    db = maker()
+    try:
+        has_products = db.execute(select(Product.id).limit(1)).first() is not None
+        if not has_products:
+            return
+        n = clean_count_conversions(db)
+        db.commit()
+        if n:
+            print(f"[迁移][{key or 'default'}] 已清理 {n} 个计数商品多余的 1:1 单位换算项")
+        try:
+            marker.write_text("done\n", encoding="utf-8")
+        except OSError:
+            pass
+    except Exception as e:
+        print("[迁移] 清理计数商品换算表失败:", e)
         db.rollback()
     finally:
         db.close()

@@ -804,17 +804,22 @@ function isWeightUnitName(name) {
   if (m) return m.category === "weight";
   return FALLBACK_UNITS.weight.includes(name);
 }
-/* 某类别的换算表：重量类以「克」为基础（系数取单位表里的每单位克数），计数类以「个」为基础 */
+/* 某类别的换算表：重量类以「克」为基础（系数取单位表里的每单位克数）；
+   计数类单位（个/包/张/箱/卷…）之间没有通用的 1:1 换算关系，绝不能全部默认写 1，
+   否则「1000 张」会被当成「1000 包」混入库拉崩均价 —— 只返回基础兜底。 */
 function unitConversions(category) {
   const convs = {};
-  (UNITS || []).forEach((u) => {
-    if (u.category !== category) return;
-    const f = category === "weight" ? Number(u.gram_per_unit) : 1;
-    if (f > 0) convs[u.name] = f;
-  });
-  const fb = category === "weight" ? { 克: 1, 斤: 500, 公斤: 1000, 千克: 1000 } : { 个: 1 };
-  Object.entries(fb).forEach(([k, v]) => { if (!(k in convs)) convs[k] = v; });
-  return convs;
+  if (category === "weight") {
+    (UNITS || []).forEach((u) => {
+      if (u.category !== "weight") return;
+      const f = Number(u.gram_per_unit);
+      if (f > 0) convs[u.name] = f;
+    });
+    const fb = { 克: 1, 斤: 500, 公斤: 1000, 千克: 1000 };
+    Object.entries(fb).forEach(([k, v]) => { if (!(k in convs)) convs[k] = v; });
+    return convs;
+  }
+  return { 个: 1 };
 }
 /* 商品表单可选单位名（订单商品固定「单」）；extra = 老商品当前单位，保证它一定在选项里 */
 function productUnitNames(ptype, extra) {
@@ -887,22 +892,35 @@ function pUnitChanged() {
   updateProductPriceLabels(du, f, up.base_unit);
   updateUnitChangeBox(up);
 }
-/* 由「默认单位」推出基础单位与换算表：重量类归「克」、计数类归「个」，
-   换算系数取自单位表（新增的重量类单位按它填的每单位克数参与换算）。 */
+/* 由「默认单位」推出基础单位与换算表：
+   - 订单商品固定「单」；
+   - 重量类归「克」（换算系数取单位表里的每单位克数）；
+   - 计数类仅保留该商品自身的记账单位（新建商品 base_unit = default_unit；编辑同为计数类的老商品时
+     保留其原 base_unit 与非 1 的自定义换算系数，不再把所有计数单位全塞成 1:1）。 */
 function deriveUnitPayload(ptype, unit, prev) {
   let payload;
   if (ptype === "order" || unit === "单") {
     payload = { base_unit: "单", default_unit: "单", conversions: { 单: 1 } };
   } else if (isWeightUnitName(unit)) {
     payload = { base_unit: "克", default_unit: unit, conversions: unitConversions("weight") };
+    // 编辑同为重量类的老商品时，保留它原有的其它重量单位（如导入产生的 g/kg），避免一编辑就少单位
+    if (prev && prev.base_unit === payload.base_unit) {
+      Object.entries(prev.conversions || {}).forEach(([u, f]) => {
+        if (!(u in payload.conversions) && Number(f) > 0) payload.conversions[u] = Number(f);
+      });
+    }
   } else {
-    payload = { base_unit: "个", default_unit: unit, conversions: unitConversions("count") };
-  }
-  // 编辑同基础单位的老商品时，保留它原有的其它单位（如导入产生的 g/kg），避免一编辑就少单位
-  if (prev && prev.base_unit === payload.base_unit) {
-    Object.entries(prev.conversions || {}).forEach(([u, f]) => {
-      if (!(u in payload.conversions) && Number(f) > 0) payload.conversions[u] = Number(f);
-    });
+    const keepOldBase = prev && prev.base_unit && pUnitCat(prev.base_unit) === "count";
+    const base = keepOldBase ? prev.base_unit : unit;
+    const convs = { [base]: 1, [unit]: 1 };
+    // 仅保留用户明确配过的非 1 换算关系（如 1 箱 = 12 个），不沿用历史被批量塞进来的 1:1 脏单位
+    if (keepOldBase) {
+      Object.entries(prev.conversions || {}).forEach(([u, f]) => {
+        const nf = Number(f);
+        if (!(u in convs) && nf > 0 && Math.abs(nf - 1) > 1e-6) convs[u] = nf;
+      });
+    }
+    payload = { base_unit: base, default_unit: unit, conversions: convs };
   }
   if (!(unit in payload.conversions)) payload.conversions[unit] = 1;   // 兜底：单位表没加载时也要能存
   return payload;

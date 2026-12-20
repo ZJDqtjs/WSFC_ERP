@@ -379,7 +379,7 @@ function unitFactor(p, unit) { return (p.conversions || {})[unit] || 1; }
 function fmtStock(p) {
   const du = defaultUnit(p);
   const f = unitFactor(p, du);
-  if (du && f && f !== 1) return `${fmtNum(p.stock / f)} ${du}`;
+  if (du) return `${fmtNum(p.stock / (f || 1))} ${du}`;
   return `${fmtNum(p.stock)} ${p.base_unit}`;
 }
 function fmtCost(p) {

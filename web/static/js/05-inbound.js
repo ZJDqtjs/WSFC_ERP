@@ -385,7 +385,14 @@ function inboundPriceWarnings(items) {
     const last = +(lastBase * f).toFixed(6);
     if (Math.abs(cur - last) <= 1e-4) return;  // 只差浮点误差，视为同价
     const pct = last ? (cur - last) / last * 100 : 0;
-    out.push(`${p.name}：最近入库 ¥${fmtNum(last)}/${u}（${p.last_in_date || "日期未知"}）`
+    const ratio = last > 0 ? cur / last : 1;
+    // 涨跌超过 3 倍极可能是手动改单位后忘记折算数量/单价（如 37公斤→37个 或 1000张→1000包）
+    const unitSuspect = ratio >= 3
+      ? `【⚠ 疑似单位未换算：约为原价 ${ratio.toFixed(1)} 倍】`
+      : (ratio > 0 && ratio <= 1 / 3
+        ? `【⚠ 疑似单位未换算：仅为原价的 1/${(1 / ratio).toFixed(1)}】`
+        : "");
+    out.push(`${unitSuspect}${p.name}：最近入库 ¥${fmtNum(last)}/${u}（${p.last_in_date || "日期未知"}）`
       + ` → 本次 ¥${fmtNum(cur)}/${u}（${pct >= 0 ? "涨" : "降"} ${Math.abs(pct).toFixed(1)}%）`);
   });
   return out;

@@ -798,7 +798,8 @@ function aiUnitSuggest(pid, curUnit) {
   push(curUnit);
   return set.map((u) => `<option value="${esc(u)}"></option>`).join("");
 }
-/* 手动改单位：能换算就按换算表把「实盘数」一起换（92袋 × 25公斤/袋 → 2300公斤），并重算库存基线 */
+/* 手动改单位：能换算就按换算表同步换算数量（与单价，保持总金额不变）；
+   无法换算的不同单位（如 公斤→个 / 张→包）立刻强提示，避免把 37公斤 直接当 37个 录进库。 */
 function aiUnitChanged(i) {
   const tr = aiLineEl(i);
   const line = AI_CONFIRM && AI_CONFIRM.lines ? AI_CONFIRM.lines[i] : null;
@@ -810,15 +811,34 @@ function aiUnitChanged(i) {
     const p = PRODUCTS.find((x) => x.id === (+tr.querySelector(".ai-pid").value || 0)) || null;
     const conv = (p && p.conversions) || {};
     const fOld = +conv[oldUnit] || 0, fNew = +conv[unit] || 0;
-    if (fOld && fNew && line.stock_counted != null) {
-      line.stock_counted = +((line.stock_counted * fOld) / fNew).toFixed(4);
-      line.unit_note = `单位「${oldUnit}」→「${unit}」，数量已按换算表同步换算`;
-    } else {
-      line.unit_note = `单位「${oldUnit || "空"}」→「${unit}」，数量请核对（该商品换算表里没有这两个单位，无法自动换算）`;
+    const opType = ($("aiType") && $("aiType").value) || (AI_CONFIRM && AI_CONFIRM.type) || "";
+    if (opType === "stocktake") {
+      if (fOld && fNew && line.stock_counted != null) {
+        line.stock_counted = +((line.stock_counted * fOld) / fNew).toFixed(4);
+        line.unit_note = `单位「${oldUnit}」→「${unit}」，数量已按换算表同步换算`;
+      } else {
+        line.unit_note = `单位「${oldUnit || "空"}」→「${unit}」，数量请核对（该商品换算表里没有这两个单位，无法自动换算）`;
+      }
+      line.unit = unit;
+      line.stock_unit = unit;
+      aiStockRefresh(i);
+      return;
+    }
+    const qtyEl = tr.querySelector(".ai-qty");
+    const priceEl = tr.querySelector(".ai-price");
+    const qtyVal = qtyEl ? parseFloat(qtyEl.value) : NaN;
+    const priceVal = priceEl ? parseFloat(priceEl.value) : NaN;
+    if (fOld && fNew) {
+      // 有明确换算关系（如 斤↔公斤）：数量与单价同步折算，总金额守恒
+      if (isFinite(qtyVal) && qtyVal > 0 && qtyEl) qtyEl.value = +((qtyVal * fOld) / fNew).toFixed(4);
+      if (isFinite(priceVal) && priceVal > 0 && priceEl) priceEl.value = +((priceVal * fNew) / fOld).toFixed(6);
+      toast(`单位「${oldUnit}」→「${unit}」，数量与单价已自动折算`, 2600);
+    } else if (oldUnit) {
+      toast(`⚠ 单位从「${oldUnit}」改为「${unit}」无法自动换算，请同步核对数量与单价（保持总金额不变）`, 5000);
     }
     line.unit = unit;
     line.stock_unit = unit;
-    aiStockRefresh(i);
+    if (typeof aiLineRecalc === "function") aiLineRecalc(i);
   } else if (line) {
     line.unit = unit;
   }
@@ -863,14 +883,25 @@ async function aiProdChanged(i) {
       const du = defaultUnit(p);
       const fOld = +conv[cur] || 0, fNew = +conv[du] || 0;
       if (du && du !== cur) {
+        const opType = ($("aiType") && $("aiType").value) || (AI_CONFIRM && AI_CONFIRM.type) || "";
         if (fOld && fNew && line && line.stock_counted != null) {
           line.stock_counted = +((line.stock_counted * fOld) / fNew).toFixed(4);
           line.unit_note = `单位已按商品「${p.name}」改为「${du}」（识别单位「${cur || "空"}」不适用），数量已按换算表同步换算`;
-        } else if (line) {
-          line.unit_note = `单位已按商品「${p.name}」改为「${du}」（识别单位「${cur || "空"}」不适用），数量请核对`;
+        } else if (fOld && fNew && opType !== "stocktake") {
+          const qtyEl = tr.querySelector(".ai-qty");
+          const priceEl = tr.querySelector(".ai-price");
+          const qv = qtyEl ? parseFloat(qtyEl.value) : NaN;
+          const pv = priceEl ? parseFloat(priceEl.value) : NaN;
+          if (isFinite(qv) && qv > 0 && qtyEl) qtyEl.value = +((qv * fOld) / fNew).toFixed(4);
+          if (isFinite(pv) && pv > 0 && priceEl) priceEl.value = +((pv * fNew) / fOld).toFixed(6);
+        } else {
+          if (line) line.unit_note = `单位已按商品「${p.name}」改为「${du}」（识别单位「${cur || "空"}」不适用），数量请核对`;
+          if (opType !== "stocktake" && cur) {
+            toast(`⚠ 「${p.name}」记账单位为「${du}」（票据原单位「${cur}」无法自动换算），请同步核对数量与单价！`, 5200);
+          }
         }
         unitInp.value = du;
-        if (line) line.unit = du;
+        if (line) { line.unit = du; line.stock_unit = du; }
       }
     }
     // 单位候选（datalist）跟着商品更新：换商品后可选单位不同
@@ -3662,6 +3693,21 @@ async function submitDocRows({ type, party, remark, imageUrl, rows, op, charges,
     return n;
   }
   // 入库单价变动确认放在「创建新商品」之前：用户取消时不会留下半成品商品档案
+  if (type === "inbound") {
+    // 先校验已有商品的入库单位是否在换算表内（防止把「张」强塞进按「包」记账的商品）
+    for (let k = 0; k < rows.length; k++) {
+      const r = rows[k];
+      if (!r.product_id || !(Number(r.quantity) > 0)) continue;
+      const p = PRODUCTS.find((x) => x.id === +r.product_id);
+      if (!p) continue;
+      const conv = p.conversions || {};
+      const u = (r.unit || "").trim();
+      if (!u || !(u in conv) || !(Number(conv[u]) > 0)) {
+        const du = defaultUnit(p);
+        throw new Error(`第 ${k + 1} 行「${p.name}」不支持按「${u || "空"}」入库（该商品记账单位为「${du}」），请先折算成「${du}」并核对数量与单价，或新建商品`);
+      }
+    }
+  }
   if (type === "inbound" && !skipPriceCheck) {
     const priceWarn = inboundPriceWarnings(rows.map((r) => ({
       product_id: r.product_id, unit: r.unit, unit_price: r.unit_price,
