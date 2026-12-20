@@ -540,13 +540,13 @@
 
         <!-- ==================== 出库 / 销售（列表优先 + 宽抽屉录单） ==================== -->
         <section id="page-outbound" class="page">
-          <div class="card">
-            <div class="card-head">
-              <h3>出库记录 <span class="hint" id="outListHint"></span></h3>
+          <div class="card ob-card">
+            <div class="card-head ob-head">
+              <div class="ob-head-title">
+                <h3>出库记录</h3>
+                <span class="hint" id="outListHint"></span>
+              </div>
               <div class="grow"></div>
-              <button class="btn secondary" onclick="openQuickRecovery()"><svg class="ic"><use href="#i-wallet"/></svg> 货款回收 / 转卖</button>
-              <button class="btn secondary" onclick="openPriceDiscountModal()"><svg class="ic"><use href="#i-edit"/></svg> 线下优惠</button>
-              <button class="btn secondary" onclick="openBatchModal('brush')"><svg class="ic"><use href="#i-out"/></svg> 刷单出库</button>
               <div class="dropdown">
                 <button type="button" class="btn secondary dropdown-toggle">更多操作 <svg class="ic"><use href="#i-chev"/></svg></button>
                 <div class="dropdown-menu">
@@ -555,19 +555,41 @@
                   <button id="jstPendingBtn" onclick="goTodo('all')"><svg class="ic"><use href="#i-todo"/></svg> 待办中心</button>
                 </div>
               </div>
+              <button class="btn secondary" onclick="openBatchModal('brush')"><svg class="ic"><use href="#i-out"/></svg> 刷单出库</button>
+              <button class="btn secondary" onclick="openPriceDiscountModal()"><svg class="ic"><use href="#i-edit"/></svg> 线下优惠</button>
+              <button class="btn secondary" onclick="openQuickRecovery()"><svg class="ic"><use href="#i-wallet"/></svg> 货款回收 / 转卖</button>
               <button class="btn" onclick="openDrawer('outboundDrawer')"><svg class="ic"><use href="#i-plus"/></svg> 新增出库</button>
             </div>
-            <div class="toolbar">
-              <input id="outDateFrom" type="date" /><span class="muted">至</span><input id="outDateTo" type="date" />
-              <input id="outSearch" placeholder="搜索单号 / 客户…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="loadOutbounds()" style="min-width:220px;" />
-              <button class="btn secondary" onclick="loadOutbounds()">筛选</button>
+
+            <div class="ob-filterbar">
+              <div class="ob-chips" id="outQuickRange">
+                <button type="button" class="ob-chip active" data-range="all" onclick="outQuickRange('all')">全部</button>
+                <button type="button" class="ob-chip" data-range="today" onclick="outQuickRange('today')">今天</button>
+                <button type="button" class="ob-chip" data-range="yesterday" onclick="outQuickRange('yesterday')">昨天</button>
+                <button type="button" class="ob-chip" data-range="7" onclick="outQuickRange('7')">近 7 天</button>
+                <button type="button" class="ob-chip" data-range="month" onclick="outQuickRange('month')">本月</button>
+              </div>
+              <div class="ob-daterange">
+                <input id="outDateFrom" type="date" aria-label="开始日期" onchange="outSyncQuickChips()" />
+                <span class="ob-range-sep">至</span>
+                <input id="outDateTo" type="date" aria-label="结束日期" onchange="outSyncQuickChips()" />
+              </div>
+              <div class="ob-searchbox">
+                <svg class="ic"><use href="#i-search"/></svg>
+                <input id="outSearch" type="text" placeholder="搜索单号 / 客户 / 商品分类…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="outSearchInput()" />
+                <button type="button" class="ob-search-clear" id="outSearchClear" title="清空搜索" onclick="outClearSearch()" style="display:none;"><svg class="ic"><use href="#i-x"/></svg></button>
+              </div>
+              <button class="btn secondary" onclick="loadOutbounds()"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
             </div>
+
+            <div class="ob-kpis" id="outKpis" style="display:none;"></div>
+
             <div class="batch-bar" id="outBatch" style="display:none;">
               <span class="muted">已选 <b id="outSelCount">0</b> 张</span>
               <button class="btn sm danger" onclick="batchDeleteOutbounds()">批量删除</button>
               <button class="btn sm secondary" onclick="clearBatch('out')">取消</button>
             </div>
-            <div class="table-wrap"><table id="outTable"></table></div>
+            <div class="table-wrap ob-table-wrap"><table id="outTable" class="ob-table"></table></div>
           </div>
 
           <!-- 出库录入抽屉 -->

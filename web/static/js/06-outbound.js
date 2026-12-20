@@ -64,6 +64,7 @@ function initOutbound() {
   if (!$("outSaleBody").children.length) addSaleRow();
   settleRestore();
   loadExpressCarrierList();   // 关联结算的快递费行要选快递公司
+  outSyncQuickChips();
   loadOutbounds();
   renderJstPending();   // 顺手刷新「待办处理」卡片（没有待办会自动隐藏）
 }
@@ -1056,9 +1057,55 @@ async function submitOutbound() {
     loadOutbounds(); loadStock();
   } catch (e) { toast("出库失败：" + e.message); }
 }
+/* ---------- 出库记录列表：筛选条 / 汇总条 / 表格 ---------- */
+const OUT_RANGE_PRESETS = {
+  all: () => ({ from: "", to: "" }),
+  today: () => ({ from: today(), to: today() }),
+  yesterday: () => ({ from: yesterday(), to: yesterday() }),
+  "7": () => ({ from: daysAgo(6), to: today() }),
+  month: () => ({ from: monthStart(), to: today() }),
+};
+function outQuickRange(kind) {
+  const p = (OUT_RANGE_PRESETS[kind] || OUT_RANGE_PRESETS.all)();
+  $("outDateFrom").value = p.from;
+  $("outDateTo").value = p.to;
+  outSyncQuickChips();
+  loadOutbounds();
+}
+/** 快捷区间高亮：按日期框里的实际值反推（手改日期、导入后自动回落到对应档或「全部」） */
+function outSyncQuickChips() {
+  const from = $("outDateFrom") ? $("outDateFrom").value : "";
+  const to = $("outDateTo") ? $("outDateTo").value : "";
+  document.querySelectorAll("#outQuickRange .ob-chip").forEach((b) => {
+    const p = (OUT_RANGE_PRESETS[b.dataset.range] || OUT_RANGE_PRESETS.all)();
+    b.classList.toggle("active", p.from === from && p.to === to);
+  });
+}
+let _outSearchTimer = null;
+function outSearchInput() {
+  const clr = $("outSearchClear");
+  if (clr) clr.style.display = ($("outSearch").value || "").trim() ? "" : "none";
+  clearTimeout(_outSearchTimer);
+  _outSearchTimer = setTimeout(loadOutbounds, 280);   // 输入防抖：以前每敲一个字就打一次 /api/outbounds
+}
+function outClearSearch() {
+  if (!$("outSearch").value) return;
+  $("outSearch").value = "";
+  outSearchInput();
+}
+
+let _outLoadSeq = 0;
 async function loadOutbounds() {
+  const seq = ++_outLoadSeq;
   const from = $("outDateFrom").value, to = $("outDateTo").value;
-  const flat = await api(`/api/outbounds?date_from=${from || ""}&date_to=${to || ""}`);
+  let flat;
+  try {
+    flat = await api(`/api/outbounds?date_from=${from || ""}&date_to=${to || ""}`);
+  } catch (e) {
+    if (seq === _outLoadSeq) toast("加载出库记录失败：" + e.message);
+    return;
+  }
+  if (seq !== _outLoadSeq) return;   // 连续筛选/输入时丢弃过期响应，避免旧结果覆盖新结果
   const kws = splitSearchKeywords($("outSearch")?.value);
   // 按批次聚合：同一 import_group 的若干单合并为一条展示行
   let rows = [];
@@ -1095,48 +1142,94 @@ async function loadOutbounds() {
     return 0;
   });
   const totalOrders = flat.length;
-  $("outListHint").textContent = `共 ${totalOrders} 单，合并 ${rows.length} 行`;
+  // 后端 OUTBOUND_LIST_CAP=3000：返回条数触顶说明还有更早的单没返回
+  const capped = totalOrders >= 3000;
+  $("outListHint").textContent = capped
+    ? `已显示最近 ${totalOrders} 单（达上限），更早记录请用日期筛选`
+    : `共 ${totalOrders} 单，合并 ${rows.length} 行`;
+  renderOutKpis(flat);
   t.innerHTML = `<thead><tr>
     <th class="cb-col"><input type="checkbox" onclick="toggleAll(this,'out')" /></th>
-    <th data-key="code">单号/批次${sortArrow("outTable", "code")}</th>
-    <th data-key="customer">客户${sortArrow("outTable", "customer")}</th>
-    <th>明细</th>
-    <th data-key="total_amount" class="num">收入${sortArrow("outTable", "total_amount")}</th>
+    <th data-key="code" class="ob-col-code">单号${sortArrow("outTable", "code")}</th>
+    <th data-key="customer" class="ob-col-cust">客户${sortArrow("outTable", "customer")}</th>
+    <th data-key="total_amount" class="num">实收 / 收入${sortArrow("outTable", "total_amount")}</th>
     <th data-key="total_cogs" class="num">成本${sortArrow("outTable", "total_cogs")}</th>
     <th data-key="total_fee" class="num">费用${sortArrow("outTable", "total_fee")}</th>
     <th data-key="net_profit" class="num">净利${sortArrow("outTable", "net_profit")}</th>
-    <th data-key="date">日期${sortArrow("outTable", "date")}</th>
-    <th>备注</th>
-    <th></th></tr></thead><tbody>` +
-    sortable.map((r) => r._group ? renderOutGroupRow(r.g) : renderOutRow(r.rec)).join("") + `</tbody>`;
+    <th data-key="date" class="ob-col-date">日期${sortArrow("outTable", "date")}</th>
+    <th class="ob-col-remark">备注</th>
+    <th class="ob-col-actions"></th></tr></thead><tbody>` +
+    (sortable.length
+      ? sortable.map((r) => r._group ? renderOutGroupRow(r.g) : renderOutRow(r.rec)).join("")
+      : `<tr><td colspan="10" class="empty">没有符合条件的出库单</td></tr>`) + `</tbody>`;
   t._rows = sortable;
   t._render = loadOutbounds;
   updateBatchBar("out");
 }
+/** 列表顶部汇总条：按当前筛选返回的全部单据（不是当前页）合计，日期截断时同步提示 */
+function renderOutKpis(flat) {
+  const box = $("outKpis");
+  if (!box) return;
+  if (!flat.length) { box.style.display = "none"; box.innerHTML = ""; return; }
+  const sum = (pick) => flat.reduce((s, o) => s + (Number(pick(o)) || 0), 0);
+  const kAmt = sum((o) => (o.final_amount != null ? o.final_amount : o.total_amount));
+  const kCogs = sum((o) => o.total_cogs);
+  const kFee = sum((o) => o.total_fee);
+  const kNet = sum((o) => o.net_profit);
+  const item = (label, val, cls = "") =>
+    `<div class="ob-kpi ${cls}"><span class="ob-kpi-label">${label}</span><span class="ob-kpi-val">${val}</span></div>`;
+  box.style.display = "";
+  box.innerHTML =
+    item("单据数", `${fmtNum(flat.length)} 单`) +
+    item("实收合计", fmtMoney(kAmt)) +
+    item("成本合计", fmtMoney(kCogs)) +
+    item("费用合计", fmtMoney(kFee)) +
+    item("净利合计", fmtMoney(kNet), kNet >= 0 ? "pos" : "neg");
+}
+/** 单行明细子表（点单号前的箭头展开） */
+function renderOutDetailRows(o) {
+  const lineBadge = (l) => o.is_price_discount
+    ? '<span class="badge pack">优惠折让</span>'
+    : (o.is_return ? '<span class="badge expense">退货</span>'
+      : (l.line_type === "sale" ? '<span class="badge out">销售</span>' : '<span class="badge pack">包装消耗</span>'));
+  const rows = (o.lines || []).map((l) => `<tr>
+      <td>${esc(l.product_name)}${l.is_dropship ? ' <span class="badge income">代发</span>' : ""}${l.spec ? `<div class="ob-sub">规格 ${esc(l.spec)}</div>` : ""}</td>
+      <td>${lineBadge(l)}</td>
+      <td class="num mono">${fmtNum(l.quantity)} ${l.unit}</td>
+      <td class="num mono muted">= ${fmtNum(l.quantity_base)} ${l.base_unit || ""}</td>
+      <td class="num mono">${fmtMoney(l.amount)}</td>
+      <td class="num mono">${fmtMoney(l.cogs)}</td>
+      <td class="num mono muted">${l.pack_fee ? fmtMoney(l.pack_fee) : "—"}</td>
+    </tr>`).join("");
+  return `<div class="ob-subtable"><table>
+      <thead><tr><th>商品</th><th style="width:96px;">类型</th><th class="num">数量</th><th class="num">折基础单位</th><th class="num">金额</th><th class="num">成本</th><th class="num">费用</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+}
 function renderOutRow(o) {
   const checked = outSel.has(o.id) ? "checked" : "";
-  return `<tr>
+  const tags = payTag(o.pay_status)
+    + (o.is_price_discount ? ' <span class="badge pack">优惠折让</span>' : (o.is_return ? ' <span class="badge expense">退货</span>' : ""))
+    + (o.has_dropship ? ' <span class="badge income">含代发</span>' : "");
+  const subAmt = (o.adjust_amount ? `<div class="ob-sub">调整 ${o.adjust_amount > 0 ? "+" : "-"}${fmtMoney(Math.abs(o.adjust_amount))}</div>` : "")
+    + (o.settle_income ? `<div class="ob-sub" title="客户随货款一起付的关联结算（${esc(settleCatsLabel(o.settle_cats))}）：成本里已含包材/快递，这里是客户付回来的那部分">含代收 ${fmtMoney(o.settle_income)}</div>` : "");
+  return `<tr class="ob-row" data-id="${o.id}">
       <td class="cb-col"><input type="checkbox" value="${o.id}" ${checked} onchange="toggleSel('out',${o.id},this.checked)" /></td>
-      <td class="mono">${o.code}${payTag(o.pay_status)}${o.is_price_discount ? ' <span class="badge pack">优惠折让</span>' : (o.is_return ? ' <span class="badge expense">退货</span>' : "")}${o.has_dropship ? ' <span class="badge income">含代发</span>' : ""}</td>
-      <td>${esc(o.customer) || "—"}</td>
-      <td><button class="detail-toggle" onclick="toggleOutDetail(${o.id})">▸ 查看明细</button></td>
-      <td class="num mono">${fmtMoney(o.final_amount != null ? o.final_amount : o.total_amount)}${o.adjust_amount ? `<div class="muted" style="font-size:11px;">调整 ${o.adjust_amount > 0 ? "+" : "-"}${fmtMoney(Math.abs(o.adjust_amount))}</div>` : ""}${o.settle_income ? `<div class="muted" style="font-size:11px;" title="客户随货款一起付的关联结算（${esc(settleCatsLabel(o.settle_cats))}）：成本里已含包材/快递，这里是客户付回来的那部分">含代收 ${fmtMoney(o.settle_income)}</div>` : ""}</td>
-      <td class="num mono">${fmtMoney(o.total_cogs)}${o.brush_adjust ? `<div class="muted" style="font-size:11px;">刷单 ${fmtMoney(o.brush_adjust)}</div>` : ""}</td>
+      <td class="ob-code-cell">
+        <div class="ob-code-line">
+          <button type="button" class="ob-expand" title="查看明细" aria-label="查看明细" onclick="toggleOutDetail(${o.id})"><svg class="ic"><use href="#i-chev"/></svg></button>
+          <span class="mono ob-code">${o.code}</span>${tags}
+        </div>
+      </td>
+      <td class="ob-cust">${esc(o.customer) || '<span class="muted">—</span>'}</td>
+      <td class="num mono"><div class="ob-amt">${fmtMoney(o.final_amount != null ? o.final_amount : o.total_amount)}</div>${subAmt}</td>
+      <td class="num mono">${fmtMoney(o.total_cogs)}${o.brush_adjust ? `<div class="ob-sub">刷单 ${fmtMoney(o.brush_adjust)}</div>` : ""}</td>
       <td class="num mono">${fmtMoney(o.total_fee)}</td>
-      <td class="num mono" style="color:${o.net_profit >= 0 ? "var(--green)" : "var(--red)"}">${fmtMoney(o.net_profit)}</td>
-      <td>${o.date}</td>
-      <td class="muted" style="max-width:140px;">${renderRemarkHtml(o.remark)}</td>
-      <td style="white-space:nowrap;">${o.is_return ? "" : `<button class="btn sm secondary" onclick="returnOutbound(${o.id})" title="把客户退回的货按原成本红冲回来">退货</button> `}<button class="btn sm secondary" onclick="editOutbound(${o.id})">改</button> <button class="btn sm danger" onclick="deleteOutbound(${o.id})">删</button></td></tr>
-      <tr id="od-${o.id}" style="display:none;"><td colspan="11"><div class="subtable"><table>` +
-      o.lines.map((l) => `<tr>
-        <td>${esc(l.product_name)}${l.is_dropship ? ' <span class="badge income">代发</span>' : ""}${l.spec ? `<div class="muted" style="font-size:11px;">规格 ${esc(l.spec)}</div>` : ""}</td>
-        <td>${o.is_price_discount ? '<span class="badge pack">优惠折让</span>' : (o.is_return ? '<span class="badge expense">退货</span>' : (l.line_type === "sale" ? '<span class="badge out">销售</span>' : '<span class="badge pack">包装消耗</span>'))}</td>
-        <td>${fmtNum(l.quantity)} ${l.unit}</td>
-        <td>= ${fmtNum(l.quantity_base)} ${l.base_unit || ""}</td>
-        <td class="num">${fmtMoney(l.amount)}</td>
-        <td class="num">成本 ${fmtMoney(l.cogs)}</td>
-        <td class="num">${l.pack_fee ? "费 " + fmtMoney(l.pack_fee) : ""}</td>
-      </tr>`).join("") + `</table></div></td></tr>`;
+      <td class="num mono ob-profit ${o.net_profit >= 0 ? "pos" : "neg"}">${fmtMoney(o.net_profit)}</td>
+      <td class="ob-date">${o.date}</td>
+      <td class="ob-remark">${renderRemarkHtml(o.remark)}</td>
+      <td class="ob-actions-cell"><div class="ob-actions">${o.is_return ? "" : `<button class="ob-act" onclick="returnOutbound(${o.id})" title="把客户退回的货按原成本红冲回来">退货</button>`}<button class="ob-act" onclick="editOutbound(${o.id})" title="修改客户 / 日期 / 付款状态">改</button><button class="ob-act danger" onclick="deleteOutbound(${o.id})" title="删除并回退库存、成本与财务记录">删</button></div></td></tr>
+      <tr class="ob-detail-row" id="od-${o.id}" style="display:none;"><td colspan="10">${renderOutDetailRows(o)}</td></tr>`;
 }
 /* ---------- 线下优惠 / 价格折让（无需找原单号，按「日期 + 商品」冲减销售收入） ---------- */
 let __PD_MODE__ = "by_qty";   // "by_qty" 按件算 | "total" 直接填总优惠
@@ -1402,21 +1495,27 @@ function buildOutGroup(recs) {
 }
 function renderOutGroupRow(g) {
   const allChecked = g.ids.length && g.ids.every((id) => outSel.has(id));
-  return `<tr>
+  return `<tr class="ob-row ob-group-row">
       <td class="cb-col"><input type="checkbox" data-ids="${g.ids.join(",")}" ${allChecked ? "checked" : ""} onchange="toggleOutGroupCB(this)" /></td>
-      <td class="mono" title="${esc(g.import_group)}">${esc(g.code)}</td>
-      <td>${esc(g.customer)}</td>
-      <td>
-        <button class="detail-toggle" onclick="openOutGroup('${esc(g.import_group)}')">▸ 查看明细</button>
-        <span class="muted" style="font-size:12px;margin-left:6px;">${g.products}种商品</span>
+      <td class="ob-code-cell">
+        <div class="ob-code-line">
+          <span class="ob-group-dot"></span>
+          <span class="ob-code">${esc(g.code)}</span>
+          <span class="badge adjust">批次</span>
+        </div>
+        <div class="ob-code-sub" title="${esc(g.import_group)}">
+          <button type="button" class="ob-link" onclick="openOutGroup('${esc(g.import_group)}')">查看 ${g.orders} 单明细 ›</button>
+          <span class="muted"> · ${g.products} 种商品</span>
+        </div>
       </td>
-      <td class="num mono">${fmtMoney(g.total_amount)}</td>
-      <td class="num mono">${fmtMoney(g.total_cogs)}${g.brush_adjust ? `<div class="muted" style="font-size:11px;">刷单 ${fmtMoney(g.brush_adjust)}</div>` : ""}</td>
+      <td class="ob-cust">${esc(g.customer)}</td>
+      <td class="num mono"><div class="ob-amt">${fmtMoney(g.total_amount)}</div></td>
+      <td class="num mono">${fmtMoney(g.total_cogs)}${g.brush_adjust ? `<div class="ob-sub">刷单 ${fmtMoney(g.brush_adjust)}</div>` : ""}</td>
       <td class="num mono">${fmtMoney(g.total_fee)}</td>
-      <td class="num mono" style="color:${g.net_profit >= 0 ? "var(--green)" : "var(--red)"}">${fmtMoney(g.net_profit)}</td>
-      <td>${g.date}</td>
-      <td class="muted" style="max-width:140px;">—</td>
-      <td style="white-space:nowrap;"><button class="btn sm secondary" onclick="editOutboundInGroup('${esc(g.import_group)}')">改</button> <button class="btn sm danger" onclick="deleteOutGroupKeys(['${esc(g.import_group)}'])">删</button></td></tr>`;
+      <td class="num mono ob-profit ${g.net_profit >= 0 ? "pos" : "neg"}">${fmtMoney(g.net_profit)}</td>
+      <td class="ob-date">${g.date}</td>
+      <td class="ob-remark"><span class="muted">—</span></td>
+      <td class="ob-actions-cell"><div class="ob-actions"><button class="ob-act" onclick="editOutboundInGroup('${esc(g.import_group)}')" title="选择批次内的单据修改">改</button><button class="ob-act danger" onclick="deleteOutGroupKeys(['${esc(g.import_group)}'])" title="删除整批并回退库存与财务">删</button></div></td></tr>`;
 }
 /* 打开批次二级页 */
 function openOutGroup(groupKey) {
@@ -1740,9 +1839,14 @@ async function deleteOutGroupKeys(groupKeys) {
 }
 function toggleOutDetail(id) {
   const tr = $("od-" + id);
-  const btn = tr.previousElementSibling.querySelector(".detail-toggle");
-  if (tr.style.display === "none") { tr.style.display = ""; btn.textContent = "▾ 收起明细"; }
-  else { tr.style.display = "none"; btn.textContent = "▸ 查看明细"; }
+  if (!tr) return;
+  const btn = tr.previousElementSibling.querySelector(".ob-expand");
+  const open = tr.style.display === "none";
+  tr.style.display = open ? "" : "none";
+  if (btn) {
+    btn.classList.toggle("open", open);
+    btn.title = open ? "收起明细" : "查看明细";
+  }
 }
 async function deleteOutbound(id) {
   if (!(await uiConfirm("确认删除该出库单？将回退库存、成本与财务记录。"))) return;

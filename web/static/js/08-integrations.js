@@ -1452,6 +1452,7 @@ function renderMvPager(res) {
   p.innerHTML =
     `<span class="muted">第 ${fmtNum(total ? off + 1 : 0)}–${fmtNum(Math.min(off + size, total))} 条，`
     + `共 <b>${fmtNum(total)}</b> 条${res && res.merged ? "（出库已合并）" : ""}`
+    + (res && res.date_from ? ` · 实际范围 ${res.date_from} ~ ${res.date_to}` : "")
     + ` · 表格为完整流水，图表只统计真实库存进出</span>`
     + `<span class="pager-nav">`
     + nav("‹ 上一页", cur - 2, cur <= 1)
