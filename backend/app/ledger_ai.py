@@ -37,7 +37,7 @@ from .routers.ledger import (
 LEDGER_AI_SYSTEM_PROMPT = """你是「企业解耦财务管理账」的随手记财务解析助手。老板会用口语、微信消息、或转账/收据截图描述日常资金收支，请你把每笔事项拆解为标准化的 7 性质台账草稿 JSON。
 
 7 种会计性质（nature，必须精确使用以下英文键）：
-1. "goods_purchase"（货款/包材/代发实付）：采货货款、菜农结款、代发结款、纸箱/泡沫箱/冰袋/标签等包材采购款、进货大车运费与装卸费。**直接记实付金额，无需填重量、单价或入库单**，解耦财务口径直接计入采购成本！
+1. "goods_purchase"（货款/包材/代发实付）：采货货款、菜农结款、代发结款、纸箱/泡沫箱/冰袋/标签等包材采购款、进货大车运费与装卸费、买菜/进货支出。**不强迫填重量和单价**；但如果老板顺带说了具体商品、数量、单位或单价（如“买了500公斤土豆花了1400元”“红彩椒单价3.2元/公斤”“10号纸箱1000个共350元”），请一并提取到 ref_product_name、quantity、unit、unit_price，方便入账时顺便自动更新商品成本！没提就填 0 / 空字符串，严禁编造。
 2. "period_expense"（当期期间费用）：单月房租、水电费、垃圾费、网线费、售后赔付、增值税、财务代理费、办公室杂费、转账手续费等，直接进发生当月利润表。
 3. "amortize"（跨期待摊费用）：一次性付多个月的房租/场租（如半年房租、2个月仓库房租）、办公桌椅/设备、年度软件费等；必须填 amort_start_month 和 amort_end_month（YYYY-MM）。
 4. "asset_transfer"（押金/预付/划转）：广告费充值（京准通/京东投放充值）、房租押金、平台保证金、押金退回、股东注资/分红、银行卡互转。绝不进利润表！
@@ -69,6 +69,9 @@ LEDGER_AI_SYSTEM_PROMPT = """你是「企业解耦财务管理账」的随手记
       "settle_month": "",
       "pay_status": "paid" | "unpaid",
       "ref_product_name": "",
+      "quantity": 0.0,
+      "unit": "",
+      "unit_price": 0.0,
       "counterparty": "",
       "remark": "",
       "is_ad_spend": false
@@ -198,8 +201,12 @@ def normalize_and_guard_ledger_items(
             try:
                 amt = round(abs(float(raw.get("amount") or 0.0)), 2)
                 fee = round(max(0.0, float(raw.get("fee") or 0.0)), 2)
+                qty = round(max(0.0, float(raw.get("quantity") or 0.0)), 4)
+                up = round(max(0.0, float(raw.get("unit_price") or 0.0)), 4)
             except (TypeError, ValueError):
-                amt, fee = 0.0, 0.0
+                amt, fee, qty, up = 0.0, 0.0, 0.0, 0.0
+            unit = _norm_ledger_unit(str(raw.get("unit") or "").strip())
+            ref_pid = int(raw.get("ref_product_id") or 0) or None
 
             nature = str(raw.get("nature") or "period_expense").strip()
             if nature not in LEDGER_NATURES:
@@ -338,7 +345,49 @@ def normalize_and_guard_ledger_items(
             else:
                 amort_s, amort_e = "", ""
 
-            # ---- 护栏 7：金额与类目兜底 ----
+            # ---- 护栏 7：采购商品数量/单价自动补全与商品成本联动匹配 ----
+            matched_prod = None
+            sync_product_cost = False
+            if nature == "goods_purchase":
+                # 兜底从备注/原文提取可能漏抽的数量与单价（多条草稿时仅看当前条目备注防串台）
+                hint_src = f"{cat} {rmk} {source_text}" if len(expanded) == 1 else f"{cat} {rmk}"
+                if qty <= 0 and up <= 0:
+                    eq, eu, eup = _extract_qty_unit_price(hint_src)
+                    if eq > 0:
+                        qty = eq
+                    if eup > 0:
+                        up = eup
+                    if eu and not unit:
+                        unit = eu
+                if amt <= 0 and qty > 0 and up > 0:
+                    amt = round(qty * up, 2)
+                elif amt > 0 and qty > 0 and up <= 0:
+                    up = round(amt / qty, 4)
+
+                from .ledger_sync import match_product_for_ledger
+
+                match_query = ref_prod or hint_src
+                matched_prod = match_product_for_ledger(match_query, wh_key)
+                if matched_prod:
+                    ref_pid = int(matched_prod["id"])
+                    ref_prod = matched_prod["name"]
+                    if wh_key == HQ_KEY and matched_prod.get("warehouse_key"):
+                        wh_key = matched_prod["warehouse_key"]
+                    if not unit:
+                        unit = matched_prod.get("default_unit") or ""
+                    if up > 0:
+                        sync_product_cost = True if raw.get("sync_product_cost") is None else bool(raw.get("sync_product_cost"))
+                        cur_du = float(matched_prod.get("current_cost_du") or 0.0)
+                        du = matched_prod.get("default_unit") or unit or "单位"
+                        cur_str = f"¥{cur_du:g}/{du}" if cur_du > 0 else "暂无成本"
+                        warnings.append(
+                            f"成本联动：已匹配「{ref_prod}」（{matched_prod.get('warehouse_name') or ''}，现成本 {cur_str}），"
+                            f"确认入账将自动按 ¥{up:g}/{unit or du} 更新商品成本（不动库存数量）"
+                        )
+            else:
+                qty, unit, up, ref_pid, sync_product_cost = 0.0, "", 0.0, None, False
+
+            # ---- 护栏 8：金额与类目兜底 ----
             if not cat:
                 cat = LEDGER_NATURES[nature]["label"]
                 confidence = "yellow"
@@ -371,6 +420,13 @@ def normalize_and_guard_ledger_items(
                 "settle_month": settle_m if nature in ("labor_settle", "express_settle") else "",
                 "pay_status": pay_status,
                 "ref_product_name": ref_prod,
+                "ref_product_id": ref_pid,
+                "quantity": qty,
+                "unit": unit,
+                "unit_price": up,
+                "sync_product_cost": sync_product_cost,
+                "matched_current_cost_du": float(matched_prod["current_cost_du"]) if matched_prod else 0.0,
+                "matched_default_unit": (matched_prod.get("default_unit") or "") if matched_prod else "",
                 "counterparty": str(raw.get("counterparty") or "").strip()[:128],
                 "remark": rmk,
                 "is_ad_spend": bool(raw.get("is_ad_spend")),
@@ -402,6 +458,70 @@ def normalize_and_guard_ledger_items(
     }
 
 
+_LEDGER_UNIT_PAT = r"(?:公斤|千克|kg|KG|Kg|斤|克|g|G|个|箱|袋|瓶|件|包|套|捆|盒|提)"
+
+
+def _norm_ledger_unit(u: str) -> str:
+    s = (u or "").strip()
+    if s in ("kg", "KG", "Kg", "千克"):
+        return "公斤"
+    if s in ("g", "G"):
+        return "克"
+    return s[:32]
+
+
+def _extract_qty_unit_price(text: str) -> tuple[float, str, float]:
+    """从口语文本中提取可选的 (数量, 单位, 单价)；未出现返回 (0.0, '', 0.0)。"""
+    s = (text or "").strip()
+    if not s:
+        return 0.0, "", 0.0
+    qty, unit, up = 0.0, "", 0.0
+    used_spans: list[tuple[int, int]] = []
+
+    # 1) 单价：如「单价3.2元/公斤」「单价 3.2」「3.2元/公斤」「0.35元一个」「每斤2.5元」
+    m_up = re.search(
+        rf"(?:单价|进价|成本价?)(?:为|是|涨到|降到|调到|:|：)?\s*(\d+(?:\.\d+)?)\s*(?:元|块)?\s*(?:[/每1一]\s*({_LEDGER_UNIT_PAT}))?",
+        s,
+    )
+    if not m_up:
+        m_up = re.search(
+            rf"(\d+(?:\.\d+)?)\s*(?:元|块)\s*(?:/|每|一)\s*({_LEDGER_UNIT_PAT})",
+            s,
+        )
+    if not m_up:
+        m_up = re.search(
+            rf"每\s*({_LEDGER_UNIT_PAT})\s*(\d+(?:\.\d+)?)\s*(?:元|块)",
+            s,
+        )
+        if m_up:
+            up = round(float(m_up.group(2)), 4)
+            unit = _norm_ledger_unit(m_up.group(1))
+            used_spans.append(m_up.span())
+            m_up = None
+    if m_up:
+        up = round(float(m_up.group(1)), 4)
+        if m_up.group(2):
+            unit = _norm_ledger_unit(m_up.group(2))
+        used_spans.append(m_up.span())
+
+    # 2) 数量 + 单位：如「500公斤」「1000个」（跳过单价片段，避免把「1个」当数量）
+    for m_q in re.finditer(rf"(\d+(?:\.\d+)?)\s*({_LEDGER_UNIT_PAT})", s):
+        a, b = m_q.span()
+        if any(not (b <= ua or a >= ub) for ua, ub in used_spans):
+            continue
+        # 避开商品名自带规格后缀（如「10号纸箱」「冰糖橙4.5斤」前的编号）
+        if m_q.start() > 0 and s[m_q.start() - 1] in ("#", "号"):
+            continue
+        q_val = round(float(m_q.group(1)), 4)
+        if q_val > 0:
+            qty = q_val
+            if not unit:
+                unit = _norm_ledger_unit(m_q.group(2))
+            break
+
+    return qty, unit, up
+
+
 def quick_rule_parse_ledger_text(text: str, default_date: str = "", default_wh_key: str = HQ_KEY) -> list[dict]:
     """轻量确定性兜底解析（当 LLM 未配置或离线单元测试时也能解析常见老板随手记句子）。"""
     s = (text or "").strip()
@@ -417,27 +537,46 @@ def quick_rule_parse_ledger_text(text: str, default_date: str = "", default_wh_k
             parts = [s]
             break
 
+    from .ledger_sync import match_product_for_ledger
+
     for p in parts:
-        m_amt = re.findall(r"(\d+(?:\.\d+)?)\s*(?:万|w|W|元|块)?", p)
-        if not m_amt:
-            continue
-        # 过滤掉像「6个月」「9月」「11月」里的月份/月数数字，找金额数字
+        qty_v, unit_v, up_v = _extract_qty_unit_price(p)
+        # 剔除单价与「数量+单位」片段后再找总金额，避免把单价或公斤数误当总金额
+        cleaned = re.sub(
+            rf"(?:单价|进价|成本价?)(?:为|是|涨到|降到|调到|:|：)?\s*\d+(?:\.\d+)?\s*(?:元|块)?\s*(?:[/每1一]\s*{_LEDGER_UNIT_PAT})?",
+            " ",
+            p,
+        )
+        cleaned = re.sub(rf"\d+(?:\.\d+)?\s*(?:元|块)\s*(?:/|每|一)\s*{_LEDGER_UNIT_PAT}", " ", cleaned)
+        cleaned = re.sub(rf"每\s*{_LEDGER_UNIT_PAT}\s*\d+(?:\.\d+)?\s*(?:元|块)", " ", cleaned)
+        cleaned = re.sub(rf"\d+(?:\.\d+)?\s*{_LEDGER_UNIT_PAT}", " ", cleaned)
+
         amt_val = 0.0
-        for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(万|w|W|元|块|个月|月|号|日|斤|公斤|kg)?", p):
-            unit = m.group(2) or ""
-            if unit in ("个月", "月", "号", "日", "斤", "公斤", "kg"):
+        for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(万|w|W|元|块|个月|月|号|日|斤|公斤|kg)?", cleaned):
+            unit_m = m.group(2) or ""
+            if unit_m in ("个月", "月", "号", "日", "斤", "公斤", "kg"):
                 continue
             v = float(m.group(1))
-            if unit in ("万", "w", "W"):
+            if unit_m in ("万", "w", "W"):
                 v *= 10000.0
             if v > amt_val:
                 amt_val = v
+        if amt_val <= 0 and qty_v > 0 and up_v > 0:
+            amt_val = round(qty_v * up_v, 2)
         if amt_val <= 0:
             continue
+        if amt_val > 0 and qty_v > 0 and up_v <= 0:
+            up_v = round(amt_val / qty_v, 4)
+
         is_income = any(k in p for k in ("卖了", "卖出", "收了", "收到", "收回", "收入", "补偿", "返利", "退回"))
+        wh_key, _ = infer_warehouse_key(p, default_wh_key)
+        matched_prod = None if is_income else match_product_for_ledger(p, wh_key)
         is_goods = (
             not is_income
-            and any(k in p for k in _GOODS_PURCHASE_KEYWORDS)
+            and (
+                any(k in p for k in _GOODS_PURCHASE_KEYWORDS)
+                or (matched_prod is not None and (qty_v > 0 or up_v > 0 or any(k in p for k in ("买了", "买", "进了", "采购", "进货", "补货"))))
+            )
             and not any(x in p for x in ("废纸箱", "纸箱收入", "废品", "押金", "房租", "广告"))
         )
         is_labor = (
@@ -463,7 +602,6 @@ def quick_rule_parse_ledger_text(text: str, default_date: str = "", default_wh_k
             nature = "express_settle"
         else:
             nature = "period_expense"
-        wh_key, _ = infer_warehouse_key(p, default_wh_key)
         if nature == "defect_recovery":
             cat = "残次品变现"
         elif nature == "goods_purchase":
@@ -493,6 +631,11 @@ def quick_rule_parse_ledger_text(text: str, default_date: str = "", default_wh_k
             "category": cat,
             "amount": round(amt_val, 2),
             "warehouse_key": wh_key,
+            "ref_product_name": matched_prod["name"] if (nature == "goods_purchase" and matched_prod) else "",
+            "ref_product_id": matched_prod["id"] if (nature == "goods_purchase" and matched_prod) else None,
+            "quantity": qty_v if nature == "goods_purchase" else 0.0,
+            "unit": unit_v if nature == "goods_purchase" else "",
+            "unit_price": up_v if nature == "goods_purchase" else 0.0,
             "remark": p,
         })
     return raw_items

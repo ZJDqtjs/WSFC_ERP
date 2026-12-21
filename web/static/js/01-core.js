@@ -320,40 +320,203 @@ function routePath(path) {
   return path;
 }
 
-async function api(path, method = "GET", body) {
-  const opt = { method, headers: { "Content-Type": "application/json" } };
-  if (body !== undefined) opt.body = JSON.stringify(body);
-  const res = await fetch(routePath(path), opt);
-  if (res.status === 401) { showLogin(); throw new Error("请先登录"); }
-  if (!res.ok) {
-    let msg = "请求失败", detail = null;
-    try {
-      const j = await res.json();
-      detail = j.detail;
-      // detail 可能是字符串，也可能是结构化对象（如编码冲突 {message, code_conflict}）
-      msg = typeof j.detail === "string" ? j.detail : (j.detail && j.detail.message) || msg;
-    } catch (e) {}
-    const err = new Error(msg);
-    err.status = res.status;
-    err.detail = detail;   // 调用方需要时自行判断（如 409 编码冲突弹「替换」）
-    throw err;
+/* ---------- 全局防重复点击与请求幂等防护（ActionGuard） ---------- */
+const _MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const _INFLIGHT_MUTATIONS = new Map();
+const _IDEM_SKIP_RE = /(\/preview|\/outbound-preview|\/stocktake-preview|\/check|\/jst-warehouses|\/ai-suggest|\/parse|\/draft|\/export)(\?|$)|dry_run=1/i;
+
+function _genIdemKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
   }
-  return res.json();
+  return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10) + "-" + Math.random().toString(36).slice(2, 8);
 }
 
-async function apiUpload(path, file, fields) {
+const ActionGuard = (() => {
+  const _locks = new Set();
+  const _timers = new Map();
+  let _activeIdemKey = "";
+  let _lastDupToastAt = 0;
+
+  function genKey() {
+    return _genIdemKey();
+  }
+
+  function resolveBtn(btnOrId) {
+    if (btnOrId) {
+      if (typeof btnOrId === "string") return $(btnOrId);
+      if (btnOrId.nodeType === 1) return btnOrId;
+    }
+    try {
+      const ev = window.event;
+      if (!ev) return null;
+      const cur = ev.currentTarget;
+      if (cur && cur.nodeType === 1 && cur.tagName === "BUTTON") return cur;
+      const tgt = ev.target;
+      if (tgt && typeof tgt.closest === "function") {
+        return tgt.closest("button");
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function _warnDup(msg) {
+    const now = Date.now();
+    if (now - _lastDupToastAt > 900) {
+      _lastDupToastAt = now;
+      toast(msg || "正在提交中，请勿重复点击");
+    }
+  }
+
+  function isLocked(lockKey) {
+    return _locks.has(lockKey);
+  }
+
+  function consumeKey() {
+    const k = _activeIdemKey || "";
+    _activeIdemKey = "";
+    return k;
+  }
+
+  async function run(lockKey, fn, opts = {}) {
+    const key = String(lockKey || "action:default");
+    if (_locks.has(key)) {
+      _warnDup(opts.dupMsg || "正在提交中，请勿重复点击");
+      return undefined;
+    }
+    _locks.add(key);
+    const btn = resolveBtn(opts.btn);
+    let origDisabled = false;
+    let origHtml = "";
+    let touchedBtn = false;
+    if (btn) {
+      origDisabled = !!btn.disabled;
+      origHtml = btn.innerHTML;
+      touchedBtn = true;
+      btn.disabled = true;
+      btn.classList.add("is-busy");
+      btn.setAttribute("aria-busy", "true");
+      if (opts.loadingText) btn.textContent = opts.loadingText;
+    }
+    const idemKey = opts.idemKey || genKey();
+    const prevKey = _activeIdemKey;
+    _activeIdemKey = idemKey;
+    try {
+      return await fn({ idemKey, btn });
+    } finally {
+      _activeIdemKey = prevKey;
+      if (touchedBtn && btn && btn.isConnected) {
+        btn.classList.remove("is-busy");
+        btn.removeAttribute("aria-busy");
+        if (opts.loadingText) btn.innerHTML = origHtml;
+        btn.disabled = origDisabled;
+      }
+      const cooldown = opts.cooldownMs != null ? Number(opts.cooldownMs) : 350;
+      if (cooldown > 0) {
+        const oldT = _timers.get(key);
+        if (oldT) clearTimeout(oldT);
+        _timers.set(key, setTimeout(() => {
+          _locks.delete(key);
+          _timers.delete(key);
+        }, cooldown));
+      } else {
+        _locks.delete(key);
+      }
+    }
+  }
+
+  return { genKey, resolveBtn, isLocked, consumeKey, run, warnDup: _warnDup };
+})();
+window.ActionGuard = ActionGuard;
+
+function _shouldGuardMutation(path, method, opts) {
+  const m = String(method || "GET").toUpperCase();
+  if (!_MUTATION_METHODS.has(m)) return false;
+  if (opts && opts.skipIdempotency) return false;
+  if (_IDEM_SKIP_RE.test(String(path || ""))) return false;
+  return true;
+}
+
+async function api(path, method = "GET", body, opts = {}) {
+  const m = String(method || "GET").toUpperCase();
+  const headers = { "Content-Type": "application/json" };
+  const bodyStr = body !== undefined ? JSON.stringify(body) : undefined;
+  const opt = { method: m, headers };
+  if (bodyStr !== undefined) opt.body = bodyStr;
+
+  const guard = _shouldGuardMutation(path, m, opts);
+  let flightKey = "";
+  if (guard) {
+    const idemKey = opts.idempotencyKey || ActionGuard.consumeKey() || _genIdemKey();
+    headers["X-Idempotency-Key"] = idemKey;
+    if (!opts.allowDuplicate) {
+      flightKey = `${m}|${path}|${bodyStr || ""}`;
+      if (_INFLIGHT_MUTATIONS.has(flightKey)) {
+        ActionGuard.warnDup("相同请求正在处理中，请勿重复点击");
+        const dupErr = new Error("相同请求正在处理中，请勿重复点击");
+        dupErr.duplicateBlocked = true;
+        throw dupErr;
+      }
+      _INFLIGHT_MUTATIONS.set(flightKey, idemKey);
+    }
+  }
+
+  try {
+    const res = await fetch(routePath(path), opt);
+    if (res.status === 401) { showLogin(); throw new Error("请先登录"); }
+    if (!res.ok) {
+      let msg = "请求失败", detail = null;
+      try {
+        const j = await res.json();
+        detail = j.detail;
+        // detail 可能是字符串，也可能是结构化对象（如编码冲突 {message, code_conflict}）
+        msg = typeof j.detail === "string" ? j.detail : (j.detail && j.detail.message) || msg;
+      } catch (e) {}
+      const err = new Error(msg);
+      err.status = res.status;
+      err.detail = detail;   // 调用方需要时自行判断（如 409 编码冲突弹「替换」）
+      throw err;
+    }
+    return res.json();
+  } finally {
+    if (flightKey) _INFLIGHT_MUTATIONS.delete(flightKey);
+  }
+}
+
+async function apiUpload(path, file, fields, opts = {}) {
   const fd = new FormData();
   fd.append("file", file);
   // 附加表单字段（如聚水潭/刷单预览的「商品名 → 分仓」选择 wh_choices）
   Object.entries(fields || {}).forEach(([k, v]) => { if (v !== undefined && v !== null) fd.append(k, v); });
-  const res = await fetch(routePath(path), { method: "POST", body: fd });
-  if (res.status === 401) { showLogin(); throw new Error("请先登录"); }
-  if (!res.ok) {
-    let msg = "请求失败";
-    try { const j = await res.json(); msg = j.detail || msg; } catch (e) {}
-    throw new Error(msg);
+  const headers = {};
+  const guard = _shouldGuardMutation(path, "POST", opts);
+  let flightKey = "";
+  if (guard) {
+    const idemKey = opts.idempotencyKey || ActionGuard.consumeKey() || _genIdemKey();
+    headers["X-Idempotency-Key"] = idemKey;
+    if (!opts.allowDuplicate && file) {
+      flightKey = `UPLOAD|${path}|${file.name || ""}|${file.size || 0}|${JSON.stringify(fields || {})}`;
+      if (_INFLIGHT_MUTATIONS.has(flightKey)) {
+        ActionGuard.warnDup("相同文件正在上传处理中，请勿重复点击");
+        const dupErr = new Error("相同文件正在上传处理中，请勿重复点击");
+        dupErr.duplicateBlocked = true;
+        throw dupErr;
+      }
+      _INFLIGHT_MUTATIONS.set(flightKey, idemKey);
+    }
   }
-  return res.json();
+  try {
+    const res = await fetch(routePath(path), { method: "POST", body: fd, headers });
+    if (res.status === 401) { showLogin(); throw new Error("请先登录"); }
+    if (!res.ok) {
+      let msg = "请求失败";
+      try { const j = await res.json(); msg = j.detail || msg; } catch (e) {}
+      throw new Error(msg);
+    }
+    return res.json();
+  } finally {
+    if (flightKey) _INFLIGHT_MUTATIONS.delete(flightKey);
+  }
 }
 
 let toastTimer = null;
@@ -379,7 +542,7 @@ function unitFactor(p, unit) { return (p.conversions || {})[unit] || 1; }
 function fmtStock(p) {
   const du = defaultUnit(p);
   const f = unitFactor(p, du);
-  if (du && f && f !== 1) return `${fmtNum(p.stock / f)} ${du}`;
+  if (du) return `${fmtNum(p.stock / (f || 1))} ${du}`;
   return `${fmtNum(p.stock)} ${p.base_unit}`;
 }
 function fmtCost(p) {
@@ -525,6 +688,10 @@ function getProductTabFilter() {
 }
 function goProducts() { prodForceCat = ""; prodForceType = ""; goPage("products"); }
 function goPage(name) {
+  if (name === "otherexp") {
+    if (typeof LG_TAB !== "undefined") LG_TAB = "otherexp";
+    return goPage("ledger");
+  }
   if (typeof closeAllDrawers === "function") closeAllDrawers();
   if (typeof syncTopbarTitle === "function") syncTopbarTitle(name);
   // 高亮当前导航项
@@ -978,15 +1145,17 @@ async function saveExpressRule() {
     toast("请填写正确的每 kg 单价（≥0）"); return;
   }
   const { doc, id } = expressDraftDoc();
-  try {
-    const saved = await api("/api/express/rule", "PUT", doc);
-    EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
-    EXPRESS_CARRIER_LIST = EXPRESS_CFG.carriers;
-    EXPRESS_CARRIER_DEFAULT = EXPRESS_CFG.default_carrier;
-    fillExpressForm(EXPRESS_CFG.carriers.find((c) => c.id === id) || EXPRESS_CFG.carriers[0] || null);
-    $("expRateInfo").textContent = "已保存，实时生效";
-    toast("快递费规则已保存");
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("saveExpressRule", async () => {
+    try {
+      const saved = await api("/api/express/rule", "PUT", doc);
+      EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
+      EXPRESS_CARRIER_LIST = EXPRESS_CFG.carriers;
+      EXPRESS_CARRIER_DEFAULT = EXPRESS_CFG.default_carrier;
+      fillExpressForm(EXPRESS_CFG.carriers.find((c) => c.id === id) || EXPRESS_CFG.carriers[0] || null);
+      $("expRateInfo").textContent = "已保存，实时生效";
+      toast("快递费规则已保存");
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 function expressAddCarrier() {
   const names = (EXPRESS_CFG?.carriers || []).map((c) => c.name);
@@ -1006,17 +1175,19 @@ async function expressSetDefault(id) {
   if (!target) { toast("请先保存这家新快递公司，再设为默认"); return; }
   const doc = expressSavedDoc();
   doc.default_carrier = target;
-  try {
-    const saved = await api("/api/express/rule", "PUT", doc);
-    EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
-    const cur = EXPRESS_CFG.carriers.find((c) => c.id === EXPRESS_EDIT_ID)
-      || EXPRESS_CFG.carriers.find((c) => c.id === saved.default_carrier)
-      || EXPRESS_CFG.carriers[0] || null;
-    fillExpressForm(cur);
-    $("expRateInfo").textContent = `已设默认快递：${(EXPRESS_CFG.carriers.find((c) => c.id === saved.default_carrier) || {}).name || ""}`;
-    toast("已设为默认快递（出库默认按它计费）");
-    loadExpressCarrierList();
-  } catch (e) { toast("设置失败：" + e.message); }
+  return ActionGuard.run(`expressDef:${target}`, async () => {
+    try {
+      const saved = await api("/api/express/rule", "PUT", doc);
+      EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
+      const cur = EXPRESS_CFG.carriers.find((c) => c.id === EXPRESS_EDIT_ID)
+        || EXPRESS_CFG.carriers.find((c) => c.id === saved.default_carrier)
+        || EXPRESS_CFG.carriers[0] || null;
+      fillExpressForm(cur);
+      $("expRateInfo").textContent = `已设默认快递：${(EXPRESS_CFG.carriers.find((c) => c.id === saved.default_carrier) || {}).name || ""}`;
+      toast("已设为默认快递（出库默认按它计费）");
+      loadExpressCarrierList();
+    } catch (e) { toast("设置失败：" + e.message); }
+  });
 }
 async function expressDeleteCarrier(id) {
   const target = id || EXPRESS_EDIT_ID;
@@ -1025,15 +1196,16 @@ async function expressDeleteCarrier(id) {
   if (!c) { toast("先选中一家快递公司"); return; }
   if (list.length <= 1) { toast("至少要保留一家快递公司"); return; }
   if (!(await uiConfirm(`确认删除「${c.name}」的计费规则？已出库单的成本不受影响。`))) return;
-  // 删除时不要带上编辑区里没保存的改动：直接按已保存的列表提交
   const doc = { default_carrier: EXPRESS_CFG.default_carrier, carriers: list.filter((x) => x.id !== target) };
-  try {
-    const saved = await api("/api/express/rule", "PUT", doc);
-    EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
-    fillExpressForm(EXPRESS_CFG.carriers.find((x) => x.id === saved.default_carrier) || EXPRESS_CFG.carriers[0] || null);
-    toast("已删除该快递公司");
-    loadExpressCarrierList();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`expressDel:${target}`, async () => {
+    try {
+      const saved = await api("/api/express/rule", "PUT", doc);
+      EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
+      fillExpressForm(EXPRESS_CFG.carriers.find((x) => x.id === saved.default_carrier) || EXPRESS_CFG.carriers[0] || null);
+      toast("已删除该快递公司");
+      loadExpressCarrierList();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 /* 出库单：缓存快递公司规则（「关联结算」里的快递费行用它选公司/重算） */
 async function loadExpressCarrierList() {
@@ -1066,12 +1238,14 @@ async function loadDeductionPage() {
 async function whDeducSave() {
   const pct = parseFloat($("whDeducPercent").value);
   if (isNaN(pct) || pct < 0 || pct >= 100) { toast("入仓品扣点需在 0 ~ 100 之间"); return; }
-  try {
-    await api("/api/deductions", "POST", { category: "入仓品", percent: pct, remark: "入仓品采购价（收入）扣点" });
-    toast("入仓品扣点已保存（实时生效）");
-    WIN_DEDUCT = pct;
-    loadDeductionPage();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("whDeducSave", async () => {
+    try {
+      await api("/api/deductions", "POST", { category: "入仓品", percent: pct, remark: "入仓品采购价（收入）扣点" });
+      toast("入仓品扣点已保存（实时生效）");
+      WIN_DEDUCT = pct;
+      loadDeductionPage();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 function deducCategories() {
   return [...new Set((PRODUCTS || []).map((p) => p.category).filter(Boolean))].sort();
@@ -1144,17 +1318,21 @@ async function deducSave(id) {
   const percent = parseFloat($("deducPercent").value);
   if (!category) { toast("请填写商品类别"); return; }
   if (isNaN(percent) || percent < 0 || percent >= 100) { toast("扣点百分比需在 0 ~ 100 之间"); return; }
-  try {
-    await api("/api/deductions", "POST", { category, percent, remark: $("deducRemark").value || "" });
-    toast("已保存扣点规则"); closeModal(); loadDeductionPage();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run(`deducSave:${id || 0}`, async () => {
+    try {
+      await api("/api/deductions", "POST", { category, percent, remark: $("deducRemark").value || "" });
+      toast("已保存扣点规则"); closeModal(); loadDeductionPage();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 async function deducDelete(id, category) {
   if (!(await uiConfirm(`确认删除「${category}」的扣点规则？删除后该类别入库将不再折算。`))) return;
-  try {
-    await api("/api/deductions/" + id, "DELETE");
-    toast("已删除"); loadDeductionPage();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`deducDel:${id}`, async () => {
+    try {
+      await api("/api/deductions/" + id, "DELETE");
+      toast("已删除"); loadDeductionPage();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 /* ---------- 店铺扣点：新增/编辑/删除（写入 deduction_config.json，实时生效） ---------- */
 function shopDeducShopList() {
@@ -1226,17 +1404,21 @@ async function shopDeducSave() {
     if (!Object.keys(cats).length) { toast("请至少填写一个分类扣点"); return; }
     payload.categories = cats;
   }
-  try {
-    await api("/api/deductions/shops", "POST", payload);
-    toast("店铺扣点已保存（实时生效）"); closeModal(); loadDeductionPage();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("shopDeducSave", async () => {
+    try {
+      await api("/api/deductions/shops", "POST", payload);
+      toast("店铺扣点已保存（实时生效）"); closeModal(); loadDeductionPage();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 async function shopDeducDelete(shop) {
   if (!(await uiConfirm(`确认删除店铺「${shop}」的扣点规则？删除后该店订单不再折算。`))) return;
-  try {
-    await api("/api/deductions/shops/" + encodeURIComponent(shop), "DELETE");
-    toast("已删除"); loadDeductionPage();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`shopDeducDel:${shop}`, async () => {
+    try {
+      await api("/api/deductions/shops/" + encodeURIComponent(shop), "DELETE");
+      toast("已删除"); loadDeductionPage();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => {
   if (b.dataset.action === "warehouses") { openWarehouseModal(); return; }
@@ -1275,23 +1457,26 @@ async function loadWarehouses() {
 }
 async function switchWarehouse(key, name) {
   const label = `「${name || key}」`;
-  // 分仓只作用于当前登录会话：不登出、不影响其他在线用户，因此切换后直接刷新即可
   if (!(await uiConfirm(`切换到${label}？仅你的登录会切到该分仓，其他在线用户不受影响，也无需重新登录。`))) return;
-  try {
-    const r = await api("/api/warehouses/switch", "POST", { key });
-    toast(`已切换到 ${(r && r.warehouse && r.warehouse.name) || label}`);
-    setTimeout(() => location.reload(), 400);  // 重新加载各页面数据
-  } catch (e) { whErr(e.message); }
+  return ActionGuard.run(`switchWh:${key}`, async () => {
+    try {
+      const r = await api("/api/warehouses/switch", "POST", { key });
+      toast(`已切换到 ${(r && r.warehouse && r.warehouse.name) || label}`);
+      setTimeout(() => location.reload(), 400);
+    } catch (e) { whErr(e.message); }
+  });
 }
 async function createWarehouse() {
   const name = ($("whName").value || "").trim();
   if (!name) { whErr("请输入分仓名称"); return; }
   if (!(await uiConfirm(`新建「${name}」并把你的登录切过去？无需重新登录，也不影响其他在线用户。`))) return;
-  try {
-    await api("/api/warehouses", "POST", { name });
-    toast(`已创建并切换到 ${name}`);
-    setTimeout(() => location.reload(), 400);
-  } catch (e) { whErr(e.message); }
+  return ActionGuard.run("createWh", async () => {
+    try {
+      await api("/api/warehouses", "POST", { name });
+      toast(`已创建并切换到 ${name}`);
+      setTimeout(() => location.reload(), 400);
+    } catch (e) { whErr(e.message); }
+  });
 }
 function whErr(msg) { const el = $("whErr"); if (!el) return; el.textContent = msg; el.style.display = "block"; }
 

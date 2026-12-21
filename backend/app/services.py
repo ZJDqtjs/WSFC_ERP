@@ -524,6 +524,16 @@ def _fifo_replay(moves, fallback: float = 0.0) -> tuple[float, float, list, floa
         qty = m.quantity_base or 0.0
         if m.move_type == "ucost":  # 成本单价(参考成本)调整：仅作记录
             continue
+        if m.move_type == "cost_set":
+            # 绝对成本单价锚点（管理账采购单价同步）：从该日期起，将剩余批次单价与后续兜底成本设为目标单价；
+            # 不改写该日期前的历史出库，也不改变库存数量，0/负库存同样立即生效。
+            target_unit = max(float(m.amount or 0.0), 0.0)
+            if target_unit > 0:
+                for l in layers:
+                    l[1] = target_unit
+                base = target_unit
+                layers_dirty = True
+            continue
         if m.move_type in ("avg", "cost"):
             # 成本重估：单位均价增量 = avg 直接给出；cost 为价值增量 → 除以现有库存
             if m.move_type == "avg":

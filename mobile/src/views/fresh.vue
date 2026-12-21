@@ -11,42 +11,61 @@
       <template v-if="tab === 'view'">
       <div class="card">
         <div class="card-title">
-          <span class="grow">今日鲜货概览 <HelpTip title="鲜货现采说明" text="展示鲜货库存与均价；导入今日订单可预演算消耗需求（仅采购参考，不实际扣减库存）。" /></span>
+          <span class="grow">鲜货现采工作台 <HelpTip title="鲜货现采说明" text="一键同步聚水潭订单（默认芳谊昆明自持打单仓）或上传订单表，行内编辑现存库存/出品率/备注并自动存草稿，支持导出 Excel 与生成昨日盘点。" /></span>
+          <van-button size="mini" plain @click="openSettings">设置</van-button>
           <van-button size="mini" plain type="primary" icon="setting-o" @click="openConfig">管理清单</van-button>
         </div>
-        <div class="row" style="gap:8px;">
-          <van-button size="small" type="primary" icon="down" @click="planFile && planFile.click()">导入今日订单</van-button>
-          <input ref="planFile" type="file" accept=".xlsx" style="display:none" @change="doPlan" />
-          <van-button size="small" plain icon="replay" @click="load">刷新</van-button>
+        <div class="row" style="gap:6px;margin-bottom:8px;">
+          <van-field v-model="sheetDate" type="date" class="m-date" @change="loadDraft" />
+          <van-button size="small" type="primary" class="grow" :loading="syncingJst" @click="syncJst">一键同步聚水潭</van-button>
         </div>
+        <div class="row" style="gap:6px;flex-wrap:wrap;">
+          <van-button size="mini" plain icon="upgrade" @click="planFile && planFile.click()">上传订单Excel</van-button>
+          <input ref="planFile" type="file" accept=".xlsx,.xls" style="display:none" @change="doPlan" />
+          <van-button size="mini" plain icon="description" @click="sheetFile && sheetFile.click()">导入采货表</van-button>
+          <input ref="sheetFile" type="file" accept=".xlsx,.xls" style="display:none" @change="doImportSheet" />
+          <van-button v-if="orderItems.length" size="mini" plain type="success" @click="exportExcel">导出Excel</van-button>
+          <van-button v-if="orderItems.length" size="mini" plain type="warning" @click="openStocktake">昨日盘点</van-button>
+          <van-button size="mini" plain icon="replay" @click="load">刷新</van-button>
+        </div>
+        <div v-if="draftHint" class="muted mt8" style="font-size:11.5px;">{{ draftHint }}</div>
       </div>
 
-      <!-- 预演算结果 -->
-      <div v-if="planItems.length" class="card">
-        <div class="card-title">
-          <span class="grow">今日订单需求预演算</span>
-          <van-button size="mini" plain @click="planItems = []">清空</van-button>
+      <!-- 现采工作台 3 页签 -->
+      <div v-if="orderItems.length || specDetail.length || voidRows.length" class="card">
+        <div class="seg" style="margin-bottom:8px;">
+          <button type="button" class="seg-item" :class="{ active: wbTab === 'order' }" @click="wbTab = 'order'">订货单 ({{ orderItems.length }})</button>
+          <button type="button" class="seg-item" :class="{ active: wbTab === 'spec' }" @click="wbTab = 'spec'">规格明细 ({{ specDetail.length }})</button>
+          <button type="button" class="seg-item" :class="{ active: wbTab === 'void' }" @click="wbTab = 'void'">作废单 ({{ voidRows.length }})</button>
         </div>
-        <div class="row" style="gap:10px;flex-wrap:wrap;margin-bottom:8px;">
-          <span class="muted">解析订单 {{ planCount }} 单</span>
-          <span class="muted">跳过 {{ planSkip }} 单</span>
-          <span v-if="planFailed" class="muted">失败 {{ planFailed }} 条</span>
-        </div>
-        <div v-if="planUnmapped.length" class="alert warn">
-          ⚠ 未关联编码：{{ planUnmapped.slice(0, 8).join('、') }}{{ planUnmapped.length > 8 ? ' 等' : '' }}
-          <div class="muted" style="margin-top:4px;">到「设置 → 聚水潭关联」关联后重新导入。</div>
-        </div>
-        <div v-for="p in planItems" :key="p.id" class="list-item">
-          <div class="row">
-            <span class="grow item-title">{{ p.name }}</span>
-            <span v-if="p.suggest > 0" class="suggest">建议采购 {{ fmtNum(p.suggest) }} {{ p.unit }}</span>
-            <span v-else class="ok">库存充足</span>
+
+        <template v-if="wbTab === 'order'">
+          <div v-for="(it, idx) in orderItems" :key="idx" class="list-item">
+            <div class="row">
+              <span class="grow item-title">{{ it.category || it.name }}</span>
+              <span class="suggest" v-if="calcDemand(it) > 0">需采 {{ calcDemand(it) }} {{ it.unit || '公斤' }}</span>
+              <span class="ok" v-else>库存充足</span>
+            </div>
+            <div class="item-meta">订单需求 {{ fmtNum(it.order_qty) }} · 现存 / 出品率 / 备注可改（自动存草稿）</div>
+            <div class="row mt8" style="gap:6px;">
+              <van-field v-model="it.stock_qty" type="number" class="m-input" style="width:94px;" placeholder="现存" @update:model-value="scheduleDraftSave" />
+              <van-field v-model="it.yield_rate" type="number" class="m-input" style="width:78px;" placeholder="出品率" @update:model-value="scheduleDraftSave" />
+              <van-field v-model="it.remark" class="m-input grow" placeholder="备注" @update:model-value="scheduleDraftSave" />
+            </div>
           </div>
-          <div class="item-meta">
-            库存 {{ fmtNum(p.stock) }} · 需求 {{ fmtNum(p.need) }} · 剩余
-            <b :class="p.remain < 0 ? 'up' : 'down'">{{ fmtNum(p.remain) }}</b> {{ p.unit }}
+        </template>
+        <template v-else-if="wbTab === 'spec'">
+          <div v-for="(s, idx) in specDetail" :key="idx" class="list-item">
+            <div class="row"><span class="bold grow">{{ s.category || s.spec }}</span><span class="mono">{{ fmtNum(s.qty || s.order_qty) }}</span></div>
+            <div class="item-meta">{{ s.spec || '' }} {{ s.product_name || '' }}</div>
           </div>
-        </div>
+        </template>
+        <template v-else>
+          <div v-for="(v, idx) in voidRows" :key="idx" class="list-item">
+            <div class="row"><span class="bold grow ellipsis">{{ v.order_no || v.code || ('行' + (idx + 1)) }}</span><van-tag type="danger" plain>作废</van-tag></div>
+            <div class="item-meta">{{ v.reason || v.product_name || JSON.stringify(v).slice(0, 80) }}</div>
+          </div>
+        </template>
       </div>
 
       <!-- 鲜货库存 -->
@@ -60,6 +79,7 @@
           <div class="row">
             <span class="order-idx">{{ index + 1 }}</span>
             <span class="grow item-title">{{ item.name }}</span>
+            <van-tag v-if="item.in_whitelist" type="success" plain size="mini" style="margin-right:4px;">白名单免清</van-tag>
             <van-tag plain>{{ item.category }}</van-tag>
           </div>
           <div class="item-meta">
@@ -83,6 +103,9 @@
             <van-field v-model="inForm.supplier" label="供应商" placeholder="可留空" />
             <OperatorField v-model="inForm.operator" />
             <PayStatusField v-model="inForm.pay_status" hint="待付款：先进「待付款账单」，点「已支付」后才计入财务报表" />
+            <van-cell title="同步记入管理账">
+              <template #right-icon><van-switch v-model="inForm.sync_to_ledger" size="20" /></template>
+            </van-cell>
             <van-field v-model="inForm.remark" label="备注" placeholder="共用备注（可选）" />
           </van-cell-group>
         </div>
@@ -128,6 +151,7 @@
             <div class="row mt8">
               <van-field v-model="r.freight" type="number" label="运费" placeholder="留空" />
               <van-field v-model="r.handling" type="number" label="装卸费" placeholder="留空" />
+              <van-field v-model="r.fee" type="number" label="手续费" placeholder="留空" />
             </div>
             <AttachmentField v-if="num(r.qty) > 0" v-model="r.remark" />
             <div class="row" style="gap:8px;margin-top:6px;justify-content:flex-end;">
@@ -172,7 +196,13 @@
         </div>
 
         <div class="divider"></div>
-        <div class="bold" style="margin-bottom:6px;">全部可选鲜货（{{ all.length }}）</div>
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span class="bold">可选商品（{{ allFiltered.length }}）</span>
+          <div class="row" style="gap:4px;">
+            <span class="muted">仅鲜货分类</span>
+            <van-switch v-model="onlyFreshCat" size="18" />
+          </div>
+        </div>
         <van-field v-model="cfgKw" placeholder="搜索商品" style="background:var(--m-bg-soft);border-radius:6px;margin-bottom:8px;" />
         <div v-for="a in allFiltered" :key="a.id" class="picker-item" :class="{ on: isSel(a.id) }" @click="toggle(a)">
           <van-checkbox :model-value="isSel(a.id)" style="margin-right:4px;" />
@@ -189,6 +219,58 @@
 
     <!-- 鲜货入库：进货单位选择 -->
     <van-action-sheet v-model:show="inUnitShow" :actions="inUnitActions" cancel-text="取消" @select="onInUnitSelect" />
+
+    <!-- 昨日盘点预览弹层 -->
+    <van-popup v-model:show="stShow" position="bottom" round :style="{ height: '86%' }">
+      <div class="sheet-body">
+        <div class="sheet-title">自动昨日盘点预览（{{ stPreview.stocktake_date || '' }}）</div>
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <div class="row" style="gap:4px;"><span class="muted">清零未列鲜货</span><van-switch v-model="stClearUnlisted" size="18" @change="refreshStocktakePreview" /></div>
+          <div class="row" style="gap:4px;"><span class="muted">覆盖已盘</span><van-switch v-model="stReplace" size="18" /></div>
+        </div>
+        <div v-if="stPreview.already_synced_count > 0" class="alert warn">
+          昨日已有 {{ stPreview.already_synced_count }} 条鲜货日清盘点，如需覆盖请开启「覆盖已盘」。
+        </div>
+        <div v-if="(stPreview.unmapped_categories || []).length" class="alert warn">
+          未映射品类：{{ stPreview.unmapped_categories.join('、') }}
+        </div>
+        <div v-if="(stPreview.skipped_whitelist || []).length" class="muted" style="margin-bottom:6px;">
+          白名单跳过 {{ stPreview.skipped_whitelist.length }} 项
+        </div>
+        <div v-for="(r, i) in stPreview.rows || []" :key="i" class="list-item row">
+          <div class="grow">
+            <div class="bold">{{ r.product_name || r.category }}</div>
+            <div class="muted">系统 {{ fmtNum(r.current_stock) }} → 实盘 {{ fmtNum(r.target_stock) }} {{ r.unit }}</div>
+          </div>
+          <span class="mono bold" :class="num(r.diff) >= 0 ? 'down' : 'up'">{{ num(r.diff) >= 0 ? '+' : '' }}{{ fmtNum(r.diff) }}</span>
+        </div>
+        <div class="sheet-foot">
+          <van-button block plain @click="stShow = false">取消</van-button>
+          <van-button block type="primary" :loading="stApplying" @click="applyStocktake">确认写入盘点</van-button>
+        </div>
+      </div>
+    </van-popup>
+
+    <!-- 鲜货设置弹层 -->
+    <van-popup v-model:show="setShow" position="bottom" round :style="{ height: '82%' }">
+      <div class="sheet-body">
+        <div class="sheet-title">鲜货现采设置</div>
+        <van-cell-group inset>
+          <van-field v-model="setForm.jst_target_name" label="同步仓名" placeholder="芳谊昆明自持打单仓" />
+          <van-field v-model="setForm.jst_target_co_id" label="仓 co_id" placeholder="留空自动匹配" />
+        </van-cell-group>
+        <div class="bold mt12" style="margin-bottom:6px;">盘点排除白名单（勾选后不被昨日盘点清零）</div>
+        <div v-for="p in setProducts" :key="p.id" class="picker-item" @click="toggleWhitelist(p.id)">
+          <van-checkbox :model-value="setForm.exclude_stocktake_ids.includes(p.id)" />
+          <span class="grow" style="margin-left:6px;">{{ p.name }}</span>
+          <span class="muted">{{ p.category }}</span>
+        </div>
+        <div class="sheet-foot">
+          <van-button block plain @click="setShow = false">取消</van-button>
+          <van-button block type="primary" :loading="setSaving" @click="saveSettings">保存设置</van-button>
+        </div>
+      </div>
+    </van-popup>
   </div>
 </template>
 
@@ -196,7 +278,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast, showConfirmDialog } from 'vant'
-import api, { upload } from '../api'
+import api, { upload, postDownload } from '../api'
 import AttachmentField from '../components/AttachmentField.vue'
 import OperatorField from '../components/OperatorField.vue'
 import PayStatusField from '../components/PayStatusField.vue'
@@ -210,12 +292,33 @@ function goBack() {
 }
 
 const items = ref([])
-const planItems = ref([])
-const planCount = ref(0)
-const planSkip = ref(0)
-const planFailed = ref(0)
-const planUnmapped = ref([])
 const planFile = ref(null)
+const sheetFile = ref(null)
+const sheetDate = ref(todayStr())
+const syncingJst = ref(false)
+const wbTab = ref('order')
+const orderItems = ref([])
+const specDetail = ref([])
+const voidRows = ref([])
+const draftHint = ref('')
+let draftTimer = null
+
+const stShow = ref(false)
+const stPreview = ref({})
+const stClearUnlisted = ref(false)
+const stReplace = ref(false)
+const stApplying = ref(false)
+
+const setShow = ref(false)
+const setSaving = ref(false)
+const setProducts = ref([])
+const setForm = reactive({ jst_target_co_id: '', jst_target_name: '', exclude_stocktake_ids: [], category_map: {}, yield_rates: {} })
+
+function calcDemand(it) {
+  const need = Math.max(0, num(it.order_qty) - num(it.stock_qty))
+  const yr = num(it.yield_rate) > 0 ? num(it.yield_rate) : 1
+  return Math.ceil(need / yr)
+}
 
 async function load() {
   try {
@@ -224,38 +327,186 @@ async function load() {
   } catch (e) { showToast(e.message || '加载失败') }
 }
 
+function applyWorkbenchRes(r) {
+  orderItems.value = (r.order_items || []).map((x) => ({
+    ...x,
+    stock_qty: x.stock_qty != null ? String(x.stock_qty) : '',
+    yield_rate: x.yield_rate != null ? String(x.yield_rate) : '1',
+    remark: x.remark || '',
+  }))
+  specDetail.value = r.spec_detail || []
+  voidRows.value = r.void_rows || []
+  if (r.date_str) sheetDate.value = r.date_str
+}
+
+async function loadDraft() {
+  try {
+    const res = await api(`/api/fresh/draft?date_str=${encodeURIComponent(sheetDate.value)}`)
+    if (res && res.exists && res.draft) {
+      applyWorkbenchRes(res.draft)
+      draftHint.value = `已恢复 ${sheetDate.value} 草稿`
+    } else {
+      draftHint.value = ''
+    }
+  } catch (e) {}
+}
+
+function scheduleDraftSave() {
+  clearTimeout(draftTimer)
+  draftTimer = setTimeout(async () => {
+    try {
+      await api('/api/fresh/draft', 'POST', {
+        date_str: sheetDate.value,
+        draft: { date_str: sheetDate.value, order_items: orderItems.value, spec_detail: specDetail.value, void_rows: voidRows.value },
+      })
+      draftHint.value = `草稿已自动保存 ${new Date().toTimeString().slice(0, 5)}`
+    } catch (e) {}
+  }, 600)
+}
+
+async function syncJst() {
+  syncingJst.value = true
+  try {
+    const r = await api('/api/fresh/sync-jst', 'POST', { date: sheetDate.value, co_id: '' })
+    applyWorkbenchRes(r)
+    draftHint.value = `已同步 ${r.target_name || '聚水潭'} · ${r.order_count || 0} 单（作废 ${r.void_count || 0}）`
+    showToast(`同步成功：${r.order_count || 0} 单`)
+    scheduleDraftSave()
+  } catch (e) { showToast('同步失败：' + e.message) }
+  syncingJst.value = false
+}
+
 async function doPlan(e) {
   const f = e.target.files && e.target.files[0]
   e.target.value = ''
   if (!f) return
   try {
-    const r = await upload('/api/fresh/plan', f)
-    planItems.value = r.items || []
-    planCount.value = r.order_count || 0
-    planSkip.value = typeof r.skip === 'object' ? Object.values(r.skip || {}).reduce((s, v) => s + v, 0) : (r.skip || 0)
-    planFailed.value = r.failed_count || 0
-    planUnmapped.value = r.unmapped || []
-    if (!planItems.value.length) showToast('未解析出需要采购的鲜货')
-  } catch (err) { showToast('预演算失败：' + err.message) }
+    const r = await upload('/api/fresh/demand', f)
+    applyWorkbenchRes(r)
+    draftHint.value = `已解析订单 ${r.order_count || 0} 单`
+    scheduleDraftSave()
+  } catch (err) { showToast('解析失败：' + err.message) }
+}
+
+async function doImportSheet(e) {
+  const f = e.target.files && e.target.files[0]
+  e.target.value = ''
+  if (!f) return
+  try {
+    const r = await upload('/api/fresh/import-sheet', f)
+    if (r.order_items) applyWorkbenchRes(r)
+    if (r.stocktake_preview) {
+      stPreview.value = r.stocktake_preview
+      stShow.value = true
+    }
+    showToast('采货表已导入')
+  } catch (err) { showToast('导入失败：' + err.message) }
+}
+
+function exportExcel() {
+  postDownload('/api/fresh/export-excel', {
+    date_str: sheetDate.value,
+    order_items: orderItems.value,
+    spec_detail: specDetail.value,
+    void_rows: voidRows.value,
+  }, `鲜货采货表_${sheetDate.value}.xlsx`).catch((e) => showToast(e.message))
+}
+
+async function openStocktake() {
+  stShow.value = true
+  await refreshStocktakePreview()
+}
+async function refreshStocktakePreview() {
+  try {
+    const d = new Date(sheetDate.value + 'T00:00:00')
+    d.setDate(d.getDate() - 1)
+    const yest = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    stPreview.value = await api('/api/fresh/stocktake-preview', 'POST', {
+      sheet_date: sheetDate.value,
+      stocktake_date: yest,
+      clear_unlisted_fresh: stClearUnlisted.value,
+      items: orderItems.value.map((it) => ({
+        category: it.category || it.name,
+        product_id: it.product_id || null,
+        stock_qty: num(it.stock_qty),
+        stock_provided: String(it.stock_qty || '').trim() !== '',
+      })),
+    })
+  } catch (e) { showToast('预览盘点失败：' + e.message) }
+}
+async function applyStocktake() {
+  stApplying.value = true
+  try {
+    const rows = (stPreview.value.rows || []).filter((r) => r.product_id && Math.abs(num(r.diff)) > 1e-6)
+    const res = await api('/api/fresh/stocktake-apply', 'POST', {
+      sheet_date: stPreview.value.sheet_date || sheetDate.value,
+      stocktake_date: stPreview.value.stocktake_date,
+      replace_existing: stReplace.value,
+      items: rows.map((r) => ({
+        product_id: r.product_id,
+        target_stock: num(r.target_stock),
+        source_tag: r.source_tag || 'fresh_sheet',
+        remark: r.remark || '',
+      })),
+    })
+    showToast(`已写入盘点 ${res.applied_count || 0} 项`)
+    stShow.value = false
+    load()
+  } catch (e) { showToast('盘点失败：' + e.message) }
+  stApplying.value = false
+}
+
+async function openSettings() {
+  setShow.value = true
+  try {
+    const s = await api('/api/fresh/settings')
+    setProducts.value = s.products || []
+    Object.assign(setForm, {
+      jst_target_co_id: s.jst_target_co_id || '',
+      jst_target_name: s.jst_target_name || '',
+      exclude_stocktake_ids: Array.isArray(s.exclude_stocktake_ids) ? [...s.exclude_stocktake_ids] : [],
+      category_map: s.category_map || {},
+      yield_rates: s.yield_rates || {},
+    })
+  } catch (e) { showToast(e.message) }
+}
+function toggleWhitelist(id) {
+  const i = setForm.exclude_stocktake_ids.indexOf(id)
+  if (i >= 0) setForm.exclude_stocktake_ids.splice(i, 1)
+  else setForm.exclude_stocktake_ids.push(id)
+}
+async function saveSettings() {
+  setSaving.value = true
+  try {
+    await api('/api/fresh/settings', 'POST', { ...setForm })
+    showToast('设置已保存')
+    setShow.value = false
+    load()
+  } catch (e) { showToast(e.message) }
+  setSaving.value = false
 }
 
 /* ---------- 展示清单 ---------- */
 const cfgShow = ref(false)
 const cfgSaving = ref(false)
 const cfgKw = ref('')
+const onlyFreshCat = ref(true)
 const all = ref([])
 const sel = ref([])
 
 const allFiltered = computed(() => {
   const s = (cfgKw.value || '').trim().toLowerCase()
-  return s ? all.value.filter((a) => (a.name || '').toLowerCase().includes(s) || (a.category || '').toLowerCase().includes(s)) : all.value
+  return all.value.filter((a) => {
+    if (onlyFreshCat.value && a.category && !/鲜|蔬|菜|果|菌|肉|蛋/.test(a.category)) return false
+    return !s || `${a.name || ''} ${a.category || ''}`.toLowerCase().includes(s)
+  })
 })
 const isSel = (id) => sel.value.some((x) => x.id === id)
 
 async function openConfig() {
   cfgShow.value = true
   try {
-    const [opts, cur] = await Promise.all([api('/api/fresh/options'), api('/api/fresh')])
+    const [opts, cur] = await Promise.all([api('/api/fresh/options?scope=all'), api('/api/fresh')])
     all.value = opts.items || []
     const ids = cur.ids && cur.ids.length ? cur.ids : (cur.items || []).map((x) => x.id)
     const byId = new Map(all.value.map((a) => [a.id, a]))
@@ -284,6 +535,7 @@ async function saveConfig() {
     showToast('已保存')
     cfgShow.value = false
     await load()
+  await loadDraft()
     if (tab.value === 'in') await loadInbound()   // 入库页签的清单跟着更新
   } catch (e) { showToast(e.message || '保存失败') }
   cfgSaving.value = false
@@ -295,7 +547,7 @@ async function saveConfig() {
 const tab = ref('view')
 const PROD = ref([])
 const inList = ref([])          // 展示清单里的商品 id（顺序）
-const inForm = reactive({ date: todayStr(), supplier: '', operator: '', remark: '', pay_status: 'paid' })
+const inForm = reactive({ date: todayStr(), supplier: '', operator: '', remark: '', pay_status: 'paid', sync_to_ledger: true })
 const inKw = ref('')
 const pickIds = ref([])         // 勾选的商品 id：勾了就只入这些
 const showDone = ref(false)     // 是否连「今日已入库」的行一起显示
@@ -336,7 +588,7 @@ const doneCount = computed(() => inList.value.filter((id) => doneIds.value.inclu
 function buildRow(p) {
   return {
     id: p.id, name: p.name, category: p.category, unit: defaultUnit(p),
-    qty: '', price: '', freight: '', handling: '', remark: '',
+    qty: '', price: '', freight: '', handling: '', fee: '', remark: '',
   }
 }
 /** 单价自动带出：优先「最近一次录入的入库价」（按所选单位换算），没有入库记录时用参考成本 */
@@ -437,7 +689,8 @@ async function submitRows(list) {
       product_id: r.id, unit: r.unit, quantity: qty, unit_price: num(r.price),
       supplier: inForm.supplier, operator: inForm.operator, date: inForm.date,
       remark: r.remark || '', pay_status: inForm.pay_status,
-      adjust_amount: 0, freight: num(r.freight), handling: num(r.handling),
+      adjust_amount: 0, freight: num(r.freight), handling: num(r.handling), fee: num(r.fee),
+      sync_to_ledger: !!inForm.sync_to_ledger,
     })
   })
   if (bad.length) { showToast(`这些商品没填单价：${bad.slice(0, 5).join('、')}${bad.length > 5 ? ' 等' : ''}`); return }
@@ -479,6 +732,7 @@ async function submitRow(r) {
 onMounted(async () => {
   if (route.query.tab === 'in') tab.value = 'in'   // 工作台「鲜货入库」可直接定位到入库页签
   await load()
+  await loadDraft()
   try {
     const me = await api('/api/auth/me')
     whKey.value = (me && me.warehouse && (me.warehouse.key || me.warehouse.name)) || ''
@@ -492,15 +746,15 @@ onMounted(async () => {
 .order-idx {
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 18px; height: 18px; border-radius: 50%; flex-shrink: 0;
-  background: #e8f3ff; color: #1989fa; font-size: 11px; font-weight: 600; margin-right: 6px;
+  background: var(--m-primary-light); color: var(--m-primary); font-size: 11px; font-weight: 600; margin-right: 6px;
 }
-.suggest { color: #ee0a24; font-weight: 600; font-size: 12px; }
-.ok { color: #07c160; font-size: 12px; }
+.suggest { color: var(--m-red); font-weight: 600; font-size: 12px; }
+.ok { color: var(--m-green); font-size: 12px; }
 .alert { border-radius: 8px; padding: 8px 10px; font-size: 12px; margin-bottom: 8px; }
-.alert.warn { background: #fffbe8; color: #ed6a0c; }
+.alert.warn { background: var(--m-amber-light); color: var(--m-amber); }
 
 /* 鲜货入库 */
-.in-row { padding: 10px 0; border-bottom: 1px dashed #f0f0f0; }
-.in-row.on { background: #f6ffed; border-radius: 8px; padding-left: 8px; padding-right: 8px; }
+.in-row { padding: 10px 0; border-bottom: 1px dashed var(--m-border); }
+.in-row.on { background: var(--m-green-light); border-radius: 8px; padding-left: 8px; padding-right: 8px; }
 .in-row.done { opacity: .6; }
 </style>

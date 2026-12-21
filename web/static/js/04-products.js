@@ -70,47 +70,55 @@ function renderBkTable(list) {
     `</tbody>`;
 }
 async function createBackup() {
-  try {
-    const r = await api("/api/backup", "POST");
-    toast(r.json_backup ? `备份成功：${r.name}＋${r.json_backup}` : "备份成功：" + r.name);
-    renderBkTable(r.backups || []);
-    loadBackupPage();
-  } catch (e) { toast("备份失败：" + e.message); }
+  return ActionGuard.run("createBackup", async () => {
+    try {
+      const r = await api("/api/backup", "POST");
+      toast(r.json_backup ? `备份成功：${r.name}＋${r.json_backup}` : "备份成功：" + r.name);
+      renderBkTable(r.backups || []);
+      loadBackupPage();
+    } catch (e) { toast("备份失败：" + e.message); }
+  });
 }
 async function saveBkConfig() {
   const remoteEnabled = $("bkRemoteEnabled").checked;
   const remoteUrl = $("bkRemoteUrl").value.trim();
   if (remoteEnabled && !remoteUrl) { toast("请填写目标服务器地址，如 1.2.3.4:8080/cloudback"); return; }
-  try {
-    await api("/api/backup/config", "POST", {
-      enabled: $("bkEnabled").checked,
-      interval_hours: +$("bkInterval").value || 2,
-      keep: +$("bkKeep").value || 30,
-      remote_enabled: remoteEnabled,
-      remote_url: remoteUrl,
-      remote_keep: 100,
-      json_backup_enabled: $("bkJsonEnabled").checked,
-    });
-    toast("自动备份设置已保存");
-    loadBackupPage();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("saveBkConfig", async () => {
+    try {
+      await api("/api/backup/config", "POST", {
+        enabled: $("bkEnabled").checked,
+        interval_hours: +$("bkInterval").value || 2,
+        keep: +$("bkKeep").value || 30,
+        remote_enabled: remoteEnabled,
+        remote_url: remoteUrl,
+        remote_keep: 100,
+        json_backup_enabled: $("bkJsonEnabled").checked,
+      });
+      toast("自动备份设置已保存");
+      loadBackupPage();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 async function restoreBackup(name) {
   if (!(await uiConfirm(`确认用「${name}」恢复？\n当前数据库将被该备份覆盖，且不可撤销。`))) return;
   if (!(await uiConfirm("再次确认：恢复会覆盖现有全部数据，建议先「立即备份」一份。确定继续？"))) return;
-  try {
-    const r = await api("/api/backup/restore", "POST", { name });
-    toast("恢复成功，正在刷新数据…");
-    setTimeout(() => location.reload(), 800);
-  } catch (e) { toast("恢复失败：" + e.message); }
+  return ActionGuard.run(`restoreBk:${name}`, async () => {
+    try {
+      await api("/api/backup/restore", "POST", { name });
+      toast("恢复成功，正在刷新数据…");
+      setTimeout(() => location.reload(), 800);
+    } catch (e) { toast("恢复失败：" + e.message); }
+  });
 }
 async function deleteBackup(name) {
   if (!(await uiConfirm(`确认删除备份「${name}」？`))) return;
-  try {
-    const r = await api("/api/backup/" + encodeURIComponent(name), "DELETE");
-    toast("已删除备份");
-    renderBkTable(r.backups || []);
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`delBk:${name}`, async () => {
+    try {
+      const r = await api("/api/backup/" + encodeURIComponent(name), "DELETE");
+      toast("已删除备份");
+      renderBkTable(r.backups || []);
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 
 /* =============== 设置 · 商品资料备份（解耦 JSON） =============== */
@@ -148,29 +156,35 @@ function renderPdataTable(rows) {
     }).join("") : `<tr><td colspan="6" class="empty">暂无数据</td></tr>`) + `</tbody>`;
 }
 async function pdataExportAll() {
-  try {
-    const r = await api("/api/product-data/export", "POST");
-    toast("已导出 " + (r.files || []).length + " 个 json 到服务器目录");
-    loadPdataPage();
-  } catch (e) { toast("导出失败：" + e.message); }
+  return ActionGuard.run("pdataExportAll", async () => {
+    try {
+      const r = await api("/api/product-data/export", "POST");
+      toast("已导出 " + (r.files || []).length + " 个 json 到服务器目录");
+      loadPdataPage();
+    } catch (e) { toast("导出失败：" + e.message); }
+  });
 }
 async function pdataImportAll() {
   if (!(await uiConfirm("从 json 目录一键导入全部 5 类？将按名称新增/更新（upsert），不会删除已有数据。"))) return;
-  try {
-    const r = await api("/api/product-data/import", "POST");
-    renderPdataImportResult(r.results || []);
-    loadPdataPage();
-    ensureUnits(0);   // 导入的 units.json 可能带进新单位，刷新前端缓存
-  } catch (e) { toast("导入失败：" + e.message); }
+  return ActionGuard.run("pdataImportAll", async () => {
+    try {
+      const r = await api("/api/product-data/import", "POST");
+      renderPdataImportResult(r.results || []);
+      loadPdataPage();
+      ensureUnits(0);
+    } catch (e) { toast("导入失败：" + e.message); }
+  });
 }
 async function pdataImportOne(kind) {
   if (!(await uiConfirm("从 json 目录导入「" + kind + "」？将按名称新增/更新，不会删除已有数据。"))) return;
-  try {
-    const r = await api("/api/product-data/import/" + kind, "POST");
-    renderPdataImportResult([r]);
-    loadPdataPage();
-    ensureUnits(0);   // 导入的 units.json 可能带进新单位，刷新前端缓存
-  } catch (e) { toast("导入失败：" + e.message); }
+  return ActionGuard.run(`pdataImport:${kind}`, async () => {
+    try {
+      const r = await api("/api/product-data/import/" + kind, "POST");
+      renderPdataImportResult([r]);
+      loadPdataPage();
+      ensureUnits(0);
+    } catch (e) { toast("导入失败：" + e.message); }
+  });
 }
 function renderPdataImportResult(results) {
   const rows = (results || []).map((s) => `<tr>
@@ -211,13 +225,15 @@ async function pdataUploadImport() {
   const kind = payload && payload.kind;
   if (!kind || !PDATA_KINDS[kind]) { toast("无法识别文件类型：json 需含 kind 字段（可在本页下载对应 json 参考结构）"); return; }
   if (!(await uiConfirm(`本地上传导入「${kind}」？将按名称新增/更新，不会删除已有数据。`))) return;
-  try {
-    const r = await api("/api/product-data/import-one", "POST", { payload });
-    renderPdataImportResult([r]);
-    loadPdataPage();
-    ensureUnits(0);   // 导入的 units.json 可能带进新单位，刷新前端缓存
-    toast("导入完成");
-  } catch (e) { toast("导入失败：" + e.message); }
+  return ActionGuard.run("pdataUploadImport", async () => {
+    try {
+      const r = await api("/api/product-data/import-one", "POST", { payload });
+      renderPdataImportResult([r]);
+      loadPdataPage();
+      ensureUnits(0);
+      toast("导入完成");
+    } catch (e) { toast("导入失败：" + e.message); }
+  });
 }
 
 /* =============== 商品 =============== */
@@ -362,7 +378,10 @@ function codeCellHtml(p) {
   const extra = ((p && p.multi_code) ? (p.codes || []) : []).filter((x) => x && x.code);
   const main = esc((p && p.code) || "") || "—";
   if (!extra.length) return main;
-  const tip = extra.map((x) => `${x.code}${x.shop ? "（" + x.shop + "）" : ""}`).join("\n");
+  const tip = extra.map((x) => {
+    const parts = [x.shop, x.label, (Number(x.price) > 0 ? "¥" + x.price : "")].filter(Boolean);
+    return `${x.code}${parts.length ? "（" + parts.join(" · ") + "）" : ""}`;
+  }).join("\n");
   return `${main} <span class="badge income" title="${esc(tip)}">多端商品 +${extra.length}</span>`;
 }
 
@@ -421,9 +440,9 @@ async function renderProducts() {
     const packs = (p.pack_items || [])
       .map((it) => (PRODUCTS.find((x) => x.id === it.product_id) || {}).name || "")
       .join(" ");
-    // 多端商品的其它编码 / 店铺名也进搜索：搜店铺能筛出它的商品，搜副编码也能找到
+    // 多端商品的其它编码 / 店铺名 / 档位名也进搜索：搜店铺或档位能筛出它的商品，搜副编码也能找到
     const extraCodes = p.multi_code
-      ? (p.codes || []).map((it) => `${it.code || ""} ${it.shop || ""}`).join(" ")
+      ? (p.codes || []).map((it) => `${it.code || ""} ${it.shop || ""} ${it.label || ""}`).join(" ")
       : "";
     return [p.name, p.category, p.spec, p.code, extraCodes, p.warehouse_party || "", p.unit, p.base_unit, way, packs]
       .join(" ").toLowerCase();
@@ -478,6 +497,10 @@ async function renderProducts() {
           : '<span class="badge income">代发</span> <span class="muted">不扣库存，只统计代发数量/成本</span>')
         : esc(p.spec || "");
       const isLabor = p.category === "人工";
+      const subConvTxt = p.product_type === "stock" && !isLabor ? formatSubConversionsSummary(p) : "";
+      const linkInfoFull = subConvTxt
+        ? (linkInfo ? `${linkInfo} · <span style="color:var(--primary,#2563eb);">换算：${esc(subConvTxt)}</span>` : `<span style="color:var(--primary,#2563eb);">换算：${esc(subConvTxt)}</span>`)
+        : linkInfo;
       const orderLabor = p.product_type === "order" ? (Number(p.labor_cost) || 0) : 0;
       const orderWl = p.product_type === "order" ? (Number(p.workload) || 0) : 0;
       // 订单商品：配置了人工打包或有工作量时直接展示工作量徽章；否则配了扣减方案标「经库存商品」
@@ -497,7 +520,7 @@ async function renderProducts() {
         <td class="cb-col"><input type="checkbox" value="${p.id}" ${prodSel.has(p.id) ? "checked" : ""} onchange="toggleSel('prod',${p.id},this.checked)" /></td>
         <td class="muted mono">${codeCellHtml(p)}</td>
         <td><b>${typeBadge} ${esc(p.name)}</b>${p.warehouse_party
-          ? ` <span class="badge adjust" title="仓储方：聚水潭导入按它区分同名商品">${esc(p.warehouse_party)}</span>` : ""}<div class="muted" style="font-size:12px;">${linkInfo}</div></td>
+          ? ` <span class="badge adjust" title="仓储方：聚水潭导入按它区分同名商品">${esc(p.warehouse_party)}</span>` : ""}<div class="muted" style="font-size:12px;">${linkInfoFull}</div></td>
         <td>${esc(p.category) ? `<span class="badge adjust">${esc(p.category)}</span>` : "—"}</td>
         <td class="muted" style="max-width:170px;">${esc(packs) || "—"}</td>
         <td class="num mono" title="${esc(refCostTitle(p))}">${refCostHtml(p)}</td>
@@ -560,19 +583,23 @@ async function openUnitsModal() {
     </div>`);
 }
 async function submitUnit() {
-  try {
-    await api("/api/units", "POST", {
-      name: $("unitName").value, category: $("unitCategory").value,
-      gram_per_unit: $("unitCategory").value === "weight" ? (+$("unitGram").value || null) : null,
-    });
-    await ensureUnits(0);   // 强制刷新：新单位要立刻能在商品表单里选到
-    toast("单位已新增"); closeModal();
-  } catch (e) { toast("新增失败：" + e.message); }
+  return ActionGuard.run("submitUnit", async () => {
+    try {
+      await api("/api/units", "POST", {
+        name: $("unitName").value, category: $("unitCategory").value,
+        gram_per_unit: $("unitCategory").value === "weight" ? (+$("unitGram").value || null) : null,
+      });
+      await ensureUnits(0);
+      toast("单位已新增"); closeModal();
+    } catch (e) { toast("新增失败：" + e.message); }
+  });
 }
 async function deleteUnit(id, name) {
   if (!(await uiConfirm(`确认删除单位「${name}」？`))) return;
-  try { await api("/api/units/" + id, "DELETE"); await ensureUnits(0); toast("已删除"); closeModal(); openUnitsModal(); }
-  catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`delUnit:${id}`, async () => {
+    try { await api("/api/units/" + id, "DELETE"); await ensureUnits(0); toast("已删除"); closeModal(); openUnitsModal(); }
+    catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 
 /** 「出库关联结算清单」的商品候选：包材排前面（配合 bindSearchable 的 data-cat-first，
@@ -716,6 +743,16 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
       </div>
     </div>
 
+    <div id="pSubConvBox" class="pm-section" style="display:${ptype === "stock" ? "" : "none"};">
+      <div class="pm-sec-head">
+        <h4>辅助 / 子单位换算 <button type="button" class="help-btn" data-help="配置本商品采购/票据里常见的其他单位与默认单位的换算关系（如 1 公斤 = 108 个、1 包 = 1600 张、1 件 = 4000 个）。配置后，AI 识图入库与手动入库会自动将数量和单价折算到默认单位，无需每次手改！">?</button></h4>
+        <button class="btn secondary sm" type="button" onclick="addSubConvRow()">＋ 添加换算单位</button>
+      </div>
+      <div id="subConvRows" style="display:flex;flex-direction:column;gap:6px;"></div>
+      <datalist id="subConvUnitList"></datalist>
+      <div class="muted" style="font-size:11.5px;margin-top:6px;">例如：自封袋按「个」记账但票据按「公斤」开，可配 <b>1 公斤 = 108 个</b>；吸水纸按「包」记账但票据按「张」开，可配 <b>1 包 = 1600 张</b>。</div>
+    </div>
+
     <div id="pMultiBox" class="pm-section" style="display:${ptype === "order" ? "" : "none"};">
       <div class="pm-grid-3">
         <div class="field pm-span-2">
@@ -727,14 +764,24 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
           <label class="check-inline">
             <input type="checkbox" id="pMultiCode" ${p?.multi_code ? "checked" : ""} onchange="pMultiToggle()" />
             多端多编码
-            <button type="button" class="help-btn" data-help="同一规格在多家店铺有不同编码（如京东多店 skuId）时开启；对外成本表 /api/open/sku-costs 将按店铺名分别归集销量与成本。">?</button>
+            <button type="button" class="help-btn" data-help="同一规格在多家店铺有不同编码，或同店铺同品名存在高低价档位（如一般货 ¥27.8 / 中等货 / 优质货 ¥35）时开启；对外成本表 /api/open/sku-costs 将按店铺名与参考采购价就近归集各 SKU 的销量与成本，历史出库单无需重导。">?</button>
           </label>
         </div>
       </div>
       <div id="pCodesBox" style="margin-top:8px;display:${p?.multi_code ? "" : "none"};">
         <div id="pCodeRows"></div>
         <datalist id="shopList"></datalist>
-        <button class="btn secondary sm" type="button" onclick="addCodeRow()">＋ 新增编码</button>
+        <datalist id="priceTierLabelList">
+          <option value="优质货"></option>
+          <option value="中等货"></option>
+          <option value="一般货"></option>
+          <option value="高价档"></option>
+          <option value="低价档"></option>
+        </datalist>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:4px;">
+          <button class="btn secondary sm" type="button" onclick="addCodeRow()">＋ 新增编码</button>
+          <span class="muted" style="font-size:11.5px;">同店铺同品名分高低价档（如一般货 27.8 / 优质货 35）时，填「参考采购价」即可按每笔出库单价就近归类到对应 SKU（不填则仅按店铺名分流，保存即对历史单生效）。</span>
+        </div>
       </div>
     </div>
 
@@ -775,6 +822,8 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
   ensureProductShops();                                   // 店铺名下拉候选（出库单里出现过的客户名）
   ensureProductWarehouses();                              // 仓储方下拉候选（同名商品按它区分渠道）
   if ($("pMultiBox")) $("pMultiBox").style.display = ptype === "order" ? "" : "none";
+  if ($("pSubConvBox")) $("pSubConvBox").style.display = ptype === "stock" ? "" : "none";
+  initSubConvRows(p, up0);                                // 辅助 / 子单位换算行回填
   updateProductPriceLabels(du0, f0, up0.base_unit);   // 价格字段标签/提示按默认单位显示
   updateUnitChangeBox(up0);                            // 跨类别换单位时显示「换算关系」输入框（初始=没换，隐藏）
   pFreeShipChanged();                                  // 包邮时快递公司下拉置灰（包邮就不计快递费）
@@ -804,17 +853,22 @@ function isWeightUnitName(name) {
   if (m) return m.category === "weight";
   return FALLBACK_UNITS.weight.includes(name);
 }
-/* 某类别的换算表：重量类以「克」为基础（系数取单位表里的每单位克数），计数类以「个」为基础 */
+/* 某类别的换算表：重量类以「克」为基础（系数取单位表里的每单位克数）；
+   计数类单位（个/包/张/箱/卷…）之间没有通用的 1:1 换算关系，绝不能全部默认写 1，
+   否则「1000 张」会被当成「1000 包」混入库拉崩均价 —— 只返回基础兜底。 */
 function unitConversions(category) {
   const convs = {};
-  (UNITS || []).forEach((u) => {
-    if (u.category !== category) return;
-    const f = category === "weight" ? Number(u.gram_per_unit) : 1;
-    if (f > 0) convs[u.name] = f;
-  });
-  const fb = category === "weight" ? { 克: 1, 斤: 500, 公斤: 1000, 千克: 1000 } : { 个: 1 };
-  Object.entries(fb).forEach(([k, v]) => { if (!(k in convs)) convs[k] = v; });
-  return convs;
+  if (category === "weight") {
+    (UNITS || []).forEach((u) => {
+      if (u.category !== "weight") return;
+      const f = Number(u.gram_per_unit);
+      if (f > 0) convs[u.name] = f;
+    });
+    const fb = { 克: 1, 斤: 500, 公斤: 1000, 千克: 1000 };
+    Object.entries(fb).forEach(([k, v]) => { if (!(k in convs)) convs[k] = v; });
+    return convs;
+  }
+  return { 个: 1 };
 }
 /* 商品表单可选单位名（订单商品固定「单」）；extra = 老商品当前单位，保证它一定在选项里 */
 function productUnitNames(ptype, extra) {
@@ -886,23 +940,167 @@ function pUnitChanged() {
   if ($("pUnitCost")) $("pUnitCost").value = +(PM_COST_BASE * f).toFixed(6);
   updateProductPriceLabels(du, f, up.base_unit);
   updateUnitChangeBox(up);
+  refreshSubConvLabels(du);
 }
-/* 由「默认单位」推出基础单位与换算表：重量类归「克」、计数类归「个」，
-   换算系数取自单位表（新增的重量类单位按它填的每单位克数参与换算）。 */
+/* ---------- 辅助 / 子单位换算（如 1公斤=108个、1包=1600张、1件=4000个） ---------- */
+function standardUnitKeysFor(p) {
+  const base = (p && p.base_unit) || "";
+  const du = (p && (p.default_unit || p.base_unit)) || "";
+  const std = new Set([base, du].filter(Boolean));
+  if (pUnitCat(base) === "weight") {
+    Object.keys(unitConversions("weight")).forEach((k) => std.add(k));
+  }
+  return std;
+}
+function extractCustomSubConvs(p) {
+  if (!p || !p.conversions) return [];
+  const du = p.default_unit || p.base_unit || "";
+  const fDu = Number((p.conversions || {})[du]) || 1;
+  const std = standardUnitKeysFor(p);
+  const out = [];
+  Object.entries(p.conversions || {}).forEach(([u, f]) => {
+    const nf = Number(f);
+    if (!u || !(nf > 0) || std.has(u)) return;
+    const rel = nf / fDu;   // 1 u = rel * du
+    if (rel >= 1 - 1e-9) {
+      out.push({ unit: u, dir: "to_def", ratio: +rel.toFixed(6) });
+    } else {
+      out.push({ unit: u, dir: "from_def", ratio: +(1 / rel).toFixed(6) });
+    }
+  });
+  return out;
+}
+function formatSubConversionsSummary(p) {
+  const du = (p && (p.default_unit || p.base_unit)) || "";
+  return extractCustomSubConvs(p).map((it) => (
+    it.dir === "to_def"
+      ? `1${it.unit}=${fmtNum(it.ratio)}${du}`
+      : `1${du}=${fmtNum(it.ratio)}${it.unit}`
+  )).join("、");
+}
+function subConvRowHtml(it, du) {
+  const dir = (it && it.dir) || "to_def";
+  const unit = (it && it.unit) || "";
+  const ratio = (it && it.ratio != null && it.ratio !== "") ? it.ratio : "";
+  const duEsc = esc(du || "个");
+  return `<div class="sub-conv-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+    <select class="sc-dir" onchange="subConvRowSync(this)" style="width:140px;">
+      <option value="to_def"${dir === "to_def" ? " selected" : ""}>大单位 → 默认单位</option>
+      <option value="from_def"${dir === "from_def" ? " selected" : ""}>默认单位 → 子单位</option>
+    </select>
+    <span class="sc-prefix muted" style="font-size:12.5px;">${dir === "to_def" ? "1" : `1 ${duEsc} =`}</span>
+    <input class="sc-unit" list="subConvUnitList" value="${esc(unit)}" placeholder="单位(如 公斤/张/件)" oninput="subConvRowSync(this)" style="width:125px;${dir === "to_def" ? "order:0;" : "order:2;"}" />
+    <span class="sc-mid muted" style="font-size:12.5px;${dir === "to_def" ? "order:1;" : "order:0;"}">${dir === "to_def" ? "=" : ""}</span>
+    <input class="sc-ratio" type="number" step="any" min="0" value="${ratio}" placeholder="换算数量" oninput="subConvRowSync(this)" style="width:100px;${dir === "to_def" ? "order:2;" : "order:1;"}" />
+    <span class="sc-suffix muted" style="font-size:12.5px;order:3;">${dir === "to_def" ? duEsc : ""}</span>
+    <span class="sc-preview muted" style="font-size:11.5px;order:4;margin-left:4px;"></span>
+    <button class="btn danger sm" type="button" style="order:5;margin-left:auto;" onclick="this.closest('.sub-conv-row').remove()">删</button>
+  </div>`;
+}
+function subConvRowSync(el) {
+  const row = el.closest(".sub-conv-row");
+  if (!row) return;
+  const du = ($("pUnit") && $("pUnit").value) || (PM_EDIT_P && (PM_EDIT_P.default_unit || PM_EDIT_P.base_unit)) || "个";
+  const dir = row.querySelector(".sc-dir").value;
+  const unitInp = row.querySelector(".sc-unit");
+  const ratioInp = row.querySelector(".sc-ratio");
+  const pre = row.querySelector(".sc-prefix");
+  const mid = row.querySelector(".sc-mid");
+  const suf = row.querySelector(".sc-suffix");
+  const prev = row.querySelector(".sc-preview");
+  if (dir === "to_def") {
+    pre.textContent = "1";
+    unitInp.style.order = "0";
+    mid.textContent = "=";
+    mid.style.order = "1";
+    ratioInp.style.order = "2";
+    suf.textContent = du;
+  } else {
+    pre.textContent = `1 ${du} =`;
+    mid.textContent = "";
+    mid.style.order = "0";
+    ratioInp.style.order = "1";
+    unitInp.style.order = "2";
+    suf.textContent = "";
+  }
+  const u = (unitInp.value || "").trim();
+  const r = parseFloat(ratioInp.value);
+  if (u && r > 0) {
+    prev.textContent = dir === "to_def"
+      ? `（AI 识别到「${u}」时 ×${fmtNum(r)} 折算为「${du}」）`
+      : `（AI 识别到「${u}」时 ÷${fmtNum(r)} 折算为「${du}」）`;
+  } else {
+    prev.textContent = "";
+  }
+}
+function initSubConvRows(p, up0) {
+  const dl = $("subConvUnitList");
+  if (dl) {
+    const names = [...new Set([...(UNITS || []).map((u) => u.name), "个", "包", "张", "袋", "盒", "箱", "件", "捆", "卷", "板", "公斤", "斤"])].filter(Boolean);
+    dl.innerHTML = names.map((n) => `<option value="${esc(n)}"></option>`).join("");
+  }
+  const box = $("subConvRows");
+  if (!box) return;
+  const du = (up0 && (up0.default_unit || up0.base_unit)) || "个";
+  const list = p ? extractCustomSubConvs(p) : [];
+  box.innerHTML = list.map((it) => subConvRowHtml(it, du)).join("");
+  box.querySelectorAll(".sub-conv-row").forEach((r) => subConvRowSync(r.querySelector(".sc-dir")));
+}
+function addSubConvRow() {
+  const box = $("subConvRows");
+  if (!box) return;
+  const du = ($("pUnit") && $("pUnit").value) || "个";
+  box.insertAdjacentHTML("beforeend", subConvRowHtml({ dir: "to_def", unit: "", ratio: "" }, du));
+  const last = box.querySelector(".sub-conv-row:last-child");
+  if (last) {
+    subConvRowSync(last.querySelector(".sc-dir"));
+    last.querySelector(".sc-unit")?.focus();
+  }
+}
+function refreshSubConvLabels(du) {
+  const box = $("subConvRows");
+  if (!box) return;
+  box.querySelectorAll(".sub-conv-row").forEach((r) => subConvRowSync(r.querySelector(".sc-dir")));
+}
+function mergeSubConversions(unitPayload) {
+  const convs = { ...(unitPayload.conversions || {}) };
+  const du = unitPayload.default_unit || unitPayload.base_unit || "";
+  const fDu = Number(convs[du]) || 1;
+  const box = $("subConvRows");
+  if (!box) return convs;
+  box.querySelectorAll(".sub-conv-row").forEach((row) => {
+    const dir = row.querySelector(".sc-dir")?.value || "to_def";
+    const u = (row.querySelector(".sc-unit")?.value || "").trim();
+    const r = parseFloat(row.querySelector(".sc-ratio")?.value);
+    if (!u || !(r > 0) || u === du || u === unitPayload.base_unit) return;
+    const factor = dir === "to_def" ? (fDu * r) : (fDu / r);
+    if (isFinite(factor) && factor > 0) convs[u] = +factor.toFixed(10);
+  });
+  return convs;
+}
+/* 由「默认单位」推出基础单位与换算表：
+   - 订单商品固定「单」；
+   - 重量类归「克」（换算系数取单位表里的每单位克数）；
+   - 计数类仅保留该商品自身的记账单位（新建商品 base_unit = default_unit；编辑同为计数类的老商品时
+     保留其原 base_unit 与非 1 的自定义换算系数，不再把所有计数单位全塞成 1:1）。 */
 function deriveUnitPayload(ptype, unit, prev) {
   let payload;
   if (ptype === "order" || unit === "单") {
     payload = { base_unit: "单", default_unit: "单", conversions: { 单: 1 } };
   } else if (isWeightUnitName(unit)) {
     payload = { base_unit: "克", default_unit: unit, conversions: unitConversions("weight") };
+    // 仅保留标准重量别名（g/kg）；自定义辅助单位（如 1件=13公斤）由「辅助/子单位换算」列表统一维护
+    if (prev && prev.base_unit === payload.base_unit) {
+      ["g", "kg"].forEach((u) => {
+        const f = Number((prev.conversions || {})[u]);
+        if (!(u in payload.conversions) && f > 0) payload.conversions[u] = f;
+      });
+    }
   } else {
-    payload = { base_unit: "个", default_unit: unit, conversions: unitConversions("count") };
-  }
-  // 编辑同基础单位的老商品时，保留它原有的其它单位（如导入产生的 g/kg），避免一编辑就少单位
-  if (prev && prev.base_unit === payload.base_unit) {
-    Object.entries(prev.conversions || {}).forEach(([u, f]) => {
-      if (!(u in payload.conversions) && Number(f) > 0) payload.conversions[u] = Number(f);
-    });
+    const keepOldBase = prev && prev.base_unit && pUnitCat(prev.base_unit) === "count";
+    const base = keepOldBase ? prev.base_unit : unit;
+    const convs = { [base]: 1, [unit]: 1 };
+    payload = { base_unit: base, default_unit: unit, conversions: convs };
   }
   if (!(unit in payload.conversions)) payload.conversions[unit] = 1;   // 兜底：单位表没加载时也要能存
   return payload;
@@ -913,6 +1111,7 @@ function pTypeChanged() {
   // 多端商品（多店铺多编码）只对订单商品有意义（平台 SKU 是卖出商品的编码）
   if ($("pMultiBox")) $("pMultiBox").style.display = t === "order" ? "" : "none";
   if ($("pLaborCostBox")) $("pLaborCostBox").style.display = t === "order" ? "" : "none";
+  if ($("pSubConvBox")) $("pSubConvBox").style.display = t === "stock" ? "" : "none";
   initProductUnitSelect(t, $("pUnit").value);
   // 切换类型会改变默认单位（订单商品固定「单」），必须同步换算系数与价格标签，
   // 否则 PM_UNIT_F 还停留在旧单位（如 斤=500），保存时售价/参考成本会被按旧单位折回基础单位（除以 500）。
@@ -1030,11 +1229,14 @@ function collectPacks() {
   });
   return out;
 }
-/* ---------- 多端商品（同一规格多店铺多编码，如京东多家店 skuId） ---------- */
-function codeRowHtml(code = "", shop = "") {
-  return `<div class="code-row" style="display:flex;gap:8px;align-items:center;margin-bottom:6px;">
-    <input class="pc-code" placeholder="编码（如京东 skuId 100157104844）" value="${esc(code)}" style="flex:1;" />
-    <input class="pc-shop" list="shopList" placeholder="店铺名（选或填，留空=通用）" value="${esc(shop)}" style="flex:1;" />
+/* ---------- 多端商品（同一规格多店铺/多价格档位多编码，如京东多店或高低价档 skuId） ---------- */
+function codeRowHtml(code = "", shop = "", label = "", price = "") {
+  const pv = (price !== null && price !== undefined && Number(price) > 0) ? String(price) : "";
+  return `<div class="code-row" style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
+    <input class="pc-code" placeholder="编码（如京东 skuId）" value="${esc(code)}" style="flex:1.2;min-width:130px;" />
+    <input class="pc-shop" list="shopList" placeholder="店铺名（留空=通用）" value="${esc(shop)}" style="flex:1.2;min-width:130px;" />
+    <input class="pc-label" list="priceTierLabelList" placeholder="档位（如优质货/一般货）" value="${esc(label)}" style="flex:0.8;min-width:105px;" />
+    <input class="pc-price" type="number" step="any" min="0" placeholder="参考采购价(元)" value="${esc(pv)}" style="width:120px;" />
     <button class="btn sm danger" type="button" onclick="this.closest('.code-row').remove()">删</button>
   </div>`;
 }
@@ -1072,14 +1274,14 @@ function initCodeRows(codes, multi) {
   const box = $("pCodeRows");
   if (!box) return;
   const list = Array.isArray(codes) ? codes.filter((x) => x && x.code) : [];
-  box.innerHTML = list.map((it) => codeRowHtml(it.code || "", it.shop || "")).join("");
+  box.innerHTML = list.map((it) => codeRowHtml(it.code || "", it.shop || "", it.label || "", it.price)).join("");
   if (multi && !list.length) addCodeRow();
 }
 
-function addCodeRow(code = "", shop = "") {
+function addCodeRow(code = "", shop = "", label = "", price = "") {
   const box = $("pCodeRows");
   if (!box) return;
-  box.insertAdjacentHTML("beforeend", codeRowHtml(code, shop));
+  box.insertAdjacentHTML("beforeend", codeRowHtml(code, shop, label, price));
   const rows = box.querySelectorAll(".code-row");
   const last = rows[rows.length - 1];
   const inp = last && last.querySelector(".pc-code");
@@ -1093,14 +1295,20 @@ function pMultiToggle() {
   if (on && $("pCodeRows") && !$("pCodeRows").children.length) addCodeRow();
 }
 
-/** 读编码行 → [{code, shop}]（丢掉空编码） */
+/** 读编码行 → [{code, shop, label, price}]（丢掉空编码） */
 function collectCodes() {
   const box = $("pCodeRows");
   if (!box) return [];
-  return [...box.querySelectorAll(".code-row")].map((row) => ({
-    code: ((row.querySelector(".pc-code") || {}).value || "").trim(),
-    shop: ((row.querySelector(".pc-shop") || {}).value || "").trim(),
-  })).filter((x) => x.code);
+  return [...box.querySelectorAll(".code-row")].map((row) => {
+    const rawPrice = ((row.querySelector(".pc-price") || {}).value || "").trim();
+    const numPrice = rawPrice === "" ? null : Number(rawPrice);
+    return {
+      code: ((row.querySelector(".pc-code") || {}).value || "").trim(),
+      shop: ((row.querySelector(".pc-shop") || {}).value || "").trim(),
+      label: ((row.querySelector(".pc-label") || {}).value || "").trim(),
+      price: (numPrice !== null && !Number.isNaN(numPrice) && numPrice > 0) ? numPrice : null,
+    };
+  }).filter((x) => x.code);
 }
 
 /** 从商品弹窗当前填写的内容收集保存 payload（「保存」与「复制」共用，保证两者口径一致）。 */
@@ -1135,7 +1343,7 @@ function collectProductPayload(opts) {
     // 跨类别换单位（个↔克）时的换算关系：1 旧基础单位 = N 新基础单位；没换/无历史数据时留空
     unit_change_ratio: parseFloat($("pUnitRatio") ? $("pUnitRatio").value : "") || null,
     weight_kg: +($("pWeightKg").value || 0),
-    conversions: unitPayload.conversions,
+    conversions: ptype === "stock" ? mergeSubConversions(unitPayload) : unitPayload.conversions,
     pack_items: collectPacks(),
     pack_fee: +$("pPackFee").value || 0,
     labor_cost: ptype === "order" ? (+($("pLaborCost")?.value || 0)) : 0,
@@ -1171,21 +1379,21 @@ async function saveProduct(pid, opts) {
   if (payload.product_type === "order" && !(payload.stock_links || []).length && !payload.unit_cost) {
     if (!(await uiConfirm("该订单商品未关联库存商品（= 代发），但「参考成本」为 0，代发成本会按 0 计。仍要保存吗？"))) return;
   }
-  try {
-    if (pid) await api("/api/products/" + pid, "PUT", payload);
-    else await api("/api/products", "POST", payload);
-    closeModal(); toast("商品已保存");
-    PRODUCTS = await api("/api/products");
-    renderProducts();
-    if ($("page-stock")?.classList.contains("active") && typeof loadStock === "function") loadStock();
-  } catch (e) {
-    // 编码已被别的商品占用（编码一对一）：不关弹窗、不动已填内容，就地给「替换编码」按钮
-    const conflict = e.detail && e.detail.code_conflict;
-    if (e.status === 409 && conflict) { showCodeConflict(pid, conflict); return; }
-    // 换单位的换算关系没填：后端消息是分行的说明，toast 看不全，用弹窗
-    if (/换算关系/.test(e.message || "")) alert(e.message);
-    else toast("保存失败：" + e.message);
-  }
+  return ActionGuard.run(`saveProduct:${pid || 0}`, async () => {
+    try {
+      if (pid) await api("/api/products/" + pid, "PUT", payload);
+      else await api("/api/products", "POST", payload);
+      closeModal(); toast("商品已保存");
+      PRODUCTS = await api("/api/products");
+      renderProducts();
+      if ($("page-stock")?.classList.contains("active") && typeof loadStock === "function") loadStock();
+    } catch (e) {
+      const conflict = e.detail && e.detail.code_conflict;
+      if (e.status === 409 && conflict) { showCodeConflict(pid, conflict); return; }
+      if (/换算关系/.test(e.message || "")) alert(e.message);
+      else toast("保存失败：" + e.message);
+    }
+  });
 }
 /** 编码冲突：在「商品编码」输入框下面挂一条提示 + 「替换编码」按钮（表单内容不丢）。
     点替换 = 把占用该编码的商品编码清空、改给当前商品（后端 code_takeover=true 原子完成）。 */
@@ -1212,8 +1420,10 @@ function showCodeConflict(pid, c) {
 }
 async function deleteProduct(pid) {
   if (!(await uiConfirm("确认删除该商品？其历史单据会一并删除，请谨慎。"))) return;
-  try { await api("/api/products/" + pid, "DELETE"); closeModal(); toast("已删除"); PRODUCTS = await api("/api/products"); renderProducts(); }
-  catch (e) { showDeleteBlocked("商品", e.message); }
+  return ActionGuard.run(`delProduct:${pid}`, async () => {
+    try { await api("/api/products/" + pid, "DELETE"); closeModal(); toast("已删除"); PRODUCTS = await api("/api/products"); renderProducts(); }
+    catch (e) { showDeleteBlocked("商品", e.message); }
+  });
 }
 
 /** 删除被拒时弹窗：后端把「引用来源」逐行放在 detail 里（首行是结论，其余以「- 」开头），逐条列出来 */
@@ -1393,18 +1603,22 @@ async function savePackRule(rid) {
     remark: $("prRemark").value,
     is_active: $("prActive").checked,
   };
-  try {
-    if (rid) await api("/api/pack-rules/" + rid, "PUT", body);
-    else await api("/api/pack-rules", "POST", body);
-    closeModal(); toast("规则已保存");
-    PACK_RULES = await api("/api/pack-rules");
-    renderPackRules();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run(`savePackRule:${rid || 0}`, async () => {
+    try {
+      if (rid) await api("/api/pack-rules/" + rid, "PUT", body);
+      else await api("/api/pack-rules", "POST", body);
+      closeModal(); toast("规则已保存");
+      PACK_RULES = await api("/api/pack-rules");
+      renderPackRules();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 async function deletePackRule(rid) {
   if (!(await uiConfirm("确认删除该一单多货规则？"))) return;
-  try { await api("/api/pack-rules/" + rid, "DELETE"); closeModal(); toast("已删除"); PACK_RULES = await api("/api/pack-rules"); renderPackRules(); }
-  catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`delPackRule:${rid}`, async () => {
+    try { await api("/api/pack-rules/" + rid, "DELETE"); closeModal(); toast("已删除"); PACK_RULES = await api("/api/pack-rules"); renderPackRules(); }
+    catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 function renderPackRules() {
   const kws = splitSearchKeywords($("prSearch")?.value);
@@ -1460,13 +1674,15 @@ async function batchDeletePackRules() {
   const ids = [...prSel];
   if (!ids.length) { toast("请先勾选要删除的规则"); return; }
   if (!(await uiConfirm(`确认删除选中的 ${ids.length} 条一单多货规则？`))) return;
-  try {
-    let deleted = 0;
-    for (const id of ids) { await api("/api/pack-rules/" + id, "DELETE"); deleted++; }
-    prSel.clear();
-    toast(`已删除 ${deleted} 条规则`);
-    PACK_RULES = await api("/api/pack-rules");
-    renderPackRules();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run("batchDelPackRules", async () => {
+    try {
+      let deleted = 0;
+      for (const id of ids) { await api("/api/pack-rules/" + id, "DELETE"); deleted++; }
+      prSel.clear();
+      toast(`已删除 ${deleted} 条规则`);
+      PACK_RULES = await api("/api/pack-rules");
+      renderPackRules();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 

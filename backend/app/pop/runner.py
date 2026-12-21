@@ -286,6 +286,7 @@ def run_once(
     dry_run: bool = False,
     trigger: str = "手动",
     account: str = "",
+    lock_wait: float = 0,
 ) -> dict[str, Any]:
     """跑一轮（指定分仓；key=None 时遍历所有启用分仓）。dry_run=True 只算不建单。"""
     if key:
@@ -297,7 +298,7 @@ def run_once(
     results = []
     for k in keys:
         results.append(_run_with_retry(k, start=start, end=end, dry_run=dry_run,
-                                       trigger=trigger, account=account))
+                                       trigger=trigger, account=account, lock_wait=lock_wait))
     return results[0] if key and results else {"ok": True, "results": results}
 
 
@@ -447,7 +448,7 @@ def _reverse_canceled_any(dbs: dict[str, Any], order: dict, operator: str,
 
 
 def _run_warehouse(key: str, *, start=None, end=None, dry_run=False,
-                   trigger="手动", account="") -> dict[str, Any]:
+                   trigger="手动", account="", lock_wait: float = 0) -> dict[str, Any]:
     cfg = st.wh_of(st.load(), key)
     accounts = cfg.get("accounts") or []
     if account:
@@ -455,14 +456,19 @@ def _run_warehouse(key: str, *, start=None, end=None, dry_run=False,
     if not accounts:
         return {"ok": False, "error": "本分仓还没有配置 POP 店铺账号（京麦模块）"}
 
-    with _JOB_LOCK:
-        if STATE["running"]:
+    deadline = time.time() + max(0.0, float(lock_wait or 0))
+    while True:
+        with _JOB_LOCK:
+            if not STATE["running"]:
+                STATE.update({
+                    "running": True, "warehouse": key, "trigger": trigger, "step": "开始",
+                    "message": "", "ok": None, "error": None, "stats": {},
+                    "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "finished_at": None,
+                })
+                break
+        if lock_wait <= 0 or time.time() >= deadline:
             return {"ok": False, "error": "已有一轮 POP 导入在执行中"}
-        STATE.update({
-            "running": True, "warehouse": key, "trigger": trigger, "step": "开始",
-            "message": "", "ok": None, "error": None, "stats": {},
-            "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "finished_at": None,
-        })
+        time.sleep(1.0)
 
     # 业务日窗口：默认「最后一个完整业务日」往前推 days 天（16:00 切日时 19:40 跑 = 今天为止）
     cutoff = int(cfg.get("day_cutoff_hour") or 0)

@@ -108,16 +108,18 @@
       </div>
     </div>
 
-    <!-- 其他收支（本月） -->
+    <!-- 待办总览与管理账快捷入口 -->
     <div class="card">
-      <div class="row">
-        <div class="grow">
-          <div class="muted">本月其他收支净额（支出 − 收入）</div>
-          <div class="bold up" style="font-size:18px;margin-top:2px;">{{ fmtMoney(month.other_expense) }}</div>
-          <div class="muted">昨日 {{ fmtMoney(yesterdayStats.other_expense) }}</div>
+      <div class="row" style="gap:8px;flex-wrap:wrap;">
+        <div class="grow" style="min-width:120px;cursor:pointer;" @click="$router.push('/eva')">
+          <div class="muted">待办中心（未处理）</div>
+          <div class="bold" style="font-size:18px;margin-top:2px;" :style="{ color: todoTotal > 0 ? 'var(--m-red)' : 'var(--m-green)' }">
+            {{ todoTotal > 0 ? `${todoTotal} 项待处理` : '全部已清' }}
+          </div>
         </div>
-        <van-button size="small" plain type="primary" @click="$router.push('/otherexp')">其他收支</van-button>
-        <van-button size="small" plain type="warning" @click="$router.push('/payables')">待付款账单</van-button>
+        <van-button size="small" plain type="primary" @click="$router.push('/ledger?tab=ai')">管理账</van-button>
+        <van-button size="small" plain type="warning" @click="$router.push('/payables')">待付款</van-button>
+        <van-button size="small" plain @click="$router.push('/eva')">待办</van-button>
       </div>
     </div>
 
@@ -201,7 +203,80 @@
           <div class="seg-item" :class="{ active: aiForm.type === 'stocktake' }" @click="setAiType('stocktake')">盘点</div>
         </div>
 
-        <img v-if="aiForm.image_url" :src="assetUrl(aiForm.image_url)" class="ai-img" />
+        <img v-if="aiForm.image_url" :src="assetUrl(aiForm.image_url)" class="ai-img" @click="previewAiImg" />
+
+        <!-- 连续追问修正 -->
+        <div class="row" style="gap:6px;margin-bottom:8px;">
+          <van-field v-model="aiFollowHint" class="m-input grow" placeholder="有识别偏差？补充说明并重解析…" />
+          <van-button size="small" plain :loading="busy || busyImg" @click="reparseWithHint">重解析</van-button>
+        </div>
+
+        <!-- 结构化澄清流程 -->
+        <template v-if="aiClarify">
+          <div class="alert warn" style="margin-bottom:8px;">需要补充确认后再生成单据：</div>
+          <div v-for="(q, qi) in aiClarify.questions || []" :key="qi" class="ai-line">
+            <div class="bold">{{ q.title || q.label || q.kind }}</div>
+            <div v-if="q.message" class="muted" style="margin:4px 0;">{{ q.message }}</div>
+            <template v-if="q.kind === 'bill_pick'">
+              <div v-for="opt in q.options || q.bills || []" :key="opt.key || `${opt.kind}:${opt.id}`" class="row" style="padding:4px 0;" @click="toggleClarifyBill(opt.key || `${opt.kind}:${opt.id}`)">
+                <van-checkbox :model-value="clarifyBills.includes(opt.key || `${opt.kind}:${opt.id}`)" />
+                <span class="grow" style="margin-left:6px;font-size:12.5px;">{{ opt.title || opt.label }} · {{ fmtMoney(opt.amount) }}</span>
+              </div>
+            </template>
+            <template v-else-if="q.kind === 'cost_plan'">
+              <div class="chip-row mt8">
+                <button type="button" class="chip-btn" :class="{ active: clarifyCostMode === 'auto' }" @click="clarifyCostMode = 'auto'">FIFO自动</button>
+                <button type="button" class="chip-btn" :class="{ active: clarifyCostMode === 'custom' }" @click="clarifyCostMode = 'custom'">手填成本</button>
+              </div>
+            </template>
+          </div>
+          <div class="sheet-foot">
+            <van-button block plain @click="confirmShow = false">取消</van-button>
+            <van-button block type="primary" :loading="submitting" @click="submitClarify">继续确认</van-button>
+          </div>
+        </template>
+
+        <!-- 非入出库盘点的扩展 AI 类型：expense / recovery / discount / pay_settle / multi -->
+        <template v-else-if="['expense', 'recovery', 'discount', 'pay_settle', 'multi'].includes(aiForm.type)">
+          <div class="card" style="padding:10px;">
+            <div class="bold" style="margin-bottom:6px;">{{ aiTitle }}</div>
+            <template v-if="aiForm.type === 'expense'">
+              <div v-for="(ln, i) in (aiRaw.lines || [])" :key="i" class="list-item row">
+                <div class="grow">
+                  <div class="bold">{{ ln.category || ln.name || '其他收支' }}</div>
+                  <div class="muted">{{ ln.date || aiForm.date }} · {{ ln.kind === 'income' ? '收入' : '支出' }} · {{ ln.remark || '' }}</div>
+                </div>
+                <span class="mono bold">{{ fmtMoney(ln.amount) }}</span>
+              </div>
+            </template>
+            <template v-else-if="aiForm.type === 'recovery'">
+              <div class="muted">
+                商品：{{ aiRaw.product_name || '—' }} · 单位 {{ aiRaw.unit || '' }}<br />
+                入库 {{ aiRaw.in_quantity || 0 }} @ ¥{{ aiRaw.in_price || 0 }} · 出库 {{ aiRaw.out_quantity || 0 }} @ ¥{{ aiRaw.out_price || 0 }}
+              </div>
+            </template>
+            <template v-else-if="aiForm.type === 'discount'">
+              <div class="muted">
+                商品：{{ aiRaw.product_name || '—' }} · 折让金额 {{ fmtMoney(aiRaw.discount_amount || (num(aiRaw.qty) * num(aiRaw.per_unit_discount))) }} · {{ aiRaw.customer || '' }}
+              </div>
+            </template>
+            <template v-else-if="aiForm.type === 'pay_settle'">
+              <div class="muted">待核销单据 {{ (aiRaw.bills || aiRaw.selected_keys || []).length || 1 }} 笔 · 手续费 {{ fmtMoney(aiRaw.fee) }}</div>
+            </template>
+            <template v-else-if="aiForm.type === 'multi'">
+              <div v-for="(act, ai) in (aiRaw.actions || [])" :key="ai" class="list-item">
+                <div class="bold">{{ ai + 1 }}. {{ typeLabel(act.type) }} · {{ (act.lines || []).length }} 行</div>
+                <div class="muted">{{ act.remark || act.date || '' }}</div>
+              </div>
+            </template>
+          </div>
+          <div class="sheet-foot">
+            <van-button block plain @click="confirmShow = false">取消</van-button>
+            <van-button block type="primary" :loading="submitting" @click="submitSpecialAI">确认提交</van-button>
+          </div>
+        </template>
+
+        <template v-else>
 
         <van-cell-group inset>
           <van-field v-model="aiForm.date" label="整单日期" type="date">
@@ -214,6 +289,17 @@
           </div>
           <van-field v-if="aiForm.type === 'inbound'" v-model="aiForm.supplier" label="供应商" placeholder="可留空" />
           <van-field v-else-if="aiForm.type === 'outbound'" v-model="aiForm.customer" label="客户" placeholder="可留空" />
+          <van-cell v-if="aiForm.type === 'inbound'" title="同步记入管理账">
+            <template #right-icon><van-switch v-model="aiForm.sync_to_ledger" size="20" /></template>
+          </van-cell>
+          <van-field v-if="aiForm.type === 'stocktake'" label="盘点原因">
+            <template #input>
+              <div class="chip-row">
+                <button type="button" class="chip-btn" :class="{ active: aiForm.adjust_reason === 'real_loss' }" @click="aiForm.adjust_reason = 'real_loss'">真实损耗</button>
+                <button type="button" class="chip-btn" :class="{ active: aiForm.adjust_reason === 'book_correction' }" @click="aiForm.adjust_reason = 'book_correction'">账务纠错/漏入库</button>
+              </div>
+            </template>
+          </van-field>
           <van-field v-model="aiForm.remark" label="备注" placeholder="可留空" />
         </van-cell-group>
 
@@ -250,8 +336,14 @@
           </div>
           <div v-else class="row mt8">
             <van-field v-model="ln.quantity" type="number" label="数量" />
-            <van-field v-model="ln.unit" label="单位" style="max-width:86px;" />
+            <van-field v-model="ln.unit" label="单位" style="max-width:86px;" @change="onAiUnitChanged(ln)" />
             <van-field v-model="ln.unit_price" type="number" label="单价" placeholder="可留空" />
+          </div>
+          <div v-if="ln.unit_conflict" class="alert warn" style="margin-top:4px;">⚠ {{ ln.unit_conflict_msg || '单位与商品换算表冲突，请确认或更换单位' }}</div>
+          <div v-if="aiForm.type === 'inbound' && (ln.fee_only || num(ln.freight) > 0 || num(ln.handling) > 0 || num(ln.fee) > 0)" class="row mt8" style="gap:6px;">
+            <van-field v-model="ln.freight" type="number" label="运费" placeholder="0" />
+            <van-field v-model="ln.handling" type="number" label="装卸" placeholder="0" />
+            <van-field v-model="ln.fee" type="number" label="手续费" placeholder="0" />
           </div>
           <div v-if="aiForm.type === 'stocktake'" class="muted" style="margin-top:4px;">
             {{ ln.stockHint || '改成你实际盘到的数，提交时按「实盘数 − 当前库存」调整库存' }}
@@ -262,18 +354,14 @@
           </div>
           <div v-if="aiForm.type !== 'stocktake' && ln.price_defaulted" class="muted" style="margin-top:4px;">单价未识别，已按该商品最近一次录入价回填，请核对</div>
           <div v-if="aiForm.type !== 'stocktake' && ln.hint" class="muted" style="margin-top:4px;">{{ ln.hint }}</div>
-          <!-- 是否已付款：滑动开关（自带开/关动画），默认已付款，关掉则这笔列入「待付款账单」 -->
-          <div v-if="aiForm.type !== 'stocktake'" class="row" style="gap:10px;margin-top:8px;align-items:center;">
-            <van-switch
-              v-model="ln.paid"
-              size="20"
-              active-color="#2ea24f"
-              inactive-color="#c9d1d9"
-            />
-            <span class="muted" style="font-size:12px;">
-              <span :style="ln.paid ? 'color:#2ea24f;font-weight:600;' : 'color:#b45309;font-weight:600;'">{{ ln.paid ? '已付款' : '待付款' }}</span>
-              · {{ ln.paid ? '直接进报表' : '列入待付款账单' }}
-            </span>
+          <!-- 三态付款状态 -->
+          <div v-if="aiForm.type !== 'stocktake'" class="mt8">
+            <div class="chip-row">
+              <button type="button" class="chip-btn" :class="{ active: ln.pay_status === 'paid' }" @click="ln.pay_status = 'paid'; ln.paid = true">已付款</button>
+              <button type="button" class="chip-btn" :class="{ active: ln.pay_status === 'partial' }" @click="ln.pay_status = 'partial'; ln.paid = false">部分付款</button>
+              <button type="button" class="chip-btn" :class="{ active: ln.pay_status === 'unpaid' }" @click="ln.pay_status = 'unpaid'; ln.paid = false">待付款</button>
+            </div>
+            <van-field v-if="ln.pay_status === 'partial'" v-model="ln.paid_amount" type="number" label="已付金额" class="m-input mt8" placeholder="0.00" />
           </div>
         </div>
         <div v-if="!aiForm.lines.length" class="empty">无明细，请重新识别</div>
@@ -343,6 +431,7 @@
           <van-button block plain @click="confirmShow = false">取消</van-button>
           <van-button block type="primary" :loading="submitting" @click="submitAI">确认提交</van-button>
         </div>
+        </template>
       </div>
     </van-popup>
 
@@ -368,13 +457,17 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, onActivated } from 'vue'
-import { showToast, showImagePreview } from 'vant'
+import { useRouter } from 'vue-router'
+import { showToast, showConfirmDialog, showImagePreview } from 'vant'
 import api, { aiStream, assetUrl } from '../api'
 import ProductPicker from '../components/ProductPicker.vue'
 import { fmtMoney, fmtNum, fmtStock, num, unitFactor, defaultUnit, todayStr } from '../utils/format'
 import { NAV_MODULES, getHiddenNav } from '../utils/navModules'
 
+const router = useRouter()
 const userName = ref('')
+const whKey = ref('')
+const todoTotal = ref(0)
 const todayDate = todayStr()
 /* 昨日经营数据：京东账单 19:00 才出，工作台默认看昨天，避免白天一直显示 0 */
 const yesterdayStats = ref({})
@@ -412,10 +505,21 @@ let batchCancelled = false   // 取消后不再继续识别下一张（两张之
 
 const aiForm = reactive({
   type: 'inbound', date: todayStr(), supplier: '', customer: '', remark: '', lines: [], image_url: '',
+  sync_to_ledger: true, adjust_reason: 'real_loss',
 })
+const aiRaw = ref({})
+const aiClarify = ref(null)
+const clarifyBills = ref([])
+const clarifyCostMode = ref('auto')
+const aiFollowHint = ref('')
 
 const load = async () => {
   try {
+    const me = await api('/api/auth/me').catch(() => null)
+    if (me && me.warehouse && me.warehouse.key) {
+      whKey.value = me.warehouse.key
+      navHidden.value = getHiddenNav(whKey.value)
+    }
     const d = await api('/api/dashboard')
     userName.value = d.user_name || ''
     yesterdayStats.value = d.yesterday_summary || d.today_summary || {}
@@ -428,6 +532,19 @@ const load = async () => {
   } catch (e) {
     showToast(e.message || '加载失败')
   }
+  try {
+    const [sys, wx, jst, pop] = await Promise.all([
+      api('/api/todos?status=pending').catch(() => null),
+      api('/api/wechat/todos?status=pending').catch(() => null),
+      api('/api/jst-auto/pending').catch(() => null),
+      api('/api/pop-auto/settings').catch(() => null),
+    ])
+    todoTotal.value =
+      (sys && num(sys.pending_count) || 0) +
+      (wx && num(wx.pending_count) || 0) +
+      (jst && num(jst.count) || 0) +
+      (pop && num(pop.pending_count) || 0)
+  } catch (e) {}
 }
 onMounted(load)
 onActivated(load)
@@ -490,22 +607,45 @@ function pushAnswer(s) {                 // 模型正式输出：中文「思路
 }
 function resetThinking() { thinking.value = ''; answer.value = ''; aiStage.value = ''; thinkOpen.value = false }
 
-async function aiParse() {
-  const text = aiText.value.trim()
+function previewAiImg() {
+  if (aiForm.image_url) showImagePreview({ images: [assetUrl(aiForm.image_url)] })
+}
+function onAiMemory(m) {
+  if (m && m.text) showToast(`已自动记忆：${m.text}`)
+}
+function onAiImageUrl(u) {
+  if (u) aiForm.image_url = u
+}
+
+async function aiParse(hint = '', prev = '') {
+  const text = aiText.value.trim() || (hint ? '补充修正' : '')
   if (!text) { showToast('请输入描述'); return }
   busy.value = true
   resetThinking()
   abortCtrl = new AbortController()
   try {
-    const r = await aiStream('/api/ai/parse/stream', { text },
+    const body = { text }
+    if (hint) body.hint = hint
+    if (prev) body.prev = prev
+    const r = await aiStream('/api/ai/parse/stream', body,
       (d) => pushAnswer(d), null, abortCtrl.signal,
-      (t) => pushThink(t), (s) => { aiStage.value = s })
+      (t) => pushThink(t), (s) => { aiStage.value = s },
+      onAiMemory, onAiImageUrl)
     await openConfirm(r)
   } catch (e) {
     if (e.name !== 'AbortError') { aiStage.value = '识别失败'; pushThink('\n⚠ 识别失败：' + e.message); showToast('识别失败：' + e.message) }
   }
   busy.value = false
-  abortCtrl = null   // 保留思考过程供回看
+  abortCtrl = null
+}
+
+async function reparseWithHint() {
+  const hint = aiFollowHint.value.trim()
+  if (!hint) { showToast('请填写要修正的说明'); return }
+  aiFollowHint.value = ''
+  const prev = JSON.stringify(aiRaw.value || aiForm)
+  confirmShow.value = false
+  await aiParse(hint, prev)
 }
 
 async function runImageBatch(files) {
@@ -524,7 +664,8 @@ async function runImageBatch(files) {
       if (extra) fd.append('text', extra)
       const r = await aiStream('/api/ai/parse-image/stream', null,
         (d) => pushAnswer(d), fd, abortCtrl.signal,
-        (t) => pushThink(t), (s) => { aiStage.value = s })
+        (t) => pushThink(t), (s) => { aiStage.value = s },
+        onAiMemory, onAiImageUrl)
       await openConfirm(r)
     } catch (err) {
       if (err.name === 'AbortError') { aborted = true; break }
@@ -551,18 +692,18 @@ function cancelAI() {
   if (waitNext) { waitNext(); waitNext = null }
 }
 
-// AI 识别结果入本地队列（待办中心可查看）；按分仓隔离
-const AI_Q_KEY = 'wsfc_ai_queue'
+// AI 识别结果入本地队列（按分仓隔离）
+const aiQKey = () => (whKey.value ? `wsfc_ai_queue:${whKey.value}` : 'wsfc_ai_queue')
 function loadAiQueue() {
   try {
-    const v = JSON.parse(localStorage.getItem(AI_Q_KEY) || '[]')
+    const v = JSON.parse(localStorage.getItem(aiQKey()) || '[]')
     return Array.isArray(v) ? v : []
   } catch (e) { return [] }
 }
 function saveAiQueue(q) {
-  try { localStorage.setItem(AI_Q_KEY, JSON.stringify((q || []).slice(-100))) } catch (e) { /* 忽略 */ }
+  try { localStorage.setItem(aiQKey(), JSON.stringify((q || []).slice(-100))) } catch (e) { /* 忽略 */ }
 }
-function queueAiResult(type) {
+function queueAiResult(type, status = 'pending', raw = null) {
   const q = loadAiQueue()
   q.push({
     id: Date.now(),
@@ -571,7 +712,9 @@ function queueAiResult(type) {
     date: aiForm.date,
     count: aiForm.lines.length,
     summary: aiForm.lines.map((l) => l.product_name).filter(Boolean).slice(0, 5).join('、'),
-    status: 'pending',
+    status,
+    result: raw,
+    image_url: aiForm.image_url || '',
   })
   saveAiQueue(q)
 }
@@ -584,10 +727,22 @@ function markAiQueueSubmitted() {
   }
 }
 
+function typeLabel(t) {
+  return {
+    inbound: '入库', outbound: '出库', stocktake: '盘点',
+    expense: '其他收支', recovery: '货款回收', discount: '优惠折让',
+    pay_settle: '账单核销', multi: '混合业务',
+  }[t] || t || '识别'
+}
 const aiTitle = computed(() => ({
   inbound: '确认入库',
   outbound: '确认出库',
   stocktake: '确认盘点（按实盘数调整库存）',
+  expense: '确认其他收支',
+  recovery: '确认货款回收 / 二次转卖',
+  discount: '确认线下优惠 / 价格折让',
+  pay_settle: '确认账单核销',
+  multi: '确认混合业务',
 }[aiForm.type] || '确认'))
 
 /** 切换业务类型（入库 / 出库 / 盘点）：切到盘点要按当前库存把每行的增减量算出来 */
@@ -787,39 +942,112 @@ function recalcStock(i) {
     : `未填实盘数：该行不调整（当前库存保持 ${fmtNum(before)}${unit}）`
 }
 
+function toggleClarifyBill(k) {
+  const i = clarifyBills.value.indexOf(k)
+  if (i >= 0) clarifyBills.value.splice(i, 1)
+  else clarifyBills.value.push(k)
+}
+async function submitClarify() {
+  if (!aiClarify.value) return
+  submitting.value = true
+  try {
+    const res = await api('/api/ai/resolve-clarification', 'POST', {
+      draft: aiClarify.value,
+      answers: { selected_keys: clarifyBills.value, cost_mode: clarifyCostMode.value },
+    })
+    aiClarify.value = null
+    await openConfirm(res)
+  } catch (e) { showToast('解析失败：' + e.message) }
+  submitting.value = false
+}
+function onAiUnitChanged(ln) {
+  const p = allProducts.value.find((x) => x.id === +ln.product_id)
+  if (!p || !ln.unit) return
+  const conv = p.conversions || {}
+  if (!(ln.unit in conv)) {
+    ln.unit_conflict = true
+    ln.unit_conflict_msg = `单位「${ln.unit}」不在商品换算表中（可选：${Object.keys(conv).join('/')}）`
+    return
+  }
+  const fOld = num(conv[ln._prev_unit]) || 1
+  const fNew = num(conv[ln.unit]) || 1
+  if (ln._prev_unit && fOld !== fNew) {
+    if (num(ln.quantity) > 0) ln.quantity = +((num(ln.quantity) * fOld / fNew).toFixed(4))
+    if (num(ln.unit_price) > 0) ln.unit_price = +((num(ln.unit_price) / fOld * fNew).toFixed(4))
+  }
+  ln._prev_unit = ln.unit
+  ln.unit_conflict = false
+  ln.unit_conflict_msg = ''
+}
+
 async function openConfirm(r) {
   if (!r) return
-  const type = ['outbound', 'stocktake'].includes(r.type) ? r.type : 'inbound'
+  aiRaw.value = r
+  if (r.auto_confirmed) {
+    queueAiResult(r.type || 'inbound', 'auto_confirmed', r)
+    showToast('已通过专家团会审并自动入库，可在待办中心查看留痕或驳回')
+    load()
+    return
+  }
+  if (r.status === 'need_clarification') {
+    aiClarify.value = r
+    clarifyBills.value = []
+    clarifyCostMode.value = 'auto'
+    aiForm.type = r.type || 'inbound'
+    aiForm.image_url = r.image_url || aiForm.image_url || ''
+    confirmShow.value = true
+    return
+  }
+  aiClarify.value = null
+  const validTypes = ['inbound', 'outbound', 'stocktake', 'expense', 'recovery', 'discount', 'pay_settle', 'multi']
+  const type = validTypes.includes(r.type) ? r.type : 'inbound'
   aiForm.type = type
   aiForm.date = r.date || todayStr()
   aiForm.supplier = r.supplier || ''
   aiForm.customer = r.customer || ''
   aiForm.remark = r.remark || ''
-  aiForm.image_url = r.image_url || ''
+  aiForm.image_url = r.image_url || aiForm.image_url || ''
+  aiForm.sync_to_ledger = true
+  aiForm.adjust_reason = r.adjust_reason || 'real_loss'
+  if (['expense', 'recovery', 'discount', 'pay_settle', 'multi'].includes(type)) {
+    aiForm.lines = r.lines || []
+    confirmShow.value = true
+    queueAiResult(type, 'pending', r)
+    return
+  }
   aiForm.lines = aiMergeDupLines(r.lines, type).map((ln) => {
     let product_id = ln.product_id
     let unit_price = ln.unit_price
     let price_defaulted = !!ln.price_defaulted
-    // 相似商品：默认选中第一个候选，并在未识别到价格时回填它最近一次的录入价
     if (ln.ambiguous && ln.candidates && ln.candidates.length) {
       if (!ln.candidates.some((c) => c.product_id === product_id)) product_id = ln.candidates[0].product_id
       const c = ln.candidates.find((c) => c.product_id === product_id)
       if (!(+unit_price) && c && c.last_price) { unit_price = c.last_price; price_defaulted = true }
     }
+    const paySt = ln.pay_status || r.pay_status || 'paid'
     return {
       product_id,
       product_name: ln.product_name,
       quantity: ln.quantity,
       unit: ln.unit,
+      _prev_unit: ln.unit,
       unit_price,
       auto_created: !!ln.auto_created,
-      new_product: ln.new_product || null,   // 待新增商品：提交时才建档
-      new_name: (ln.new_product && ln.new_product.name) || '',   // 新商品名字（可改）
+      new_product: ln.new_product || null,
+      new_name: (ln.new_product && ln.new_product.name) || '',
       price_defaulted,
+      unit_conflict: !!ln.unit_conflict,
+      unit_conflict_msg: ln.unit_conflict_msg || '',
+      fee_only: !!ln.fee_only,
+      freight: num(ln.freight || r.freight),
+      handling: num(ln.handling || r.handling),
+      fee: num(ln.fee || r.fee),
+      adjust_amount: num(ln.adjust_amount || r.adjust_amount),
       hint: ln.hint || '',
-      paid: true,   // 默认已付款；可关掉把该笔列入「待付款账单」
-      date: ln.date || aiForm.date,   // 该行的单据日期（票据逐行日期）
-      // 盘点：实盘数（界面可改）→ 提交时按「实盘数 − 当前库存」走 /api/adjust 的增减模式
+      pay_status: ['paid', 'partial', 'unpaid'].includes(paySt) ? paySt : 'paid',
+      paid_amount: num(ln.paid_amount || r.paid_amount) || '',
+      paid: paySt !== 'unpaid',
+      date: ln.date || aiForm.date,
       counted: ln.stock_counted != null ? String(ln.stock_counted) : (ln.quantity != null ? String(ln.quantity) : ''),
       stock_before: ln.stock_before != null ? +ln.stock_before : null,
       stock_adjust: 0,
@@ -828,14 +1056,61 @@ async function openConfirm(r) {
     }
   })
   confirmShow.value = true
-  queueAiResult(type)   // 入本地待办队列（待办中心可查看）
-  // 出库：带上识别阶段算好的包材 / 快递 / 固定成本，供确认框核对与提交
+  queueAiResult(type, 'pending', r)
   if (type === 'outbound') initAiOut(r)
   else aiOut.value = null
   if (type === 'stocktake') {
-    await ensureProducts()   // 盘点要按「当前库存」算增减量
+    await ensureProducts()
     aiForm.lines.forEach((ln, i) => recalcStock(i))
   }
+}
+
+async function submitSpecialAI() {
+  submitting.value = true
+  try {
+    const r = aiRaw.value || {}
+    if (aiForm.type === 'expense') {
+      for (const ln of r.lines || []) {
+        await api('/api/other-expenses', 'POST', {
+          category: ln.category || ln.name || '其他开支',
+          amount: num(ln.amount),
+          fee: num(ln.fee),
+          date: ln.date || aiForm.date,
+          remark: ln.remark || aiForm.remark || '',
+          pay_status: ln.pay_status || 'paid',
+          kind: ln.kind || 'expense',
+          sync_to_ledger: true,
+        })
+      }
+      showToast('已写入其他收支')
+    } else if (aiForm.type === 'recovery') {
+      await api('/api/outbounds/quick-recovery', 'POST', { ...r, sync_to_ledger: true })
+      showToast('货款回收已入账')
+    } else if (aiForm.type === 'discount') {
+      await api('/api/outbounds/price-discount', 'POST', r)
+      showToast('优惠折让单已生成')
+    } else if (aiForm.type === 'pay_settle') {
+      const bills = r.bills || []
+      for (const b of bills) {
+        await api('/api/payables/pay', 'POST', { kind: b.kind, id: b.id, paid: true, fee: num(r.fee), date: aiForm.date, sync_to_ledger: true })
+      }
+      showToast(`已核销 ${bills.length} 笔账单`)
+    } else if (aiForm.type === 'multi') {
+      for (const act of r.actions || []) {
+        if (act.type === 'expense') {
+          for (const ln of act.lines || []) await api('/api/other-expenses', 'POST', { ...ln, date: ln.date || aiForm.date, sync_to_ledger: true })
+        } else if (act.type === 'discount') await api('/api/outbounds/price-discount', 'POST', act)
+        else if (act.type === 'recovery') await api('/api/outbounds/quick-recovery', 'POST', { ...act, sync_to_ledger: true })
+      }
+      showToast('混合业务已提交')
+    }
+    confirmShow.value = false
+    markAiQueueSubmitted()
+    aiText.value = ''
+    load()
+    if (waitNext) { waitNext(); waitNext = null }
+  } catch (e) { showToast('提交失败：' + e.message) }
+  submitting.value = false
 }
 
 // 逐行日期统计（对账单常常一行一个日期）
@@ -879,15 +1154,34 @@ async function submitAI() {
   const isStock = aiForm.type === 'stocktake'
   const lines = isStock
     ? aiForm.lines.filter((l) => l.product_id && num(l.stock_adjust) !== 0)
-    : aiForm.lines.filter((l) => (l.product_id || l.new_product) && +l.quantity > 0)
+    : aiForm.lines.filter((l) => (l.product_id || l.new_product) && (+l.quantity > 0 || (aiForm.type === 'inbound' && (l.fee_only || num(l.freight) > 0 || num(l.handling) > 0 || num(l.fee) > 0))))
   if (!lines.length) {
     showToast(isStock ? '没有需要调整的行（实盘数与当前库存一致）' : '没有有效的明细行')
     return
   }
+  if (aiForm.type === 'inbound') {
+    await ensureProducts()
+    const badUnit = lines.find((l) => l.unit_conflict)
+    if (badUnit) { showToast(`「${badUnit.product_name}」单位换算冲突，请先修正单位`); return }
+    const warns = []
+    for (const ln of lines) {
+      const p = allProducts.value.find((x) => x.id === +ln.product_id)
+      const cur = num(ln.unit_price)
+      if (!p || cur <= 0 || !(num(p.last_in_price) > 0)) continue
+      const last = num(p.last_in_price) * (unitFactor(p, ln.unit) || 1)
+      if (last > 0 && (cur / last >= 3 || cur / last <= 1 / 3)) {
+        warns.push(`${p.name}：上次 ${fmtMoney(last)}/${ln.unit} → 本次 ${fmtMoney(cur)}/${ln.unit}`)
+      }
+    }
+    if (warns.length) {
+      try {
+        await showConfirmDialog({ title: '疑似单位未换算', message: warns.join('\n') + '\n\n仍确认提交吗？' })
+      } catch (e) { return }
+    }
+  }
   submitting.value = true
   const inv = aiForm.image_url ? `[票据] ${aiForm.image_url}` : ''
   try {
-    // 1) 先创建确认为新物品的商品档案（取消则不会创建，避免污染商品资料）
     const pend = isStock ? [] : lines.filter((l) => !l.product_id && l.new_product)
     if (pend.length) {
       const d = await api('/api/ai/products', 'POST', {
@@ -901,17 +1195,16 @@ async function submitAI() {
     }
     const ok = lines.filter((l) => l.product_id)
     if (!ok.length) { showToast('商品创建失败，请稍后重试'); submitting.value = false; return }
-    // 2) 再写入单据
     if (isStock) {
-      // 盘点：走既有「库存 → 盘点调整」的相对增减接口（一行一次，增减为 0 的行已在上方过滤）
       let n = 0
       for (const ln of ok) {
         const d = num(ln.stock_adjust)
         await api('/api/adjust', 'POST', {
           product_id: +ln.product_id,
           date: ln.date || aiForm.date,
-          quantity: `${d > 0 ? '+' : ''}${+d.toFixed(6)}`,   // 接口要求带符号的相对调整串
+          quantity: `${d > 0 ? '+' : ''}${+d.toFixed(6)}`,
           unit: ln.unit,
+          adjust_reason: aiForm.adjust_reason || 'real_loss',
           operator: userName.value || '',
           remark: [aiForm.remark, inv].filter(Boolean).join(' ') || 'AI盘点',
         })
@@ -923,24 +1216,29 @@ async function submitAI() {
         await api('/api/inbounds', 'POST', {
           product_id: +ln.product_id,
           unit: ln.unit || '个',
-          quantity: +ln.quantity,
-          unit_price: +ln.unit_price || 0,
+          quantity: num(ln.quantity),
+          unit_price: num(ln.unit_price),
           supplier: aiForm.supplier,
-          date: ln.date || aiForm.date,   // 逐行用各自的单据日期
+          date: ln.date || aiForm.date,
           remark: [inv, ln.auto_created ? '[AI自动新增]' : '', aiForm.remark].filter(Boolean).join(' '),
-          pay_status: ln.paid === false ? 'unpaid' : 'paid',
+          pay_status: ln.pay_status || (ln.paid === false ? 'unpaid' : 'paid'),
+          paid_amount: ln.pay_status === 'partial' ? num(ln.paid_amount) : 0,
+          adjust_amount: num(ln.adjust_amount),
+          freight: num(ln.freight),
+          handling: num(ln.handling),
+          fee: num(ln.fee),
+          sync_to_ledger: !!aiForm.sync_to_ledger,
         })
       }
       showToast('入库成功')
     } else {
-      // 按「日期 + 已付款/待付款」分单：日期不同的各成一单，待付款的独立进「待付款账单」
       const groups = new Map()
       ok.forEach((ln) => {
-        const key = `${ln.date || aiForm.date}|${ln.paid === false ? 'unpaid' : 'paid'}`
-        if (!groups.has(key)) groups.set(key, { date: ln.date || aiForm.date, pay: ln.paid === false ? 'unpaid' : 'paid', lines: [] })
+        const pay = ln.pay_status === 'unpaid' || ln.paid === false ? 'unpaid' : 'paid'
+        const key = `${ln.date || aiForm.date}|${pay}`
+        if (!groups.has(key)) groups.set(key, { date: ln.date || aiForm.date, pay, lines: [] })
         groups.get(key).lines.push(ln)
       })
-      // 关联结算 / 固定成本 / 实收口径（与确认框里核对的一致）
       const charges = aiChargesForSubmit()
       for (const g of groups.values()) {
         await api('/api/outbounds', 'POST', {
@@ -980,7 +1278,7 @@ async function submitAI() {
 .quick-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 /* 统计卡可点击（跳财务报表）*/
 .stat.tappable { cursor: pointer; transition: transform .08s ease, background .15s ease; }
-.stat.tappable:active { transform: scale(.97); background: #f2f6ff; }
+.stat.tappable:active { transform: scale(.97); background: var(--m-primary-light); }
 /* 待识别图片预览 */
 .pending-box { margin-top: 8px; }
 .pending-list { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -991,26 +1289,26 @@ async function submitAI() {
   background: rgba(0, 0, 0, .55); color: #fff;
   font-size: 12px; border-bottom-left-radius: 8px;
 }
-.danger-text { color: #ee0a24; font-weight: 600; font-variant-numeric: tabular-nums; }
-.think-box { margin-top: 10px; background: #f2f3f5; border-radius: 8px; padding: 8px; }
+.danger-text { color: var(--m-red); font-weight: 600; font-variant-numeric: tabular-nums; }
+.think-box { margin-top: 10px; background: var(--m-bg-soft); border: 1px solid var(--m-border); border-radius: 8px; padding: 8px; }
 .think-box pre { font-size: 12px; color: var(--m-text-sec); white-space: pre-wrap; word-break: break-all; max-height: 160px; overflow: auto; margin-top: 6px; }
 .think-sub { font-size: 11px; font-weight: 600; color: var(--m-muted); margin-top: 8px; }
-.think-answer { background: #eef6ff; border-radius: 6px; padding: 6px; color: var(--m-text) !important; }
+.think-answer { background: var(--m-primary-light); border-radius: 6px; padding: 6px; color: var(--m-text) !important; }
 .ai-img { width: 100%; max-height: 200px; object-fit: contain; border-radius: 8px; margin-bottom: 10px; background: var(--m-bg-soft); }
-.ai-line { padding: 10px 0; border-bottom: 1px solid #f5f5f5; }
+.ai-line { padding: 10px 0; border-bottom: 1px solid var(--m-border-light); }
 .ai-line-name { font-weight: 600; font-size: 14px; }
 /* AI 确认弹层：撑满可用高度 + 底部按钮吸底，明细多时也不会被挤没 */
 .ai-sheet { display: flex; flex-direction: column; max-height: 88vh; }
 .ai-sheet .sheet-foot { position: sticky; bottom: 0; background: var(--m-card); padding: 10px 0 4px; }
 /* AI 出库：费用项 / 实收核对 */
-.ai-charge { padding: 8px 0; border-bottom: 1px dashed #f0f0f0; }
+.ai-charge { padding: 8px 0; border-bottom: 1px dashed var(--m-border); }
 .pick {
-  font-size: 13px; padding: 3px 6px; border: 1px solid #dcdee0;
+  font-size: 13px; padding: 3px 6px; border: 1px solid var(--m-border);
   border-radius: 6px; background: var(--m-card); color: var(--m-text); max-width: 46%;
 }
 .alert { border-radius: 8px; padding: 8px 10px; font-size: 12px; margin-top: 8px; }
-.alert.ok { background: #f0f9eb; color: #07c160; }
-.alert.warn { background: #fffbe8; color: #ed6a0c; }
+.alert.ok { background: var(--m-green-light); color: var(--m-green); }
+.alert.warn { background: var(--m-amber-light); color: var(--m-amber); }
 :deep(.van-grid-item__content) { padding: 10px 4px; }
 :deep(.van-grid-item__text) { font-size: 12px; }
 </style>

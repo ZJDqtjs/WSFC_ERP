@@ -732,7 +732,8 @@ def reimport_files(key: str, paths: list[str], operator: str = "", skip_imported
 
 
 def resolve_pending(key: str, task_id: str, *, mappings: list[dict[str, Any]] | None = None,
-                    verify_code: str = "", cookie: str = "", user_name: str = "") -> dict[str, Any]:
+                    verify_code: str = "", cookie: str = "", user_name: str = "",
+                    lock_wait: float = 0, on_step: Any = None) -> dict[str, Any]:
     """处理一条待办：保存关联 / 记录验证码或 Cookie → 自动重跑 → 更新或关闭待办。
 
     重跑策略：
@@ -758,11 +759,24 @@ def resolve_pending(key: str, task_id: str, *, mappings: list[dict[str, Any]] | 
         except Exception:  # noqa: BLE001 - 存档时间坏掉就退回按规则算
             rng = None
 
+    def _emit_step(msg: str) -> None:
+        if callable(on_step):
+            try:
+                on_step(msg)
+            except Exception:
+                pass
+
     if task.get("type") == "unmapped" and task.get("file_paths"):
         # 只重新导入：自己拿锁（run_once 会自己拿，不能在这里拿，否则死锁）
-        if not _JOB_LOCK.acquire(blocking=False):
+        if lock_wait > 0:
+            _emit_step("等待聚水潭执行通道…")
+            got = _JOB_LOCK.acquire(timeout=float(lock_wait))
+        else:
+            got = _JOB_LOCK.acquire(blocking=False)
+        if not got:
             return {"ok": False, "message": "已有一轮自动出库在跑，请稍后再点「完成」", "mappings_saved": saved}
         try:
+            _emit_step("正在重新导入出库文件…")
             _set_state(running=True, warehouse=key, trigger=f"待办重试·{user_name or '手动'}",
                        step="重新导入", started_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
             agg = reimport_files(key, task["file_paths"], operator=wh.get("operator") or "",
@@ -784,6 +798,7 @@ def resolve_pending(key: str, task_id: str, *, mappings: list[dict[str, Any]] | 
         # 直接重跑的话，导出请求会再触发一条新短信、把用户手里那条码顶掉（这就是以前"填了也不对"的原因）。
         sms_auth = task.get("sms_auth") or {}
         if verify_code and sms_auth.get("action"):
+            _emit_step("正在向聚水潭校验短信验证码…")
             auth_kw = {k: sms_auth.get(k) for k in ("action", "to_admin", "sid")}
             ok, why = check_sms_code(st.load().get("cookie") or "", sms_code=verify_code, **auth_kw)
             if not ok:
@@ -793,9 +808,11 @@ def resolve_pending(key: str, task_id: str, *, mappings: list[dict[str, Any]] | 
                         "message": f"聚水潭校验未通过：{why}。请填最新一条短信里的验证码（后发的新码会让旧码失效）"}
             log.info("待办 %s 验证码已通过聚水潭校验，开始重跑导出", task_id)
         # 整轮重跑（run_once 内部会拿锁、写执行记录）
+        _emit_step("正在重新导出并导入出库单…")
         res = run_once(key, target_co_ids=[str(t.get("co_id")) for t in task.get("targets") or []],
                        start=rng[0] if rng else None, end=rng[1] if rng else None,
-                       trigger=f"待办重试·{user_name or '手动'}")
+                       trigger=f"待办重试·{user_name or '手动'}",
+                       lock_wait=float(lock_wait or 0))
 
     stats = res.get("stats") or {}
     left = sorted(stats.get("unmapped") or []) if task.get("type") == "unmapped" else []
@@ -877,6 +894,8 @@ def push_to_warehouse(
     dry_run: bool = False,
     only_affected: bool = True,
     skip_imported: bool = True,
+    lock_wait: float = 0,
+    on_step: Any = None,
 ) -> dict[str, Any]:
     """把「商品资料待补全」待办里的单推到另一个分仓建出库单。
 
@@ -926,11 +945,25 @@ def push_to_warehouse(
     if target_key not in {w.get("key") for w in get_warehouses()}:
         res["message"] = f"分仓不存在：{target_key}"
         return res
-    if not _JOB_LOCK.acquire(blocking=False):
+    if lock_wait > 0:
+        if callable(on_step):
+            try:
+                on_step("等待聚水潭执行通道…")
+            except Exception:
+                pass
+        got = _JOB_LOCK.acquire(timeout=float(lock_wait))
+    else:
+        got = _JOB_LOCK.acquire(blocking=False)
+    if not got:
         res["message"] = "已有一轮自动出库在跑，请稍后再推"
         return res
 
     try:
+        if callable(on_step):
+            try:
+                on_step(f"正在推送到「{_wh_name(target_key)}」…")
+            except Exception:
+                pass
         _set_state(running=True, warehouse=target_key, trigger=f"推送其他仓·{user_name or '手动'}",
                    step=f"正在推送到「{_wh_name(target_key)}」…",
                    started_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))

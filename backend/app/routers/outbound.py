@@ -30,9 +30,11 @@ router = APIRouter(prefix="/api/outbounds", tags=["outbound"])
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
-# 无日期筛选（列表页「全部」）时的兜底上限。出库单已 3.3 万单 / 13 万明细，
-# 整表一次性序列化实测 ~73MB、22 秒，会把 1.6G 小机器拖进 swap 并让整站 502，
-# 所以只回最近 OUTBOUND_LIST_CAP 单；更早的记录必须带日期区间查。
+# 列表接口的硬上限：无论带不带日期/批次筛选，一次最多只回最近 OUTBOUND_LIST_CAP 单。
+# 出库单已 12.8 万单 / 45 万明细（wh01），30 天就有 5 万+ 单：
+#   - 不带筛选整表序列化 ~73MB、22 秒，会把 1.6G 小机器拖进 swap 并让整站 502；
+#   - 只给「无筛选」兜底也没用——移动端默认查 30 天，照样 504（2026-12-20 事故）。
+# 所以统一按 id 倒序截断，更早的记录请缩小日期区间再查。
 OUTBOUND_LIST_CAP = 3000
 
 
@@ -128,6 +130,7 @@ class QuickRecoveryIn(BaseModel):
     # 现有库存回收/转卖时的成本口径：auto=FIFO | custom=手填购入单价 | batches=勾选批次加权购入单价
     cost_mode: str = "auto"
     cost_unit_price: float | None = None
+    sync_to_ledger: bool = True  # 默认将现采货款与出库回收费用同步记入中央管理账
 
 
 class ReturnLineIn(BaseModel):
@@ -299,6 +302,50 @@ def quick_recovery(data: QuickRecoveryIn, db: Session = Depends(get_db), user: U
     except Exception:
         db.rollback()
         raise
+
+    ledger_synced = False
+    if data.sync_to_ledger:
+        from ..database import get_current_key
+        from ..ledger_sync import sync_inbound_to_ledger, sync_recovery_fee_to_ledger
+        from ..services import pay_due
+
+        wh_key = get_current_key()
+        prod = db.get(Product, data.product_id)
+        prod_name = prod.name if prod else ""
+        prod_cat = prod.category if prod else ""
+        if in_rec is not None:
+            due_in = pay_due(
+                in_rec.total_amount, getattr(in_rec, "adjust_amount", 0.0),
+                getattr(in_rec, "freight", 0.0), getattr(in_rec, "handling", 0.0), getattr(in_rec, "fee", 0.0),
+            )
+            if sync_inbound_to_ledger(
+                wh_key,
+                {
+                    "id": in_rec.id, "code": in_rec.code,
+                    "product_name": prod_name, "product_category": prod_cat,
+                    "quantity_base": in_rec.quantity_base,
+                    "due_amount": due_in, "paid_amount": due_in,
+                    "pay_status": "paid", "supplier": in_rec.supplier or "",
+                    "operator": user.name, "date": in_rec.date, "remark": in_rec.remark or "",
+                    "is_return": False,
+                },
+                operator=user.name,
+                category_override="货款回收采购",
+            ):
+                ledger_synced = True
+        if out_fees > 0:
+            if sync_recovery_fee_to_ledger(
+                wh_key,
+                outbound_id=out_rec.id,
+                outbound_code=out_rec.code,
+                out_fees=out_fees,
+                date=data.date,
+                product_name=prod_name,
+                remark=user_remark,
+                operator=user.name,
+            ):
+                ledger_synced = True
+
     revenue = data.out_quantity * data.out_price
     if data.in_quantity > 0:
         landed = (data.in_quantity * data.in_price + data.in_freight + data.in_handling) / data.in_quantity
@@ -313,6 +360,7 @@ def quick_recovery(data: QuickRecoveryIn, db: Session = Depends(get_db), user: U
         "inbound_code": in_rec.code if in_rec else "",
         "outbound_code": out_rec.code,
         "net_profit": net,
+        "ledger_synced": ledger_synced,
         "warnings": warnings,
     }
 
@@ -455,17 +503,20 @@ def preview(data: PreviewIn, db: Session = Depends(get_db), user: User = Depends
 
 @router.get("")
 def list_outbounds(date_from: str = "", date_to: str = "", g: str = "", db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    # _to_dict 遍历 o.lines 与 l.product，selectinload 一次性预载避免 N+1
-    q = select(Outbound).options(selectinload(Outbound.lines).selectinload(OutboundLine.product)).order_by(Outbound.id.desc())
+    # _to_dict 遍历 o.lines 与 l.product，selectinload 一次性预载避免 N+1。
+    # 任何筛选组合都硬截断在 OUTBOUND_LIST_CAP（见常量注释），前端据「返回条数 == 上限」提示已截断。
+    q = (
+        select(Outbound)
+        .options(selectinload(Outbound.lines).selectinload(OutboundLine.product))
+        .order_by(Outbound.id.desc())
+        .limit(OUTBOUND_LIST_CAP)
+    )
     if date_from:
         q = q.where(Outbound.date >= date_from)
     if date_to:
         q = q.where(Outbound.date <= date_to)
     if g:
         q = q.where(Outbound.import_group.in_([x for x in g.split(",") if x]))
-    if not date_from and not date_to and not g:
-        # 无任何条件 = 列表页点了「全部」：只给最近 N 单，避免整表加载拖垮服务
-        q = q.limit(OUTBOUND_LIST_CAP)
     return [_to_dict(o) for o in db.execute(q).scalars()]
 
 

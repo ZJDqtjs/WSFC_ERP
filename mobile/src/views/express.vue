@@ -2,28 +2,35 @@
   <div class="sub-page">
     <van-nav-bar title="快递费规则" left-arrow fixed placeholder @click-left="goBack" />
     <div style="padding:12px;">
-      <!-- 快递公司列表：每家一套计费规则，出库时可按单选择 -->
+      <!-- 快递公司列表 -->
       <div class="card">
         <div class="card-title">
           <span class="grow">快递公司（{{ carriers.length }}）</span>
           <van-button size="mini" plain type="primary" icon="plus" @click="addCarrier">新增</van-button>
           <HelpTip
             title="快递费计算口径"
-            text="出库按整单毛重（商品净重之和 + 0.1kg 箱重）自动算快递费并计入成本；默认用「默认快递」的规则，也可以在出库关联结算里按单换成其他快递公司。"
+            text="出库按整单毛重（商品净重之和 + 0.1kg 箱重）自动算快递费并计入成本；点击任一行即可切换编辑对应规则。"
           />
         </div>
 
         <div v-if="!carriers.length" class="empty">暂无快递规则，点「新增」添加（如 京东快递 / 中通 / 顺丰）</div>
-        <div v-for="c in carriers" :key="c.id" class="list-item">
+        <div
+          v-for="c in carriers"
+          :key="c.id"
+          class="list-item"
+          :class="{ 'expr-active': c.id === editing.id && editShow }"
+          @click="editCarrier(c)"
+        >
           <div class="row">
             <span class="grow item-title">
               {{ c.name }}
               <van-tag v-if="c.id === defaultId" type="primary" plain style="margin-left:4px;">默认</van-tag>
+              <van-tag plain style="margin-left:4px;">{{ expressModeLabel(c.mode) }}</van-tag>
             </span>
-            <span class="bold">{{ fmtMoney(fee(c, 1)) }}/kg 起</span>
+            <span class="bold mono">{{ fmtMoney(exprFee(c, 1)) }} /1kg</span>
           </div>
-          <div class="item-meta">{{ summary(c) }}<template v-if="c.note"> · {{ c.note }}</template></div>
-          <div class="row" style="gap:8px;margin-top:6px;justify-content:flex-end;">
+          <div class="item-meta">{{ expressCarrierSummary(c) }}<template v-if="c.note"> · {{ c.note }}</template></div>
+          <div class="row" style="gap:8px;margin-top:6px;justify-content:flex-end;" @click.stop>
             <van-button size="mini" plain @click="editCarrier(c)">编辑</van-button>
             <van-button v-if="c.id !== defaultId" size="mini" plain type="primary" @click="setDefault(c)">设为默认</van-button>
             <van-button size="mini" plain type="danger" :disabled="carriers.length <= 1" @click="delCarrier(c)">删除</van-button>
@@ -31,56 +38,96 @@
         </div>
       </div>
 
-      <!-- 计费预览 -->
+      <!-- 计费预览 + 任意净重试算 -->
       <div class="card">
         <div class="card-title">计费预览（毛重 = 净重 + 0.1kg 箱重）</div>
-        <div class="muted" style="margin-bottom:6px;">
-          按「{{ previewName }}」的规则：{{ previewSummary }}
+        <div class="muted" style="margin-bottom:8px;">
+          按「{{ previewName }}」：{{ previewSummary }}
         </div>
-        <div v-for="w in weights" :key="w" class="list-item">
-          <div class="row">
-            <span class="grow">毛重 {{ w }} kg</span>
-            <span class="bold">{{ fmtMoney(fee(previewCfg, w)) }}</span>
+        <div class="row" style="gap:6px;margin-bottom:10px;">
+          <span class="muted">试算净重</span>
+          <van-field v-model="calcNetKg" type="number" class="m-input" style="width:100px;" placeholder="如 1.2" />
+          <span class="muted">kg</span>
+          <span v-if="calcOut" class="grow mono bold" style="text-align:right;color:var(--m-primary);">{{ calcOut }}</span>
+        </div>
+        <div class="preview-grid">
+          <div v-for="w in previewWeights" :key="w" class="preview-cell">
+            <span class="muted">毛重 {{ fmtNum(w) }}kg</span>
+            <span class="bold mono">{{ fmtMoney(exprFee(previewCfg, w)) }}</span>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- 编辑 / 新增一家快递公司 -->
-    <van-popup v-model:show="editShow" position="bottom" round :style="{ maxHeight: '88%' }">
+    <!-- 编辑 / 新增弹层（按计费模式分块） -->
+    <van-popup v-model:show="editShow" position="bottom" round :style="{ maxHeight: '90vh' }">
       <div class="sheet-body">
         <div class="sheet-title">{{ editing.id ? '编辑计费规则' : '新增快递公司' }}</div>
 
         <van-cell-group inset>
           <van-field v-model="editing.name" label="名称" placeholder="如 京东快递 / 中通" />
           <van-field v-model="editing.note" label="备注" placeholder="可留空" />
-          <van-field label="计费方式">
-            <template #input>
-              <van-radio-group v-model="editing.mode" direction="horizontal">
-                <van-radio name="tiered">首重 + 续重</van-radio>
-                <van-radio name="flat">每 kg 单价</van-radio>
-              </van-radio-group>
-            </template>
+        </van-cell-group>
+
+        <div class="seg mt8">
+          <button type="button" class="seg-item" :class="{ active: editing.mode === 'tiered' }" @click="setMode('tiered')">首重 + 续重</button>
+          <button type="button" class="seg-item" :class="{ active: editing.mode === 'steps' }" @click="setMode('steps')">分段阶梯</button>
+          <button type="button" class="seg-item" :class="{ active: editing.mode === 'flat' }" @click="setMode('flat')">每 kg 单价</button>
+        </div>
+
+        <!-- 首重块 -->
+        <van-cell-group v-if="editing.mode === 'tiered'" inset title="首重规则">
+          <van-field v-model="editing.first_kg" type="number" label="首重重量" placeholder="如 1 或 0.5">
+            <template #button><span class="muted">kg</span></template>
           </van-field>
-          <template v-if="editing.mode === 'tiered'">
-            <van-field v-model="editing.first_kg_fee" type="number" label="1kg 以内" placeholder="首重，如 3.6">
-              <template #button><span class="muted">元</span></template>
-            </van-field>
-            <van-field v-model="editing.per_extra_kg" type="number" label="每超 1kg" placeholder="续重，如 1">
-              <template #button><span class="muted">元</span></template>
-            </van-field>
-            <van-field label="续重向上取整">
-              <template #input><van-switch v-model="editing.round_up" size="20" /></template>
-            </van-field>
-          </template>
-          <van-field v-else v-model="editing.rate_per_kg" type="number" label="每 1kg 单价" placeholder="如 3.6">
+          <van-field v-model="editing.first_kg_fee" type="number" :label="`${fmtNum(num(editing.first_kg) || 1)}kg 内收费`" placeholder="如 3.6">
             <template #button><span class="muted">元</span></template>
           </van-field>
         </van-cell-group>
 
-        <div class="muted" style="margin:8px 4px;">保存后实时生效；已出库单的成本不受影响。</div>
+        <!-- 分段阶梯块 -->
+        <div v-if="editing.mode === 'steps'" class="card" style="padding:10px;margin-bottom:10px;">
+          <div class="row" style="margin-bottom:6px;">
+            <span class="bold grow">分段阶梯</span>
+            <van-button size="mini" plain @click="applyTierPreset">填常用预设</van-button>
+            <van-button size="mini" plain type="primary" icon="plus" @click="addTier">加一档</van-button>
+          </div>
+          <div v-if="!editing.tiers.length" class="empty" style="padding:8px 0;">请添加阶梯档位或点「填常用预设」</div>
+          <div v-for="(t, i) in editing.tiers" :key="i" class="row" style="gap:6px;margin-bottom:6px;">
+            <span class="muted">≤</span>
+            <van-field v-model="t.max_kg" type="number" class="m-input" style="width:76px;" placeholder="kg" />
+            <span class="muted">kg →</span>
+            <van-field v-model="t.fee" type="number" class="m-input grow" placeholder="元" />
+            <span class="muted">元</span>
+            <van-icon name="delete-o" color="var(--m-red)" size="18" @click="editing.tiers.splice(i, 1)" />
+          </div>
+        </div>
 
-        <div class="row" style="gap:8px;margin-top:10px;">
+        <!-- 共用续重块（tiered & steps） -->
+        <van-cell-group v-if="editing.mode === 'tiered' || editing.mode === 'steps'" inset :title="editing.mode === 'steps' ? '超过最高段后续重规则' : '续重规则'">
+          <van-field v-model="editing.extra_step_kg" type="number" label="续重步长" placeholder="如 1 或 0.5">
+            <template #button><span class="muted">kg</span></template>
+          </van-field>
+          <van-field v-model="editing.per_extra_kg" type="number" :label="`每超 ${fmtNum(num(editing.extra_step_kg) || 1)}kg`" placeholder="如 1">
+            <template #button><span class="muted">元</span></template>
+          </van-field>
+          <van-cell title="续重向上取整">
+            <template #right-icon><van-switch v-model="editing.round_up" size="20" /></template>
+          </van-cell>
+        </van-cell-group>
+
+        <!-- 按重量单价块 -->
+        <van-cell-group v-if="editing.mode === 'flat'" inset title="单价规则">
+          <van-field v-model="editing.rate_per_kg" type="number" label="每 1kg 单价" placeholder="如 3.6">
+            <template #button><span class="muted">元</span></template>
+          </van-field>
+        </van-cell-group>
+
+        <div class="muted" style="margin:8px 4px;">
+          预览：{{ expressCarrierSummary(normalizedEditing) }} · 保存后实时生效，不影响已出库历史单。
+        </div>
+
+        <div class="sheet-foot">
           <van-button block plain @click="editShow = false">取消</van-button>
           <van-button block type="primary" :loading="saving" @click="saveCarrier">保存计费规则</van-button>
         </div>
@@ -94,7 +141,8 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast, showConfirmDialog } from 'vant'
 import api from '../api'
-import { fmtMoney, num } from '../utils/format'
+import { fmtMoney, fmtNum, num } from '../utils/format'
+import { exprFee, expressNormTiers, expressCarrierSummary, expressModeLabel } from '../utils/express'
 
 const router = useRouter()
 function goBack() {
@@ -102,39 +150,73 @@ function goBack() {
   else router.replace('/mine')
 }
 
-const weights = [1, 2, 3, 5, 10]
-const carriers = ref([])      // [{id,name,mode,first_kg_fee,per_extra_kg,rate_per_kg,round_up,note}]
+const carriers = ref([])
 const defaultId = ref('')
 const saving = ref(false)
 const editShow = ref(false)
+const calcNetKg = ref('')
+
 const editing = reactive({
-  id: '', name: '', note: '', mode: 'tiered',
-  first_kg_fee: 3.6, per_extra_kg: 1, rate_per_kg: 3.6, round_up: true,
+  id: '',
+  name: '',
+  note: '',
+  mode: 'tiered',
+  first_kg: 1,
+  first_kg_fee: 3.6,
+  extra_step_kg: 1,
+  per_extra_kg: 1,
+  tiers: [],
+  rate_per_kg: 3.6,
+  round_up: true,
 })
 
-/** 与后端 compute_express_fee 口径一致 */
-function fee(c, w) {
-  if (!c) return 0
-  if (c.mode === 'flat') return Math.round(num(w) * num(c.rate_per_kg) * 100) / 100
-  let over = Math.max(0, num(w) - 1)
-  if (c.round_up && over > 0) over = Math.ceil(over)
-  return Math.round((num(c.first_kg_fee) + over * num(c.per_extra_kg)) * 100) / 100
-}
-function summary(c) {
-  return c.mode === 'flat'
-    ? `每 kg ${fmtMoney(c.rate_per_kg)}`
-    : `1kg 内 ${fmtMoney(c.first_kg_fee)} + 每超 1kg ${fmtMoney(c.per_extra_kg)}${c.round_up ? '（续重向上取整）' : ''}`
-}
+const normalizedEditing = computed(() => ({
+  id: editing.id || '',
+  name: (editing.name || '').trim(),
+  note: (editing.note || '').trim(),
+  mode: editing.mode,
+  first_kg: num(editing.first_kg) > 0 ? num(editing.first_kg) : 1,
+  first_kg_fee: num(editing.first_kg_fee),
+  extra_step_kg: num(editing.extra_step_kg) > 0 ? num(editing.extra_step_kg) : 1,
+  per_extra_kg: num(editing.per_extra_kg),
+  tiers: expressNormTiers(editing.tiers),
+  rate_per_kg: num(editing.rate_per_kg),
+  round_up: editing.round_up !== false,
+}))
 
-/** 预览用：编辑中的那家优先，否则默认快递 */
 const previewCfg = computed(() => {
-  if (editShow.value && editing.name) return editing
+  if (editShow.value) return normalizedEditing.value
   return carriers.value.find((c) => c.id === defaultId.value) || carriers.value[0] || null
 })
-const previewName = computed(() => (previewCfg.value ? previewCfg.value.name : '—'))
-const previewSummary = computed(() => (previewCfg.value ? summary(previewCfg.value) : '—'))
+const previewName = computed(() => (previewCfg.value ? previewCfg.value.name || '未命名' : '—'))
+const previewSummary = computed(() => (previewCfg.value ? expressCarrierSummary(previewCfg.value) : '—'))
 
-const doc = () => ({ default_carrier: defaultId.value || (carriers.value[0] || {}).id || '', carriers: carriers.value })
+const previewWeights = computed(() => {
+  const cfg = previewCfg.value
+  const wSet = new Set([0.5, 1, 1.5, 2, 3, 5, 10])
+  if (cfg) {
+    if (cfg.mode === 'tiered' && num(cfg.first_kg) > 0) {
+      wSet.add(num(cfg.first_kg))
+      wSet.add(Math.round((num(cfg.first_kg) + (num(cfg.extra_step_kg) || 1)) * 1000) / 1000)
+    } else if (cfg.mode === 'steps' && Array.isArray(cfg.tiers)) {
+      const tiers = expressNormTiers(cfg.tiers)
+      tiers.forEach((t) => wSet.add(t.max_kg))
+      if (tiers.length) {
+        wSet.add(Math.round((tiers[tiers.length - 1].max_kg + (num(cfg.extra_step_kg) || 1)) * 1000) / 1000)
+      }
+    }
+  }
+  return [...wSet].filter((v) => v > 0).sort((a, b) => a - b).slice(0, 8)
+})
+
+const calcOut = computed(() => {
+  if (!previewCfg.value) return ''
+  const raw = String(calcNetKg.value || '').trim()
+  const net = parseFloat(raw)
+  if (raw === '' || !Number.isFinite(net) || net < 0) return ''
+  const gross = Math.round((net + 0.1) * 1000) / 1000
+  return `毛重 ${fmtNum(gross)}kg → ${fmtMoney(exprFee(previewCfg.value, gross))}`
+})
 
 async function load() {
   try {
@@ -144,46 +226,70 @@ async function load() {
   } catch (e) { showToast('加载规则失败：' + e.message) }
 }
 
+function setMode(m) {
+  editing.mode = m
+  if (m === 'steps' && !editing.tiers.length) {
+    const fk = num(editing.first_kg) || 1
+    const ff = num(editing.first_kg_fee) || 3.6
+    const step = num(editing.extra_step_kg) || 1
+    const ex = num(editing.per_extra_kg) || 1
+    editing.tiers = fk < 1
+      ? [{ max_kg: fk, fee: ff }, { max_kg: 1, fee: +(ff + ex).toFixed(2) }, { max_kg: 3, fee: +(ff + ex * 3).toFixed(2) }]
+      : [{ max_kg: fk, fee: ff }, { max_kg: +(fk + step).toFixed(2), fee: +(ff + ex).toFixed(2) }]
+  }
+}
+
+function addTier() {
+  const existing = editing.tiers.map((t) => num(t.max_kg)).filter((v) => v > 0)
+  const last = existing.length ? Math.max(...existing) : 0
+  editing.tiers.push({ max_kg: last === 0 ? 0.5 : (last < 1 ? 1 : last + 1), fee: '' })
+}
+function applyTierPreset() {
+  editing.tiers = [
+    { max_kg: 0.5, fee: 2.5 },
+    { max_kg: 1, fee: 3 },
+    { max_kg: 2, fee: 4 },
+    { max_kg: 3, fee: 5 },
+  ]
+  if (!(num(editing.extra_step_kg) > 0)) editing.extra_step_kg = 1
+}
+
 function addCarrier() {
   Object.assign(editing, {
     id: '', name: '', note: '', mode: 'tiered',
-    first_kg_fee: 3.6, per_extra_kg: 1, rate_per_kg: 3.6, round_up: true,
+    first_kg: 1, first_kg_fee: 3.6, extra_step_kg: 1, per_extra_kg: 1,
+    tiers: [], rate_per_kg: 3.6, round_up: true,
   })
   editShow.value = true
 }
 function editCarrier(c) {
   Object.assign(editing, {
-    id: c.id, name: c.name || '', note: c.note || '',
-    mode: c.mode === 'flat' ? 'flat' : 'tiered',
-    first_kg_fee: c.first_kg_fee ?? 3.6, per_extra_kg: c.per_extra_kg ?? 1,
-    rate_per_kg: c.rate_per_kg ?? 3.6, round_up: !!c.round_up,
+    id: c.id,
+    name: c.name || '',
+    note: c.note || '',
+    mode: ['tiered', 'steps', 'flat'].includes(c.mode) ? c.mode : 'tiered',
+    first_kg: num(c.first_kg) > 0 ? c.first_kg : 1,
+    first_kg_fee: c.first_kg_fee ?? 3.6,
+    extra_step_kg: num(c.extra_step_kg) > 0 ? c.extra_step_kg : 1,
+    per_extra_kg: c.per_extra_kg ?? 1,
+    tiers: Array.isArray(c.tiers) ? c.tiers.map((t) => ({ max_kg: t.max_kg, fee: t.fee })) : [],
+    rate_per_kg: c.rate_per_kg ?? 3.6,
+    round_up: c.round_up !== false,
   })
   editShow.value = true
 }
 
 async function saveCarrier() {
-  const name = (editing.name || '').trim()
-  if (!name) { showToast('请填写快递公司名称'); return }
-  const bad = editing.mode === 'tiered'
-    ? [num(editing.first_kg_fee), num(editing.per_extra_kg)]
-    : [num(editing.rate_per_kg)]
-  if (bad.some((v) => !Number.isFinite(v) || v < 0)) { showToast('请填写正确的费用（≥ 0）'); return }
-
-  const cfg = {
-    id: editing.id || `c${Date.now().toString(36)}`,
-    name,
-    note: (editing.note || '').trim(),
-    mode: editing.mode,
-    first_kg_fee: num(editing.first_kg_fee),
-    per_extra_kg: num(editing.per_extra_kg),
-    rate_per_kg: num(editing.rate_per_kg),
-    round_up: !!editing.round_up,
-  }
+  const cfg = normalizedEditing.value
+  if (!cfg.name) { showToast('请填写快递公司名称'); return }
+  if (cfg.mode === 'steps' && !cfg.tiers.length) { showToast('分段阶梯模式请至少填写一个档位'); return }
+  const id = cfg.id || `c${Date.now().toString(36)}`
+  const full = { ...cfg, id }
   const list = carriers.value.map((c) => ({ ...c }))
-  const i = list.findIndex((c) => c.id === cfg.id)
-  if (i >= 0) list[i] = cfg
-  else list.push(cfg)
-  const def = defaultId.value || cfg.id
+  const i = list.findIndex((c) => c.id === id)
+  if (i >= 0) list[i] = { ...list[i], ...full }
+  else list.push(full)
+  const def = defaultId.value || id
   saving.value = true
   try {
     const saved = await api('/api/express/rule', 'PUT', { default_carrier: def, carriers: list })
@@ -226,4 +332,12 @@ onMounted(load)
 
 <style scoped>
 .sub-page { min-height: 100vh; background: var(--m-bg); }
+.expr-active { background: var(--m-primary-light); border-radius: 8px; padding: 10px 8px; }
+.preview-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+.preview-cell {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 6px 10px; border-radius: 8px;
+  background: var(--m-bg-soft); border: 1px solid var(--m-border);
+  font-size: 12.5px;
+}
 </style>

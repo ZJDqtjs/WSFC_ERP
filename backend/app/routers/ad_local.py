@@ -63,6 +63,7 @@ class AdSpendIn(BaseModel):
 class AdSyncIn(BaseModel):
     date_from: str = ""
     date_to: str = ""
+    async_queue: bool = False
 
 
 def _wh_name(k: str) -> str:
@@ -514,4 +515,35 @@ def sync_from_jdfenxi(
     user: User = Depends(get_current_user),
 ):
     """手动触发从 jdfenxi 同步广告消耗与钱包余额到本地表。"""
+    if data.async_queue:
+        from ..database import get_current_key
+        from ..task_queue import enqueue_task
+
+        wh_key = get_current_key()
+        s_val = (data.date_from or "").strip()
+        e_val = (data.date_to or "").strip()
+        qtask, is_dup, pos = enqueue_task(
+            "sync",
+            "ads_sync_jdfenxi",
+            f"同步广告花费 {s_val or '近期'} ~ {e_val or ''}",
+            {"date_from": s_val, "date_to": e_val},
+            summary="jdfenxi 广告消耗与余额同步",
+            warehouse_key=wh_key,
+            operator=user.name or user.username or "",
+            user_id=int(user.id or 0),
+            dedupe_key=f"ads_sync:{s_val}:{e_val}",
+        )
+        msg = (
+            f"相同同步任务已在队列中（第 {pos} 位）"
+            if is_dup
+            else (f"已加入同步队列（第 {pos} 位）" if pos > 1 else "已加入同步队列开始同步广告花费")
+        )
+        return {
+            "ok": True,
+            "queued": True,
+            "duplicate": is_dup,
+            "queue_task_id": qtask["id"],
+            "queue_position": pos,
+            "message": msg,
+        }
     return sync_from_jdfenxi_impl(db, data.date_from, data.date_to, operator=user.name)

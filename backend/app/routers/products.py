@@ -56,10 +56,18 @@ class StockSchemeIn(BaseModel):
 
 
 class CodeEntry(BaseModel):
-    """多端商品的一条额外编码：code = 平台 SKU（如京东 skuId），shop = 该编码所属店铺名。"""
+    """多端商品的一条额外编码：
+    - code：平台 SKU（如京东 skuId）；
+    - shop：该编码所属店铺名（留空 = 通用）；
+    - label：可选档位名（如 优质货 / 中等货 / 一般货）；
+    - price：可选参考采购价（元/默认单位）；同店铺或通用下有 ≥2 条填了正数价格时，
+      对外成本接口按每笔出库单件成交价就近归类到对应 SKU。
+    """
 
     code: str = ""
     shop: str = ""
+    label: str = ""
+    price: float | None = None
 
 
 class ProductIn(BaseModel):
@@ -398,21 +406,63 @@ def _code_pair(it) -> tuple[str, str]:
     return str(getattr(it, "code", "") or "").strip(), str(getattr(it, "shop", "") or "").strip()
 
 
-def _norm_codes(raw: list | None) -> list[dict]:
-    """规范化「多端商品」的额外编码 → [{code, shop}]：去空白、丢空编码、同编码只留第一条。"""
-    out: list[dict] = []
-    seen: set[str] = set()
-    for it in (raw or []):
-        code, shop = _code_pair(it)
-        if not code or code in seen:
-            continue
+def _norm_code_entry(it, strict: bool = True) -> dict | None:
+    """规范化单条多端编码项 → {code, shop[, label][, price]}。"""
+    code, shop = _code_pair(it)
+    if not code:
+        return None
+    raw_label = it.get("label") if isinstance(it, dict) else getattr(it, "label", "")
+    raw_price = it.get("price") if isinstance(it, dict) else getattr(it, "price", None)
+    label = str(raw_label or "").strip()
+    if strict:
         if len(code) > 128:
             raise HTTPException(400, f"编码「{code[:20]}…」过长（≤128 字）")
         if len(shop) > 64:
             raise HTTPException(400, f"店铺名「{shop[:20]}…」过长（≤64 字）")
-        seen.add(code)
-        out.append({"code": code, "shop": shop})
+        if len(label) > 32:
+            raise HTTPException(400, f"档位名「{label[:20]}…」过长（≤32 字）")
+    price: float | None = None
+    if raw_price is not None and str(raw_price).strip() != "":
+        try:
+            pv = float(raw_price)
+        except (TypeError, ValueError):
+            if strict:
+                raise HTTPException(400, f"编码「{code}」参考采购价格式无效：{raw_price}")
+            pv = 0.0
+        if pv < 0:
+            if strict:
+                raise HTTPException(400, f"编码「{code}」参考采购价不能为负数")
+            pv = 0.0
+        if pv > 0:
+            price = round(pv, 4)
+    entry: dict = {"code": code, "shop": shop}
+    if label:
+        entry["label"] = label
+    if price is not None:
+        entry["price"] = price
+    return entry
+
+
+def _norm_codes(raw: list | None) -> list[dict]:
+    """规范化「多端商品」的额外编码 → [{code, shop[, label][, price]}]：去空白、丢空编码、同编码只留第一条。"""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for it in (raw or []):
+        entry = _norm_code_entry(it, strict=True)
+        if not entry or entry["code"] in seen:
+            continue
+        seen.add(entry["code"])
+        out.append(entry)
     return out
+
+
+def _invalidate_open_api_cache() -> None:
+    """商品编码/多端分档变更后立即失效对外成本表进程缓存（无需等 10 分钟 TTL）。"""
+    try:
+        from .open_api import invalidate_cache
+        invalidate_cache()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _all_codes_of(p: Product) -> list[str]:
@@ -535,6 +585,7 @@ def create_product(data: ProductIn, db: Session = Depends(get_db), user: User = 
     db.add(p)
     db.commit()
     db.refresh(p)
+    _invalidate_open_api_cache()
     return _to_dict(p, db)
 
 
@@ -668,6 +719,7 @@ def update_product(pid: int, data: ProductIn, db: Session = Depends(get_db), use
         recompute_product(db, p.id)
     db.commit()
     db.refresh(p)
+    _invalidate_open_api_cache()
     return _to_dict(p, db, _last_in_map(db))
 
 
@@ -1091,15 +1143,16 @@ def copy_products_to_warehouse(
             codes: list[dict] = []
             if multi:
                 for it in (src.codes or []):
-                    c, shop = _code_pair(it)
-                    if not c:
+                    entry = _norm_code_entry(it, strict=False)
+                    if not entry:
                         continue
+                    c = entry["code"]
                     if c in owners:
                         warnings.append(
                             f"「{src.name}」多端编码「{c}」已被目标仓商品「{owners[c].name}」占用，已跳过"
                         )
                         continue
-                    codes.append({"code": c, "shop": shop})
+                    codes.append(entry)
 
             src_packs = [it for it in (src.pack_items or []) if isinstance(it, dict)]
             pack_items = _remap_ref_items(src_packs, mapping)

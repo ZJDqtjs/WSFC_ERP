@@ -1753,21 +1753,35 @@ function openFinanceModal() {
     </div>`);
 }
 async function submitFinance() {
-  try {
-    const payStatus = payOf("finPay");
-    await api("/api/finance", "POST", {
-      type: $("fType").value, category: $("fCategory").value,
-      amount: +$("fAmount").value, date: $("fDate").value,
-      operator: $("fOperator").value, remark: $("fRemark").value,
-      pay_status: payStatus,
-    });
-    closeModal(); toast(payStatus === "unpaid" ? "已记入待付款账单" : "记账成功"); loadReport();
-  } catch (e) { toast("失败：" + e.message); }
+  return ActionGuard.run("submitFinance", async () => {
+    try {
+      const payStatus = payOf("finPay");
+      const body = {
+        type: $("fType").value, category: $("fCategory").value,
+        amount: +$("fAmount").value, date: $("fDate").value,
+        operator: $("fOperator").value, remark: $("fRemark").value,
+        pay_status: payStatus,
+      };
+      const r = await TaskQueue.enqueueApiCall({
+        title: `手动记账：${body.category || body.type}`,
+        summary: `${fmtMoney(body.amount)} · ${body.date}`,
+        method: "POST",
+        path: "/api/finance",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey("finance", body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      closeModal();
+      toast(r.message || (payStatus === "unpaid" ? "已加入队列记入待付款账单" : "已加入队列记账"), 3600);
+    } catch (e) { toast("失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 async function deleteFinance(id) {
   if (!(await uiConfirm("确认删除该手动财务记录？"))) return;
-  try { await api("/api/finance/" + id, "DELETE"); toast("已删除"); loadReport(); }
-  catch (e) { toast("失败：" + e.message); }
+  return ActionGuard.run(`delFin:${id}`, async () => {
+    try { await api("/api/finance/" + id, "DELETE"); toast("已删除"); loadReport(); }
+    catch (e) { toast("失败：" + e.message); }
+  });
 }
 
 /* =============== 其他收支（仓库零散支出/收入：网线费 / 安装费 / 供应商补偿 …） ===============
@@ -1847,13 +1861,14 @@ function lastMonthRange() {
 }
 
 async function loadOtherExpensePage() {
+  if (typeof lgUpdateOtherExpWhBadge === "function") lgUpdateOtherExpWhBadge();
   if (!oeInited) {
     oeInited = true;
-    if (!$("oeDate").value) $("oeDate").value = today();
+    if ($("oeDate") && !$("oeDate").value) $("oeDate").value = today();
     // 默认跟随财务报表查过的区间，两边对得上账；没存过默认「最近 7 天，截止昨天」
     const saved = savedReportRange();
-    if (!$("oeDateFrom").value) $("oeDateFrom").value = saved ? saved[0] : daysAgo(7);
-    if (!$("oeDateTo").value) $("oeDateTo").value = saved ? saved[1] : yesterday();
+    if ($("oeDateFrom") && !$("oeDateFrom").value) $("oeDateFrom").value = saved ? saved[0] : daysAgo(7);
+    if ($("oeDateTo") && !$("oeDateTo").value) $("oeDateTo").value = saved ? saved[1] : yesterday();
   }
   if ($("oeOperator")) $("oeOperator").value = operatorName();
   const from = $("oeDateFrom").value, to = $("oeDateTo").value;
@@ -1991,8 +2006,9 @@ function renderOeTables(s) {
 /** 类型下拉建议 = 后端预设 + 已用过的自定义类型 */
 function oeFillCategories(s) {
   const presets = (s && s.presets) || [];
-  $("oeCategoryList").innerHTML = presets.map((c) => `<option value="${esc(c)}"></option>`).join("");
+  if ($("oeCategoryList")) $("oeCategoryList").innerHTML = presets.map((c) => `<option value="${esc(c)}"></option>`).join("");
   const used = [...new Set(OE_ROWS.map((r) => r.category))].sort();
+  if (!$("oeFilterCat")) return;
   const cur = $("oeFilterCat").value;
   $("oeFilterCat").innerHTML = `<option value="">全部类型</option>` +
     used.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
@@ -2018,8 +2034,10 @@ function renderOtherExpenseList() {
         const amt = neg ? -Number(r.amount) : Number(r.amount);
         const fee = Math.abs(Number(r.fee) || 0);   // 其中转账手续费（已含在 amt 里）
         const badge = neg ? "income" : "expense";
-        // 来源标签：入库运卸费 / 历史仅开支 / 供应商补偿 / 金额调整
-        const src = r.ref_type === "inbound_fee"
+        // 来源标签：管理账实时同步 / 入库运卸费 / 历史仅开支 / 供应商补偿 / 金额调整
+        const src = r.ref_type === "ledger_sync"
+          ? { cls: " lg-b-hq", text: "管理账同步", tip: "由「管理账中心」新增并实时同步到此视图，修改或删除请前往「公司台账明细」" }
+          : r.ref_type === "inbound_fee"
           ? { cls: " pack", text: "入库单·已入成本", tip: "入库单带出的运费/装卸费/手续费：已计入该批次成本（随销量在毛利中扣减），这里留档备查，报表期间费用不再重复扣" }
           : r.ref_type === "inbound_fee_pending"
             ? { cls: "", text: "入库单·待摊", tip: "还没指定批次，等该商品下次有数量入库时自动并入；不计入其他支出" }
@@ -2038,12 +2056,13 @@ function renderOtherExpenseList() {
         <td class="num mono" style="color:${neg ? "var(--green)" : "var(--red)"}">${neg ? "+" : ""}${fmtMoney(amt)}${fee ? `<div class="muted" style="font-size:11px;font-weight:400;">含手续费 ${fmtMoney(fee)}</div>` : ""}</td>
         <td>${esc(r.operator) || "—"}</td>
         <td class="muted" style="max-width:260px;">${renderRemarkHtml(r.remark)}</td>
-        <td>${r.ref_type
-          ? `<span class="muted" style="font-size:12px;">随单据自动维护</span>`
-          : `<button class="btn sm secondary" onclick="oeEdit(${r.id})">改</button>
-             <button class="btn sm danger" onclick="oeDelete(${r.id})">删</button>`}</td></tr>`;
+        <td>${r.ref_type === "ledger_sync"
+          ? `<button class="btn sm ghost" onclick="lgSwitchTab('entries')">去台账看 →</button>`
+          : (r.ref_type
+            ? `<span class="muted" style="font-size:12px;">随单据自动维护</span>`
+            : `<span class="muted" style="font-size:12px;">只读留档</span>`)}</td></tr>`;
       }).join("")
-      : `<tr><td colspan="6" class="empty">${income ? "该区间暂无其他收入（入库单的「供应商补偿」会自动出现在这里）" : "该区间暂无支出，先在上方登记一笔"}</td></tr>`) + `</tbody>`;
+      : `<tr><td colspan="6" class="empty">${income ? "该区间暂无其他收入（管理账新增收入与入库供应商补偿会自动显示在这里）" : "该区间暂无支出（管理账中心新增的记录会自动同步显示在这里）"}</td></tr>`) + `</tbody>`;
   const sum = rows.reduce((a, r) => a + Math.abs(Number(r.amount) || 0), 0);
   $("oeListSum").textContent = `共 ${rows.length} 笔 · ${income ? "收入" : "支出"}合计 ${fmtMoney(sum)}`;
 }
@@ -2184,29 +2203,40 @@ async function oeSubmit() {
   const total = Math.round((amount + fee) * 100) / 100;
   const body = { category, amount: total, fee, date, remark: remarkValue("oeRemark"), pay_status: payStatus, kind: OE_SCOPE };
   const editing = !!OE_EDIT_ID;
-  try {
-    if (editing) await api("/api/other-expenses/" + OE_EDIT_ID, "PUT", body);
-    else await api("/api/other-expenses", "POST", body);
-    // 若该日期不在当前统计区间内，自动把区间扩到能看见它（避免"保存了却看不到"）
-    if ($("oeDateFrom").value && date < $("oeDateFrom").value) $("oeDateFrom").value = date;
-    if ($("oeDateTo").value && date > $("oeDateTo").value) $("oeDateTo").value = date;
-    const tail = (!income && payStatus === "unpaid") ? "（待付款，已进待付款账单）" : "";
-    toast((editing ? "已保存修改" : `已登记${income ? "收入" : "开支"} ${category} ${fmtMoney(total)}${fee ? `（含手续费 ${fmtMoney(fee)}）` : ""}`) + tail);
-    oeResetForm();
-    if (typeof closeDrawer === "function") closeDrawer("oeDrawer");
-    await loadOtherExpensePage();
-  } catch (e) { oeAlertMsg("保存失败：" + e.message); }
+  return ActionGuard.run(`oeSubmit:${OE_EDIT_ID || 0}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `${editing ? "修改" : "登记"}${income ? "其他收入" : "其他支出"}：${category}`,
+        summary: `${fmtMoney(total)} · ${date}`,
+        method: editing ? "PUT" : "POST",
+        path: editing ? `/api/other-expenses/${OE_EDIT_ID}` : "/api/other-expenses",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey(`oe:${editing ? OE_EDIT_ID : "new"}`, body),
+        allow_recent_done_dedupe_sec: 5,
+        onDone: () => {
+          if ($("oeDateFrom").value && date < $("oeDateFrom").value) $("oeDateFrom").value = date;
+          if ($("oeDateTo").value && date > $("oeDateTo").value) $("oeDateTo").value = date;
+          loadOtherExpensePage();
+        },
+      });
+      oeResetForm();
+      if (typeof closeDrawer === "function") closeDrawer("oeDrawer");
+      toast(r.message || "已加入队列处理，可先关闭窗口", 3600);
+    } catch (e) { oeAlertMsg("保存失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 
 async function oeDelete(id) {
   const r = OE_ROWS.find((x) => x.id === id);
   if (!(await uiConfirm(r ? `确认删除 ${r.date}「${r.category}」${fmtMoney(r.amount)}？` : "确认删除该开支记录？"))) return;
-  try {
-    await api("/api/other-expenses/" + id, "DELETE");
-    if (OE_EDIT_ID === id) oeResetForm();
-    toast("已删除");
-    await loadOtherExpensePage();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`oeDel:${id}`, async () => {
+    try {
+      await api("/api/other-expenses/" + id, "DELETE");
+      if (OE_EDIT_ID === id) oeResetForm();
+      toast("已删除");
+      await loadOtherExpensePage();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 
 /* =============== 待付款账单（各处勾了「待付款」的单据汇总） =============== */
@@ -2397,13 +2427,19 @@ function openPayModal({ title, label, note, onOk }) {
       <div class="field">
         <label>转账手续费（选填）</label>
         <input id="payFee" type="number" min="0" step="any" placeholder="0.00" oninput="payFeeCalc()" />
-        <div class="field-hint">部分转款会产生手续费：填了会自动记一笔「其他收支 → 手续费」（已付款），计入财务报表期间费用</div>
+        <div class="field-hint">部分转款会产生手续费：填了会自动记入转账手续费（同步进管理账期间费用）</div>
       </div>
       <div class="field">
-        <label>手续费入账日期</label>
+        <label>付款 / 手续费入账日期</label>
         <input id="payFeeDate" type="date" value="${today()}" onchange="payFeeCalc()" />
-        <div class="field-hint">一般就是付款当天；不填手续费可以不管它</div>
+        <div class="field-hint">一般就是实际打款当天</div>
       </div>
+    </div>
+    <div style="margin:10px 0 6px;">
+      <label class="lg-sync-chk">
+        <input id="paySyncLedger" type="checkbox" checked onchange="payFeeCalc()" />
+        <span>同步记入管理账（实付货款/代发款与手续费自动计入解耦财务净利，撤销支付时同步回退）</span>
+      </label>
     </div>
     <p class="hint" id="payFeeTip"></p>
     <div class="modal-foot">
@@ -2415,15 +2451,23 @@ function openPayModal({ title, label, note, onOk }) {
   if (el) el.focus();
 }
 
-/** 手续费输入实时提示（记到哪、多少钱） */
+/** 手续费与同步管理账实时提示 */
 function payFeeCalc() {
   const tip = $("payFeeTip");
   if (!tip) return;
   const fee = parseFloat(($("payFee") || {}).value) || 0;
   const day = ($("payFeeDate") || {}).value || today();
-  tip.innerHTML = fee > 0
-    ? `将自动记一笔其他收支：<b>手续费 ${fmtMoney(fee)}</b>（${esc(day)}，已付款）`
-    : "不收手续费就留空，不影响记账。";
+  const sync = !($("paySyncLedger") && !$("paySyncLedger").checked);
+  const feeTxt = fee > 0 ? `手续费 <b>${fmtMoney(fee)}</b>（${esc(day)}）` : "";
+  if (sync) {
+    tip.innerHTML = fee > 0
+      ? `将同步记入管理账：本次实付金额 + ${feeTxt}。`
+      : `将同步记入管理账（入账日期 ${esc(day)}），无需再去 AI 随手记重复录入。`;
+  } else {
+    tip.innerHTML = fee > 0
+      ? `未勾选同步管理账，仅记旧版其他收支：${feeTxt}。`
+      : "未勾选同步管理账：仅修改本页付款状态，不影响管理账财务净利。";
+  }
 }
 
 async function payModalSubmit() {
@@ -2432,42 +2476,51 @@ async function payModalSubmit() {
   const fee = parseFloat(($("payFee") || {}).value) || 0;
   if (fee < 0) { toast("手续费不能为负数"); return; }
   const day = ($("payFeeDate") || {}).value || today();
+  const syncLedger = $("paySyncLedger") ? !!$("paySyncLedger").checked : true;
   PAY_MODAL_OK = null;
   closeModal();
-  await ok(fee, day);
+  await ok(fee, day, syncLedger);
 }
 
-/** 标记已支付/撤销：支付时弹窗可填手续费；支付后按原日期纳入财务报表，撤销则移出 */
+/** 标记已支付/撤销：支付时弹窗可填手续费；默认同步记入中央管理账，撤销时同步回退 */
 async function payBill(kind, id, paid) {
   const r = PAY_ROWS.find((x) => x.kind === kind && x.id === id);
   const plain = r ? `${r.source}「${r.title}」${fmtMoney(r.amount)}` : "";
   const label = r ? `<b>${esc(r.source)}</b>「${esc(r.title)}」<b class="mono">${fmtMoney(r.amount)}</b>` : "";
   const isDs = kind === "dropship" || kind === "dropship_item";
   if (!paid) {
-    if (!(await uiConfirm(`确认撤销？\n${plain}\n${isDs ? "（只撤销付款核对标记）" : "撤销后它会移出财务报表，回到待付款账单。"}`))) return;
-    return submitPayDoc({ kind, id, paid: false, fee: 0 });
+    if (!(await uiConfirm(`确认撤销？\n${plain}\n撤销后将同步从管理账撤回该笔已同步记录并回到待付款账单。`))) return;
+    return submitPayDoc({ kind, id, paid: false, fee: 0, sync_to_ledger: true });
   }
   openPayModal({
     title: "确认已支付",
     label,
     note: isDs
-      ? "代发成本只做付款核对、不影响报表的收入成本；手续费照常记入「其他收支」。"
-      : "确认后这笔将按原日期计入财务报表。",
-    onOk: (fee, day) => submitPayDoc({ kind, id, paid: true, fee, date: day }),
+      ? "默认同步记入管理账「货款/包材/代发实付（代发结款）」，让解耦财务净利直接生效。"
+      : "确认后将更新本单付款状态，并默认同步记入管理账中心。",
+    onOk: (fee, day, syncLedger) => submitPayDoc({ kind, id, paid: true, fee, date: day, sync_to_ledger: syncLedger }),
   });
 }
 
-async function submitPayDoc({ kind, id, paid, fee, date }) {
-  const isDs = kind === "dropship" || kind === "dropship_item";
-  try {
-    const r = await api("/api/payables/pay", "POST", { kind, id, paid, fee, date });
-    const tail = r && r.fee ? `；手续费 ${fmtMoney(r.fee)} 已记「其他收支」` : "";
-    toast((paid
-      ? (isDs ? "已标记代发成本已支付" : "已标记已支付，已按原日期计入财务报表")
-      : (isDs ? "已撤销付款标记" : "已撤销，已移出财务报表")) + tail);
-    await loadPayablesPage();
-    if (DS_LOADED) loadDropshipBills();   // 代发页签同源，跟着刷新
-  } catch (e) { toast("操作失败：" + e.message); }
+async function submitPayDoc({ kind, id, paid, fee, date, sync_to_ledger = true }) {
+  return ActionGuard.run(`payDoc:${kind}:${id}:${paid ? 1 : 0}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `${paid ? "确认支付" : "撤销付款"}：${kind} #${id}`,
+        summary: fee ? `含手续费 ${fmtMoney(fee)}` : (date || today()),
+        method: "POST",
+        path: "/api/payables/pay",
+        body: { kind, id, paid, fee, date, sync_to_ledger },
+        dedupe_key: `pay_doc:${kind}:${id}:${paid ? 1 : 0}`,
+        allow_recent_done_dedupe_sec: 5,
+        onDone: () => {
+          loadPayablesPage();
+          if (DS_LOADED) loadDropshipBills();
+        },
+      });
+      toast(r.message || "已加入付款队列处理", 3600);
+    } catch (e) { toast("操作失败：" + e.message); }
+  });
 }
 
 /* ---------- 列表的批量勾选（待付款账单 / 鲜货入库共用） ---------- */
@@ -2506,38 +2559,46 @@ async function payBatch(paid) {
     return a + (r ? r.amount : 0);
   }, 0);
   if (!paid) {
-    if (!(await uiConfirm(`批量撤销：${picked.length} 笔，合计 ${fmtMoney(amount)}？\n撤销后会从财务报表移出（代发只撤销付款标记）。`))) return;
-    return submitPayBatch(picked, false, 0, "");
+    if (!(await uiConfirm(`批量撤销：${picked.length} 笔，合计 ${fmtMoney(amount)}？\n撤销后将同步从管理账撤回已同步记录。`))) return;
+    return submitPayBatch(picked, false, 0, "", true);
   }
   openPayModal({
     title: "批量标记已支付",
     label: `<b>${picked.length}</b> 笔账单，合计 <b class="mono">${fmtMoney(amount)}</b>`,
-    note: "确认后这些将按原日期计入财务报表（代发只做付款核对、不进报表）。整批只记一笔手续费。",
-    onOk: (fee, day) => submitPayBatch(picked, true, fee, day),
+    note: "默认同步记入管理账中心；整批只记一笔手续费。",
+    onOk: (fee, day, syncLedger) => submitPayBatch(picked, true, fee, day, syncLedger),
   });
 }
 
-async function submitPayBatch(picked, paid, fee, date) {
+async function submitPayBatch(picked, paid, fee, date, syncLedger = true) {
   const byKind = new Map();
   picked.forEach((p) => {
     if (!byKind.has(p.kind)) byKind.set(p.kind, []);
     byKind.get(p.kind).push(p.id);
   });
-  let updated = 0, missing = 0, feeTotal = 0, feeLeft = fee;
-  try {
-    for (const [kind, ids] of byKind) {
-      // 手续费只随第一组提交一次（后端每收到一次就记一笔其他收支，避免按来源重复记）
-      const r = await api("/api/payables/pay-batch", "POST", { kind, ids, paid, fee: feeLeft, date });
-      feeLeft = 0;
-      updated += r.updated || 0;
-      missing += r.missing || 0;
-      feeTotal += r.fee || 0;
-    }
-    toast(`已处理 ${updated} 笔${missing ? `，${missing} 笔已不存在` : ""}`
-      + (feeTotal ? `；手续费 ${fmtMoney(feeTotal)} 已记「其他收支」` : ""));
-    await loadPayablesPage();
-    if (DS_LOADED) loadDropshipBills();
-  } catch (e) { toast("批量操作失败：" + e.message); }
+  return ActionGuard.run(`payBatch:${paid ? 1 : 0}`, async () => {
+    let feeLeft = fee, enqN = 0;
+    try {
+      for (const [kind, ids] of byKind) {
+        await TaskQueue.enqueueApiCall({
+          title: `${paid ? "批量支付" : "批量撤销"} ${kind}（${ids.length} 笔）`,
+          summary: feeLeft ? `含手续费 ${fmtMoney(feeLeft)}` : (date || today()),
+          method: "POST",
+          path: "/api/payables/pay-batch",
+          body: { kind, ids, paid, fee: feeLeft, date, sync_to_ledger: syncLedger },
+          dedupe_key: TaskQueue.contentDedupeKey(`pay_batch:${kind}:${paid ? 1 : 0}`, ids),
+          allow_recent_done_dedupe_sec: 5,
+          onDone: () => {
+            loadPayablesPage();
+            if (DS_LOADED) loadDropshipBills();
+          },
+        });
+        feeLeft = 0;
+        enqN++;
+      }
+      toast(`已加入队列处理 ${enqN} 组批量付款任务，完成后自动刷新`, 3800);
+    } catch (e) { toast("批量操作失败：" + e.message); }
+  });
 }
 
 /* ---------- 待付款账单：代发页签 ----------
@@ -2871,14 +2932,18 @@ async function rcOpenJob(id) {
 }
 
 async function rcRerun(id) {
-  try { await api(`/api/reconcile/dropship/jobs/${id}/rerun`, "POST"); toast("已重新提交，按最新系统数据核对"); RC_DATA = null; await rcRefreshList(); }
-  catch (e) { toast(e.message); }
+  return ActionGuard.run(`rcRerun:${id}`, async () => {
+    try { await api(`/api/reconcile/dropship/jobs/${id}/rerun`, "POST"); toast("已重新提交，按最新系统数据核对"); RC_DATA = null; await rcRefreshList(); }
+    catch (e) { toast(e.message); }
+  });
 }
 async function rcDelete(id) {
   if (!(await uiConfirm("确认删除这条核对记录？"))) return;
-  try { await api(`/api/reconcile/dropship/jobs/${id}`, "DELETE"); } catch (e) { toast(e.message); return; }
-  if (RC_SEL === id) { RC_SEL = 0; RC_DATA = null; }
-  await rcRefreshList(true);
+  return ActionGuard.run(`rcDel:${id}`, async () => {
+    try { await api(`/api/reconcile/dropship/jobs/${id}`, "DELETE"); } catch (e) { toast(e.message); return; }
+    if (RC_SEL === id) { RC_SEL = 0; RC_DATA = null; }
+    await rcRefreshList(true);
+  });
 }
 function rcOpenFile(id) { window.open(routePath(`/api/reconcile/dropship/jobs/${id}/file`), "_blank"); }
 
@@ -3009,16 +3074,26 @@ function dsPickedBillIds() {
     .flatMap((g) => g.bill_ids || []);
 }
 
-/** 代发成本付款提交（账单行可能跨多张出库单）：手续费 >0 时后端自动记一笔「其他收支 → 手续费」 */
-async function submitDropshipPay(ids, paid, fee, date, okText) {
-  try {
-    const r = await api("/api/payables/pay-batch", "POST",
-      { kind: "dropship_item", ids, paid, fee, date });
-    const tail = r && r.fee ? `；手续费 ${fmtMoney(r.fee)} 已记「其他收支」` : "";
-    toast((paid ? (okText || "已标记代发成本已支付") : "已撤销") + tail);
-    await loadDropshipBills();
-    await loadPayablesPage();
-  } catch (e) { toast("操作失败：" + e.message); }
+/** 代发成本付款提交（账单行可能跨多张出库单）：默认同步记入中央管理账（代发结款 + 手续费） */
+async function submitDropshipPay(ids, paid, fee, date, syncLedger = true, okText = "") {
+  return ActionGuard.run(`dsPay:${paid ? 1 : 0}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `${paid ? "代发成本支付" : "撤销代发付款"}（${(ids || []).length} 笔）`,
+        summary: fee ? `含手续费 ${fmtMoney(fee)}` : (date || today()),
+        method: "POST",
+        path: "/api/payables/pay-batch",
+        body: { kind: "dropship_item", ids, paid, fee, date, sync_to_ledger: syncLedger },
+        dedupe_key: TaskQueue.contentDedupeKey(`ds_pay:${paid ? 1 : 0}`, ids),
+        allow_recent_done_dedupe_sec: 5,
+        onDone: () => {
+          loadDropshipBills();
+          loadPayablesPage();
+        },
+      });
+      toast(r.message || "已加入代发付款队列处理", 3800);
+    } catch (e) { toast("操作失败：" + e.message); }
+  });
 }
 
 /** 标记某款商品规格（可能跨多张出库单）的代发成本已付/撤销：已支付弹窗可填转账手续费 */
@@ -3028,14 +3103,14 @@ async function dsMarkPaid(idx, paid) {
   const detail = `${g.order_count} 张出库单 · 单量 ${fmtNum(g.quantity)}${g.unit || ""}`;
   const plain = `${g.product_name}${g.spec ? " · " + g.spec : ""}（${detail}，代发成本 ${fmtMoney(g.amount)}）`;
   if (!paid) {
-    if (!(await uiConfirm(`确认撤销已付标记？\n${plain}\n（只影响代发付款核对，不影响财务报表）`))) return;
-    return submitDropshipPay(g.bill_ids || [], false, 0, "");
+    if (!(await uiConfirm(`确认撤销已付标记？\n${plain}\n撤销后将同步从管理账撤回对应代发结款。`))) return;
+    return submitDropshipPay(g.bill_ids || [], false, 0, "", true);
   }
   openPayModal({
     title: "代发成本已支付",
     label: `<b>${esc(g.product_name)}</b>${g.spec ? " · " + esc(g.spec) : ""}（${esc(detail)}，代发成本 <b class="mono">${fmtMoney(g.amount)}</b>）`,
-    note: "只影响代发付款核对，不影响报表的收入成本；手续费照常记入「其他收支」。",
-    onOk: (fee, day) => submitDropshipPay(g.bill_ids || [], true, fee, day),
+    note: "默认同步记入管理账「货款/包材/代发实付（代发结款）」，让财务利润表直接生效。",
+    onOk: (fee, day, syncLedger) => submitDropshipPay(g.bill_ids || [], true, fee, day, syncLedger),
   });
 }
 
@@ -3048,14 +3123,14 @@ async function dsBatchPay(paid) {
   const amount = picked.reduce((a, g) => a + (g.amount || 0), 0);
   const orders = picked.reduce((a, g) => a + (g.order_count || 0), 0);
   if (!paid) {
-    if (!(await uiConfirm(`批量撤销：${picked.length} 款商品规格 / ${orders} 张出库单，代发成本合计 ${fmtMoney(amount)}？\n（只撤销付款核对标记，不影响财务报表）`))) return;
-    return submitDropshipPay(ids, false, 0, "");
+    if (!(await uiConfirm(`批量撤销：${picked.length} 款商品规格 / ${orders} 张出库单，代发成本合计 ${fmtMoney(amount)}？\n撤销后将同步从管理账撤回该批代发结款。`))) return;
+    return submitDropshipPay(ids, false, 0, "", true);
   }
   openPayModal({
     title: "批量标记代发成本已支付",
     label: `<b>${picked.length}</b> 款商品规格 / <b>${orders}</b> 张出库单，代发成本合计 <b class="mono">${fmtMoney(amount)}</b>`,
-    note: "只影响代发付款核对，不影响报表的收入成本；整批只记一笔手续费。",
-    onOk: (fee, day) => submitDropshipPay(ids, true, fee, day),
+    note: "整批将合并记为 1 笔「代发结款」同步入管理账中心；整批只记一笔手续费。",
+    onOk: (fee, day, syncLedger) => submitDropshipPay(ids, true, fee, day, syncLedger),
   });
 }
 

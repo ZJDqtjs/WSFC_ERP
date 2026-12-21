@@ -556,6 +556,488 @@ class TestFinanceRedesign(unittest.TestCase):
             for p in patches:
                 p.stop()
 
+    def test_legacy_entries_auto_sync_to_ledger_and_rollback(self):
+        """验证入库、代发结清（含手续费）及货款回收默认同步中央管理账，且更新/撤销/删单自动回退无重复。"""
+        from sqlalchemy import select as sa_select
+        from app.models import DropshipBill
+        from app.routers.inbound import (
+            InboundIn,
+            InboundUpdate,
+            create_inbound_api,
+            delete_inbound,
+            update_inbound,
+        )
+        from app.routers.outbound import QuickRecoveryIn, quick_recovery
+        from app.routers.payables import PayBatchIn, PayIn, pay_bill, pay_bills_batch
+
+        class _U:
+            name = "boss"
+
+        with self.wh1_maker() as wh1:
+            p_veg = Product(
+                name="黑紫土豆", category="蔬菜", product_type="stock",
+                base_unit="克", default_unit="公斤", conversions={"克": 1.0, "公斤": 1000.0},
+            )
+            p_box = Product(
+                name="邮政6号箱", category="包材", product_type="stock",
+                base_unit="个", default_unit="个", conversions={"个": 1.0},
+            )
+            wh1.add_all([p_veg, p_box])
+            wh1.flush()
+            ob = Outbound(
+                code="CK2026-12-01-001", date="2026-12-01", customer="测试",
+                total_amount=200.0, total_cogs=120.0, pay_status="paid",
+            )
+            wh1.add(ob)
+            wh1.flush()
+            b1 = DropshipBill(outbound_id=ob.id, outbound_code=ob.code, date="2026-12-01", product_id=p_veg.id, product_name="黑紫土豆", spec="5斤", quantity=2, amount=60.0, pay_status="unpaid")
+            b2 = DropshipBill(outbound_id=ob.id, outbound_code=ob.code, date="2026-12-01", product_id=p_veg.id, product_name="黑紫土豆", spec="3斤", quantity=1, amount=40.0, pay_status="unpaid")
+            wh1.add_all([b1, b2])
+            wh1.commit()
+            veg_id, box_id, ds_ids = p_veg.id, p_box.id, [b1.id, b2.id]
+
+        patches = (
+            *self._patch_whs(),
+            patch("app.ledger_sync.get_warehouses", return_value=self.warehouses),
+            patch("app.ledger_sync.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
+            patch("app.ledger_sync.get_sessionmaker", side_effect=self._maker_for),
+            patch("app.routers.inbound.get_current_key", return_value="wh01"),
+            patch("app.routers.payables.get_current_key", return_value="wh01"),
+            patch("app.database.get_current_key", return_value="wh01"),
+        )
+        for p in patches:
+            p.start()
+        try:
+            with self.wh1_maker() as wh1:
+                # 1) 已付款包材入库（默认 sync_to_ledger=True）→ 写入 goods_purchase("包材采购") 500 元
+                r_box = create_inbound_api(
+                    InboundIn(product_id=box_id, unit="个", quantity=100, unit_price=5.0, date="2026-12-02", pay_status="paid", supplier="纸箱厂"),
+                    db=wh1, user=_U(),
+                )
+                self.assertTrue(r_box["ledger_synced"])
+
+                # 2) 未勾选同步的已付款入库（sync_to_ledger=False）→ 不写管理账
+                r_nosync = create_inbound_api(
+                    InboundIn(product_id=veg_id, unit="公斤", quantity=10, unit_price=8.0, date="2026-12-02", pay_status="paid", sync_to_ledger=False),
+                    db=wh1, user=_U(),
+                )
+                self.assertFalse(r_nosync["ledger_synced"])
+
+                # 3) 待付款入库 → 暂不写；去待付款点结清（含手续费 3 元）→ 自动写入 goods_purchase 200 + 转账手续费 3
+                r_unpaid = create_inbound_api(
+                    InboundIn(product_id=veg_id, unit="公斤", quantity=20, unit_price=10.0, date="2026-12-03", pay_status="unpaid", supplier="菜农老张"),
+                    db=wh1, user=_U(),
+                )
+                self.assertFalse(r_unpaid["ledger_synced"])
+                r_pay = pay_bill(
+                    PayIn(kind="inbound", id=r_unpaid["id"], paid=True, fee=3.0, date="2026-12-04", sync_to_ledger=True),
+                    db=wh1, user=_U(),
+                )
+                self.assertTrue(r_pay["ledger_synced"])
+
+                # 4) 代发批量结清（2 条共 100 元 + 手续费 5 元）→ 合并 1 条代发结款 100 + 1 条手续费 5
+                r_ds = pay_bills_batch(
+                    PayBatchIn(kind="dropship_item", ids=ds_ids, paid=True, fee=5.0, date="2026-12-05", sync_to_ledger=True),
+                    db=wh1, user=_U(),
+                )
+                self.assertTrue(r_ds["ledger_synced"])
+
+                # 5) 货款回收：现采现卖（采购 150 + 出库杂费 12）→ 写入货款回收采购 150 + 货款回收费用 12
+                r_qr = quick_recovery(
+                    QuickRecoveryIn(
+                        date="2026-12-06", product_id=veg_id, unit="公斤",
+                        in_quantity=10, in_price=15.0, out_quantity=10, out_price=20.0,
+                        out_freight=12.0, sync_to_ledger=True,
+                    ),
+                    db=wh1, user=_U(),
+                )
+                self.assertTrue(r_qr["ledger_synced"])
+
+                # 检查中央管理账精确落账情况
+                with self.central_maker() as cdb:
+                    entries = list(cdb.execute(sa_select(LedgerEntry)).scalars())
+                    gp = [e for e in entries if e.nature == "goods_purchase"]
+                    pe = [e for e in entries if e.nature == "period_expense"]
+                    self.assertEqual(len(gp), 4)  # 包材500 + 入库结清200 + 代发100 + 货款回收现采150
+                    self.assertAlmostEqual(sum(e.amount for e in gp), 950.0, places=2)
+                    self.assertAlmostEqual(sum(e.amount for e in pe), 20.0, places=2)  # 3 + 5 + 12
+
+                # 6) 删除包材入库单 + 撤销代发批量结清 → 对应同步行自动清理
+                delete_inbound(r_box["id"], db=wh1, user=_U())
+                pay_bills_batch(
+                    PayBatchIn(kind="dropship_item", ids=ds_ids, paid=False, sync_to_ledger=True),
+                    db=wh1, user=_U(),
+                )
+                # 修改入库单数量 20→15（200→150）→ 同步行跟着更新为 150
+                update_inbound(
+                    r_unpaid["id"],
+                    InboundUpdate(supplier="菜农老张", date="2026-12-03", pay_status="paid", quantity=15.0, unit_price=10.0),
+                    db=wh1, user=_U(),
+                )
+                with self.central_maker() as cdb:
+                    gp_after = list(cdb.execute(sa_select(LedgerEntry).where(LedgerEntry.nature == "goods_purchase")).scalars())
+                    # 只剩：修改后的入库(150) + 货款回收现采(150) = 300
+                    self.assertEqual(len(gp_after), 2)
+                    self.assertAlmostEqual(sum(e.amount for e in gp_after), 300.0, places=2)
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_ledger_mirror_to_other_expense_no_loop(self):
+        """验证管理账新增/修改/删除实时镜像到分仓其他收支（ref_type='ledger_sync'），且历史迁移自动跳过防循环。"""
+        from sqlalchemy import select as sa_select
+        from app.routers.ledger import (
+            create_ledger,
+            delete_ledger,
+            migrate_legacy_other_expenses,
+            update_ledger,
+        )
+
+        class _U:
+            name = "boss"
+
+        patches = (
+            *self._patch_whs(),
+            patch("app.ledger_sync.get_warehouses", return_value=self.warehouses),
+            patch("app.ledger_sync.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
+            patch("app.ledger_sync.get_sessionmaker", side_effect=self._maker_for),
+        )
+        for p in patches:
+            p.start()
+        try:
+            with self.central_maker() as cdb:
+                # 1) 新增支出（归 wh01）→ 镜像到 wh01 other_expenses（正数 +320）
+                res1 = create_ledger(
+                    LedgerEntryIn(date="2026-12-10", nature="period_expense", category="仓库电费", amount=320.0, scope_type="warehouse", warehouse_key="wh01", remark="12月电费"),
+                    db=cdb, user=_U(),
+                )
+                eid1 = res1["item"]["id"]
+
+                # 2) 新增残次品收入（归 wh01）→ 镜像到 wh01 other_expenses（负数 -600）
+                res2 = create_ledger(
+                    LedgerEntryIn(date="2026-12-11", direction="income", nature="defect_recovery", category="残次品变现", amount=600.0, scope_type="warehouse", warehouse_key="wh01", ref_product_name="土豆"),
+                    db=cdb, user=_U(),
+                )
+                eid2 = res2["item"]["id"]
+
+                with self.wh1_maker() as wh1:
+                    oes = list(wh1.execute(sa_select(OtherExpense).where(OtherExpense.ref_type == "ledger_sync")).scalars())
+                    self.assertEqual(len(oes), 2)
+                    by_ref = {o.ref_id: o for o in oes}
+                    self.assertEqual(by_ref[eid1].amount, 320.0)
+                    self.assertEqual(by_ref[eid2].amount, -600.0)
+
+                # 3) 历史迁移 dry_run 必须跳过 ledger_sync 镜像行（零循环迁移！）
+                mig = migrate_legacy_other_expenses(dry_run=1, db=cdb, user=_U())
+                self.assertEqual(mig["proposed_count"], 0)
+                self.assertGreaterEqual(mig["skipped_mirror_rows"], 2)
+
+                # 4) 编辑 eid1：改金额 320→450 且改归属 wh01→aosidi → wh01 旧镜像清除，aosidi 新镜像建立
+                update_ledger(
+                    eid1,
+                    LedgerEntryIn(date="2026-12-10", nature="period_expense", category="仓库电费", amount=450.0, scope_type="warehouse", warehouse_key="aosidi"),
+                    db=cdb, user=_U(),
+                )
+                with self.wh1_maker() as wh1:
+                    self.assertEqual(len(list(wh1.execute(sa_select(OtherExpense).where(OtherExpense.ref_type == "ledger_sync", OtherExpense.ref_id == eid1)).scalars())), 0)
+                aos_mirror = cdb.execute(sa_select(OtherExpense).where(OtherExpense.ref_type == "ledger_sync", OtherExpense.ref_id == eid1)).scalar_one_or_none()
+                self.assertIsNotNone(aos_mirror)
+                self.assertEqual(aos_mirror.amount, 450.0)
+
+                # 5) 删除 eid1 与 eid2 → 两处镜像行全部自动清理
+                delete_ledger(eid1, db=cdb, user=_U())
+                delete_ledger(eid2, db=cdb, user=_U())
+                self.assertEqual(len(list(cdb.execute(sa_select(OtherExpense).where(OtherExpense.ref_type == "ledger_sync")).scalars())), 0)
+                with self.wh1_maker() as wh1:
+                    self.assertEqual(len(list(wh1.execute(sa_select(OtherExpense).where(OtherExpense.ref_type == "ledger_sync")).scalars())), 0)
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_purchase_return_auto_sync_and_delete(self):
+        """验证单张采购退货（已付默认同步/未付默认不重复记退款）与跨批采购退货同步管理账及删除联动清理。"""
+        from sqlalchemy import select as sa_select
+        from app.models import Product
+        from app.routers.inbound import (
+            CrossPurchaseReturnIn,
+            InboundIn,
+            InboundReturnIn,
+            create_cross_purchase_return_api,
+            create_inbound_api,
+            create_inbound_return,
+            delete_inbound,
+        )
+
+        class _U:
+            name = "tester"
+
+        patches = (
+            *self._patch_whs(),
+            patch("app.ledger_sync.get_warehouses", return_value=self.warehouses),
+            patch("app.ledger_sync.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
+            patch("app.ledger_sync.get_sessionmaker", side_effect=self._maker_for),
+            patch("app.routers.inbound.get_current_key", return_value="wh01"),
+        )
+        for p in patches:
+            p.start()
+        try:
+            with self.wh1_maker() as wh1:
+                prod = Product(
+                    name="红彩椒",
+                    category="农副产品",
+                    product_type="stock",
+                    base_unit="kg",
+                    default_unit="kg",
+                    conversions={"kg": 1.0},
+                )
+                wh1.add(prod)
+                wh1.commit()
+                wh1.refresh(prod)
+
+                # 1) 已付款入库单 -> 单张采购退货默认同步管理账（defect_recovery 收入）
+                in_paid = create_inbound_api(
+                    InboundIn(
+                        product_id=prod.id, unit="kg", quantity=100, unit_price=3.0,
+                        date="2026-12-01", supplier="菜农A", pay_status="paid", sync_to_ledger=True,
+                    ),
+                    db=wh1, user=_U(),
+                )
+                ret1 = create_inbound_return(
+                    in_paid["id"],
+                    InboundReturnIn(quantity=10, unit_price=2.5, date="2026-12-02", remark="次货退回"),
+                    db=wh1, user=_U(),
+                )
+                self.assertTrue(ret1["ledger_synced"])
+
+                # 2) 未付款入库单 -> 单张采购退货默认不重复记退款（直接冲减待付款）
+                in_unpaid = create_inbound_api(
+                    InboundIn(
+                        product_id=prod.id, unit="kg", quantity=50, unit_price=3.0,
+                        date="2026-12-03", supplier="菜农B", pay_status="unpaid", sync_to_ledger=True,
+                    ),
+                    db=wh1, user=_U(),
+                )
+                ret2 = create_inbound_return(
+                    in_unpaid["id"],
+                    InboundReturnIn(quantity=5, unit_price=3.0, date="2026-12-04", remark="破损退回"),
+                    db=wh1, user=_U(),
+                )
+                self.assertFalse(ret2["ledger_synced"])
+
+                # 3) 跨批次采购退货：勾选同步 -> 写入；取消勾选 -> 跳过
+                cpr1 = create_cross_purchase_return_api(
+                    CrossPurchaseReturnIn(
+                        product_id=prod.id, unit="kg", quantity=20, unit_price=2.0,
+                        date="2026-12-05", supplier="菜农A", remark="攒批退次货", sync_to_ledger=True,
+                    ),
+                    db=wh1, user=_U(),
+                )
+                self.assertTrue(cpr1["ledger_synced"])
+                cpr2 = create_cross_purchase_return_api(
+                    CrossPurchaseReturnIn(
+                        product_id=prod.id, unit="kg", quantity=5, unit_price=2.0,
+                        date="2026-12-06", supplier="菜农A", remark="不同步测试", sync_to_ledger=False,
+                    ),
+                    db=wh1, user=_U(),
+                )
+                self.assertFalse(cpr2["ledger_synced"])
+
+                with self.central_maker() as cdb:
+                    recs = list(cdb.execute(
+                        sa_select(LedgerEntry).where(LedgerEntry.sync_key.like("inbound_return:wh01:%"))
+                    ).scalars())
+                    self.assertEqual(len(recs), 2)
+                    by_key = {r.sync_key: r for r in recs}
+                    self.assertEqual(by_key[f"inbound_return:wh01:{ret1['id']}"].direction, "income")
+                    self.assertEqual(by_key[f"inbound_return:wh01:{ret1['id']}"].nature, "defect_recovery")
+                    self.assertAlmostEqual(by_key[f"inbound_return:wh01:{ret1['id']}"].amount, 25.0, places=2)
+                    self.assertAlmostEqual(by_key[f"inbound_return:wh01:{cpr1['order']['id']}"].amount, 40.0, places=2)
+
+                # 4) 删除退货单 -> 中央管理账对应退款记录自动清除
+                delete_inbound(ret1["id"], db=wh1, user=_U())
+                delete_inbound(cpr1["order"]["id"], db=wh1, user=_U())
+                with self.central_maker() as cdb:
+                    rem = list(cdb.execute(
+                        sa_select(LedgerEntry).where(LedgerEntry.sync_key.like("inbound_return:wh01:%"))
+                    ).scalars())
+                    self.assertEqual(len(rem), 0)
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_list_ledger_source_filter(self):
+        """验证管理账列表按 source 筛选（manual_ai / auto_sync / migrated）返回准确。"""
+        from app.routers.ledger import list_ledger
+
+        class _U:
+            name = "boss"
+
+        with self.central_maker() as cdb:
+            cdb.add_all([
+                LedgerEntry(date="2026-12-10", direction="expense", nature="period_expense", category="电费", amount=100, scope_type="hq", warehouse_key="hq", source="ai_chat"),
+                LedgerEntry(date="2026-12-11", direction="expense", nature="period_expense", category="水费", amount=50, scope_type="hq", warehouse_key="hq", source="manual"),
+                LedgerEntry(date="2026-12-12", direction="expense", nature="goods_purchase", category="采货货款", amount=300, scope_type="warehouse", warehouse_key="wh01", source="auto_sync", sync_key="inbound:wh01:1"),
+                LedgerEntry(date="2026-12-13", direction="expense", nature="period_expense", category="旧费用", amount=80, scope_type="warehouse", warehouse_key="wh01", source="migrated"),
+            ])
+            cdb.commit()
+            r_all = list_ledger(month="2026-12", db=cdb, user=_U())
+            r_ma = list_ledger(month="2026-12", source="manual_ai", db=cdb, user=_U())
+            r_sync = list_ledger(month="2026-12", source="auto_sync", db=cdb, user=_U())
+            r_mig = list_ledger(month="2026-12", source="migrated", db=cdb, user=_U())
+            self.assertEqual(r_all["total_count"], 4)
+            self.assertEqual(r_ma["total_count"], 2)
+            self.assertEqual(r_sync["total_count"], 1)
+            self.assertEqual(r_mig["total_count"], 1)
+
+    def test_ledger_goods_purchase_cost_sync_and_ai_parse(self):
+        """验证管理账采购带数量/单价：AI 识别与三向补全、库存品(含负库存/不改历史出库)与代发品成本自动同步、编辑更新及删除回退。"""
+        from app.ledger_ai import normalize_and_guard_ledger_items, quick_rule_parse_ledger_text
+        from app.models import Outbound, OutboundLine, Product, StockMovement
+        from app.routers.ledger import create_ledger, delete_ledger, update_ledger
+        from app.services import create_outbound, recompute_product
+
+        class _U:
+            name = "boss"
+
+        patches = (
+            *self._patch_whs(),
+            patch("app.ledger_sync.get_warehouses", return_value=self.warehouses),
+            patch("app.ledger_sync.key_exists", side_effect=lambda k: k in ("aosidi", "wh01")),
+            patch("app.ledger_sync.get_sessionmaker", side_effect=self._maker_for),
+            patch("app.ledger_sync.current_warehouse_name", side_effect=lambda k: "昆明蔬菜仓" if k == "wh01" else "奥斯迪干货仓"),
+        )
+        for p in patches:
+            p.start()
+        try:
+            with self.wh1_maker() as wh1:
+                # 1) 建一个库存商品（土豆：基础单位克，默认公斤=1000克）和一个代发商品（冰糖橙4.5斤）
+                potato = Product(
+                    name="土豆", category="蔬菜", product_type="stock",
+                    base_unit="克", default_unit="公斤", conversions={"克": 1.0, "斤": 500.0, "公斤": 1000.0},
+                    unit_cost=0.002,  # ¥2.00/公斤
+                )
+                dropship = Product(
+                    name="冰糖橙4.5斤", category="水果", product_type="order",
+                    base_unit="件", default_unit="件", conversions={"件": 1.0},
+                    unit_cost=16.0,   # ¥16.00/件
+                )
+                wh1.add_all([potato, dropship])
+                wh1.commit()
+                wh1.refresh(potato)
+                wh1.refresh(dropship)
+                potato_id, dropship_id = potato.id, dropship.id
+
+                # 先在 12-05 出库 10 公斤（负库存场景，按旧成本 ¥2.00/公斤 结转 = ¥20.00）
+                out_before, _ = create_outbound(
+                    wh1,
+                    {
+                        "lines": [{"product_id": potato_id, "unit": "公斤", "quantity": 10, "price": 5.0}],
+                        "date": "2026-12-05", "customer": "客户A", "auto_express": False,
+                    },
+                    operator="boss",
+                    allow_self_stock=True,
+                )
+                wh1.commit()
+                out_before_id = out_before.id
+                self.assertAlmostEqual(float(out_before.total_cogs), 20.0, places=2)
+                self.assertAlmostEqual(float(potato.stock), -10000.0, places=2)
+
+            with self.central_maker() as cdb:
+                # 2) AI 规则解析：说「蔬菜仓买了500公斤土豆花了1400元」→ 自动识别 goods_purchase、单价 2.8、匹配土豆并默认开启成本同步
+                raw = quick_rule_parse_ledger_text("蔬菜仓买了500公斤土豆花了1400元", default_date="2026-12-10", default_wh_key="hq")
+                guarded = normalize_and_guard_ledger_items(
+                    raw, source_text="蔬菜仓买了500公斤土豆花了1400元", default_date="2026-12-10",
+                    default_wh_key="hq", central_db=cdb,
+                )
+                self.assertEqual(len(guarded["items"]), 1)
+                it = guarded["items"][0]
+                self.assertEqual(it["nature"], "goods_purchase")
+                self.assertEqual(it["warehouse_key"], "wh01")
+                self.assertEqual(it["ref_product_id"], potato_id)
+                self.assertAlmostEqual(it["quantity"], 500.0, places=2)
+                self.assertAlmostEqual(it["unit_price"], 2.8, places=4)
+                self.assertTrue(it["sync_product_cost"])
+
+                # 3) 创建管理账（12-10 按 ¥1.4/斤 = ¥2.8/公斤 更新土豆成本，验证单位智能换算且不动库存数量！）
+                res_p = create_ledger(
+                    LedgerEntryIn(
+                        date="2026-12-10", nature="goods_purchase", category="采货货款",
+                        amount=1400.0, scope_type="warehouse", warehouse_key="wh01",
+                        ref_product_id=potato_id, ref_product_name="土豆",
+                        quantity=1000.0, unit="斤", unit_price=1.4, sync_product_cost=True,
+                    ),
+                    db=cdb, user=_U(),
+                )
+                self.assertIsNotNone(res_p["cost_update"])
+                self.assertAlmostEqual(res_p["cost_update"]["new_cost_du"], 2.8, places=4)
+                eid_p = res_p["item"]["id"]
+
+                # 验证：土豆库存仍为 -10kg（不动库存），现均价已变 ¥2.8/kg，12-05 历史出库成本仍为 ¥20.00（不回溯改历史），
+                # 12-12 新出库 10 公斤立即按新成本 ¥2.8/kg 结转 = ¥28.00！
+                with self.wh1_maker() as wh1:
+                    p_now = wh1.get(Product, potato_id)
+                    self.assertAlmostEqual(float(p_now.stock), -10000.0, places=2)
+                    self.assertAlmostEqual(float(p_now.avg_cost) * 1000.0, 2.8, places=4)
+                    old_ob = wh1.get(Outbound, out_before_id)
+                    self.assertAlmostEqual(float(old_ob.total_cogs), 20.0, places=2)
+
+                    out_after, _ = create_outbound(
+                        wh1,
+                        {
+                            "lines": [{"product_id": potato_id, "unit": "公斤", "quantity": 10, "price": 5.0}],
+                            "date": "2026-12-12", "customer": "客户B", "auto_express": False,
+                        },
+                        operator="boss",
+                        allow_self_stock=True,
+                    )
+                    wh1.commit()
+                    out_after_id = out_after.id
+                    self.assertAlmostEqual(float(out_after.total_cogs), 28.0, places=2)
+
+                # 4) 编辑该管理账改单价为 ¥3.2/公斤 → 土豆均价与 12-12 出库同步更新为 ¥3.2/kg = ¥32.00
+                update_ledger(
+                    eid_p,
+                    LedgerEntryIn(
+                        date="2026-12-10", nature="goods_purchase", category="采货货款",
+                        amount=1600.0, scope_type="warehouse", warehouse_key="wh01",
+                        ref_product_id=potato_id, ref_product_name="土豆",
+                        quantity=500.0, unit="公斤", unit_price=3.2, sync_product_cost=True,
+                    ),
+                    db=cdb, user=_U(),
+                )
+                with self.wh1_maker() as wh1:
+                    p_now = wh1.get(Product, potato_id)
+                    self.assertAlmostEqual(float(p_now.avg_cost) * 1000.0, 3.2, places=4)
+                    new_ob = wh1.get(Outbound, out_after_id)
+                    self.assertAlmostEqual(float(new_ob.total_cogs), 32.0, places=2)
+
+                # 5) 删除管理账 → 土豆成本锚点干净回退到原 ¥2.0/kg
+                delete_ledger(eid_p, db=cdb, user=_U())
+                with self.wh1_maker() as wh1:
+                    p_now = wh1.get(Product, potato_id)
+                    self.assertAlmostEqual(float(p_now.avg_cost) * 1000.0, 2.0, places=4)
+
+                # 6) 代发商品（不填数量，仅填总金额 + 单价）→ 直接更新 unit_cost 并在删除时回退
+                res_ds = create_ledger(
+                    LedgerEntryIn(
+                        date="2026-12-15", nature="goods_purchase", category="代发结款",
+                        amount=3600.0, scope_type="warehouse", warehouse_key="wh01",
+                        ref_product_id=dropship_id, ref_product_name="冰糖橙4.5斤",
+                        unit="件", unit_price=18.5, sync_product_cost=True,
+                    ),
+                    db=cdb, user=_U(),
+                )
+                self.assertAlmostEqual(res_ds["cost_update"]["old_cost_du"], 16.0, places=2)
+                self.assertAlmostEqual(res_ds["cost_update"]["new_cost_du"], 18.5, places=2)
+                with self.wh1_maker() as wh1:
+                    self.assertAlmostEqual(float(wh1.get(Product, dropship_id).unit_cost), 18.5, places=2)
+                delete_ledger(res_ds["item"]["id"], db=cdb, user=_U())
+                with self.wh1_maker() as wh1:
+                    self.assertAlmostEqual(float(wh1.get(Product, dropship_id).unit_cost), 16.0, places=2)
+        finally:
+            for p in patches:
+                p.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

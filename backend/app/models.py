@@ -576,7 +576,7 @@ class WechatTodo(Base):
     batch_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
     group_id: Mapped[str] = mapped_column(String(128), default="", index=True)
     group_name: Mapped[str] = mapped_column(String(128), default="")
-    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)  # pending/confirmed/ignored
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending/auto_confirmed/confirmed/ignored
     todo_kind: Mapped[str] = mapped_column(String(16), default="inbound", index=True)  # inbound/ledger/mixed
     warehouse_key: Mapped[str] = mapped_column(String(64), default="aosidi")
     warehouse_reason: Mapped[str] = mapped_column(String(255), default="")
@@ -589,6 +589,34 @@ class WechatTodo(Base):
     confirmed_ledger_ids: Mapped[str] = mapped_column(String(255), default="")
     confirmed_by: Mapped[str] = mapped_column(String(32), default="")
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    auto_approved: Mapped[bool] = mapped_column(Boolean, default=False)
+    review_json: Mapped[str] = mapped_column(Text, default="")
+    rejected_by: Mapped[str] = mapped_column(String(32), default="")
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reject_reason: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class AiReviewRecord(Base):
+    """工作台 AI 识别多轮评审与自动入库留痕记录（存在默认主库，跨分仓共享，支持驳回重判）。"""
+
+    __tablename__ = "ai_review_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source: Mapped[str] = mapped_column(String(24), default="ai_image", index=True)  # ai_text / ai_image
+    warehouse_key: Mapped[str] = mapped_column(String(64), default="aosidi", index=True)
+    status: Mapped[str] = mapped_column(String(20), default="need_review", index=True)  # auto_confirmed / need_review / rejected
+    title: Mapped[str] = mapped_column(String(255), default="")
+    input_text: Mapped[str] = mapped_column(Text, default="")
+    image_url: Mapped[str] = mapped_column(String(255), default="")
+    draft_json: Mapped[str] = mapped_column(Text, default="{}")
+    review_json: Mapped[str] = mapped_column(Text, default="{}")
+    inbound_ids: Mapped[str] = mapped_column(String(255), default="")
+    operator: Mapped[str] = mapped_column(String(32), default="")
+    rejected_by: Mapped[str] = mapped_column(String(32), default="")
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reject_reason: Mapped[str] = mapped_column(String(500), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
@@ -640,11 +668,17 @@ class LedgerEntry(Base):
     settle_month: Mapped[str] = mapped_column(String(7), default="", index=True)  # YYYY-MM（核销归属月）
     pay_status: Mapped[str] = mapped_column(String(8), default="paid", index=True)  # paid / unpaid
     paid_at: Mapped[str] = mapped_column(String(10), default="")
-    ref_product_name: Mapped[str] = mapped_column(String(128), default="")  # 残次品/赔付关联品名备查
+    ref_product_name: Mapped[str] = mapped_column(String(128), default="")  # 残次品/赔付/采购关联品名
+    ref_product_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 关联分仓商品 id（选填，用于同步商品成本）
+    quantity: Mapped[float] = mapped_column(Float, default=0.0)  # 采购数量（选填，0=未填）
+    unit: Mapped[str] = mapped_column(String(32), default="")  # 采购单位（选填，如 公斤/斤/个）
+    unit_price: Mapped[float] = mapped_column(Float, default=0.0)  # 采购单价（元/所选单位，选填）
+    sync_product_cost: Mapped[bool] = mapped_column(Boolean, default=False)  # 是否已将本次采购单价同步更新商品成本
     counterparty: Mapped[str] = mapped_column(String(128), default="")  # 收付款方/供应商/平台
     remark: Mapped[str] = mapped_column(String(500), default="")
     attachments_json: Mapped[str] = mapped_column(Text, default="[]")
-    source: Mapped[str] = mapped_column(String(24), default="manual", index=True)  # manual/ai_chat/wechat/migrated
+    source: Mapped[str] = mapped_column(String(24), default="manual", index=True)  # manual/ai_chat/wechat/migrated/auto_sync
+    sync_key: Mapped[str] = mapped_column(String(128), default="", index=True)  # 业务单据同步幂等键（如 inbound:wh01:123）
     legacy_wh_key: Mapped[str] = mapped_column(String(64), default="", index=True)
     legacy_oe_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     operator: Mapped[str] = mapped_column(String(32), default="")
@@ -813,3 +847,31 @@ class FinanceMonthAdjust(Base):
     remark: Mapped[str] = mapped_column(String(255), default="")
     operator: Mapped[str] = mapped_column(String(32), default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class TaskQueueItem(Base):
+    """持久化后台任务队列（中央库）：双通道串行处理单据写入(doc)与外部同步/重跑(sync)。"""
+
+    __tablename__ = "task_queue"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    channel: Mapped[str] = mapped_column(String(16), default="doc", index=True)  # doc / sync
+    task_type: Mapped[str] = mapped_column(String(48), default="api_call", index=True)
+    title: Mapped[str] = mapped_column(String(255), default="")
+    summary: Mapped[str] = mapped_column(String(500), default="")
+    warehouse_key: Mapped[str] = mapped_column(String(64), default="", index=True)
+    warehouse_name: Mapped[str] = mapped_column(String(64), default="")
+    operator: Mapped[str] = mapped_column(String(64), default="")
+    user_id: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)  # queued/running/done/failed/cancelled
+    step: Mapped[str] = mapped_column(String(255), default="")
+    progress_current: Mapped[int] = mapped_column(Integer, default=0)
+    progress_total: Mapped[int] = mapped_column(Integer, default=0)
+    dedupe_key: Mapped[str] = mapped_column(String(128), default="", index=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    result_json: Mapped[str] = mapped_column(Text, default="{}")
+    result_message: Mapped[str] = mapped_column(Text, default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -11,7 +11,9 @@
         <div class="stat"><div class="label">人工种数</div><div class="value">{{ aggLabor.length }}</div></div>
         <div class="stat"><div class="label">销售收入</div><div class="value">{{ fmtMoney(total.amount) }}</div></div>
         <div class="stat"><div class="label">结转成本</div><div class="value">{{ fmtMoney(total.cogs) }}</div></div>
-        <div v-if="total.brush" class="stat danger"><div class="label">刷单成本</div><div class="value">{{ fmtMoney(total.brush) }}</div></div>
+        <div v-if="total.brush_fee" class="stat warn"><div class="label">刷单固定费差</div><div class="value">{{ fmtMoney(total.brush_fee) }}</div></div>
+        <div v-if="total.brush_cost" class="stat danger"><div class="label">刷单成本</div><div class="value">{{ fmtMoney(total.brush_cost) }}</div></div>
+        <div v-if="!total.brush_cost && total.brush" class="stat danger"><div class="label">刷单成本</div><div class="value">{{ fmtMoney(total.brush) }}</div></div>
         <div class="stat success"><div class="label">净利</div><div class="value">{{ fmtMoney(total.net) }}</div></div>
       </div>
 
@@ -26,7 +28,7 @@
       </div>
 
       <div class="card" style="margin:0 12px 12px;">
-        <van-search v-model="kw" placeholder="搜索商品" shape="round" />
+        <van-search v-model="kw" placeholder="搜索商品 / #分类" shape="round" />
         <div v-if="!current.length" class="empty">无记录</div>
 
         <!-- 销售商品：卡片展示单数/数量/金额/毛利/毛利率 -->
@@ -85,6 +87,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { showToast, showConfirmDialog } from 'vant'
 import api from '../api'
 import { fmtMoney, fmtNum, num } from '../utils/format'
+import { splitSearchKeywords, searchHit } from '../utils/search'
 
 const route = useRoute()
 const router = useRouter()
@@ -125,12 +128,13 @@ function goBack() {
 }
 
 const total = computed(() => {
-  const amount = rows.value.reduce((s, o) => s + num(o.total_amount), 0)
+  const amount = rows.value.reduce((s, o) => s + num(o.total_amount) + num(o.settle_income), 0)
   const cogs = rows.value.reduce((s, o) => s + num(o.total_cogs), 0)
   const fee = rows.value.reduce((s, o) => s + num(o.total_fee), 0)
-  // 芳谊放单仓刷单结算（刷单成本 + 固定费覆盖差）：净利里已扣掉，单独列出便于核对
   const brush = rows.value.reduce((s, o) => s + num(o.brush_adjust), 0)
-  return { amount, cogs, fee, brush, net: amount - cogs - fee - brush }
+  const brush_cost = rows.value.reduce((s, o) => s + num(o.brush_cost), 0)
+  const brush_fee = rows.value.reduce((s, o) => s + num(o.brush_fee_adjust != null ? o.brush_fee_adjust : (o.brush_adjust - num(o.brush_cost))), 0)
+  return { amount, cogs, fee, brush, brush_cost, brush_fee, net: amount - cogs - fee - brush }
 })
 
 /* ---------------- 聚合（与桌面端口径一致） ---------------- */
@@ -274,12 +278,13 @@ const current = computed(() => {
   const src = seg.value === 'sale' ? aggSale.value
     : seg.value === 'pack' ? aggPack.value
       : seg.value === 'labor' ? aggLabor.value : aggLaborPack.value
-  const s = (kw.value || '').trim().toLowerCase()
-  if (!s) return src
+  const kws = splitSearchKeywords(kw.value)
+  if (!kws.length) return src
   const isSale = seg.value === 'sale'
-  // 销售商品可额外按出库方式筛：输入「代发」/「库存」即可筛出对应商品
-  return src.filter((a) => `${a.name || ''} ${a.sub || ''} ${isSale ? (a.is_dropship ? '代发 外发' : '库存出库') : ''}`
-    .toLowerCase().includes(s))
+  return src.filter((a) => {
+    const hay = `${a.name || ''} ${a.sub || ''} ${(a.specs || []).join(' ')} ${isSale ? (a.is_dropship ? '代发 外发' : '库存出库') : ''}`
+    return searchHit(hay, kws, a.category ? [a.category] : [])
+  })
 })
 
 async function load() {

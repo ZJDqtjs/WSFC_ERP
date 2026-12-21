@@ -85,7 +85,6 @@
         <button class="nav-item" data-page="ledger"><span class="nav-ico"><svg class="ic"><use href="#i-wallet"/></svg></span><span class="nav-label">管理账中心</span></button>
         <button class="nav-item" data-page="report"><span class="nav-ico"><svg class="ic"><use href="#i-chart"/></svg></span><span class="nav-label">财务报表</span></button>
         <button class="nav-item" data-page="adprofit"><span class="nav-ico"><svg class="ic"><use href="#i-megaphone"/></svg></span><span class="nav-label">广告利润</span></button>
-        <button class="nav-item" data-page="otherexp"><span class="nav-ico"><svg class="ic"><use href="#i-wallet"/></svg></span><span class="nav-label">其他收支</span></button>
         <button class="nav-item" data-page="payables"><span class="nav-ico"><svg class="ic"><use href="#i-bill"/></svg></span><span class="nav-label">待付款账单</span><span class="badge nav-badge" id="payNavBadge" style="display:none;"></span></button>
 
         <div class="nav-group">系统</div>
@@ -107,6 +106,9 @@
         <button type="button" class="icon-btn" onclick="toggleSidebar()" title="展开 / 收起侧边栏"><svg class="ic"><use href="#i-menu"/></svg></button>
         <h1 class="topbar-title" id="topbarTitle">工作台</h1>
         <div class="grow"></div>
+        <button type="button" class="queue-pill" id="queueTopPill" onclick="goTodo('queue')" title="打开队列中心">
+          <svg class="ic"><use href="#i-list"/></svg><span>队列</span>
+        </button>
         <button type="button" class="wh-pill" onclick="openWarehouseModal()" title="点击切换工作分仓">
           <svg class="ic"><use href="#i-database"/></svg>
           <span id="warehouseTag">当前分仓</span>
@@ -192,6 +194,7 @@
           <div class="page-subbar">
             <div class="seg eva-seg" id="evaSeg">
               <button class="seg-item active" data-group="all" onclick="evaTab('all')">全部待办<span class="badge" id="evaTabAll"></span></button>
+              <button class="seg-item" data-group="queue" onclick="evaTab('queue')">队列中心<span class="badge" id="evaTabQueue"></span></button>
               <button class="seg-item" data-group="sys" onclick="evaTab('sys')">系统待办<span class="badge" id="evaTabSys"></span></button>
               <button class="seg-item" data-group="ai" onclick="evaTab(EVA_AI_LAST)">AI 识别<span class="badge" id="evaTabAi"></span></button>
               <button class="seg-item" data-group="jst" onclick="evaTab('jst')">聚水潭<span class="badge" id="evaTabJst"></span></button>
@@ -209,6 +212,52 @@
             <div class="card">
               <div class="card-head"><h3><svg class="ic"><use href="#i-todo"/></svg> 需要你处理</h3><div class="grow"></div><span class="hint" id="evaAllHint"></span></div>
               <div id="evaAllList"></div>
+            </div>
+          </div>
+
+          <!-- 队列中心：双通道后台处理（正在处理 / 等待队伍 / 已经处理） -->
+          <div class="eva-panel" id="evaPanelQueue" style="display:none;">
+            <div class="card" style="margin-bottom:12px;">
+              <div class="card-head" style="flex-wrap:wrap;gap:8px;">
+                <h3>
+                  <svg class="ic"><use href="#i-list"/></svg> 队列中心
+                  <button type="button" class="help-btn" data-help="所有提交、入库、出库、AI识别入库与聚水潭同步重跑任务均在此排队串行执行。点击提交后可先关闭窗口继续操作，后台完成后会自动弹窗提示并刷新对应页面。">?</button>
+                </h3>
+                <div class="grow"></div>
+                <div class="seg" id="tqChSeg" style="margin:0;">
+                  <button class="seg-item active" data-ch="all" onclick="TaskQueue.setFilterChannel('all')">全部通道</button>
+                  <button class="seg-item" data-ch="doc" onclick="TaskQueue.setFilterChannel('doc')">单据写入</button>
+                  <button class="seg-item" data-ch="sync" onclick="TaskQueue.setFilterChannel('sync')">同步重跑</button>
+                </div>
+                <div class="seg" id="tqWhSeg" style="margin:0;">
+                  <button class="seg-item active" data-wh="current" onclick="TaskQueue.setFilterWh('current')">当前分仓</button>
+                  <button class="seg-item" data-wh="all" onclick="TaskQueue.setFilterWh('all')">全部分仓</button>
+                </div>
+                <button class="btn sm secondary" id="tqClearBtn" onclick="TaskQueue.clearFinished(false)">清理已完成</button>
+                <button class="btn sm secondary" onclick="TaskQueue.poll(true)"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
+              </div>
+              <div class="stat-grid" id="tqStats"></div>
+            </div>
+            <div class="card" style="margin-bottom:12px;">
+              <div class="card-head"><h3>⏳ 正在处理的任务</h3><span class="hint">单据与同步双通道各并行 1 条，按序安全执行</span></div>
+              <div id="tqRunningList" class="tq-list"><div class="empty">加载中…</div></div>
+            </div>
+            <div class="card" style="margin-bottom:12px;">
+              <div class="card-head"><h3>🕒 等待处理的队伍</h3><span class="hint">按入队先后顺序自动执行；排队中的任务可随时取消</span></div>
+              <div id="tqQueuedList" class="tq-list"><div class="empty">队伍为空</div></div>
+            </div>
+            <div class="card">
+              <div class="card-head" style="flex-wrap:wrap;gap:8px;">
+                <h3>📋 已经处理的任务</h3>
+                <div class="grow"></div>
+                <div class="seg" id="tqFinSeg" style="margin:0;">
+                  <button class="seg-item active" data-st="all" onclick="TaskQueue.setFilterFinStatus('all')">全部</button>
+                  <button class="seg-item" data-st="done" onclick="TaskQueue.setFilterFinStatus('done')">已完成</button>
+                  <button class="seg-item" data-st="failed" onclick="TaskQueue.setFilterFinStatus('failed')">失败</button>
+                  <button class="seg-item" data-st="cancelled" onclick="TaskQueue.setFilterFinStatus('cancelled')">已取消</button>
+                </div>
+              </div>
+              <div id="tqFinishedList" class="tq-list"><div class="empty">暂无历史任务</div></div>
             </div>
           </div>
 
@@ -240,6 +289,7 @@
             <div class="seg eva-subseg" id="evaSubSeg">
               <button class="seg-item active" data-tab="ai" onclick="evaTab('ai')">识别队列<span class="badge" id="evaTabAiQ"></span></button>
               <button class="seg-item" data-tab="in" onclick="evaTab('in')">入库<span class="badge" id="evaTabIn"></span></button>
+              <button class="seg-item" data-tab="auto" onclick="evaTab('auto')">AI 自动入库<span class="badge" id="evaTabAuto"></span></button>
               <button class="seg-item" data-tab="out" onclick="evaTab('out')">出库<span class="badge" id="evaTabOut"></span></button>
               <button class="seg-item" data-tab="st" onclick="evaTab('st')">盘点<span class="badge" id="evaTabSt"></span></button>
               <button class="seg-item" data-tab="exp" onclick="evaTab('exp')">其他收支<span class="badge" id="evaTabExp"></span></button>
@@ -263,6 +313,7 @@
                   <button type="button" class="help-btn" data-help="后台逐条识别队列（票据图片约 1~2 分钟/张）。识别成功后自动归入入库/出库/盘点待办，点击任务可核对修改。">?</button>
                 </h3>
                 <div class="grow"></div>
+                <button class="btn sm ghost" onclick="openAutoReviewConfigModal()">⚙ 专家团设置</button>
                 <button class="btn sm secondary" onclick="evaRunQueue()"><svg class="ic"><use href="#i-ai"/></svg> 继续识别</button>
               </div>
               <div class="inline-live" id="evaLiveCard" style="display:none;">
@@ -286,6 +337,24 @@
                 <button class="btn green" onclick="evaSubmitChecked('inbound')"><svg class="ic"><use href="#i-check"/></svg> 批量提交入库</button>
               </div>
               <div id="evaInList"></div>
+            </div>
+
+            <div class="card eva-panel" id="evaPanelAuto" style="display:none;">
+              <div class="card-head">
+                <h3>
+                  <svg class="ic"><use href="#i-check"/></svg> AI 专家团自动入库留痕
+                  <button type="button" class="help-btn" data-help="多轮独立识别一致且 3 位评审专家全票无异议时自动入库；每笔保留完整多轮对比与专家意见，随时可一键「驳回重判」撤回入库单。">?</button>
+                </h3>
+                <div class="grow"></div>
+                <div class="seg" id="aiRevStatusSeg" style="margin:0;">
+                  <button class="seg-item active" data-status="auto_confirmed" onclick="aiRevFilterStatus('auto_confirmed')">自动入库</button>
+                  <button class="seg-item" data-status="rejected" onclick="aiRevFilterStatus('rejected')">已驳回</button>
+                  <button class="seg-item" data-status="all" onclick="aiRevFilterStatus('all')">全部留痕</button>
+                </div>
+                <button class="btn sm ghost" onclick="openAutoReviewConfigModal()">⚙ 专家团设置</button>
+                <button class="btn sm secondary" onclick="loadAiReviews(true)"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
+              </div>
+              <div id="evaAutoList"></div>
             </div>
 
             <div class="card eva-panel" id="evaPanelOut" style="display:none;">
@@ -352,9 +421,11 @@
               <div class="grow"></div>
               <div class="seg" id="wxStatusSeg" style="margin:0;">
                 <button class="seg-item active" data-status="pending" onclick="wxFilterStatus('pending')">待处理</button>
+                <button class="seg-item" data-status="auto_confirmed" onclick="wxFilterStatus('auto_confirmed')">AI 自动入库</button>
                 <button class="seg-item" data-status="confirmed" onclick="wxFilterStatus('confirmed')">已入库</button>
                 <button class="seg-item" data-status="ignored" onclick="wxFilterStatus('ignored')">已忽略</button>
               </div>
+              <button class="btn sm ghost" onclick="openAutoReviewConfigModal()">⚙ 专家团设置</button>
               <button class="btn sm secondary" onclick="refreshWxTodos(true)"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
             </div>
             <div id="evaWxList"></div>
@@ -505,6 +576,11 @@
                 <div id="inTotal" class="fresh-summary" style="display:none;"></div>
               </div>
               <div class="drawer-foot">
+                <label class="lg-sync-chk" title="默认勾选：已付款/部分付款的入库单自动记入中央管理账（货款/包材实付），删单或改未付自动同步回退">
+                  <input id="inSyncLedger" type="checkbox" checked />
+                  <span>已付/部分付款同步记入管理账</span>
+                </label>
+                <div class="grow"></div>
                 <button class="btn secondary" onclick="closeDrawer('inboundDrawer')">关闭</button>
                 <button class="btn green" onclick="submitInbound()"><svg class="ic"><use href="#i-check"/></svg> 确认入库</button>
               </div>
@@ -514,13 +590,13 @@
 
         <!-- ==================== 出库 / 销售（列表优先 + 宽抽屉录单） ==================== -->
         <section id="page-outbound" class="page">
-          <div class="card">
-            <div class="card-head">
-              <h3>出库记录 <span class="hint" id="outListHint"></span></h3>
+          <div class="card ob-card">
+            <div class="card-head ob-head">
+              <div class="ob-head-title">
+                <h3>出库记录</h3>
+                <span class="hint" id="outListHint"></span>
+              </div>
               <div class="grow"></div>
-              <button class="btn secondary" onclick="openQuickRecovery()"><svg class="ic"><use href="#i-wallet"/></svg> 货款回收 / 转卖</button>
-              <button class="btn secondary" onclick="openPriceDiscountModal()"><svg class="ic"><use href="#i-edit"/></svg> 线下优惠</button>
-              <button class="btn secondary" onclick="openBatchModal('brush')"><svg class="ic"><use href="#i-out"/></svg> 刷单出库</button>
               <div class="dropdown">
                 <button type="button" class="btn secondary dropdown-toggle">更多操作 <svg class="ic"><use href="#i-chev"/></svg></button>
                 <div class="dropdown-menu">
@@ -529,19 +605,41 @@
                   <button id="jstPendingBtn" onclick="goTodo('all')"><svg class="ic"><use href="#i-todo"/></svg> 待办中心</button>
                 </div>
               </div>
+              <button class="btn secondary" onclick="openBatchModal('brush')"><svg class="ic"><use href="#i-out"/></svg> 刷单出库</button>
+              <button class="btn secondary" onclick="openPriceDiscountModal()"><svg class="ic"><use href="#i-edit"/></svg> 线下优惠</button>
+              <button class="btn secondary" onclick="openQuickRecovery()"><svg class="ic"><use href="#i-wallet"/></svg> 货款回收 / 转卖</button>
               <button class="btn" onclick="openDrawer('outboundDrawer')"><svg class="ic"><use href="#i-plus"/></svg> 新增出库</button>
             </div>
-            <div class="toolbar">
-              <input id="outDateFrom" type="date" /><span class="muted">至</span><input id="outDateTo" type="date" />
-              <input id="outSearch" placeholder="搜索单号 / 客户…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="loadOutbounds()" style="min-width:220px;" />
-              <button class="btn secondary" onclick="loadOutbounds()">筛选</button>
+
+            <div class="ob-filterbar">
+              <div class="ob-chips" id="outQuickRange">
+                <button type="button" class="ob-chip active" data-range="all" onclick="outQuickRange('all')">全部</button>
+                <button type="button" class="ob-chip" data-range="today" onclick="outQuickRange('today')">今天</button>
+                <button type="button" class="ob-chip" data-range="yesterday" onclick="outQuickRange('yesterday')">昨天</button>
+                <button type="button" class="ob-chip" data-range="7" onclick="outQuickRange('7')">近 7 天</button>
+                <button type="button" class="ob-chip" data-range="month" onclick="outQuickRange('month')">本月</button>
+              </div>
+              <div class="ob-daterange">
+                <input id="outDateFrom" type="date" aria-label="开始日期" onchange="outSyncQuickChips()" />
+                <span class="ob-range-sep">至</span>
+                <input id="outDateTo" type="date" aria-label="结束日期" onchange="outSyncQuickChips()" />
+              </div>
+              <div class="ob-searchbox">
+                <svg class="ic"><use href="#i-search"/></svg>
+                <input id="outSearch" type="text" placeholder="搜索单号 / 客户 / 商品分类…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="outSearchInput()" />
+                <button type="button" class="ob-search-clear" id="outSearchClear" title="清空搜索" onclick="outClearSearch()" style="display:none;"><svg class="ic"><use href="#i-x"/></svg></button>
+              </div>
+              <button class="btn secondary" onclick="loadOutbounds()"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
             </div>
+
+            <div class="ob-kpis" id="outKpis" style="display:none;"></div>
+
             <div class="batch-bar" id="outBatch" style="display:none;">
               <span class="muted">已选 <b id="outSelCount">0</b> 张</span>
               <button class="btn sm danger" onclick="batchDeleteOutbounds()">批量删除</button>
               <button class="btn sm secondary" onclick="clearBatch('out')">取消</button>
             </div>
-            <div class="table-wrap"><table id="outTable"></table></div>
+            <div class="table-wrap ob-table-wrap"><table id="outTable" class="ob-table"></table></div>
           </div>
 
           <!-- 出库录入抽屉 -->
@@ -814,11 +912,12 @@
                 <div class="lg-hero-ico"><svg class="ic"><use href="#i-receipt"/></svg></div>
                 <div>
                   <h2>管理账中心 <span class="lg-badge lg-b-hq">公司总部 + 全部分仓</span></h2>
-                  <div class="lg-hero-sub">财务与库存彻底解耦 · AI 随手记防重入账 · 双轨月度利润表 · 京东物流 SKU 回冲 · 本地广告日表</div>
+                  <div class="lg-hero-sub">全公司日常记账 · 月度管理利润表 · 快递回冲 · 本地广告</div>
                 </div>
               </div>
               <div class="lg-hero-actions">
-                <button class="btn secondary sm" onclick="lgSwitchTab('profit')"><svg class="ic"><use href="#i-chart"/></svg> 看本月利润</button>
+                <button class="btn secondary sm" id="lgHeroOtherExpBtn" onclick="lgSwitchTab('otherexp')" title="只读查看当前分仓的历史及实时同步其他收支"><svg class="ic"><use href="#i-wallet"/></svg> 其他收支</button>
+                <button class="btn secondary sm" id="lgHeroProfitBtn" onclick="lgSwitchTab('profit')"><svg class="ic"><use href="#i-chart"/></svg> 看本月利润</button>
                 <button class="btn sm" onclick="lgOpenEntryModal()"><svg class="ic"><use href="#i-plus"/></svg> 手工记一笔</button>
               </div>
             </div>
@@ -826,7 +925,7 @@
               <button class="lg-tab active" data-tab="ai" onclick="lgSwitchTab('ai')"><svg class="ic"><use href="#i-ai"/></svg> AI 随手记</button>
               <button class="lg-tab" data-tab="profit" onclick="lgSwitchTab('profit')"><svg class="ic"><use href="#i-chart"/></svg> 月度管理利润表</button>
               <button class="lg-tab" data-tab="entries" onclick="lgSwitchTab('entries')"><svg class="ic"><use href="#i-list"/></svg> 公司台账明细</button>
-              <button class="lg-tab" data-tab="reconcile" onclick="lgSwitchTab('reconcile')"><svg class="ic"><use href="#i-truck"/></svg> 快递回冲 &amp; 盘点结转</button>
+              <button class="lg-tab" data-tab="reconcile" onclick="lgSwitchTab('reconcile')"><svg class="ic"><use href="#i-truck"/></svg> 快递账单回冲</button>
               <button class="lg-tab" data-tab="ads" onclick="lgSwitchTab('ads')"><svg class="ic"><use href="#i-activity"/></svg> 本地广告</button>
             </div>
           </div>
@@ -840,7 +939,7 @@
                   <span class="lg-badge lg-b-ok">自动拦截重复扣减 · 残次品免填重量</span>
                 </div>
                 <div class="lg-examples">
-                  <button class="lg-ex-btn" onclick="lgFillExample('给菜农转了3万采货货款，顺便付了蔬菜仓纸箱包材款4800元')">采货/包材实付</button>
+                  <button class="lg-ex-btn" onclick="lgFillExample('蔬菜仓买了500公斤土豆花了1400元，顺便付了1000个10号纸箱350元')">采货带数量/单价（同步成本）</button>
                   <button class="lg-ex-btn" onclick="lgFillExample('今天卖了残次土豆收了1000元')">残次品变现</button>
                   <button class="lg-ex-btn" onclick="lgFillExample('今天付了仓库房租14150元，含6个月房租+1个月押金+水电费150')">房租+押金+水电拆单</button>
                   <button class="lg-ex-btn" onclick="lgFillExample('发了蔬菜仓11月打包工资8000元')">实发工资/人工</button>
@@ -875,7 +974,7 @@
                     <span class="hint">决定如何进利润表</span>
                   </div>
                   <div class="lg-guide-list">
-                    <div class="lg-guide-row"><span class="lg-badge lg-b-goods">货款/包材/代发实付</span><span>采货/代发/纸箱包材实付，<strong>解耦库存直接计入成本</strong></span></div>
+                    <div class="lg-guide-row"><span class="lg-badge lg-b-goods">货款/包材/代发实付</span><span>采货/代发/包材实付直计成本；<strong>顺带填数量或单价可自动同步商品成本</strong></span></div>
                     <div class="lg-guide-row"><span class="lg-badge lg-b-period">当期期间费用</span><span>水电/办公/税费/零星杂费，直接计入当月费用</span></div>
                     <div class="lg-guide-row"><span class="lg-badge lg-b-amort">跨期待摊费用</span><span>多月房租/软件年费，系统按起止月自动均摊</span></div>
                     <div class="lg-guide-row"><span class="lg-badge lg-b-asset">押金/预付/划转</span><span>广告充值、房租押金等资产项，<strong>不扣减利润</strong></span></div>
@@ -908,10 +1007,10 @@
                 <button class="btn sm secondary" onclick="lgQuickMonth('lgProfitMonth', 0, lgLoadProfitStatement)">本月</button>
                 <button class="btn sm secondary" onclick="lgQuickMonth('lgProfitMonth', -1, lgLoadProfitStatement)">上月</button>
                 <div class="lg-bar-grow"></div>
-                <div class="lg-mode-seg" id="lgProfitModeSeg" role="tablist">
-                  <button type="button" class="lg-mode-btn active" data-mode="decoupled" onclick="lgSetProfitMode('decoupled')">解耦财务口径（推荐）</button>
-                  <button type="button" class="lg-mode-btn" data-mode="reconciled" onclick="lgSetProfitMode('reconciled')">旧版库存对冲口径</button>
-                </div>
+                <select id="lgProfitModeSel" class="lg-mode-sel" onchange="lgSetProfitMode(this.value)" title="利润表核算口径">
+                  <option value="decoupled" selected>财务实付口径（默认）</option>
+                  <option value="reconciled">旧版库存对冲口径</option>
+                </select>
                 <button class="btn sm" onclick="lgLoadProfitStatement()"><svg class="ic"><use href="#i-refresh"/></svg> 刷新核算</button>
               </div>
               <div class="lg-pills" id="lgProfitWhPills"></div>
@@ -931,17 +1030,90 @@
                 </div>
                 <button class="btn sm secondary" id="lgEntryAllMonthBtn" onclick="lgToggleAllMonths()">全部月份</button>
                 <select id="lgEntryScope" onchange="lgLoadEntries()"></select>
+                <select id="lgEntrySource" onchange="lgLoadEntries()" title="按记录来源筛选">
+                  <option value="">全部来源</option>
+                  <option value="manual_ai">AI / 手工 / 微信记账</option>
+                  <option value="auto_sync">业务单据同步</option>
+                  <option value="migrated">历史迁移</option>
+                </select>
                 <select id="lgEntryNature" style="display:none;" onchange="lgLoadEntries()"></select>
-                <input id="lgEntryKw" type="text" placeholder="搜索类目 / 备注 / 关联商品 / 往来方…" oninput="lgDebouncedEntries()" style="min-width:220px;flex:1;max-width:320px;" />
-                <div class="lg-bar-grow"></div>
-                <button class="btn sm secondary" onclick="lgMigrateLegacy(true)"><svg class="ic"><use href="#i-refresh"/></svg> 预览/迁移旧收支</button>
-                <button class="btn sm" onclick="lgOpenEntryModal()"><svg class="ic"><use href="#i-plus"/></svg> 新增一笔</button>
+                <input id="lgEntryKw" type="text" placeholder="搜索类目 / 备注 / 关联商品 / 往来方…" oninput="lgDebouncedEntries()" style="min-width:220px;flex:1;max-width:340px;" />
               </div>
               <div class="lg-pills" id="lgEntryNaturePills"></div>
             </div>
             <div id="lgEntryKpis"></div>
             <div class="card" style="padding:14px 16px;">
               <div id="lgEntryTable"></div>
+            </div>
+          </div>
+
+          <!-- 辅助只读视图：其他收支（由右上角「其他收支」按钮进入） -->
+          <div class="lg-panel" data-panel="otherexp" style="display:none;">
+            <div class="page-subbar" style="margin-top:0;">
+              <div class="seg" id="oeScopeSeg">
+                <button class="seg-item active" data-scope="expense" onclick="oeScope(this)">其他支出</button>
+                <button class="seg-item" data-scope="income" onclick="oeScope(this)">其他收入</button>
+                <button class="seg-item" data-scope="product_fee" onclick="oeScope(this)">商品运卸费</button>
+              </div>
+              <div class="seg" id="oeViewSeg">
+                <button class="seg-item active" data-panel="oe-panel-list" onclick="switchOeViewTab(this)">收支明细</button>
+                <button class="seg-item" data-panel="oe-panel-stats" onclick="switchOeViewTab(this)">趋势统计</button>
+              </div>
+              <span class="hint" id="oeScopeHint" style="display:none;"></span>
+              <div class="grow"></div>
+              <span class="lg-badge lg-b-muted" id="oeWhReadonlyBadge">只读 · 当前分仓</span>
+            </div>
+
+            <div class="stat-grid" id="oeStats"></div>
+
+            <div class="card filter-card">
+              <div class="toolbar" style="margin-bottom:0;">
+                <input id="oeDateFrom" type="date" /><span class="muted">至</span><input id="oeDateTo" type="date" />
+                <button class="btn sm" onclick="loadOtherExpensePage()">查询</button>
+                <button class="btn sm ghost" onclick="oeQuick('today')">今天</button>
+                <button class="btn sm ghost" onclick="oeQuick('week')">近7天</button>
+                <button class="btn sm ghost" onclick="oeQuick('month')">本月</button>
+                <button class="btn sm ghost" onclick="oeQuick('lastmonth')">上月</button>
+                <button class="btn sm ghost" onclick="oeQuick('all')">全部</button>
+                <div class="grow"></div>
+                <span class="hint" id="oeStatsHint"></span>
+              </div>
+            </div>
+
+            <div id="oe-panel-list">
+              <div class="card">
+                <div class="card-head">
+                  <h3><span id="oeListTitle">收支明细</span> <span class="hint" id="oeListHint"></span></h3>
+                  <div class="grow"></div>
+                  <span class="muted" id="oeListSum"></span>
+                  <button class="btn sm ghost" onclick="loadOtherExpensePage()" title="刷新"><svg class="ic"><use href="#i-refresh"/></svg></button>
+                </div>
+                <div class="toolbar">
+                  <select id="oeFilterCat" onchange="oeRenderList()"><option value="">全部类型</option></select>
+                  <input id="oeSearch" placeholder="搜索类型 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="oeRenderList()" style="min-width:220px;" />
+                </div>
+                <div class="table-wrap"><table id="oeTable"></table></div>
+              </div>
+            </div>
+
+            <div id="oe-panel-stats" style="display:none;">
+              <div class="card">
+                <div class="card-head">
+                  <h3>收支统计</h3>
+                  <div class="grow"></div>
+                  <div class="seg" id="oeSeg" style="margin-bottom:0;">
+                    <button class="seg-item active" data-panel="oe-day" onclick="oeSwitchSeg(this)">按日</button>
+                    <button class="seg-item" data-panel="oe-month" onclick="oeSwitchSeg(this)">按月</button>
+                    <button class="seg-item" data-panel="oe-cat" onclick="oeSwitchSeg(this)">按类型</button>
+                  </div>
+                </div>
+                <div id="oe-day">
+                  <div id="oeChart"></div>
+                  <div class="table-wrap"><table id="oeDayTable"></table></div>
+                </div>
+                <div id="oe-month" style="display:none;"><div class="table-wrap"><table id="oeMonthTable"></table></div></div>
+                <div id="oe-cat" style="display:none;"><div class="table-wrap"><table id="oeCatTable"></table></div></div>
+              </div>
             </div>
           </div>
 
@@ -977,13 +1149,13 @@
               <div id="lgExpBox"></div>
             </div>
 
-            <div class="card">
-              <div class="card-head">
-                <div>
-                  <h3><svg class="ic"><use href="#i-sliders"/></svg> 月度盘点损益一键结转 <span class="lg-badge lg-b-muted" style="margin-left:6px;">可选 · 仅旧版库存口径使用</span></h3>
-                  <div class="hint" style="margin-top:2px;">财务解耦模式下不再强制要求盘点结转；可作为仓库日常损耗体检工具按需使用（仅结转「真实损耗/报废」与「鲜货日清盘亏」）</div>
-                </div>
-                <div style="display:flex;align-items:center;gap:8px;">
+            <details class="card lg-collapse-card" id="lgLossDetails" ontoggle="if(this.open) lgLoadStockLossPreview()">
+              <summary class="lg-collapse-sum">
+                <span><svg class="ic" style="vertical-align:-2px;margin-right:5px;"><use href="#i-sliders"/></svg>高级 / 旧口径兼容：月度盘点损益结转</span>
+                <span class="hint">解耦财务模式无需操作 · 按需展开做仓库损耗体检</span>
+              </summary>
+              <div style="margin-top:12px;">
+                <div class="lg-bar" style="margin-bottom:10px;">
                   <div class="lg-mstep">
                     <button type="button" title="上个月" onclick="lgStepMonth('lgLossMonth', -1, lgLoadStockLossPreview)">◀</button>
                     <input id="lgLossMonth" type="month" onchange="lgLoadStockLossPreview()" />
@@ -991,9 +1163,9 @@
                   </div>
                   <button class="btn sm secondary" onclick="lgLoadStockLossPreview()"><svg class="ic"><use href="#i-refresh"/></svg> 刷新预览</button>
                 </div>
+                <div id="lgLossBox"><div class="hint">展开后加载盘点损益预览…</div></div>
               </div>
-              <div id="lgLossBox"></div>
-            </div>
+            </details>
           </div>
 
           <!-- Tab 5: 本地广告 -->
@@ -1406,127 +1578,7 @@
           </div>
         </section>
 
-        <!-- ==================== 其他收支（列表/统计双 Tab + 抽屉登记） ==================== -->
-        <section id="page-otherexp" class="page">
-          <div class="page-subbar">
-            <div class="seg" id="oeScopeSeg">
-              <button class="seg-item active" data-scope="expense" onclick="oeScope(this)">其他支出</button>
-              <button class="seg-item" data-scope="income" onclick="oeScope(this)">其他收入</button>
-              <button class="seg-item" data-scope="product_fee" onclick="oeScope(this)">商品运卸费</button>
-            </div>
-            <div class="seg" id="oeViewSeg">
-              <button class="seg-item active" data-panel="oe-panel-list" onclick="switchOeViewTab(this)">收支明细</button>
-              <button class="seg-item" data-panel="oe-panel-stats" onclick="switchOeViewTab(this)">趋势统计</button>
-            </div>
-            <span class="hint" id="oeScopeHint" style="display:none;"></span>
-            <div class="grow"></div>
-            <button class="btn" id="oeAddBtn" onclick="oeResetForm();openDrawer('oeDrawer')"><svg class="ic"><use href="#i-plus"/></svg> 记一笔</button>
-          </div>
-
-          <div class="stat-grid" id="oeStats"></div>
-
-          <div class="card filter-card">
-            <div class="toolbar" style="margin-bottom:0;">
-              <input id="oeDateFrom" type="date" /><span class="muted">至</span><input id="oeDateTo" type="date" />
-              <button class="btn sm" onclick="loadOtherExpensePage()">查询</button>
-              <button class="btn sm ghost" onclick="oeQuick('today')">今天</button>
-              <button class="btn sm ghost" onclick="oeQuick('week')">近7天</button>
-              <button class="btn sm ghost" onclick="oeQuick('month')">本月</button>
-              <button class="btn sm ghost" onclick="oeQuick('lastmonth')">上月</button>
-              <button class="btn sm ghost" onclick="oeQuick('all')">全部</button>
-              <div class="grow"></div>
-              <span class="hint" id="oeStatsHint"></span>
-            </div>
-          </div>
-
-          <div id="oe-panel-list">
-            <div class="card">
-              <div class="card-head">
-                <h3><span id="oeListTitle">收支明细</span> <span class="hint" id="oeListHint"></span></h3>
-                <div class="grow"></div>
-                <span class="muted" id="oeListSum"></span>
-                <button class="btn sm ghost" onclick="loadOtherExpensePage()" title="刷新"><svg class="ic"><use href="#i-refresh"/></svg></button>
-              </div>
-              <div class="toolbar">
-                <select id="oeFilterCat" onchange="oeRenderList()"><option value="">全部类型</option></select>
-                <input id="oeSearch" placeholder="搜索类型 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="oeRenderList()" style="min-width:220px;" />
-              </div>
-              <div class="table-wrap"><table id="oeTable"></table></div>
-            </div>
-          </div>
-
-          <div id="oe-panel-stats" style="display:none;">
-            <div class="card">
-              <div class="card-head">
-                <h3>收支统计</h3>
-                <div class="grow"></div>
-                <div class="seg" id="oeSeg" style="margin-bottom:0;">
-                  <button class="seg-item active" data-panel="oe-day" onclick="oeSwitchSeg(this)">按日</button>
-                  <button class="seg-item" data-panel="oe-month" onclick="oeSwitchSeg(this)">按月</button>
-                  <button class="seg-item" data-panel="oe-cat" onclick="oeSwitchSeg(this)">按类型</button>
-                </div>
-              </div>
-              <div id="oe-day">
-                <div id="oeChart"></div>
-                <div class="table-wrap"><table id="oeDayTable"></table></div>
-              </div>
-              <div id="oe-month" style="display:none;"><div class="table-wrap"><table id="oeMonthTable"></table></div></div>
-              <div id="oe-cat" style="display:none;"><div class="table-wrap"><table id="oeCatTable"></table></div></div>
-            </div>
-          </div>
-
-          <!-- 其他收支登记抽屉 -->
-          <div class="drawer-overlay" id="oeDrawer">
-            <div class="drawer-panel">
-              <div class="drawer-head">
-                <h3>
-                  <svg class="ic"><use href="#i-wallet"/></svg> <span id="oeFormTitle">登记其他支出</span>
-                  <button type="button" class="help-btn" data-help="仓库/经营零散支出与收入，保存后计入财务报表「期间费用」（收入冲减），无需在手动记账重复登记。">?</button>
-                </h3>
-                <button type="button" class="icon-btn" onclick="closeDrawer('oeDrawer')"><svg class="ic"><use href="#i-x"/></svg></button>
-              </div>
-              <div class="drawer-body">
-                <div class="form-grid single-col">
-                  <div class="field">
-                    <label>费用类型 *</label>
-                    <input id="oeCategory" list="oeCategoryList" placeholder="如：网线费 / 安装费 / 样品费" onkeydown="if(event.key==='Enter')oeSubmit()" />
-                    <datalist id="oeCategoryList"></datalist>
-                  </div>
-                  <div class="grid-2">
-                    <div class="field"><label>金额（元）*</label><input id="oeAmount" type="number" min="0" step="any" placeholder="0.00" onkeydown="if(event.key==='Enter')oeSubmit()" oninput="oeSyncTotal()" /></div>
-                    <div class="field" id="oeFeeField"><label>手续费（元）</label><input id="oeFee" type="number" min="0" step="any" placeholder="0.00" onkeydown="if(event.key==='Enter')oeSubmit()" oninput="oeSyncTotal()" /></div>
-                  </div>
-                  <div class="field-hint" id="oeTotalHint" style="margin-top:-8px;"></div>
-                  <div class="grid-2">
-                    <div class="field"><label>日期 *</label><input id="oeDate" type="date" /></div>
-                    <div class="field"><label>操作员</label><input id="oeOperator" readonly /></div>
-                  </div>
-                  <div class="field" id="oePayField">
-                    <label>付款状态</label>
-                    <div class="pay-radios">
-                      <label class="pay-radio on"><input type="radio" name="oePay" value="paid" checked onchange="payRadioSync(this)" /> 已付款</label>
-                      <label class="pay-radio"><input type="radio" name="oePay" value="unpaid" onchange="payRadioSync(this)" /> 待付款</label>
-                    </div>
-                  </div>
-                  <div class="field">
-                    <label>备注与附件</label>
-                    <textarea id="oeRemark" rows="2" placeholder="可选，如收款方 / 用途（支持 Ctrl+V 粘贴图片）" onpaste="pasteRemarkFiles('oeRemark', event)"></textarea>
-                    <div class="attach-bar">
-                      <button type="button" class="btn sm secondary" onclick="$('oeRemarkFile').click()"><svg class="ic"><use href="#i-paperclip"/></svg> 添加附件</button>
-                      <input type="file" id="oeRemarkFile" multiple style="display:none;" onchange="uploadRemarkFiles('oeRemark', this)" />
-                    </div>
-                    <div class="attach-list" id="oeRemarkFiles"></div>
-                  </div>
-                </div>
-                <div id="oeAlert" class="alert" style="display:none;"></div>
-              </div>
-              <div class="drawer-foot">
-                <button class="btn secondary" onclick="oeResetForm()">清空</button>
-                <button class="btn green" id="oeSaveBtn" onclick="oeSubmit()">✓ 保存开支</button>
-              </div>
-            </div>
-          </div>
-        </section>
+        <!-- 原独立「其他收支」页已并入「管理账中心 → 其他收支(只读)」页签，goPage('otherexp') 自动跳转 -->
 
         <!-- ==================== 待付款账单 ==================== -->
         <section id="page-payables" class="page">
@@ -2225,6 +2277,7 @@
               <input id="finSearch" placeholder="筛选商品（不影响已填数量）…" oninput="renderFreshInbound()" style="flex:1;min-width:200px;" />
               <button class="btn sm secondary" onclick="finClearAllQty()">清空数量</button>
               <input id="finRemark" placeholder="共用备注（可选）" style="width:220px;" />
+              <label class="lg-sync-chk" title="已付款入库单自动同步记入管理账（货款/包材实付）"><input id="finSyncLedger" type="checkbox" checked /><span>同步管理账</span></label>
               <button class="btn green" id="finSubmitBtn" onclick="submitFreshInbound()"><svg class="ic"><use href="#i-check"/></svg> 全部入库</button>
             </div>
             <div class="fresh-summary" id="finSummary" style="display:none;"></div>
@@ -2294,5 +2347,6 @@
   <script src="js/08-integrations.js"></script>
   <script src="js/09-wechat-todos.js"></script>
   <script src="js/10-ledger-center.js"></script>
+  <script src="js/11-task-queue.js"></script>
 </body>
 </html>

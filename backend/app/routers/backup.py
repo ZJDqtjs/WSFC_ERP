@@ -13,6 +13,7 @@ json_backup_YYYYMMDD_HHMMSS.tar.gz 并走同一条远程推送通道。打包前
 import hashlib
 import json
 import os
+import queue
 import re
 import time
 import sqlite3
@@ -231,12 +232,40 @@ def _do_push_all(paths: list[Path]) -> None:
         _save_remote_status(ok=last_ok, message=last_msg, file=paths[-1].name)
 
 
+# 远程推送单线程串行队列：一次自动备份会产生 4~5 个文件（wh01 备份 250MB、erp 114MB…）。
+# 旧实现每个文件起一个线程同时上传，慢链路 / 对端异常时几个上百 MB 的上传会互相挤占，
+# 每个都要拖 40 分钟~3.7 小时才超时（实测 2026-12-21 凌晨每轮推送卡了 3 小时多），线程也会一直挂着。
+# 改为全部入队、由唯一的后台线程按顺序逐个推——对端或带宽有问题时最多只占一条连接。
+_REMOTE_QUEUE: "queue.Queue[Path]" = queue.Queue()
+_REMOTE_WORKER_LOCK = threading.Lock()
+_REMOTE_WORKER_STARTED = False
+
+
+def _remote_push_worker() -> None:
+    while True:
+        path = _REMOTE_QUEUE.get()
+        try:
+            _do_push_all([path])
+        except Exception as e:  # noqa: BLE001 - 单个文件异常不能把整个推送线程带走
+            print(f"[远程备份] {getattr(path, 'name', path)} 推送异常：{e}")
+        finally:
+            _REMOTE_QUEUE.task_done()
+
+
 def _maybe_push_remote(path: Path) -> None:
-    """在自动备份生成文件后异步推送（守护线程，不阻塞备份/请求）。"""
+    """在自动备份生成文件后入队，由唯一的后台线程逐个推送（不阻塞备份/请求）。"""
+    global _REMOTE_WORKER_STARTED
     cfg = load_config()
     if not cfg.get("remote_enabled") or not cfg.get("remote_url"):
         return
-    threading.Thread(target=_do_push_all, args=([path],), daemon=True).start()
+    # 同一文件已在队列里就不重复入队（正常情况下不会发生，防御性去重）
+    if any(getattr(p, "name", "") == path.name for p in list(_REMOTE_QUEUE.queue)):
+        return
+    with _REMOTE_WORKER_LOCK:
+        if not _REMOTE_WORKER_STARTED:
+            threading.Thread(target=_remote_push_worker, name="remote-backup-push", daemon=True).start()
+            _REMOTE_WORKER_STARTED = True
+    _REMOTE_QUEUE.put(path)
 
 
 # ============ backend/json 目录整体备份（含不在 .db 里的业务配置） ============
