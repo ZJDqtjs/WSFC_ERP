@@ -1753,21 +1753,35 @@ function openFinanceModal() {
     </div>`);
 }
 async function submitFinance() {
-  try {
-    const payStatus = payOf("finPay");
-    await api("/api/finance", "POST", {
-      type: $("fType").value, category: $("fCategory").value,
-      amount: +$("fAmount").value, date: $("fDate").value,
-      operator: $("fOperator").value, remark: $("fRemark").value,
-      pay_status: payStatus,
-    });
-    closeModal(); toast(payStatus === "unpaid" ? "已记入待付款账单" : "记账成功"); loadReport();
-  } catch (e) { toast("失败：" + e.message); }
+  return ActionGuard.run("submitFinance", async () => {
+    try {
+      const payStatus = payOf("finPay");
+      const body = {
+        type: $("fType").value, category: $("fCategory").value,
+        amount: +$("fAmount").value, date: $("fDate").value,
+        operator: $("fOperator").value, remark: $("fRemark").value,
+        pay_status: payStatus,
+      };
+      const r = await TaskQueue.enqueueApiCall({
+        title: `手动记账：${body.category || body.type}`,
+        summary: `${fmtMoney(body.amount)} · ${body.date}`,
+        method: "POST",
+        path: "/api/finance",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey("finance", body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      closeModal();
+      toast(r.message || (payStatus === "unpaid" ? "已加入队列记入待付款账单" : "已加入队列记账"), 3600);
+    } catch (e) { toast("失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 async function deleteFinance(id) {
   if (!(await uiConfirm("确认删除该手动财务记录？"))) return;
-  try { await api("/api/finance/" + id, "DELETE"); toast("已删除"); loadReport(); }
-  catch (e) { toast("失败：" + e.message); }
+  return ActionGuard.run(`delFin:${id}`, async () => {
+    try { await api("/api/finance/" + id, "DELETE"); toast("已删除"); loadReport(); }
+    catch (e) { toast("失败：" + e.message); }
+  });
 }
 
 /* =============== 其他收支（仓库零散支出/收入：网线费 / 安装费 / 供应商补偿 …） ===============
@@ -2189,29 +2203,40 @@ async function oeSubmit() {
   const total = Math.round((amount + fee) * 100) / 100;
   const body = { category, amount: total, fee, date, remark: remarkValue("oeRemark"), pay_status: payStatus, kind: OE_SCOPE };
   const editing = !!OE_EDIT_ID;
-  try {
-    if (editing) await api("/api/other-expenses/" + OE_EDIT_ID, "PUT", body);
-    else await api("/api/other-expenses", "POST", body);
-    // 若该日期不在当前统计区间内，自动把区间扩到能看见它（避免"保存了却看不到"）
-    if ($("oeDateFrom").value && date < $("oeDateFrom").value) $("oeDateFrom").value = date;
-    if ($("oeDateTo").value && date > $("oeDateTo").value) $("oeDateTo").value = date;
-    const tail = (!income && payStatus === "unpaid") ? "（待付款，已进待付款账单）" : "";
-    toast((editing ? "已保存修改" : `已登记${income ? "收入" : "开支"} ${category} ${fmtMoney(total)}${fee ? `（含手续费 ${fmtMoney(fee)}）` : ""}`) + tail);
-    oeResetForm();
-    if (typeof closeDrawer === "function") closeDrawer("oeDrawer");
-    await loadOtherExpensePage();
-  } catch (e) { oeAlertMsg("保存失败：" + e.message); }
+  return ActionGuard.run(`oeSubmit:${OE_EDIT_ID || 0}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `${editing ? "修改" : "登记"}${income ? "其他收入" : "其他支出"}：${category}`,
+        summary: `${fmtMoney(total)} · ${date}`,
+        method: editing ? "PUT" : "POST",
+        path: editing ? `/api/other-expenses/${OE_EDIT_ID}` : "/api/other-expenses",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey(`oe:${editing ? OE_EDIT_ID : "new"}`, body),
+        allow_recent_done_dedupe_sec: 5,
+        onDone: () => {
+          if ($("oeDateFrom").value && date < $("oeDateFrom").value) $("oeDateFrom").value = date;
+          if ($("oeDateTo").value && date > $("oeDateTo").value) $("oeDateTo").value = date;
+          loadOtherExpensePage();
+        },
+      });
+      oeResetForm();
+      if (typeof closeDrawer === "function") closeDrawer("oeDrawer");
+      toast(r.message || "已加入队列处理，可先关闭窗口", 3600);
+    } catch (e) { oeAlertMsg("保存失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 
 async function oeDelete(id) {
   const r = OE_ROWS.find((x) => x.id === id);
   if (!(await uiConfirm(r ? `确认删除 ${r.date}「${r.category}」${fmtMoney(r.amount)}？` : "确认删除该开支记录？"))) return;
-  try {
-    await api("/api/other-expenses/" + id, "DELETE");
-    if (OE_EDIT_ID === id) oeResetForm();
-    toast("已删除");
-    await loadOtherExpensePage();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`oeDel:${id}`, async () => {
+    try {
+      await api("/api/other-expenses/" + id, "DELETE");
+      if (OE_EDIT_ID === id) oeResetForm();
+      toast("已删除");
+      await loadOtherExpensePage();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 
 /* =============== 待付款账单（各处勾了「待付款」的单据汇总） =============== */
@@ -2478,17 +2503,24 @@ async function payBill(kind, id, paid) {
 }
 
 async function submitPayDoc({ kind, id, paid, fee, date, sync_to_ledger = true }) {
-  const isDs = kind === "dropship" || kind === "dropship_item";
-  try {
-    const r = await api("/api/payables/pay", "POST", { kind, id, paid, fee, date, sync_to_ledger });
-    const syncTail = r && r.ledger_synced ? (paid ? "（已同步管理账）" : "（已同步撤回管理账）") : "";
-    const tail = r && r.fee ? `；手续费 ${fmtMoney(r.fee)} 已入账` : "";
-    toast((paid
-      ? (isDs ? "已标记代发成本已支付" : "已标记已支付")
-      : (isDs ? "已撤销代发付款标记" : "已撤销付款标记")) + syncTail + tail);
-    await loadPayablesPage();
-    if (DS_LOADED) loadDropshipBills();   // 代发页签同源，跟着刷新
-  } catch (e) { toast("操作失败：" + e.message); }
+  return ActionGuard.run(`payDoc:${kind}:${id}:${paid ? 1 : 0}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `${paid ? "确认支付" : "撤销付款"}：${kind} #${id}`,
+        summary: fee ? `含手续费 ${fmtMoney(fee)}` : (date || today()),
+        method: "POST",
+        path: "/api/payables/pay",
+        body: { kind, id, paid, fee, date, sync_to_ledger },
+        dedupe_key: `pay_doc:${kind}:${id}:${paid ? 1 : 0}`,
+        allow_recent_done_dedupe_sec: 5,
+        onDone: () => {
+          loadPayablesPage();
+          if (DS_LOADED) loadDropshipBills();
+        },
+      });
+      toast(r.message || "已加入付款队列处理", 3600);
+    } catch (e) { toast("操作失败：" + e.message); }
+  });
 }
 
 /* ---------- 列表的批量勾选（待付款账单 / 鲜货入库共用） ---------- */
@@ -2544,23 +2576,29 @@ async function submitPayBatch(picked, paid, fee, date, syncLedger = true) {
     if (!byKind.has(p.kind)) byKind.set(p.kind, []);
     byKind.get(p.kind).push(p.id);
   });
-  let updated = 0, missing = 0, feeTotal = 0, feeLeft = fee, syncedAny = false;
-  try {
-    for (const [kind, ids] of byKind) {
-      // 手续费只随第一组提交一次（后端每收到一次就记一笔，避免按来源重复记）
-      const r = await api("/api/payables/pay-batch", "POST", { kind, ids, paid, fee: feeLeft, date, sync_to_ledger: syncLedger });
-      feeLeft = 0;
-      updated += r.updated || 0;
-      missing += r.missing || 0;
-      feeTotal += r.fee || 0;
-      if (r.ledger_synced) syncedAny = true;
-    }
-    toast(`已处理 ${updated} 笔${missing ? `，${missing} 笔已不存在` : ""}`
-      + (syncedAny ? (paid ? "（已同步管理账）" : "（已同步撤回管理账）") : "")
-      + (feeTotal ? `；手续费 ${fmtMoney(feeTotal)} 已入账` : ""));
-    await loadPayablesPage();
-    if (DS_LOADED) loadDropshipBills();
-  } catch (e) { toast("批量操作失败：" + e.message); }
+  return ActionGuard.run(`payBatch:${paid ? 1 : 0}`, async () => {
+    let feeLeft = fee, enqN = 0;
+    try {
+      for (const [kind, ids] of byKind) {
+        await TaskQueue.enqueueApiCall({
+          title: `${paid ? "批量支付" : "批量撤销"} ${kind}（${ids.length} 笔）`,
+          summary: feeLeft ? `含手续费 ${fmtMoney(feeLeft)}` : (date || today()),
+          method: "POST",
+          path: "/api/payables/pay-batch",
+          body: { kind, ids, paid, fee: feeLeft, date, sync_to_ledger: syncLedger },
+          dedupe_key: TaskQueue.contentDedupeKey(`pay_batch:${kind}:${paid ? 1 : 0}`, ids),
+          allow_recent_done_dedupe_sec: 5,
+          onDone: () => {
+            loadPayablesPage();
+            if (DS_LOADED) loadDropshipBills();
+          },
+        });
+        feeLeft = 0;
+        enqN++;
+      }
+      toast(`已加入队列处理 ${enqN} 组批量付款任务，完成后自动刷新`, 3800);
+    } catch (e) { toast("批量操作失败：" + e.message); }
+  });
 }
 
 /* ---------- 待付款账单：代发页签 ----------
@@ -2894,14 +2932,18 @@ async function rcOpenJob(id) {
 }
 
 async function rcRerun(id) {
-  try { await api(`/api/reconcile/dropship/jobs/${id}/rerun`, "POST"); toast("已重新提交，按最新系统数据核对"); RC_DATA = null; await rcRefreshList(); }
-  catch (e) { toast(e.message); }
+  return ActionGuard.run(`rcRerun:${id}`, async () => {
+    try { await api(`/api/reconcile/dropship/jobs/${id}/rerun`, "POST"); toast("已重新提交，按最新系统数据核对"); RC_DATA = null; await rcRefreshList(); }
+    catch (e) { toast(e.message); }
+  });
 }
 async function rcDelete(id) {
   if (!(await uiConfirm("确认删除这条核对记录？"))) return;
-  try { await api(`/api/reconcile/dropship/jobs/${id}`, "DELETE"); } catch (e) { toast(e.message); return; }
-  if (RC_SEL === id) { RC_SEL = 0; RC_DATA = null; }
-  await rcRefreshList(true);
+  return ActionGuard.run(`rcDel:${id}`, async () => {
+    try { await api(`/api/reconcile/dropship/jobs/${id}`, "DELETE"); } catch (e) { toast(e.message); return; }
+    if (RC_SEL === id) { RC_SEL = 0; RC_DATA = null; }
+    await rcRefreshList(true);
+  });
 }
 function rcOpenFile(id) { window.open(routePath(`/api/reconcile/dropship/jobs/${id}/file`), "_blank"); }
 
@@ -3034,15 +3076,24 @@ function dsPickedBillIds() {
 
 /** 代发成本付款提交（账单行可能跨多张出库单）：默认同步记入中央管理账（代发结款 + 手续费） */
 async function submitDropshipPay(ids, paid, fee, date, syncLedger = true, okText = "") {
-  try {
-    const r = await api("/api/payables/pay-batch", "POST",
-      { kind: "dropship_item", ids, paid, fee, date, sync_to_ledger: syncLedger });
-    const syncTail = r && r.ledger_synced ? (paid ? "（已同步管理账）" : "（已同步撤回管理账）") : "";
-    const tail = r && r.fee ? `；手续费 ${fmtMoney(r.fee)} 已入账` : "";
-    toast((paid ? (okText || "已标记代发成本已支付") : "已撤销") + syncTail + tail);
-    await loadDropshipBills();
-    await loadPayablesPage();
-  } catch (e) { toast("操作失败：" + e.message); }
+  return ActionGuard.run(`dsPay:${paid ? 1 : 0}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `${paid ? "代发成本支付" : "撤销代发付款"}（${(ids || []).length} 笔）`,
+        summary: fee ? `含手续费 ${fmtMoney(fee)}` : (date || today()),
+        method: "POST",
+        path: "/api/payables/pay-batch",
+        body: { kind: "dropship_item", ids, paid, fee, date, sync_to_ledger: syncLedger },
+        dedupe_key: TaskQueue.contentDedupeKey(`ds_pay:${paid ? 1 : 0}`, ids),
+        allow_recent_done_dedupe_sec: 5,
+        onDone: () => {
+          loadDropshipBills();
+          loadPayablesPage();
+        },
+      });
+      toast(r.message || "已加入代发付款队列处理", 3800);
+    } catch (e) { toast("操作失败：" + e.message); }
+  });
 }
 
 /** 标记某款商品规格（可能跨多张出库单）的代发成本已付/撤销：已支付弹窗可填转账手续费 */

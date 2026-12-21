@@ -993,69 +993,80 @@ async function submitQuickRecovery() {
 
   const baseRmk = remarkValue("qrRemark");
   const finalRmk = [extraNote, baseRmk].filter(Boolean).join(" ");
-  const btn = $("qrSubmitBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
-  try {
-    const r = await api("/api/outbounds/quick-recovery", "POST", {
-      date, product_id: p.id, unit,
-      in_quantity: inQty,
-      in_price: QR_MODE === "buy_sell" ? qrNum("qrInPrice") : 0,
-      in_freight: QR_MODE === "buy_sell" ? qrNum("qrInFreight") : 0,
-      in_handling: QR_MODE === "buy_sell" ? qrNum("qrInHandling") : 0,
-      in_adjust: QR_MODE === "buy_sell" ? qrNum("qrInAdjust") : 0,
-      out_quantity: outQty, out_price: qrNum("qrOutPrice"),
-      out_freight: qrNum("qrOutFreight"), out_handling: qrNum("qrOutHandling"), out_fee: qrNum("qrOutFee"),
-      out_adjust: qrNum("qrOutAdjust"),
-      customer: ($("qrCustomer").value || "").trim(),
-      remark: finalRmk,
-      cost_mode: costMode,
-      cost_unit_price: costUnitPrice,
-      sync_to_ledger: $("qrSyncLedger") ? !!$("qrSyncLedger").checked : true,
-    });
-    closeModal();
-    clearRemarkField("qrRemark");
-    const warns = (r.warnings || []).length ? `\n⚠ ${r.warnings.join("；")}` : "";
-    const inTip = r.inbound_code ? `入库 ${r.inbound_code} / ` : "";
-    const syncTip = r.ledger_synced ? "（已同步管理账）" : "";
-    toast(`已入账：${inTip}出库 ${r.outbound_code}，净利 ${fmtMoney(r.net_profit)}${syncTip}${warns}`, 4200);
-    loadOutbounds(); loadInbounds(); loadStock();
-  } catch (e) {
-    toast("货款回收失败：" + e.message);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "确认回收出库"; }
-  }
+  return ActionGuard.run("submitQuickRecovery", async () => {
+    try {
+      const body = {
+        date, product_id: p.id, unit,
+        in_quantity: inQty,
+        in_price: QR_MODE === "buy_sell" ? qrNum("qrInPrice") : 0,
+        in_freight: QR_MODE === "buy_sell" ? qrNum("qrInFreight") : 0,
+        in_handling: QR_MODE === "buy_sell" ? qrNum("qrInHandling") : 0,
+        in_adjust: QR_MODE === "buy_sell" ? qrNum("qrInAdjust") : 0,
+        out_quantity: outQty, out_price: qrNum("qrOutPrice"),
+        out_freight: qrNum("qrOutFreight"), out_handling: qrNum("qrOutHandling"), out_fee: qrNum("qrOutFee"),
+        out_adjust: qrNum("qrOutAdjust"),
+        customer: ($("qrCustomer").value || "").trim(),
+        remark: finalRmk,
+        cost_mode: costMode,
+        cost_unit_price: costUnitPrice,
+        sync_to_ledger: $("qrSyncLedger") ? !!$("qrSyncLedger").checked : true,
+      };
+      const r = await TaskQueue.enqueueApiCall({
+        title: `货款回收 / 转卖：${p.name}`,
+        summary: `${outQty} ${unit} · 回收 ¥${(outQty * qrNum("qrOutPrice")).toFixed(2)}`,
+        method: "POST",
+        path: "/api/outbounds/quick-recovery",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey("quick_recovery", body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      closeModal();
+      clearRemarkField("qrRemark");
+      toast(r.message || "已加入队列处理，可先关闭窗口", 3800);
+    } catch (e) {
+      toast("货款回收失败：" + e.message);
+    }
+  }, { btn: $("qrSubmitBtn"), loadingText: "入队中…" });
 }
 async function submitOutbound() {
-  const lines = collectSaleLines();
-  if (!lines.length) { toast("请至少添加一行销售商品"); return; }
-  const packLines = collectPackLines();
-  const fee = parseFloat($("outFee").value) || 0;
-  try {
-    const payStatus = payOf("outPay");
-    const adjust = parseFloat($("outAdjust")?.value) || 0;
-    const settleIn = settleIncomeLocal();
-    const r = await api("/api/outbounds", "POST", {
-      customer: $("outCustomer").value, operator: $("outOperator").value,
-      date: $("outDate").value, remark: remarkValue("outRemark"),
-      lines, pack_lines: packLines, pack_fee_total: fee,
-      auto_express: autoExpressOn(),   // 与预览一致：关掉就不再自动加快递费
-      express_fee: OUT_EXPRESS_MANUAL, // 手动改过快递费：按手填金额落库（不填=后端按毛重自动算）
-      express_carrier: outExpressCarrierId(),   // 关联结算里绑定的快递公司（不选=默认快递）
-      pay_status: payStatus, adjust_amount: adjust,
-      settle_cats: settleCats(),       // 实收含哪些关联结算（客户随货款付回来的包材/人工/运费）
-    });
-    const warns = (r.warnings || []).length ? "\n⚠ " + r.warnings.join("；") : "";
-    const settleTip = settleIn ? `（实收含${settleCatsLabel(settleCats())} ${fmtMoney(settleIn)}）` : "";
-    toast("出库成功" + (adjust ? `（调整 ${adjust > 0 ? "+" : "-"}${Math.abs(adjust).toFixed(2)}，已记其他收支）` : "") + settleTip + (payStatus === "unpaid" ? "（待付款，已进待付款账单）" : "") + warns, 3800);
-    $("outSaleBody").innerHTML = ""; outSaleRowId = 0; addSaleRow();
-    clearPreview();
-    $("outCustomer").value = "";
-    clearRemarkField("outRemark");
-    setPay("outPay", "paid");
-    if ($("outAutoExpress")) $("outAutoExpress").checked = true;   // 复位：下一笔仍默认自动计快递费
-    if (typeof closeDrawer === "function") closeDrawer("outboundDrawer");
-    loadOutbounds(); loadStock();
-  } catch (e) { toast("出库失败：" + e.message); }
+  return ActionGuard.run("submitOutbound", async () => {
+    const lines = collectSaleLines();
+    if (!lines.length) { toast("请至少添加一行销售商品"); return; }
+    const packLines = collectPackLines();
+    const fee = parseFloat($("outFee").value) || 0;
+    try {
+      const payStatus = payOf("outPay");
+      const adjust = parseFloat($("outAdjust")?.value) || 0;
+      const settleIn = settleIncomeLocal();
+      const body = {
+        customer: $("outCustomer").value, operator: $("outOperator").value,
+        date: $("outDate").value, remark: remarkValue("outRemark"),
+        lines, pack_lines: packLines, pack_fee_total: fee,
+        auto_express: autoExpressOn(),
+        express_fee: OUT_EXPRESS_MANUAL,
+        express_carrier: outExpressCarrierId(),
+        pay_status: payStatus, adjust_amount: adjust,
+        settle_cats: settleCats(),
+      };
+      const r = await TaskQueue.enqueueApiCall({
+        title: `新增出库单${body.customer ? " · " + body.customer : ""}`,
+        summary: `${lines.length} 行商品${settleIn ? ` · 含代收 ${fmtMoney(settleIn)}` : ""}`,
+        method: "POST",
+        path: "/api/outbounds",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey("outbound", body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      $("outSaleBody").innerHTML = ""; outSaleRowId = 0; addSaleRow();
+      clearPreview();
+      $("outCustomer").value = "";
+      clearRemarkField("outRemark");
+      setPay("outPay", "paid");
+      if ($("outAutoExpress")) $("outAutoExpress").checked = true;
+      if (typeof closeDrawer === "function") closeDrawer("outboundDrawer");
+      toast(r.message || "已加入出库队列，后台处理完成后自动刷新", 3800);
+    } catch (e) { toast("出库失败：" + e.message); }
+  }, { btn: document.querySelector('#outboundDrawer button[onclick="submitOutbound()"]'), loadingText: "入队中…" });
 }
 /* ---------- 出库记录列表：筛选条 / 汇总条 / 表格 ---------- */
 const OUT_RANGE_PRESETS = {
@@ -1352,27 +1363,27 @@ async function submitPriceDiscount() {
   if (!date) { toast("请选择日期"); return; }
   if (amount <= 0) { toast("优惠金额必须大于 0"); return; }
 
-  const btn = $("pdSubmitBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
-  try {
-    const r = await api("/api/outbounds/price-discount", "POST", {
-      product_id: pid,
-      date,
-      discount_amount: amount,
-      qty,
-      per_unit_discount: per,
-      customer,
-      remark,
-    });
-    closeModal();
-    toast(`已登记优惠折让单 ${r.order.code}（冲减收入 -${fmtMoney(amount)}）`);
-    loadOutbounds();
-  } catch (e) {
-    if ($("pdMsg")) $("pdMsg").innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
-    toast("登记失败：" + e.message);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "确认登记优惠"; }
-  }
+  return ActionGuard.run("submitPriceDiscount", async () => {
+    try {
+      const body = {
+        product_id: pid, date, discount_amount: amount, qty, per_unit_discount: per, customer, remark,
+      };
+      const r = await TaskQueue.enqueueApiCall({
+        title: `线下优惠 / 价格折让`,
+        summary: `冲减 -${fmtMoney(amount)}${customer ? " · " + customer : ""}`,
+        method: "POST",
+        path: "/api/outbounds/price-discount",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey("price_discount", body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      closeModal();
+      toast(r.message || "已加入队列登记优惠折让", 3800);
+    } catch (e) {
+      if ($("pdMsg")) $("pdMsg").innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
+      toast("登记失败：" + e.message);
+    }
+  }, { btn: $("pdSubmitBtn"), loadingText: "入队中…" });
 }
 
 /* ---------- 销售退货（红冲）：退回的货按原单结转成本回补库存，收入/成本反向冲减 ---------- */
@@ -1457,16 +1468,23 @@ async function submitReturn(id) {
     if (q > 0) items.push({ line_id: Number(el.dataset.line), quantity: q });
   });
   if (!items.length) { toast("请填写要退货的数量"); return; }
-  try {
-    const r = await api(`/api/outbounds/${id}/return`, "POST",
-      { items, date, remark: ($("rtRemark").value || "").trim() });
-    RT_INFO = null;
-    closeModal();
-    toast(`已退货，生成红冲单 ${r.code}：收入 ${fmtMoney(r.total_amount)}，成本 ${fmtMoney(r.total_cogs)}`
-      + `（库存已按原成本回补）`, 4200);
-    loadOutbounds(); loadStock();
-    if (typeof loadReport === "function") loadReport();
-  } catch (e) { toast("退货失败：" + e.message); }
+  return ActionGuard.run(`outReturn:${id}`, async () => {
+    try {
+      const body = { items, date, remark: ($("rtRemark").value || "").trim() };
+      const r = await TaskQueue.enqueueApiCall({
+        title: `出库单退货红冲 #${id}`,
+        summary: `${items.length} 行商品`,
+        method: "POST",
+        path: `/api/outbounds/${id}/return`,
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey(`out_return:${id}`, body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      RT_INFO = null;
+      closeModal();
+      toast(r.message || "退货红冲已加入队列", 3800);
+    } catch (e) { toast("退货失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 
 function buildOutGroup(recs) {
@@ -1826,16 +1844,17 @@ async function deleteOutGroup() {
   deleteOutGroupKeys([OUT_GROUP[0].import_group]);
 }
 async function deleteOutGroupKeys(groupKeys) {
-  // 通过 batch 接口删除整批
-  try {
-    const all = await api(`/api/outbounds?g=${groupKeys.map(encodeURIComponent).join(",")}`);
-    const want = all.filter((r) => groupKeys.includes(r.import_group)).map((r) => r.id);
-    if (!want.length) { toast("未找到该批次"); return; }
-    if (!(await uiConfirm(`确认删除该批次 ${want.length} 张出库单？将回退库存、成本与财务记录。`))) return;
-    const r = await api("/api/outbounds/batch-delete", "POST", { ids: want });
-    toast(`已删除 ${r.deleted} 张出库单`);
-    loadOutbounds(); loadStock();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`delOutGrp:${(groupKeys || []).join(",")}`, async () => {
+    try {
+      const all = await api(`/api/outbounds?g=${groupKeys.map(encodeURIComponent).join(",")}`);
+      const want = all.filter((r) => groupKeys.includes(r.import_group)).map((r) => r.id);
+      if (!want.length) { toast("未找到该批次"); return; }
+      if (!(await uiConfirm(`确认删除该批次 ${want.length} 张出库单？将回退库存、成本与财务记录。`))) return;
+      const r = await api("/api/outbounds/batch-delete", "POST", { ids: want });
+      toast(`已删除 ${r.deleted} 张出库单`);
+      loadOutbounds(); loadStock();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 function toggleOutDetail(id) {
   const tr = $("od-" + id);
@@ -1850,8 +1869,10 @@ function toggleOutDetail(id) {
 }
 async function deleteOutbound(id) {
   if (!(await uiConfirm("确认删除该出库单？将回退库存、成本与财务记录。"))) return;
-  try { await api("/api/outbounds/" + id, "DELETE"); toast("已删除"); loadOutbounds(); loadStock(); }
-  catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`delOut:${id}`, async () => {
+    try { await api("/api/outbounds/" + id, "DELETE"); toast("已删除"); loadOutbounds(); loadStock(); }
+    catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 /* 在出库主列表（单条行或批次成员）里按 id 找单据 */
 function findOutbound(id) {
@@ -1925,35 +1946,38 @@ async function saveOutboundEdit(id) {
   const date = $("edOutDate").value;
   if (!date) { toast("请选择出库日期"); return; }
   const settle_cats = [...document.querySelectorAll(".ed-out-settle")].filter((x) => x.checked).map((x) => x.value);
-  try {
-    await api(`/api/outbounds/${id}`, "PUT", {
-      customer: $("edOutCustomer").value, date, pay_status: payOf("edOutPay"), settle_cats,
-    });
-    closeModal();
-    toast(`已保存，操作员记为 ${operatorName()}`);
-    loadOutbounds();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run(`editOut:${id}`, async () => {
+    try {
+      await api(`/api/outbounds/${id}`, "PUT", {
+        customer: $("edOutCustomer").value, date, pay_status: payOf("edOutPay"), settle_cats,
+      });
+      closeModal();
+      toast(`已保存，操作员记为 ${operatorName()}`);
+      loadOutbounds();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 
 /* =============== 批量操作 =============== */
 async function batchDeleteProducts() {
   if (!prodSel.size) return;
   if (!(await uiConfirm(`确认删除选中的 ${prodSel.size} 个商品？已有出入库记录、被其他商品关联的商品将自动跳过。`))) return;
-  try {
-    const r = await api("/api/products/batch-delete", "POST", { ids: [...prodSel] });
-    prodSel.clear();
-    PRODUCTS = await api("/api/products");
-    renderProducts();
-    // 被拦下的一定要弹窗说清「被谁引用」，否则用户只知道「删不掉」
-    const blocked = r.blocked_items || (r.blocked || []).map((n) => ({ name: n, sources: [] }));
-    if (!blocked.length) { toast(`已删除 ${r.deleted} 个商品`); return; }
-    const shown = blocked.slice(0, 20);
-    const lines = shown.map((b) =>
-      "- " + b.name + (b.sources && b.sources.length ? "：" + b.sources.join("；") : ""));
-    showDeleteBlocked("商品",
-      `已删除 ${r.deleted} 个，以下 ${blocked.length} 个仍被引用已跳过${blocked.length > shown.length ? `（只列前 ${shown.length} 个）` : ""}：\n`
-      + lines.join("\n"));
-  } catch (e) { toast("批量删除失败：" + e.message); }
+  return ActionGuard.run("batchDelProds", async () => {
+    try {
+      const r = await api("/api/products/batch-delete", "POST", { ids: [...prodSel] });
+      prodSel.clear();
+      PRODUCTS = await api("/api/products");
+      renderProducts();
+      const blocked = r.blocked_items || (r.blocked || []).map((n) => ({ name: n, sources: [] }));
+      if (!blocked.length) { toast(`已删除 ${r.deleted} 个商品`); return; }
+      const shown = blocked.slice(0, 20);
+      const lines = shown.map((b) =>
+        "- " + b.name + (b.sources && b.sources.length ? "：" + b.sources.join("；") : ""));
+      showDeleteBlocked("商品",
+        `已删除 ${r.deleted} 个，以下 ${blocked.length} 个仍被引用已跳过${blocked.length > shown.length ? `（只列前 ${shown.length} 个）` : ""}：\n`
+        + lines.join("\n"));
+    } catch (e) { toast("批量删除失败：" + e.message); }
+  });
 }
 function openBatchProductModal() {
   if (!prodSel.size) return;
@@ -1988,13 +2012,15 @@ async function submitBatchProduct() {
   if (!isNaN(fee)) payload.pack_fee = fee;
   if (!isNaN(laborCost)) payload.labor_cost = laborCost;
   if (Object.keys(payload).length <= 1) { toast("请至少填写一项要修改的属性"); return; }
-  try {
-    const r = await api("/api/products/batch-update", "POST", payload);
-    closeModal(); prodSel.clear();
-    PRODUCTS = await api("/api/products");
-    renderProducts();
-    toast(`已修改 ${r.updated} 个商品`);
-  } catch (e) { toast("批量修改失败：" + e.message); }
+  return ActionGuard.run("batchUpdateProds", async () => {
+    try {
+      const r = await api("/api/products/batch-update", "POST", payload);
+      closeModal(); prodSel.clear();
+      PRODUCTS = await api("/api/products");
+      renderProducts();
+      toast(`已修改 ${r.updated} 个商品`);
+    } catch (e) { toast("批量修改失败：" + e.message); }
+  });
 }
 /* ---------- 复制商品到其他分仓 ---------- */
 async function openCopyToWarehouseModal() {
@@ -2060,21 +2086,23 @@ async function submitCopyToWarehouse() {
     payload.transfer_stock = true;
     if (!(await uiConfirm("确认把选中的商品连同库存转移到目标仓？原仓库存会清零，转移后不会自动回退。"))) return;
   }
-  let r = null;
-  try {
-    r = await api(transfer ? "/api/products/transfer-to-warehouse" : "/api/products/copy-to-warehouse", "POST", payload);
-  } catch (e) { toast((transfer ? "转移失败：" : "复制失败：") + e.message); return; }
-  closeModal();
-  prodSel.clear();
-  if (transfer) {
-    try { await loadStock(); } catch (e) { /* 刷新失败不影响结果展示 */ }
+  return ActionGuard.run("copyToWarehouse", async () => {
+    let r = null;
+    try {
+      r = await api(transfer ? "/api/products/transfer-to-warehouse" : "/api/products/copy-to-warehouse", "POST", payload);
+    } catch (e) { toast((transfer ? "转移失败：" : "复制失败：") + e.message); return; }
+    closeModal();
+    prodSel.clear();
+    if (transfer) {
+      try { await loadStock(); } catch (e) {}
+      renderProducts();
+      showTransferResult(r);
+      return;
+    }
+    PRODUCTS = await api("/api/products");
     renderProducts();
-    showTransferResult(r);
-    return;
-  }
-  PRODUCTS = await api("/api/products");
-  renderProducts();
-  showCopyResult(r);
+    showCopyResult(r);
+  }, { btn: $("cpSubmitBtn") });
 }
 function showCopyResult(r) {
   const created = r.created || [];
@@ -2162,21 +2190,25 @@ function showTransferResult(r) {
 async function batchDeleteInbounds() {
   if (!inSel.size) return;
   if (!(await uiConfirm(`确认删除选中的 ${inSel.size} 条入库单？将回退库存与成本。`))) return;
-  try {
-    const r = await api("/api/inbounds/batch-delete", "POST", { ids: [...inSel] });
-    inSel.clear();
-    loadInbounds(); loadStock();
-    toast(`已删除 ${r.deleted} 条入库单`);
-  } catch (e) { toast("批量删除失败：" + e.message); }
+  return ActionGuard.run("batchDelInbounds", async () => {
+    try {
+      const r = await api("/api/inbounds/batch-delete", "POST", { ids: [...inSel] });
+      inSel.clear();
+      loadInbounds(); loadStock();
+      toast(`已删除 ${r.deleted} 条入库单`);
+    } catch (e) { toast("批量删除失败：" + e.message); }
+  });
 }
 async function batchDeleteOutbounds() {
   if (!outSel.size) return;
   if (!(await uiConfirm(`确认删除选中的 ${outSel.size} 张出库单？将回退库存、成本与财务记录。`))) return;
-  try {
-    const r = await api("/api/outbounds/batch-delete", "POST", { ids: [...outSel] });
-    outSel.clear();
-    loadOutbounds(); loadStock();
-    toast(`已删除 ${r.deleted} 张出库单`);
-  } catch (e) { toast("批量删除失败：" + e.message); }
+  return ActionGuard.run("batchDelOutbounds", async () => {
+    try {
+      const r = await api("/api/outbounds/batch-delete", "POST", { ids: [...outSel] });
+      outSel.clear();
+      loadOutbounds(); loadStock();
+      toast(`已删除 ${r.deleted} 张出库单`);
+    } catch (e) { toast("批量删除失败：" + e.message); }
+  });
 }
 

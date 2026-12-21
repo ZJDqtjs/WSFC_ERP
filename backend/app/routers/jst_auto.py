@@ -26,6 +26,7 @@ from ..jst import runner
 from ..jst import settings as st
 from ..jst.config import WINDOW_CHOICES, WINDOW_HELP, parse_datetime, parse_schedule, resolve_window
 from ..models import User
+from ..task_queue import enqueue_task
 
 router = APIRouter(prefix="/api/jst-auto", tags=["jst-auto"])
 
@@ -193,13 +194,8 @@ def jst_warehouses(_: User = Depends(get_current_user)):
 
 @router.post("/run")
 def run_once(data: RunIn, user: User = Depends(get_current_user)):
-    """立即执行一次（后台跑；用 /status 看进度，/history 看结果）。"""
+    """立即执行一次（加入 sync 任务队列依次执行，不再因已有任务而报 409）。"""
     key = get_current_key()
-    state = runner.status()
-    if state.get("running"):
-        raise HTTPException(409, f"已有一轮在执行中（{state.get('warehouse')} · {state.get('step')}），请等它结束")
-
-    start = end = None
     if data.start and data.end:
         try:
             start, end = parse_datetime(data.start), parse_datetime(data.end)
@@ -217,21 +213,41 @@ def run_once(data: RunIn, user: User = Depends(get_current_user)):
     if not (wh.get("targets") or data.targets):
         raise HTTPException(400, "请先在「自动出库设置」里勾选要导入的聚水潭分仓")
 
-    threading.Thread(
-        target=runner.run_once,
-        args=(key,),
-        kwargs={
-            "target_co_ids": data.targets,
+    title = "聚水潭出库试跑" if not data.do_import else ("聚水潭补导入" if (data.start and data.end) else "聚水潭自动出库")
+    summary = f"{data.start} ~ {data.end}" if (data.start and data.end) else (data.window or "按默认区间")
+    dk = f"jst_run:{key}:{int(bool(data.do_import))}:{data.window or ''}:{data.start or ''}:{data.end or ''}"
+    task, is_dup, pos = enqueue_task(
+        "sync",
+        "jst_run",
+        title,
+        {
+            "targets": data.targets or None,
             "window": data.window or None,
-            "start": start,
-            "end": end,
-            "trigger": f"手动·{user.name}",
-            "do_import": data.do_import,
+            "start": data.start or "",
+            "end": data.end or "",
+            "do_import": bool(data.do_import),
         },
-        name=f"jst-auto-manual-{key}",
-        daemon=True,
-    ).start()
-    return {"ok": True, "started": True, "warehouse": key, "message": "已开始执行，可点「刷新状态」查看进度"}
+        summary=summary,
+        warehouse_key=key,
+        operator=user.name or user.username or "",
+        user_id=int(user.id or 0),
+        dedupe_key=dk,
+    )
+    msg = (
+        f"相同聚水潭任务已在队列中（第 {pos} 位），请勿重复提交"
+        if is_dup
+        else (f"已加入同步队列（当前排第 {pos} 位），可到「待办中心 → 队列中心」查看" if pos > 1 else "已加入队列并开始执行，可到「待办中心 → 队列中心」查看进度")
+    )
+    return {
+        "ok": True,
+        "started": True,
+        "queued": pos > 1,
+        "duplicate": is_dup,
+        "queue_task_id": task["id"],
+        "queue_position": pos,
+        "warehouse": key,
+        "message": msg,
+    }
 
 
 @router.get("/status")
@@ -304,38 +320,53 @@ def _run_resolve(key: str, task_id: str, **kw) -> None:
 
 @router.post("/pending/{task_id}/resolve")
 def pending_resolve(task_id: str, data: ResolvePendingIn, user: User = Depends(get_current_user)):
-    """完成一条待办：保存商品关联 / 记录验证码或 Cookie，然后自动重跑。"""
+    """完成一条待办：加入 sync 队列依次重跑，不再被其他运行中的任务 409 阻塞。"""
     key = get_current_key()
-    if not any(t.get("id") == task_id for t in st.pending_open(key)):
+    task_obj = next((t for t in st.pending_open(key) if t.get("id") == task_id), None)
+    if not task_obj:
         raise HTTPException(404, "待办不存在或已被处理")
     if not (data.mappings or data.verify_code or data.cookie):
         raise HTTPException(400, "没有可提交的内容：请至少选择商品关联，或填写验证码 / Cookie")
-    state = runner.status()
-    if state.get("running"):
-        raise HTTPException(409, f"已有一轮在执行中（{state.get('warehouse')} · {state.get('step')}），等它结束后再提交")
 
-    threading.Thread(
-        target=_run_resolve,
-        args=(key, task_id),
-        kwargs={
+    label = (task_obj.get("message") or "").replace("\n", " ").strip()[:30]
+    qtask, is_dup, pos = enqueue_task(
+        "sync",
+        "jst_resolve",
+        f"聚水潭待办重跑：{label or task_id}",
+        {
+            "task_id": task_id,
             "mappings": [m.model_dump() for m in data.mappings],
             "verify_code": data.verify_code,
             "cookie": data.cookie,
-            "user_name": user.name,
         },
-        name=f"jst-pending-{task_id}",
-        daemon=True,
-    ).start()
-    return {"ok": True, "started": True,
-            "message": "已提交，正在自动重跑（可点「刷新状态」看进度）"}
+        summary=f"关联 {len(data.mappings)} 项" if data.mappings else "验证码/Cookie 重试",
+        warehouse_key=key,
+        operator=user.name or user.username or "",
+        user_id=int(user.id or 0),
+        dedupe_key=f"jst_pending:{key}:{task_id}",
+    )
+    msg = (
+        f"该待办已在队列中（第 {pos} 位），请勿重复提交"
+        if is_dup
+        else (f"已加入队列（当前排第 {pos} 位），可继续处理其他待办" if pos > 1 else "已提交并加入队列重跑，可到「队列中心」查看进度")
+    )
+    return {
+        "ok": True,
+        "started": True,
+        "queued": pos > 1,
+        "duplicate": is_dup,
+        "queue_task_id": qtask["id"],
+        "queue_position": pos,
+        "message": msg,
+    }
 
 
 @router.post("/pending/{task_id}/rematch")
 def pending_rematch(task_id: str, data: RematchIn, user: User = Depends(get_current_user)):
-    """重新完全匹配：把与系统商品**名称/编码 100% 完全相同**的待补全商品自动关联，并自动重新出库。
+    """重新完全匹配：把与系统商品**名称/编码 100% 完全相同**的待补全商品自动关联，并加入队列依次重新出库。
 
     只认 100% 同名（忽略空格与大小写），不做任何前缀/相似度猜测 ——
-    商品资料维护好后点一下即可，不用再一条条手工选；没命中的仍留在待办里人工处理。
+    商品资料维护好后点一下即可，多条待办可连续点击排队重跑，不再报 409。
     """
     key = get_current_key()
     task = next((t for t in st.pending_open(key) if t.get("id") == task_id), None)
@@ -351,29 +382,40 @@ def pending_rematch(task_id: str, data: RematchIn, user: User = Depends(get_curr
         return {"ok": True, "started": False, "dry_run": bool(data.dry_run),
                 "matched": matched, "left": left, "message": msg}
 
-    state = runner.status()
-    if state.get("running"):
-        raise HTTPException(409, f"已有一轮在执行中（{state.get('warehouse')} · {state.get('step')}），等它结束后再试")
-    threading.Thread(
-        target=_run_resolve,
-        args=(key, task_id),
-        kwargs={"mappings": matched, "user_name": user.name},
-        name=f"jst-rematch-{task_id}",
-        daemon=True,
-    ).start()
-    return {"ok": True, "started": True, "dry_run": False, "matched": matched, "left": left,
-            "message": f"{msg}；已开始重新导入出库"}
+    label = (task.get("message") or "").replace("\n", " ").strip()[:30]
+    qtask, is_dup, pos = enqueue_task(
+        "sync",
+        "jst_rematch",
+        f"完全匹配重跑：{label or task_id}",
+        {"task_id": task_id, "mappings": matched},
+        summary=f"命中 {len(matched)} 种 · 剩余 {len(left)} 种",
+        warehouse_key=key,
+        operator=user.name or user.username or "",
+        user_id=int(user.id or 0),
+        dedupe_key=f"jst_pending:{key}:{task_id}",
+    )
+    tail = (
+        f"；该待办已在队列中（第 {pos} 位），未重复提交"
+        if is_dup
+        else (f"；已加入队列排队（第 {pos} 位），可继续处理下一条" if pos > 1 else "；已加入队列开始重新导入出库")
+    )
+    return {
+        "ok": True,
+        "started": True,
+        "queued": pos > 1,
+        "duplicate": is_dup,
+        "queue_task_id": qtask["id"],
+        "queue_position": pos,
+        "dry_run": False,
+        "matched": matched,
+        "left": left,
+        "message": f"{msg}{tail}",
+    }
 
 
 @router.post("/pending/{task_id}/push-warehouse")
 def pending_push_warehouse(task_id: str, data: PushWhIn, user: User = Depends(get_current_user)):
-    """把「商品资料待补全」待办涉及的单推到另一个分仓出库。
-
-    这些商品在本仓没有商品资料 / 关联结算，但同样的商品在别的分仓（如 wh01）早就维护好了
-    （货其实是从那个仓发走的）。推送时复用待办里已经下载好的聚水潭原始文件，
-    用**目标分仓自己的**商品 / 编码关联 / 打包规则重新解析建单，本仓数据不动。
-    dry_run=True 只试算给预览，不写库。
-    """
+    """把「商品资料待补全」待办涉及的单推到另一个分仓出库（dry_run 同步返回试算，正式推送入 sync 队列）。"""
     key = get_current_key()
     task = next((t for t in st.pending_open(key) if t.get("id") == task_id), None)
     if not task:
@@ -387,42 +429,53 @@ def pending_push_warehouse(task_id: str, data: PushWhIn, user: User = Depends(ge
         raise HTTPException(400, "目标分仓就是当前分仓，请选择其它分仓")
     if target not in {w.get("key") for w in get_warehouses()}:
         raise HTTPException(404, f"分仓不存在：{target}")
+
     if not data.dry_run:
-        state = runner.status()
-        if state.get("running"):
-            raise HTTPException(409, f"已有一轮在执行中（{state.get('warehouse')} · {state.get('step')}），等它结束后再推")
+        target_name = _wh_label(target)
+        qtask, is_dup, pos = enqueue_task(
+            "sync",
+            "jst_push_warehouse",
+            f"推其他仓出库 → {target_name}",
+            {
+                "task_id": task_id,
+                "target_key": target,
+                "mappings": [m.model_dump() for m in (data.mappings or [])],
+                "only_affected": bool(data.only_affected),
+            },
+            summary=f"补选关联 {len(data.mappings or [])} 条 · 待办 {task_id}",
+            warehouse_key=key,
+            operator=user.name or user.username or "",
+            user_id=int(user.id or 0),
+            dedupe_key=f"jst_push:{key}:{task_id}:{target}",
+        )
+        msg = (
+            f"该推送任务已在队列中（第 {pos} 位），未重复提交"
+            if is_dup
+            else (f"已加入同步队列（第 {pos} 位），可先关闭窗口" if pos > 1 else "已加入同步队列推送出库，可先关闭窗口")
+        )
+        return {
+            "ok": True,
+            "queued": True,
+            "duplicate": is_dup,
+            "queue_task_id": qtask["id"],
+            "queue_position": pos,
+            "target": target,
+            "target_name": target_name,
+            "message": msg,
+        }
 
     wh = st.wh_of(st.load(), target)
-    res = runner.push_to_warehouse(
+    return runner.push_to_warehouse(
         key, target,
         files=[str(p) for p in (task.get("file_paths") or []) if p],
         codes=[str(it.get("external_code")) for it in (task.get("items") or []) if it.get("external_code")],
         mappings=[m.model_dump() for m in (data.mappings or [])],
         operator=wh.get("operator") or "",
         user_name=user.name,
-        dry_run=bool(data.dry_run),
+        dry_run=True,
         only_affected=bool(data.only_affected),
         skip_imported=bool(wh.get("skip_imported", True)),
     )
-    if not data.dry_run:
-        left = [str(x) for x in (res.get("unmapped") or [])]
-        fails = res.get("failed") or []
-        note = f"已推送「{res.get('target_name')}」出库，新建 {res.get('created')} 张"
-        if res.get("mappings_saved"):
-            note += f"；为目标仓补了 {res['mappings_saved']} 条商品关联"
-        if left:
-            note += f"；目标仓仍缺关联 {len(left)} 种：{'、'.join(left[:5])}"
-        if fails:
-            note += f"；建单失败 {len(fails)} 条"
-        built = int(res.get("created") or 0)
-        dup = int(res.get("duplicate_skipped") or 0)
-        if left or fails or not (built or dup):
-            # 还有单没建成（或这轮什么都没落地）：待办保持打开，避免“单就消失了”
-            st.patch_pending_item(key, task_id, {
-                "note": note + "（待办已保留：可在弹窗里试算并补选关联后重推）"})
-        else:
-            st.close_pending(key, task_id, status="pushed", note=note)
-    return res
 
 
 @router.post("/pending/{task_id}/dismiss")

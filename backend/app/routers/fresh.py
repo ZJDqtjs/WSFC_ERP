@@ -506,26 +506,27 @@ def save_fresh_settings(
 class FreshSyncJstIn(BaseModel):
     date: str = ""   # YYYY-MM-DD，留空默认今天
     co_id: str = ""  # 可选覆盖聚水潭分仓 co_id，留空默认「芳谊昆明自持打单仓」
+    async_queue: bool = False  # True 时入 sync 队列异步执行，不再阻塞界面
 
 
-@router.post("/sync-jst")
-def fresh_sync_from_jst(
-    data: FreshSyncJstIn,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    """一键从聚水潭拉取指定仓库（默认：芳谊昆明自持打单仓）的当日销售出库单，直接生成早上采货表。
+def _sync_jst_core(
+    wh_key: str,
+    target_date_str: str,
+    co_id: str,
+    user_name: str,
+    *,
+    db: Session | None = None,
+    lock_wait: float = 15.0,
+) -> dict:
+    """核心同步逻辑：导出聚水潭当日销售出库单 → 解析采货需求 → 保存草稿。"""
+    from ..database import get_sessionmaker
 
-    完全复用「自动出库设置」的聚水潭登录态、续登、Cookie 持久化与短信验证待办链路，
-    但只生成采购需求表与昨日盘点工作台，绝不自动建出库单或污染自动出库去重记录。
-    """
-    wh_key = get_current_key()
     cfg = _load_full_config()
-    target_co_id, target_name, _ = _resolve_jst_fresh_target(wh_key, cfg, data.co_id)
+    target_co_id, target_name, _ = _resolve_jst_fresh_target(wh_key, cfg, co_id)
     if not target_co_id:
         raise HTTPException(400, "尚未在「自动出库设置」中配置聚水潭分仓（如 芳谊昆明自持打单仓），请先配置")
 
-    target_date_str = (data.date or "").strip() or date.today().isoformat()
+    target_date_str = (target_date_str or "").strip() or date.today().isoformat()
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", target_date_str):
         raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
     d0 = date.fromisoformat(target_date_str)
@@ -538,7 +539,7 @@ def fresh_sync_from_jst(
         raise HTTPException(400, "尚未配置聚水潭账号密码或 Cookie，请先到「设置 → 自动出库设置」配置")
     jst_cfg.filename_template = "鲜货拉取_{start:%Y%m%d}_{authorize_co_id}.xlsx"
 
-    acquired = jst_runner._JOB_LOCK.acquire(timeout=15)
+    acquired = jst_runner._JOB_LOCK.acquire(timeout=max(1.0, float(lock_wait)))
     if not acquired:
         raise HTTPException(409, "当前有另一轮聚水潭自动出库正在执行，请十几秒后重试")
     try:
@@ -596,7 +597,13 @@ def fresh_sync_from_jst(
             if prev.get("remark") and not it.get("remark"):
                 it["remark"] = prev["remark"]
 
-    res["order_items"] = _enrich_order_items(db, res.get("order_items") or [], cfg)
+    own_db = db is None
+    sess = get_sessionmaker(wh_key)() if own_db else db
+    try:
+        res["order_items"] = _enrich_order_items(sess, res.get("order_items") or [], cfg)
+    finally:
+        if own_db:
+            sess.close()
     res["ok"] = True
     res["source"] = "jst_sync"
     res["target_co_id"] = target_co_id
@@ -605,6 +612,61 @@ def fresh_sync_from_jst(
     res["synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     _save_draft(res["date_str"], res)
     return res
+
+
+@router.post("/sync-jst")
+def fresh_sync_from_jst(
+    data: FreshSyncJstIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """一键从聚水潭拉取指定仓库（默认：芳谊昆明自持打单仓）的当日销售出库单，直接生成早上采货表。
+
+    完全复用「自动出库设置」的聚水潭登录态、续登、Cookie 持久化与短信验证待办链路，
+    但只生成采购需求表与昨日盘点工作台，绝不自动建出库单或污染自动出库去重记录。
+    """
+    wh_key = get_current_key()
+    target_date_str = (data.date or "").strip() or date.today().isoformat()
+    if data.async_queue:
+        from ..task_queue import enqueue_task
+
+        cfg = _load_full_config()
+        target_co_id, target_name, _ = _resolve_jst_fresh_target(wh_key, cfg, data.co_id)
+        if not target_co_id:
+            raise HTTPException(400, "尚未在「自动出库设置」中配置聚水潭分仓（如 芳谊昆明自持打单仓），请先配置")
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", target_date_str):
+            raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+        out_dir = DATA_DIR / "fresh_exports" / wh_key
+        jst_cfg = jst_runner._build_config(wh_key, target_co_id, out_dir)
+        if not jst_cfg.cookie and not jst_cfg.can_relogin:
+            raise HTTPException(400, "尚未配置聚水潭账号密码或 Cookie，请先到「设置 → 自动出库设置」配置")
+        qtask, is_dup, pos = enqueue_task(
+            "sync",
+            "fresh_sync_jst",
+            f"鲜货拉单：{target_date_str}",
+            {"date": target_date_str, "co_id": data.co_id or ""},
+            summary=target_name or target_co_id,
+            warehouse_key=wh_key,
+            operator=user.name or user.username or "",
+            user_id=int(user.id or 0),
+            dedupe_key=f"fresh_sync:{wh_key}:{target_date_str}",
+        )
+        msg = (
+            f"该日期拉单任务已在队列中（第 {pos} 位），请勿重复点击"
+            if is_dup
+            else (f"已加入同步队列（第 {pos} 位），完成后自动刷新采货表" if pos > 1 else "已加入同步队列正在拉取聚水潭订单，可先处理其他工作")
+        )
+        return {
+            "ok": True,
+            "queued": True,
+            "duplicate": is_dup,
+            "queue_task_id": qtask["id"],
+            "queue_position": pos,
+            "date_str": target_date_str,
+            "target_name": target_name,
+            "message": msg,
+        }
+    return _sync_jst_core(wh_key, target_date_str, data.co_id, user.name or "", db=db, lock_wait=15.0)
 
 
 @router.get("/draft")

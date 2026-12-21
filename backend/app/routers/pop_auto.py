@@ -27,6 +27,7 @@ from ..database import get_current_key, get_db, get_warehouses
 from ..models import CodeMapping, User
 from ..pop import client, runner
 from ..pop import settings as st
+from ..task_queue import enqueue_task
 
 router = APIRouter(prefix="/api/pop-auto", tags=["pop-auto"])
 
@@ -194,13 +195,11 @@ def check(data: SettingsIn | None = None, user: User = Depends(get_current_user)
 
 @router.post("/run")
 def run(data: RunIn, user: User = Depends(get_current_user)):
-    """立即执行一次（后台跑；用 /status 看进度，/history 看结果）。"""
+    """立即执行一次（加入 sync 队列依次执行，不再因已有任务而报 409）。"""
     key = _cfg_key(get_current_key())
     cfg = st.wh_of(st.load(), key)
     if not cfg.get("accounts"):
         raise HTTPException(400, "请先配置 POP 店铺账号与店铺名")
-    if runner.status().get("running"):
-        raise HTTPException(409, "已有一轮 POP 导入在执行中，请等它结束")
 
     def _parse(s: str) -> date | None:
         s = (s or "").strip()
@@ -215,18 +214,41 @@ def run(data: RunIn, user: User = Depends(get_current_user)):
     if start and end and start > end:
         raise HTTPException(400, "开始日期不能晚于结束日期")
 
-    threading.Thread(
-        target=runner.run_once,
-        args=(key,),
-        kwargs={
-            "start": start, "end": end, "dry_run": data.dry_run,
-            "trigger": f"{'试算' if data.dry_run else '手动'}·{user.name}",
-            "account": data.account,
+    title = "京东 POP 试算" if data.dry_run else "京东 POP 订单导入"
+    summary = f"{data.start or '默认'} ~ {data.end or '默认'}"
+    dk = f"pop_run:{key}:{int(bool(data.dry_run))}:{data.start or ''}:{data.end or ''}:{data.account or ''}"
+    qtask, is_dup, pos = enqueue_task(
+        "sync",
+        "pop_run",
+        title,
+        {
+            "start": data.start or "",
+            "end": data.end or "",
+            "dry_run": bool(data.dry_run),
+            "account": data.account or "",
         },
-        name=f"pop-manual-{key}", daemon=True,
-    ).start()
-    return {"ok": True, "started": True, "warehouse": key, "dry_run": data.dry_run,
-            "message": "已开始执行，可点「刷新状态」查看进度"}
+        summary=summary,
+        warehouse_key=key,
+        operator=user.name or user.username or "",
+        user_id=int(user.id or 0),
+        dedupe_key=dk,
+    )
+    msg = (
+        f"相同的 POP 导入任务已在队列中（第 {pos} 位），未重复提交"
+        if is_dup
+        else (f"已加入同步队列（当前排第 {pos} 位），可到「队列中心」查看" if pos > 1 else "已加入队列并开始执行，可到「队列中心」查看进度")
+    )
+    return {
+        "ok": True,
+        "started": True,
+        "queued": pos > 1,
+        "duplicate": is_dup,
+        "queue_task_id": qtask["id"],
+        "queue_position": pos,
+        "warehouse": key,
+        "dry_run": data.dry_run,
+        "message": msg,
+    }
 
 
 @router.get("/status")

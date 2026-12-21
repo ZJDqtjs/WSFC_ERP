@@ -724,14 +724,95 @@ def _bf_worker(tasks: list[dict]) -> None:
             })
 
 
+def _run_backfill_sync(date_from: str, date_to: str, on_step=None) -> dict:
+    """队列工作线程同步执行广告花费补抓。"""
+    from ..database import get_sessionmaker
+
+    wh_key = ALL_WH
+    db = get_sessionmaker("aosidi")()
+    try:
+        start, end = _parse_range(date_from, date_to, db=db, wh_key=wh_key)
+    finally:
+        db.close()
+
+    tasks = _bf_tasks(start, end)
+    if not tasks:
+        return {"ok": True, "count": 0, "tasks": [], "message": "所选区间没有缺失的花费缓存"}
+    if len(tasks) > 50:
+        return {"ok": False, "error": f"缺失区间太多（{len(tasks)} 个），请把日期范围缩小后再补抓"}
+
+    # 等待其他手动触发的补抓完成（最长 30 分钟）
+    deadline = time.time() + 1800
+    while time.time() < deadline:
+        with _BF_LOCK:
+            if not _BF_STATE["running"]:
+                job_id = datetime.now().strftime("%Y%m%d%H%M%S") + "-adbackfill"
+                _BF_STATE.update({
+                    "running": True, "jobId": job_id, "message": "准备补抓…", "error": None,
+                    "startedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "finishedAt": None, "done": 0, "total": len(tasks),
+                    "current": None, "tasks": tasks, "results": [],
+                })
+                break
+        if callable(on_step):
+            try:
+                on_step("等待上一轮广告补抓完成…", 0, len(tasks))
+            except Exception:
+                pass
+        time.sleep(2.0)
+    else:
+        return {"ok": False, "error": "等待广告补抓通道超时"}
+
+    _bf_worker(tasks)
+    with _BF_LOCK:
+        err = _BF_STATE.get("error")
+        msg = _BF_STATE.get("message") or ""
+        results = list(_BF_STATE.get("results") or [])
+    if err:
+        return {"ok": False, "error": str(err), "results": results}
+    return {"ok": True, "count": len(tasks), "results": results, "message": msg}
+
+
 @router.post("/adprofit/backfill")
 def ad_profit_backfill(
     date_from: str = "",
     date_to: str = "",
+    async_queue: bool = False,
     db: Session = Depends(get_db_wh),
     user: User = Depends(get_current_user),
 ):
     """补齐所选区间缺失的 CPS / 京准通花费缓存（调用 jdfenxi 已有的抓取接口）。"""
+    if async_queue:
+        from ..database import get_current_key
+        from ..task_queue import enqueue_task
+
+        start, end = _parse_range(date_from, date_to, db=db, wh_key=ALL_WH)
+        s_iso, e_iso = start.isoformat(), end.isoformat()
+        wh_key = get_current_key()
+        qtask, is_dup, pos = enqueue_task(
+            "sync",
+            "adprofit_backfill",
+            f"广告花费补抓 {s_iso} ~ {e_iso}",
+            {"date_from": s_iso, "date_to": e_iso},
+            summary="CPS / 京准通缺失缓存补抓",
+            warehouse_key=wh_key,
+            operator=user.name or user.username or "",
+            user_id=int(user.id or 0),
+            dedupe_key=f"adprofit_bf:{s_iso}:{e_iso}",
+        )
+        msg = (
+            f"相同补抓任务已在队列中（第 {pos} 位）"
+            if is_dup
+            else (f"已加入同步队列（第 {pos} 位）" if pos > 1 else "已加入同步队列开始补抓")
+        )
+        return {
+            "ok": True,
+            "queued": True,
+            "duplicate": is_dup,
+            "queue_task_id": qtask["id"],
+            "queue_position": pos,
+            "message": msg,
+        }
     start, end = _parse_range(date_from, date_to, db=db, wh_key=ALL_WH)
     with _BF_LOCK:
         if _BF_STATE["running"]:

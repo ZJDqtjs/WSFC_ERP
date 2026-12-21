@@ -631,7 +631,9 @@ function wxRenderDetail(t, prods) {
       ${t.status === "ignored"
         ? `<button class="btn secondary" onclick="wxReopenTodo(${t.id})">恢复为待处理</button>`
         : `<button class="btn ghost" onclick="wxIgnoreTodo(${t.id})">忽略</button>`}
-      <button class="btn green" id="wxConfirmBtn" onclick="wxConfirmTodo(${t.id})"><svg class="ic"><use href="#i-check"/></svg> 确认入库到【${esc(whName)}】</button>`;
+      ${t._queued
+        ? `<button class="btn secondary" id="wxConfirmBtn" disabled>⏳ 已加入入库队列</button>`
+        : `<button class="btn green" id="wxConfirmBtn" onclick="wxConfirmTodo(${t.id})"><svg class="ic"><use href="#i-check"/></svg> 确认入库到【${esc(whName)}】</button>`}`;
 
   return `
     <div class="wx-split">
@@ -693,17 +695,19 @@ async function wxAddEmptyLine(todoId) {
 }
 
 async function wxChangeWarehouse(todoId, newWhKey) {
-  try {
-    toast("正在按新分仓重新匹配商品…");
-    const updated = await api(`/api/wechat/todos/${todoId}/rematch`, "POST", { warehouse_key: newWhKey });
-    const idx = WX_TODOS.findIndex((x) => x.id === todoId);
-    if (idx >= 0) WX_TODOS[idx] = updated;
-    await wxEnsureProducts(newWhKey);
-    await renderWxTodos();
-    toast(`已切换至 ${updated.warehouse_name} 并重新匹配商品`);
-  } catch (e) {
-    toast("切换分仓失败：" + e.message);
-  }
+  return ActionGuard.run(`wxWh:${todoId}`, async () => {
+    try {
+      toast("正在按新分仓重新匹配商品…");
+      const updated = await api(`/api/wechat/todos/${todoId}/rematch`, "POST", { warehouse_key: newWhKey });
+      const idx = WX_TODOS.findIndex((x) => x.id === todoId);
+      if (idx >= 0) WX_TODOS[idx] = updated;
+      await wxEnsureProducts(newWhKey);
+      await renderWxTodos();
+      toast(`已切换至 ${updated.warehouse_name} 并重新匹配商品`);
+    } catch (e) {
+      toast("切换分仓失败：" + e.message);
+    }
+  });
 }
 
 async function wxConfirmTodo(todoId) {
@@ -737,39 +741,59 @@ async function wxConfirmTodo(todoId) {
     lines,
     sync_to_ledger: $("wxSyncLedger") ? !!$("wxSyncLedger").checked : true,
   };
-  try {
-    const r = await api(`/api/wechat/todos/${todoId}/confirm`, "POST", payload);
-    const extra = (r.created_products && r.created_products.length)
-      ? `（自动新建商品：${r.created_products.join("、")}）` : "";
-    const syncTip = r.ledger_synced ? `，已同步 ${r.ledger_synced} 笔至管理账` : "";
-    toast(`已入库到【${r.warehouse_name}】，共 ${r.created_inbound_ids.length} 条${syncTip}${extra}`);
-    delete WX_WH_PRODUCTS_CACHE[payload.warehouse_key];
-    await refreshWxTodos(true);
-    if (typeof loadDashboard === "function") loadDashboard();
-    if (typeof loadStock === "function") loadStock();
-  } catch (e) {
-    toast("确认入库失败：" + e.message);
-  }
+  return ActionGuard.run(`wxConfirm:${todoId}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `微信待办确认入库 #${todoId}`,
+        summary: `${lines.length} 行 · ${payload.date}`,
+        method: "POST",
+        path: `/api/wechat/todos/${todoId}/confirm`,
+        body: payload,
+        dedupe_key: `wx_confirm:${todoId}`,
+        allow_recent_done_dedupe_sec: 10,
+        onDone: (t) => {
+          delete WX_WH_PRODUCTS_CACHE[payload.warehouse_key];
+          refreshWxTodos(true);
+          if (typeof loadDashboard === "function") loadDashboard();
+          if (typeof loadStock === "function") loadStock();
+          const res = t.result || {};
+          const extra = (res.created_products && res.created_products.length)
+            ? `（自动新建商品：${res.created_products.join("、")}）` : "";
+          if (extra) toast(`微信入库完成 ${extra}`, 4200);
+        },
+      });
+      const tObj = WX_TODOS.find((x) => x.id === Number(todoId));
+      if (tObj) tObj._queued = true;
+      toast(r.message || "已加入队列入库，可继续审核下一条", 3800);
+      renderWxTodos();
+    } catch (e) {
+      toast("确认入库失败：" + e.message);
+    }
+  }, { loadingText: "入队中…" });
 }
 
 async function wxIgnoreTodo(todoId) {
-  try {
-    await api(`/api/wechat/todos/${todoId}/ignore`, "POST", {});
-    toast("已忽略该待办");
-    await refreshWxTodos(true);
-  } catch (e) {
-    toast("操作失败：" + e.message);
-  }
+  return ActionGuard.run(`wxIgnore:${todoId}`, async () => {
+    try {
+      await api(`/api/wechat/todos/${todoId}/ignore`, "POST", {});
+      toast("已忽略该待办");
+      await refreshWxTodos(true);
+    } catch (e) {
+      toast("操作失败：" + e.message);
+    }
+  });
 }
 
 async function wxReopenTodo(todoId) {
-  try {
-    await api(`/api/wechat/todos/${todoId}/reopen`, "POST", {});
-    toast("已恢复为待处理");
-    await refreshWxTodos(true);
-  } catch (e) {
-    toast("操作失败：" + e.message);
-  }
+  return ActionGuard.run(`wxReopen:${todoId}`, async () => {
+    try {
+      await api(`/api/wechat/todos/${todoId}/reopen`, "POST", {});
+      toast("已恢复为待处理");
+      await refreshWxTodos(true);
+    } catch (e) {
+      toast("操作失败：" + e.message);
+    }
+  });
 }
 
 async function wxCorrectTodo(todoId) {
@@ -777,33 +801,33 @@ async function wxCorrectTodo(todoId) {
   const btn = $("wxCorrectBtn");
   const hint = ((inp && inp.value) || "").trim();
   if (!hint) { toast("请先输入补充说明或纠错内容"); inp && inp.focus(); return; }
-  if (btn) { btn.disabled = true; btn.textContent = "识别中…"; }
-  try {
-    const r = await api(`/api/wechat/todos/${todoId}/correct`, "POST", { hint });
-    if (r && r.todo) {
-      const idx = WX_TODOS.findIndex((x) => x.id === todoId);
-      if (idx >= 0) WX_TODOS[idx] = r.todo;
-      await wxEnsureProducts(r.todo.warehouse_key);
-      await renderWxTodos();
+  return ActionGuard.run(`wxCorrect:${todoId}`, async () => {
+    try {
+      const r = await api(`/api/wechat/todos/${todoId}/correct`, "POST", { hint });
+      if (r && r.todo) {
+        const idx = WX_TODOS.findIndex((x) => x.id === todoId);
+        if (idx >= 0) WX_TODOS[idx] = r.todo;
+        await wxEnsureProducts(r.todo.warehouse_key);
+        await renderWxTodos();
+      }
+      const memSaved = r && r.memory && (r.memory.added || r.memory.reactivated);
+      toast(memSaved ? "已按你的要求重新识别，并自动记住该规则 💡" : "已按你的要求重新识别");
+    } catch (e) {
+      toast("重新识别失败：" + e.message);
     }
-    const memSaved = r && r.memory && (r.memory.added || r.memory.reactivated);
-    toast(memSaved ? "已按你的要求重新识别，并自动记住该规则 💡" : "已按你的要求重新识别");
-  } catch (e) {
-    toast("重新识别失败：" + e.message);
-  } finally {
-    const b2 = $("wxCorrectBtn");
-    if (b2) { b2.disabled = false; b2.textContent = "✨ 重新识别"; }
-  }
+  }, { btn, loadingText: "识别中…" });
 }
 
 async function wxRetryBatch(batchId) {
-  try {
-    await api(`/api/wechat/batches/${batchId}/retry`, "POST", {});
-    toast("已重新提交 AI 识别，稍后刷新查看");
-    setTimeout(() => refreshWxTodos(true), 4000);
-  } catch (e) {
-    toast("重试失败：" + e.message);
-  }
+  return ActionGuard.run(`wxRetryBatch:${batchId}`, async () => {
+    try {
+      await api(`/api/wechat/batches/${batchId}/retry`, "POST", {});
+      toast("已重新提交 AI 识别，稍后刷新查看");
+      setTimeout(() => refreshWxTodos(true), 4000);
+    } catch (e) {
+      toast("重试失败：" + e.message);
+    }
+  });
 }
 
 function wxOpenRejectModal(todoId) {
@@ -831,30 +855,32 @@ function wxOpenRejectModal(todoId) {
 async function wxSubmitReject(todoId) {
   const reason = ($("wxRejReason")?.value || "").trim();
   const re_recognize = !!$("wxRejReRun")?.checked;
-  const btn = $("wxRejSubmitBtn");
-  if (btn) { btn.disabled = true; btn.textContent = re_recognize ? "撤回并重新识别中…" : "正在撤回…"; }
-  try {
-    const r = await api(`/api/wechat/todos/${todoId}/reject`, "POST", { reason, re_recognize });
-    closeModal();
-    const delN = (r.rolled_back && r.rolled_back.deleted) || 0;
-    const memSaved = r.memory && (r.memory.added || r.memory.reactivated);
-    let msg = `已撤回 ${delN} 条入库单并退回待处理`;
-    if (re_recognize && !r.re_recognize_error) msg += "，已完成重新识别";
-    if (r.re_recognize_error) msg += `（重新识别失败：${r.re_recognize_error}）`;
-    if (memSaved) msg += "，已记住规则 💡";
-    toast(msg);
-    WX_ACTIVE_ID = todoId;
-    WX_STATUS_FILTER = "pending";
-    document.querySelectorAll("#wxStatusSeg .seg-item").forEach((b) => {
-      b.classList.toggle("active", b.dataset.status === "pending");
-    });
-    await refreshWxTodos(true);
-    if (typeof loadDashboard === "function") loadDashboard();
-    if (typeof loadStock === "function") loadStock();
-  } catch (e) {
-    toast("驳回失败：" + e.message);
-    if (btn) { btn.disabled = false; btn.textContent = "确认撤回并驳回重判"; }
-  }
+  return ActionGuard.run(`wxReject:${todoId}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `驳回重判微信待办 #${todoId}`,
+        summary: reason ? reason.slice(0, 60) : (re_recognize ? "撤回并重新识别" : "撤回退回待处理"),
+        method: "POST",
+        path: `/api/wechat/todos/${todoId}/reject`,
+        body: { reason, re_recognize },
+        dedupe_key: `wx_reject:${todoId}`,
+        onDone: () => {
+          WX_ACTIVE_ID = todoId;
+          WX_STATUS_FILTER = "pending";
+          document.querySelectorAll("#wxStatusSeg .seg-item").forEach((b) => {
+            b.classList.toggle("active", b.dataset.status === "pending");
+          });
+          refreshWxTodos(true);
+          if (typeof loadDashboard === "function") loadDashboard();
+          if (typeof loadStock === "function") loadStock();
+        },
+      });
+      closeModal();
+      toast(r.message || "已加入队列撤回并驳回重判，可先关闭窗口", 3800);
+    } catch (e) {
+      toast("驳回失败：" + e.message);
+    }
+  }, { btn: $("wxRejSubmitBtn"), loadingText: "入队中…" });
 }
 
 /* ==================== 微信群「财务随手记」待办渲染与一键入账 ==================== */
@@ -934,11 +960,20 @@ async function wxConfirmLedgerTodo(todoId) {
     };
   });
   const remember_rule = ($("wxLgRemember")?.value || "").trim();
-  try {
-    const r = await api(`/api/wechat/todos/${todoId}/confirm-ledger`, "POST", { items, remember_rule });
-    toast(`已确认入账 ${(r.created_ledger_ids || []).length} 笔财务记录`);
-    await refreshWxTodos(true);
-  } catch (e) {
-    toast("入账失败：" + e.message);
-  }
+  return ActionGuard.run(`wxConfirmLedger:${todoId}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `微信财务随手记入账 #${todoId}`,
+        summary: `${items.length} 笔`,
+        method: "POST",
+        path: `/api/wechat/todos/${todoId}/confirm-ledger`,
+        body: { items, remember_rule },
+        dedupe_key: `wx_confirm_ledger:${todoId}`,
+        allow_recent_done_dedupe_sec: 10,
+      });
+      toast(r.message || "已加入队列入账管理账", 3800);
+    } catch (e) {
+      toast("入账失败：" + e.message);
+    }
+  }, { loadingText: "入队中…" });
 }

@@ -17,9 +17,11 @@ from .database import (
     get_warehouses,
     set_request_key,
 )
+from .idempotency import IdempotencyMiddleware
 from .initdb import ensure_schema, init_warehouse
 from .maintenance import on_service_start, record_request, should_record, start_activity_store
-from .routers import ad_local, adprofit, ai, auth, backup, brush_out, deductions, express, express_reconcile, fresh, imports, inbound, inventory, jst_auto, ledger, maintenance, open_api, others, outbound, pack_rules, payables, pop_auto, product_data, products, reconcile, report, todos, uploads, warehouse_in, warehouses, wechat_ingest
+from .routers import ad_local, adprofit, ai, auth, backup, brush_out, deductions, express, express_reconcile, fresh, imports, inbound, inventory, jst_auto, ledger, maintenance, open_api, others, outbound, pack_rules, payables, pop_auto, product_data, products, reconcile, report, task_queue, todos, uploads, warehouse_in, warehouses, wechat_ingest
+from .task_queue import start_task_queue_workers, stop_task_queue_workers
 from .routers.backup import create_backup_file, create_json_backup_file, load_config
 
 # 桌面 Web 前端目录（WSFC_ERP/web/static，前后端分离；SERVE_STATIC=1 时后端顺带托管）
@@ -163,7 +165,14 @@ async def lifespan(app: FastAPI):
         print("[京麦POP] 定时导入调度已启动（每 20 秒检查一次到点的分仓）")
     except Exception as e:  # noqa: BLE001
         print("[京麦POP] 定时导入调度启动失败:", e)
+    # 7) 后台双通道任务队列（doc 单据写入串行 + sync 外部同步/重跑串行）
+    try:
+        start_task_queue_workers()
+        print("[队列中心] 双通道后台任务队列已启动（doc / sync）")
+    except Exception as e:  # noqa: BLE001
+        print("[队列中心] 启动失败:", e)
     yield
+    stop_task_queue_workers()
     task.cancel()
 
 
@@ -235,6 +244,8 @@ class AccessLogMiddleware:
 app.add_middleware(GZipMiddleware, minimum_size=500)
 # 上传文件（票据/附件）必须先登录：文件名可枚举性弱，但链接泄露即可读取
 app.add_middleware(UploadAuthMiddleware)
+# 写请求幂等防重（需在 WarehouseScopeMiddleware 内侧，才能读取当前会话分仓）
+app.add_middleware(IdempotencyMiddleware)
 # 分仓随登录会话（请求级），必须早于业务路由生效
 app.add_middleware(WarehouseScopeMiddleware)
 # 访问日志放在最外层：统计端到端耗时，且不改动响应体
@@ -271,6 +282,7 @@ app.include_router(ledger.router)            # 中央轻量管理账（6 性质�
 app.include_router(express_reconcile.router) # 京东快递月结按 SKU 回冲 + 盘点损益月度结转
 app.include_router(ad_local.router)          # 本地化广告花费日表 + 店铺分仓映射 + jdfenxi 同步
 app.include_router(todos.router)             # 通用系统/财务/库存待办中心
+app.include_router(task_queue.router)        # 双通道后台任务队列中心
 
 # AI 票据图片上传目录：记录备注可引用 /uploads/xxx.jpg 预览
 UPLOAD_DIR = Path(__file__).resolve().parent.parent / "data" / "uploads"

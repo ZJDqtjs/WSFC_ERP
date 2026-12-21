@@ -70,47 +70,55 @@ function renderBkTable(list) {
     `</tbody>`;
 }
 async function createBackup() {
-  try {
-    const r = await api("/api/backup", "POST");
-    toast(r.json_backup ? `备份成功：${r.name}＋${r.json_backup}` : "备份成功：" + r.name);
-    renderBkTable(r.backups || []);
-    loadBackupPage();
-  } catch (e) { toast("备份失败：" + e.message); }
+  return ActionGuard.run("createBackup", async () => {
+    try {
+      const r = await api("/api/backup", "POST");
+      toast(r.json_backup ? `备份成功：${r.name}＋${r.json_backup}` : "备份成功：" + r.name);
+      renderBkTable(r.backups || []);
+      loadBackupPage();
+    } catch (e) { toast("备份失败：" + e.message); }
+  });
 }
 async function saveBkConfig() {
   const remoteEnabled = $("bkRemoteEnabled").checked;
   const remoteUrl = $("bkRemoteUrl").value.trim();
   if (remoteEnabled && !remoteUrl) { toast("请填写目标服务器地址，如 1.2.3.4:8080/cloudback"); return; }
-  try {
-    await api("/api/backup/config", "POST", {
-      enabled: $("bkEnabled").checked,
-      interval_hours: +$("bkInterval").value || 2,
-      keep: +$("bkKeep").value || 30,
-      remote_enabled: remoteEnabled,
-      remote_url: remoteUrl,
-      remote_keep: 100,
-      json_backup_enabled: $("bkJsonEnabled").checked,
-    });
-    toast("自动备份设置已保存");
-    loadBackupPage();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("saveBkConfig", async () => {
+    try {
+      await api("/api/backup/config", "POST", {
+        enabled: $("bkEnabled").checked,
+        interval_hours: +$("bkInterval").value || 2,
+        keep: +$("bkKeep").value || 30,
+        remote_enabled: remoteEnabled,
+        remote_url: remoteUrl,
+        remote_keep: 100,
+        json_backup_enabled: $("bkJsonEnabled").checked,
+      });
+      toast("自动备份设置已保存");
+      loadBackupPage();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 async function restoreBackup(name) {
   if (!(await uiConfirm(`确认用「${name}」恢复？\n当前数据库将被该备份覆盖，且不可撤销。`))) return;
   if (!(await uiConfirm("再次确认：恢复会覆盖现有全部数据，建议先「立即备份」一份。确定继续？"))) return;
-  try {
-    const r = await api("/api/backup/restore", "POST", { name });
-    toast("恢复成功，正在刷新数据…");
-    setTimeout(() => location.reload(), 800);
-  } catch (e) { toast("恢复失败：" + e.message); }
+  return ActionGuard.run(`restoreBk:${name}`, async () => {
+    try {
+      await api("/api/backup/restore", "POST", { name });
+      toast("恢复成功，正在刷新数据…");
+      setTimeout(() => location.reload(), 800);
+    } catch (e) { toast("恢复失败：" + e.message); }
+  });
 }
 async function deleteBackup(name) {
   if (!(await uiConfirm(`确认删除备份「${name}」？`))) return;
-  try {
-    const r = await api("/api/backup/" + encodeURIComponent(name), "DELETE");
-    toast("已删除备份");
-    renderBkTable(r.backups || []);
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`delBk:${name}`, async () => {
+    try {
+      const r = await api("/api/backup/" + encodeURIComponent(name), "DELETE");
+      toast("已删除备份");
+      renderBkTable(r.backups || []);
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 
 /* =============== 设置 · 商品资料备份（解耦 JSON） =============== */
@@ -148,29 +156,35 @@ function renderPdataTable(rows) {
     }).join("") : `<tr><td colspan="6" class="empty">暂无数据</td></tr>`) + `</tbody>`;
 }
 async function pdataExportAll() {
-  try {
-    const r = await api("/api/product-data/export", "POST");
-    toast("已导出 " + (r.files || []).length + " 个 json 到服务器目录");
-    loadPdataPage();
-  } catch (e) { toast("导出失败：" + e.message); }
+  return ActionGuard.run("pdataExportAll", async () => {
+    try {
+      const r = await api("/api/product-data/export", "POST");
+      toast("已导出 " + (r.files || []).length + " 个 json 到服务器目录");
+      loadPdataPage();
+    } catch (e) { toast("导出失败：" + e.message); }
+  });
 }
 async function pdataImportAll() {
   if (!(await uiConfirm("从 json 目录一键导入全部 5 类？将按名称新增/更新（upsert），不会删除已有数据。"))) return;
-  try {
-    const r = await api("/api/product-data/import", "POST");
-    renderPdataImportResult(r.results || []);
-    loadPdataPage();
-    ensureUnits(0);   // 导入的 units.json 可能带进新单位，刷新前端缓存
-  } catch (e) { toast("导入失败：" + e.message); }
+  return ActionGuard.run("pdataImportAll", async () => {
+    try {
+      const r = await api("/api/product-data/import", "POST");
+      renderPdataImportResult(r.results || []);
+      loadPdataPage();
+      ensureUnits(0);
+    } catch (e) { toast("导入失败：" + e.message); }
+  });
 }
 async function pdataImportOne(kind) {
   if (!(await uiConfirm("从 json 目录导入「" + kind + "」？将按名称新增/更新，不会删除已有数据。"))) return;
-  try {
-    const r = await api("/api/product-data/import/" + kind, "POST");
-    renderPdataImportResult([r]);
-    loadPdataPage();
-    ensureUnits(0);   // 导入的 units.json 可能带进新单位，刷新前端缓存
-  } catch (e) { toast("导入失败：" + e.message); }
+  return ActionGuard.run(`pdataImport:${kind}`, async () => {
+    try {
+      const r = await api("/api/product-data/import/" + kind, "POST");
+      renderPdataImportResult([r]);
+      loadPdataPage();
+      ensureUnits(0);
+    } catch (e) { toast("导入失败：" + e.message); }
+  });
 }
 function renderPdataImportResult(results) {
   const rows = (results || []).map((s) => `<tr>
@@ -211,13 +225,15 @@ async function pdataUploadImport() {
   const kind = payload && payload.kind;
   if (!kind || !PDATA_KINDS[kind]) { toast("无法识别文件类型：json 需含 kind 字段（可在本页下载对应 json 参考结构）"); return; }
   if (!(await uiConfirm(`本地上传导入「${kind}」？将按名称新增/更新，不会删除已有数据。`))) return;
-  try {
-    const r = await api("/api/product-data/import-one", "POST", { payload });
-    renderPdataImportResult([r]);
-    loadPdataPage();
-    ensureUnits(0);   // 导入的 units.json 可能带进新单位，刷新前端缓存
-    toast("导入完成");
-  } catch (e) { toast("导入失败：" + e.message); }
+  return ActionGuard.run("pdataUploadImport", async () => {
+    try {
+      const r = await api("/api/product-data/import-one", "POST", { payload });
+      renderPdataImportResult([r]);
+      loadPdataPage();
+      ensureUnits(0);
+      toast("导入完成");
+    } catch (e) { toast("导入失败：" + e.message); }
+  });
 }
 
 /* =============== 商品 =============== */
@@ -567,19 +583,23 @@ async function openUnitsModal() {
     </div>`);
 }
 async function submitUnit() {
-  try {
-    await api("/api/units", "POST", {
-      name: $("unitName").value, category: $("unitCategory").value,
-      gram_per_unit: $("unitCategory").value === "weight" ? (+$("unitGram").value || null) : null,
-    });
-    await ensureUnits(0);   // 强制刷新：新单位要立刻能在商品表单里选到
-    toast("单位已新增"); closeModal();
-  } catch (e) { toast("新增失败：" + e.message); }
+  return ActionGuard.run("submitUnit", async () => {
+    try {
+      await api("/api/units", "POST", {
+        name: $("unitName").value, category: $("unitCategory").value,
+        gram_per_unit: $("unitCategory").value === "weight" ? (+$("unitGram").value || null) : null,
+      });
+      await ensureUnits(0);
+      toast("单位已新增"); closeModal();
+    } catch (e) { toast("新增失败：" + e.message); }
+  });
 }
 async function deleteUnit(id, name) {
   if (!(await uiConfirm(`确认删除单位「${name}」？`))) return;
-  try { await api("/api/units/" + id, "DELETE"); await ensureUnits(0); toast("已删除"); closeModal(); openUnitsModal(); }
-  catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`delUnit:${id}`, async () => {
+    try { await api("/api/units/" + id, "DELETE"); await ensureUnits(0); toast("已删除"); closeModal(); openUnitsModal(); }
+    catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 
 /** 「出库关联结算清单」的商品候选：包材排前面（配合 bindSearchable 的 data-cat-first，
@@ -1359,21 +1379,21 @@ async function saveProduct(pid, opts) {
   if (payload.product_type === "order" && !(payload.stock_links || []).length && !payload.unit_cost) {
     if (!(await uiConfirm("该订单商品未关联库存商品（= 代发），但「参考成本」为 0，代发成本会按 0 计。仍要保存吗？"))) return;
   }
-  try {
-    if (pid) await api("/api/products/" + pid, "PUT", payload);
-    else await api("/api/products", "POST", payload);
-    closeModal(); toast("商品已保存");
-    PRODUCTS = await api("/api/products");
-    renderProducts();
-    if ($("page-stock")?.classList.contains("active") && typeof loadStock === "function") loadStock();
-  } catch (e) {
-    // 编码已被别的商品占用（编码一对一）：不关弹窗、不动已填内容，就地给「替换编码」按钮
-    const conflict = e.detail && e.detail.code_conflict;
-    if (e.status === 409 && conflict) { showCodeConflict(pid, conflict); return; }
-    // 换单位的换算关系没填：后端消息是分行的说明，toast 看不全，用弹窗
-    if (/换算关系/.test(e.message || "")) alert(e.message);
-    else toast("保存失败：" + e.message);
-  }
+  return ActionGuard.run(`saveProduct:${pid || 0}`, async () => {
+    try {
+      if (pid) await api("/api/products/" + pid, "PUT", payload);
+      else await api("/api/products", "POST", payload);
+      closeModal(); toast("商品已保存");
+      PRODUCTS = await api("/api/products");
+      renderProducts();
+      if ($("page-stock")?.classList.contains("active") && typeof loadStock === "function") loadStock();
+    } catch (e) {
+      const conflict = e.detail && e.detail.code_conflict;
+      if (e.status === 409 && conflict) { showCodeConflict(pid, conflict); return; }
+      if (/换算关系/.test(e.message || "")) alert(e.message);
+      else toast("保存失败：" + e.message);
+    }
+  });
 }
 /** 编码冲突：在「商品编码」输入框下面挂一条提示 + 「替换编码」按钮（表单内容不丢）。
     点替换 = 把占用该编码的商品编码清空、改给当前商品（后端 code_takeover=true 原子完成）。 */
@@ -1400,8 +1420,10 @@ function showCodeConflict(pid, c) {
 }
 async function deleteProduct(pid) {
   if (!(await uiConfirm("确认删除该商品？其历史单据会一并删除，请谨慎。"))) return;
-  try { await api("/api/products/" + pid, "DELETE"); closeModal(); toast("已删除"); PRODUCTS = await api("/api/products"); renderProducts(); }
-  catch (e) { showDeleteBlocked("商品", e.message); }
+  return ActionGuard.run(`delProduct:${pid}`, async () => {
+    try { await api("/api/products/" + pid, "DELETE"); closeModal(); toast("已删除"); PRODUCTS = await api("/api/products"); renderProducts(); }
+    catch (e) { showDeleteBlocked("商品", e.message); }
+  });
 }
 
 /** 删除被拒时弹窗：后端把「引用来源」逐行放在 detail 里（首行是结论，其余以「- 」开头），逐条列出来 */
@@ -1581,18 +1603,22 @@ async function savePackRule(rid) {
     remark: $("prRemark").value,
     is_active: $("prActive").checked,
   };
-  try {
-    if (rid) await api("/api/pack-rules/" + rid, "PUT", body);
-    else await api("/api/pack-rules", "POST", body);
-    closeModal(); toast("规则已保存");
-    PACK_RULES = await api("/api/pack-rules");
-    renderPackRules();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run(`savePackRule:${rid || 0}`, async () => {
+    try {
+      if (rid) await api("/api/pack-rules/" + rid, "PUT", body);
+      else await api("/api/pack-rules", "POST", body);
+      closeModal(); toast("规则已保存");
+      PACK_RULES = await api("/api/pack-rules");
+      renderPackRules();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 async function deletePackRule(rid) {
   if (!(await uiConfirm("确认删除该一单多货规则？"))) return;
-  try { await api("/api/pack-rules/" + rid, "DELETE"); closeModal(); toast("已删除"); PACK_RULES = await api("/api/pack-rules"); renderPackRules(); }
-  catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`delPackRule:${rid}`, async () => {
+    try { await api("/api/pack-rules/" + rid, "DELETE"); closeModal(); toast("已删除"); PACK_RULES = await api("/api/pack-rules"); renderPackRules(); }
+    catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 function renderPackRules() {
   const kws = splitSearchKeywords($("prSearch")?.value);
@@ -1648,13 +1674,15 @@ async function batchDeletePackRules() {
   const ids = [...prSel];
   if (!ids.length) { toast("请先勾选要删除的规则"); return; }
   if (!(await uiConfirm(`确认删除选中的 ${ids.length} 条一单多货规则？`))) return;
-  try {
-    let deleted = 0;
-    for (const id of ids) { await api("/api/pack-rules/" + id, "DELETE"); deleted++; }
-    prSel.clear();
-    toast(`已删除 ${deleted} 条规则`);
-    PACK_RULES = await api("/api/pack-rules");
-    renderPackRules();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run("batchDelPackRules", async () => {
+    try {
+      let deleted = 0;
+      for (const id of ids) { await api("/api/pack-rules/" + id, "DELETE"); deleted++; }
+      prSel.clear();
+      toast(`已删除 ${deleted} 条规则`);
+      PACK_RULES = await api("/api/pack-rules");
+      renderPackRules();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 

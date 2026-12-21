@@ -106,6 +106,9 @@
         <button type="button" class="icon-btn" onclick="toggleSidebar()" title="展开 / 收起侧边栏"><svg class="ic"><use href="#i-menu"/></svg></button>
         <h1 class="topbar-title" id="topbarTitle">工作台</h1>
         <div class="grow"></div>
+        <button type="button" class="queue-pill" id="queueTopPill" onclick="goTodo('queue')" title="打开队列中心">
+          <svg class="ic"><use href="#i-list"/></svg><span>队列</span>
+        </button>
         <button type="button" class="wh-pill" onclick="openWarehouseModal()" title="点击切换工作分仓">
           <svg class="ic"><use href="#i-database"/></svg>
           <span id="warehouseTag">当前分仓</span>
@@ -191,6 +194,7 @@
           <div class="page-subbar">
             <div class="seg eva-seg" id="evaSeg">
               <button class="seg-item active" data-group="all" onclick="evaTab('all')">全部待办<span class="badge" id="evaTabAll"></span></button>
+              <button class="seg-item" data-group="queue" onclick="evaTab('queue')">队列中心<span class="badge" id="evaTabQueue"></span></button>
               <button class="seg-item" data-group="sys" onclick="evaTab('sys')">系统待办<span class="badge" id="evaTabSys"></span></button>
               <button class="seg-item" data-group="ai" onclick="evaTab(EVA_AI_LAST)">AI 识别<span class="badge" id="evaTabAi"></span></button>
               <button class="seg-item" data-group="jst" onclick="evaTab('jst')">聚水潭<span class="badge" id="evaTabJst"></span></button>
@@ -208,6 +212,52 @@
             <div class="card">
               <div class="card-head"><h3><svg class="ic"><use href="#i-todo"/></svg> 需要你处理</h3><div class="grow"></div><span class="hint" id="evaAllHint"></span></div>
               <div id="evaAllList"></div>
+            </div>
+          </div>
+
+          <!-- 队列中心：双通道后台处理（正在处理 / 等待队伍 / 已经处理） -->
+          <div class="eva-panel" id="evaPanelQueue" style="display:none;">
+            <div class="card" style="margin-bottom:12px;">
+              <div class="card-head" style="flex-wrap:wrap;gap:8px;">
+                <h3>
+                  <svg class="ic"><use href="#i-list"/></svg> 队列中心
+                  <button type="button" class="help-btn" data-help="所有提交、入库、出库、AI识别入库与聚水潭同步重跑任务均在此排队串行执行。点击提交后可先关闭窗口继续操作，后台完成后会自动弹窗提示并刷新对应页面。">?</button>
+                </h3>
+                <div class="grow"></div>
+                <div class="seg" id="tqChSeg" style="margin:0;">
+                  <button class="seg-item active" data-ch="all" onclick="TaskQueue.setFilterChannel('all')">全部通道</button>
+                  <button class="seg-item" data-ch="doc" onclick="TaskQueue.setFilterChannel('doc')">单据写入</button>
+                  <button class="seg-item" data-ch="sync" onclick="TaskQueue.setFilterChannel('sync')">同步重跑</button>
+                </div>
+                <div class="seg" id="tqWhSeg" style="margin:0;">
+                  <button class="seg-item active" data-wh="current" onclick="TaskQueue.setFilterWh('current')">当前分仓</button>
+                  <button class="seg-item" data-wh="all" onclick="TaskQueue.setFilterWh('all')">全部分仓</button>
+                </div>
+                <button class="btn sm secondary" id="tqClearBtn" onclick="TaskQueue.clearFinished(false)">清理已完成</button>
+                <button class="btn sm secondary" onclick="TaskQueue.poll(true)"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
+              </div>
+              <div class="stat-grid" id="tqStats"></div>
+            </div>
+            <div class="card" style="margin-bottom:12px;">
+              <div class="card-head"><h3>⏳ 正在处理的任务</h3><span class="hint">单据与同步双通道各并行 1 条，按序安全执行</span></div>
+              <div id="tqRunningList" class="tq-list"><div class="empty">加载中…</div></div>
+            </div>
+            <div class="card" style="margin-bottom:12px;">
+              <div class="card-head"><h3>🕒 等待处理的队伍</h3><span class="hint">按入队先后顺序自动执行；排队中的任务可随时取消</span></div>
+              <div id="tqQueuedList" class="tq-list"><div class="empty">队伍为空</div></div>
+            </div>
+            <div class="card">
+              <div class="card-head" style="flex-wrap:wrap;gap:8px;">
+                <h3>📋 已经处理的任务</h3>
+                <div class="grow"></div>
+                <div class="seg" id="tqFinSeg" style="margin:0;">
+                  <button class="seg-item active" data-st="all" onclick="TaskQueue.setFilterFinStatus('all')">全部</button>
+                  <button class="seg-item" data-st="done" onclick="TaskQueue.setFilterFinStatus('done')">已完成</button>
+                  <button class="seg-item" data-st="failed" onclick="TaskQueue.setFilterFinStatus('failed')">失败</button>
+                  <button class="seg-item" data-st="cancelled" onclick="TaskQueue.setFilterFinStatus('cancelled')">已取消</button>
+                </div>
+              </div>
+              <div id="tqFinishedList" class="tq-list"><div class="empty">暂无历史任务</div></div>
             </div>
           </div>
 
@@ -2297,5 +2347,6 @@
   <script src="js/08-integrations.js"></script>
   <script src="js/09-wechat-todos.js"></script>
   <script src="js/10-ledger-center.js"></script>
+  <script src="js/11-task-queue.js"></script>
 </body>
 </html>
