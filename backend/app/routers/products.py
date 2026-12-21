@@ -44,6 +44,13 @@ class PackItem(BaseModel):
     unit: str = "个"
 
 
+class PackOrderLink(BaseModel):
+    """包材 → 关联结算（订单商品）的反向关联项：某订单商品每售出 1 单消耗本包材多少。"""
+    product_id: int
+    quantity: float
+    unit: str = "个"
+
+
 class StockLinkIn(BaseModel):
     """订单商品 → 库存商品（大类）的扣减关联项。"""
     product_id: int
@@ -87,6 +94,9 @@ class ProductIn(BaseModel):
     express_carrier: str | None = None
     conversions: dict[str, float] = {}
     pack_items: list[PackItem] = []
+    # 包材 → 关联结算（订单商品）反向关联：None = 不改（兼容未升级客户端）；
+    # 传列表 = 以本次为准，同步这些订单商品 pack_items 里对本包材的引用（增/改/删）。
+    pack_order_links: list[PackOrderLink] | None = None
     pack_fee: float = 0.0
     # 订单商品自带的按单人工打包费（元/单，默认单位「单」；None = 未传，更新时保留原值）
     labor_cost: float | None = None
@@ -296,6 +306,66 @@ def _validate_stock_schemes(db: Session, data: ProductIn) -> list[dict]:
             raise HTTPException(400, f"扣减方案「{name}」至少要有一个扣减库存商品")
         out.append({"name": name, "links": links})
     return out
+
+
+def _validate_pack_order_links(
+    db: Session, links: list[PackOrderLink], exclude_id: int | None = None
+) -> dict[int, dict]:
+    """校验「包材 → 关联结算（订单商品）」反向关联清单，返回 {订单商品id: {quantity, unit}}。"""
+    desired: dict[int, dict] = {}
+    for it in links:
+        oid = int(it.product_id or 0)
+        if exclude_id and oid == exclude_id:
+            raise HTTPException(400, "包材不能关联自身")
+        op = db.get(Product, oid)
+        if not op:
+            raise HTTPException(400, "关联的「关联结算」商品不存在")
+        if op.product_type != "order":
+            raise HTTPException(400, f"「{op.name}」不是关联结算（订单商品），包材只能关联订单商品")
+        if oid in desired:
+            continue
+        qty = float(it.quantity or 0)
+        if qty <= 0:
+            raise HTTPException(400, f"关联结算「{op.name}」的使用数量必须大于 0")
+        desired[oid] = {"quantity": qty, "unit": (it.unit or "").strip() or "个"}
+    return desired
+
+
+def _sync_pack_order_links(db: Session, pack_pid: int, desired: dict[int, dict] | None) -> None:
+    """把「包材 → 关联结算」反向关联同步进订单商品的 pack_items（双向打通）。
+
+    desired=None 表示本次不改；{} 表示解除本包材的全部关联。
+    只增删改「本包材」在订单商品 pack_items 里的那一项，其它包材/人工项原样保留。
+    """
+    if desired is None:
+        return
+    order_prods = db.execute(select(Product).where(Product.product_type == "order")).scalars().all()
+    for op in order_prods:
+        items = [dict(it) for it in (op.pack_items or []) if isinstance(it, dict)]
+        want = desired.get(op.id)
+        new_items: list[dict] = []
+        inserted = False
+        changed = False
+        for it in items:
+            if int(it.get("product_id") or 0) == pack_pid:
+                if want is None:
+                    changed = True
+                    continue
+                if not inserted:
+                    entry = {"product_id": pack_pid, "quantity": want["quantity"], "unit": want["unit"]}
+                    if it != entry:
+                        changed = True
+                    new_items.append(entry)
+                    inserted = True
+                else:
+                    changed = True   # 去掉重复项
+                continue
+            new_items.append(it)
+        if want is not None and not inserted:
+            new_items.append({"product_id": pack_pid, "quantity": want["quantity"], "unit": want["unit"]})
+            changed = True
+        if changed:
+            op.pack_items = new_items
 
 
 @router.get("/product-shops")
@@ -559,6 +629,12 @@ def create_product(data: ProductIn, db: Session = Depends(get_db), user: User = 
     if schemes and not stock_links:
         # 兼容：报表/移动端/需求预演算仍读 stock_links → 同步成第一套方案
         stock_links = [dict(x) for x in schemes[0]["links"]]
+    if data.pack_order_links is not None:
+        if data.product_type != "stock" or data.category.strip() != "包材":
+            raise HTTPException(400, "只有「包材」商品支持维护关联结算")
+        pack_order_links = _validate_pack_order_links(db, data.pack_order_links)
+    else:
+        pack_order_links = None
     first = stock_links[0] if stock_links else None
     conversions = data.conversions or default_conversions(data.base_unit)
     p = Product(
@@ -588,6 +664,8 @@ def create_product(data: ProductIn, db: Session = Depends(get_db), user: User = 
         is_active=data.is_active,
     )
     db.add(p)
+    db.flush()
+    _sync_pack_order_links(db, p.id, pack_order_links)
     db.commit()
     db.refresh(p)
     _invalidate_open_api_cache()
@@ -742,6 +820,12 @@ def update_product(pid: int, data: ProductIn, db: Session = Depends(get_db), use
     _assert_product_name_available(db, data.name, wp, exclude_id=pid)
     if data.product_type not in ("stock", "order"):
         raise HTTPException(400, "商品类型必须为 stock 或 order")
+    if data.pack_order_links is not None:
+        if data.product_type != "stock" or data.category.strip() != "包材":
+            raise HTTPException(400, "只有「包材」商品支持维护关联结算")
+        pack_order_links = _validate_pack_order_links(db, data.pack_order_links, exclude_id=pid)
+    else:
+        pack_order_links = None
     # 多端商品：未传（None）= 保留原值 / 原编码清单，兼容未升级客户端（手机 App）
     multi = bool(data.multi_code) if data.multi_code is not None else bool(getattr(p, "multi_code", False))
     codes = (_norm_codes(data.codes) if data.codes is not None
@@ -798,6 +882,7 @@ def update_product(pid: int, data: ProductIn, db: Session = Depends(get_db), use
     p.stock_schemes = schemes
     p.is_active = data.is_active
     db.flush()
+    _sync_pack_order_links(db, p.id, pack_order_links)
     if unit_k:
         # 历史数量已按换算关系折算成新基础单位 → 库存/均价按新单位重算（FIFO，成本总额守恒）
         recompute_product(db, p.id)

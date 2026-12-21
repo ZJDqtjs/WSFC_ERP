@@ -467,6 +467,17 @@ async function renderProducts() {
   // 停用的资料统一排到最后，不与启用的混在一起（商品 / 关联结算 / 包材 / 人工 / 快递共用这张表）；
   // 用稳定排序，停用组内仍保持上面选的排序。
   rows.sort((a, b) => (a.is_active === false ? 1 : 0) - (b.is_active === false ? 1 : 0));
+  // 包材 → 关联结算 反向索引（双向关联）：哪些订单商品的出库关联结算清单用到了该包材
+  const packOrderRefs = new Map();
+  for (const op of PRODUCTS) {
+    if (op.product_type !== "order") continue;
+    for (const it of (op.pack_items || [])) {
+      const id = Number(it.product_id) || 0;
+      if (!id) continue;
+      if (!packOrderRefs.has(id)) packOrderRefs.set(id, []);
+      packOrderRefs.get(id).push({ name: op.name, quantity: it.quantity, unit: it.unit || "" });
+    }
+  }
   t.innerHTML = `<thead><tr>
     <th class="cb-col"><input type="checkbox" onclick="toggleAll(this,'prod')" /></th>
     <th data-key="code">编码${sortArrow("prodTable", "code")}</th>
@@ -480,10 +491,13 @@ async function renderProducts() {
     <th data-key="stock" class="num">${isOrderPage ? "工作量 / 库存" : "库存(默认单位)"}${sortArrow("prodTable", "stock")}</th>
     <th>状态</th><th>操作</th></tr></thead><tbody>` +
     rows.map((p) => {
-      const packs = (p.pack_items || []).map((it) => {
+      const ownPacks = (p.pack_items || []).map((it) => {
         const m = PRODUCTS.find((x) => x.id === it.product_id);
         return `${esc(m ? m.name : "?")}×${fmtNum(it.quantity)}${it.unit}`;
       }).join("，");
+      const revRefs = (p.product_type === "stock" && p.category === "包材") ? (packOrderRefs.get(p.id) || []) : [];
+      const revTxt = revRefs.map((r) => `${r.name}×${fmtNum(r.quantity)}${r.unit}`).join("，");
+      const packs = ownPacks || (revTxt ? `被：${revTxt}` : "");
       const typeBadge = p.product_type === "order"
         ? '<span class="badge income">订单</span>'
         : '<span class="badge adjust">库存</span>';
@@ -602,6 +616,89 @@ async function deleteUnit(id, name) {
   });
 }
 
+/* ---------- 包材 ↔ 关联结算 双向关联 ----------
+   包材商品弹窗里直接维护「被哪些关联结算（订单商品）使用」，保存时后端同步写入对应
+   订单商品的 pack_items（出库关联结算清单）；在「关联结算」页改也会反映到这里。 */
+/** 反查：哪些订单商品的出库关联结算清单里引用了本包材 */
+function linkedPackOrdersOf(packId) {
+  const id = Number(packId) || 0;
+  if (!id) return [];
+  const out = [];
+  PRODUCTS.forEach((op) => {
+    if (op.product_type !== "order") return;
+    const hit = (op.pack_items || []).find((it) => (Number(it.product_id) || 0) === id);
+    if (hit) out.push({ product_id: op.id, quantity: hit.quantity, unit: hit.unit });
+  });
+  return out;
+}
+function packOrderOptionsHtml(selId) {
+  const sel = Number(selId) || 0;
+  const list = PRODUCTS.filter((x) => x.product_type === "order")
+    .slice()
+    .sort((a, b) => (a.is_active === false ? 1 : 0) - (b.is_active === false ? 1 : 0));
+  let extra = "";
+  if (sel && !list.some((x) => x.id === sel)) {
+    extra = `<option value="${sel}" selected>#${sel}（已删除/不存在）</option>`;
+  }
+  return `<option value="">选择关联结算（订单商品）…</option>` + extra +
+    list.map((x) => `<option value="${x.id}" ${x.id === sel ? "selected" : ""}>${esc(x.name)}${x.is_active === false ? "（停用）" : ""}</option>`).join("");
+}
+function packOrderUnitOptionsHtml(sel, keys) {
+  const list = (keys && keys.length ? keys.slice() : ["个"]);
+  if (sel && !list.includes(sel)) list.push(sel);
+  const cur = sel || list[0];
+  return list.map((u) => `<option value="${esc(u)}" ${u === cur ? "selected" : ""}>${esc(u)}</option>`).join("");
+}
+function packOrderRowHtml(it, keys) {
+  it = it || {};
+  return `<div class="pack-row">
+    <select class="po-product searchable">${packOrderOptionsHtml(it.product_id)}</select>
+    <select class="po-unit searchable">${packOrderUnitOptionsHtml(it.unit, keys)}</select>
+    <input type="number" step="any" min="0" class="po-qty" value="${it.quantity != null ? it.quantity : 1}" />
+    <button class="btn danger sm" type="button" onclick="this.closest('.pack-row').remove()">删</button>
+  </div>`;
+}
+function packOrderRowsHtml(links, keys) {
+  const rows = (links || []).map((it) => packOrderRowHtml(it, keys));
+  rows.push(packOrderRowHtml(null, keys));   // 末尾留一空行，方便直接添加
+  return rows.join("");
+}
+function addPackOrderRow() {
+  const box = $("packOrderRows");
+  if (!box) return;
+  const ptype = $("pType") ? $("pType").value : "stock";
+  const unit = $("pUnit") && $("pUnit").options.length ? $("pUnit").value : "个";
+  const keys = Object.keys(deriveUnitPayload(ptype, unit, PM_EDIT_P).conversions || {});
+  box.insertAdjacentHTML("beforeend", packOrderRowHtml(null, keys));
+  bindSearchable(box);
+}
+/** 默认单位变化时，刷新包材反向关联行的单位候选（保留已选值） */
+function refreshPackOrderUnits() {
+  const box = $("packOrderRows");
+  if (!box) return;
+  const ptype = $("pType") ? $("pType").value : "stock";
+  const unit = $("pUnit") ? $("pUnit").value : "个";
+  const keys = Object.keys(deriveUnitPayload(ptype, unit, PM_EDIT_P).conversions || {});
+  box.querySelectorAll(".po-unit").forEach((sel) => {
+    sel.innerHTML = packOrderUnitOptionsHtml(sel.value, keys);
+  });
+}
+/** 收集「包材 → 关联结算」→ [{product_id, quantity, unit}]（空行/未选/数量≤0 跳过） */
+function collectPackOrderLinks() {
+  const out = [];
+  const seen = new Set();
+  document.querySelectorAll("#packOrderRows .pack-row").forEach((row) => {
+    const sel = row.querySelector(".po-product");
+    const oid = sel && sel.value ? +sel.value : 0;
+    const unit = (row.querySelector(".po-unit") || {}).value || "";
+    const qty = parseFloat((row.querySelector(".po-qty") || {}).value);
+    if (!oid || !unit || !(qty > 0) || seen.has(oid)) return;
+    seen.add(oid);
+    out.push({ product_id: oid, quantity: qty, unit });
+  });
+  return out;
+}
+
 /** 「出库关联结算清单」的商品候选：包材排前面（配合 bindSearchable 的 data-cat-first，
     输入「7」时先看到 7号纸箱，而不是名字中间带 5-7cm 的胶带）。 */
 function packProductOptionsHtml() {
@@ -695,6 +792,8 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
   // 新增时按入口/分类预选单位（商品→公斤、包材→个、人工/关联结算→单），编辑时保留原单位
   const curUnit = p ? (p.default_unit || p.base_unit) : defaultUnitForNewProduct(ptype, curCat);
   const curName = p?.name || prefillName || "";
+  const isPackMaterial = ptype === "stock" && (curCat || "").trim() === "包材";
+  const linkedOrders = (p && p.id && !draft) ? linkedPackOrdersOf(p.id) : [];
   // 售价/成本一律按「默认单位」填（以前按基础单位，如 元/克，太反直觉）；
   // 内部仍按基础单位存库，这里只是显示与录入时做一次换算。
   PM_EDIT_P = p;   // 记住正在编辑的原商品：保留它原有的单位，不因一次保存而丢
@@ -729,7 +828,7 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
             <option value="stock" ${ptype === "stock" ? "selected" : ""}>库存商品（大类·真实库存）</option>
             <option value="order" ${ptype === "order" ? "selected" : ""}>订单商品（小类·出库销售）</option>
           </select></div>
-        <div class="field"><label>分类</label><input id="pCategory" value="${esc(curCat)}" placeholder="如：蔬菜" /></div>
+        <div class="field"><label>分类</label><input id="pCategory" value="${esc(curCat)}" placeholder="如：蔬菜" oninput="pCategoryChanged()" /></div>
         <div class="field"><label>默认单位 <button type="button" class="help-btn" data-help="重量类按克记账（1斤=500克），计数类按个记账；订单商品固定为「单」。售价与成本均按此单位填写。">?</button></label><select id="pUnit" class="searchable"></select></div>
         <div class="field"><label id="pSalePriceLabel">默认售价（元/${esc(du0)}）</label><input id="pSalePrice" type="number" step="any" value="${saleDisp}" /><div class="field-hint" id="pSalePriceHint"></div></div>
         <div class="field"><label id="pUnitCostLabel">参考成本（元/${esc(du0)}）</label><input id="pUnitCost" type="number" step="any" value="${costDisp}" /><div class="field-hint" id="pUnitCostHint"></div></div>
@@ -815,6 +914,15 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
           ${p && !draft ? `<label class="check-inline"><input type="checkbox" id="pActive" ${p.is_active ? "checked" : ""}/> 启用</label>` : ""}
         </div>
       </div>
+    </div>
+
+    <div id="pPackOrdersBox" class="pm-section" style="display:${isPackMaterial ? "" : "none"};">
+      <div class="pm-sec-head">
+        <h4>关联结算（被哪些关联结算使用） <button type="button" class="help-btn" data-help="在这里选择「关联结算」（订单商品）并填每单用量：保存后会自动写进对应订单商品的「出库关联结算清单」，不用再去关联结算页搜包材；在关联结算页修改也会同步回这里。">?</button></h4>
+        <button class="btn secondary sm" type="button" onclick="addPackOrderRow()">＋ 添加关联结算</button>
+      </div>
+      <div id="packOrderRows">${packOrderRowsHtml(linkedOrders, Object.keys(up0.conversions || {}))}</div>
+      <div class="muted" style="font-size:11.5px;margin-top:6px;">每售出 1 单所选「关联结算」时自动扣减本包材库存；与「关联结算」页的出库关联结算清单双向同步，删掉某行保存即解除对应关联。</div>
     </div>
 
     <div class="modal-foot">
@@ -946,6 +1054,7 @@ function pUnitChanged() {
   updateProductPriceLabels(du, f, up.base_unit);
   updateUnitChangeBox(up);
   refreshSubConvLabels(du);
+  refreshPackOrderUnits();
 }
 /* ---------- 辅助 / 子单位换算（如 1公斤=108个、1包=1600张、1件=4000个） ---------- */
 function standardUnitKeysFor(p) {
@@ -1118,6 +1227,7 @@ function pTypeChanged() {
   if ($("pLaborCostBox")) $("pLaborCostBox").style.display = t === "order" ? "" : "none";
   if ($("pCostEffBox")) $("pCostEffBox").style.display = t === "order" ? "" : "none";
   if ($("pSubConvBox")) $("pSubConvBox").style.display = t === "stock" ? "" : "none";
+  pCategoryChanged();
   initProductUnitSelect(t, $("pUnit").value);
   // 切换类型会改变默认单位（订单商品固定「单」），必须同步换算系数与价格标签，
   // 否则 PM_UNIT_F 还停留在旧单位（如 斤=500），保存时售价/参考成本会被按旧单位折回基础单位（除以 500）。
@@ -1129,6 +1239,15 @@ function pTypeChanged() {
       if (box && !box.querySelector(".stock-scheme")) renderStockSchemes([]);   // 还没渲染过就补一套空方案
     });
   }
+}
+
+/** 分类/类型变化：仅「包材」库存商品显示「关联结算（被哪些关联结算使用）」反向关联区 */
+function pCategoryChanged() {
+  const box = $("pPackOrdersBox");
+  if (!box) return;
+  const isPack = $("pType") && $("pType").value === "stock"
+    && (($("pCategory") && $("pCategory").value) || "").trim() === "包材";
+  box.style.display = isPack ? "" : "none";
 }
 
 /* ---------- 订单商品「扣减方案」多套（每套 = 若干 库存商品 × 倍数） ---------- */
@@ -1327,6 +1446,8 @@ function collectProductPayload(opts) {
   const schemes = ptype === "order" ? collectStockSchemes() : [];
   const stockLinks = schemes.length ? schemes[0].links : [];
   const multiCode = !!($("pMultiCode") && $("pMultiCode").checked);
+  const category = $("pCategory").value;
+  const isPackMaterial = ptype === "stock" && (category || "").trim() === "包材";
   const payload = {
     code: $("pCode").value,
     // 编码冲突时点「替换编码」→ 传 true：把占用该编码的原商品编码清空，改给当前商品
@@ -1337,7 +1458,7 @@ function collectProductPayload(opts) {
     // 仓储方：聚水潭导入按它区分同名商品（空 = 不限）
     warehouse_party: (($("pWarehouseParty") || {}).value || "").trim(),
     name: $("pName").value,
-    category: $("pCategory").value,
+    category,
     product_type: ptype,
     base_unit: unitPayload.base_unit,
     default_unit: unitPayload.default_unit,
@@ -1353,6 +1474,8 @@ function collectProductPayload(opts) {
     weight_kg: +($("pWeightKg").value || 0),
     conversions: ptype === "stock" ? mergeSubConversions(unitPayload) : unitPayload.conversions,
     pack_items: collectPacks(),
+    // 包材 → 关联结算 反向关联：仅包材提交，后端同步写入对应订单商品的 pack_items；null = 不改
+    pack_order_links: isPackMaterial ? collectPackOrderLinks() : null,
     pack_fee: +$("pPackFee").value || 0,
     labor_cost: ptype === "order" ? (+($("pLaborCost")?.value || 0)) : 0,
     stock_product_id: stockLinks.length ? stockLinks[0].product_id : null,
