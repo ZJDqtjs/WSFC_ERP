@@ -56,17 +56,25 @@ _HEAVY_TTL = 60.0
 _HEAVY_CACHE_MAX = 32
 # 行列表超过这个条数就不进缓存：全仓流水一条结果能占几十 MB，缓存 32 条足以吃掉整台 1.6G 机器
 _HEAVY_CACHE_LIST_MAX = 2000
+# 月度管理利润表（尤其 wh=all）单跑要遍历全仓月度汇总，实测 8~17 秒、瞬时多吃 ~110MB；
+# 结果本身只有几十 KB，是典型「算得慢、结果小」的重接口 → 缓存 5 分钟，反复打开/切页秒回。
+_PROFIT_STMT_TTL = 300.0
 
 
-def _heavy_cached(key, compute, gate=_HEAVY_GATE):
-    """带单飞 + 并发闸 + 短缓存的汇总计算。key 必须能唯一标识「同一次结果」。"""
+def _heavy_cached(key, compute, gate=_HEAVY_GATE, ttl=None):
+    """带单飞 + 并发闸 + 短缓存的汇总计算。key 必须能唯一标识「同一次结果」。
+
+    ttl 缺省用 _HEAVY_TTL；个别特别重的接口（如月度管理利润表 wh=all 单跑 ~8-17 秒）
+    可传更长的 ttl。缓存条目按各自 ttl 过期后直接清掉（旧实现过期后仍占着内存直到被挤出）。
+    """
+    ttl = _HEAVY_TTL if ttl is None else float(ttl)
     hit = _HEAVY_CACHE.get(key)
-    if hit and time.time() - hit[0] < _HEAVY_TTL:
-        return hit[1]
+    if hit and time.time() - hit[0] < hit[1]:
+        return hit[2]
     with _HEAVY_LOCK:
         hit = _HEAVY_CACHE.get(key)
-        if hit and time.time() - hit[0] < _HEAVY_TTL:
-            return hit[1]
+        if hit and time.time() - hit[0] < hit[1]:
+            return hit[2]
         ev = _HEAVY_INFLIGHT.get(key)
         if ev is None:
             ev = threading.Event()
@@ -79,7 +87,7 @@ def _heavy_cached(key, compute, gate=_HEAVY_GATE):
         ev.wait(timeout=300)
         hit = _HEAVY_CACHE.get(key)
         if hit:
-            return hit[1]
+            return hit[2]
         # 领导者异常退出且无缓存：退回自己算一次兜底（放弃单飞，避免死等）
         with gate:
             return compute()
@@ -87,8 +95,11 @@ def _heavy_cached(key, compute, gate=_HEAVY_GATE):
         with gate:
             result = compute()
         with _HEAVY_LOCK:
+            now = time.time()
+            for k in [k for k, v in _HEAVY_CACHE.items() if now - v[0] >= v[1]]:
+                _HEAVY_CACHE.pop(k, None)
             if not isinstance(result, list) or len(result) <= _HEAVY_CACHE_LIST_MAX:
-                _HEAVY_CACHE[key] = (time.time(), result)
+                _HEAVY_CACHE[key] = (now, ttl, result)
             while len(_HEAVY_CACHE) > _HEAVY_CACHE_MAX:
                 oldest = min(_HEAVY_CACHE, key=lambda k: _HEAVY_CACHE[k][0])
                 _HEAVY_CACHE.pop(oldest, None)
@@ -3569,7 +3580,13 @@ def profit_statement(
         d_from = (date_from or "").strip() or today.replace(day=1).isoformat()
         d_to = (date_to or "").strip() or today.isoformat()
     wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
-    with get_sessionmaker(DEFAULT_WAREHOUSE_KEY)() as central_db:
-        return compute_management_profit_statement(
-            central_db, None if wh_key == ALL_WH else db, wh_key, d_from, d_to, bool(include_ads), mode=mode
-        )
+    key = ("profit-statement", wh_key, d_from, d_to, int(bool(include_ads)), str(mode or ""))
+
+    def _compute():
+        with get_sessionmaker(DEFAULT_WAREHOUSE_KEY)() as central_db:
+            return compute_management_profit_statement(
+                central_db, None if wh_key == ALL_WH else db, wh_key, d_from, d_to, bool(include_ads), mode=mode
+            )
+
+    # 同 summary：单飞（并发只算一次）+ 全局并发闸（不叠加内存）+ 5 分钟缓存
+    return _heavy_cached(key, _compute, ttl=_PROFIT_STMT_TTL)

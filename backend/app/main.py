@@ -109,11 +109,20 @@ def _backup_all_warehouses() -> None:
             print("[自动备份] json 目录备份失败:", e)
 
 
+# 启动后首轮自动备份的延迟秒数：不在 lifespan 里同步跑（原来会把「应用启动完成」拖慢 ~10 秒，
+# 并和启动初始化、首屏请求挤在同一时段），而是等启动完成、服务就绪后再由后台线程执行。
+AUTO_BACKUP_START_DELAY = 60.0
+
+
 async def auto_backup_loop():
-    """每 60 秒检查一次；开启自动备份且距上次备份超过间隔则执行备份。"""
+    """每 60 秒检查一次；开启自动备份且距上次备份超过间隔则执行备份。
+
+    首轮在启动后约 AUTO_BACKUP_START_DELAY 秒执行（等价于「上次备份」提前了 间隔-延迟）。
+    """
     import time as _time
 
-    last = _time.monotonic()
+    interval0 = max(0.5, float(load_config().get("interval_hours", 2) or 2)) * 3600
+    last = _time.monotonic() - max(0.0, interval0 - AUTO_BACKUP_START_DELAY)
     while True:
         await asyncio.sleep(60)
         cfg = load_config()
@@ -145,9 +154,9 @@ async def lifespan(app: FastAPI):
     # 3) 其余分仓补齐表结构：各分仓是独立 db，新增表后需逐个补建，否则老分仓库会缺表
     for w in get_warehouses():
         ensure_schema(w["key"])
-    # 4) 启动时若开启自动备份则立即为各分仓各生成一份，此后按间隔由后台任务执行
-    if load_config().get("enabled", True):
-        _backup_all_warehouses()
+    # 4) 自动备份交给后台循环：启动完成后约 AUTO_BACKUP_START_DELAY 秒跑首轮，此后按间隔执行。
+    #    不再在 lifespan 里同步跑首轮——原来会把「Application startup complete」拖慢 ~10 秒，
+    #    还会和启动初始化、首屏请求挤在同一时段。
     task = asyncio.create_task(auto_backup_loop())
     # 5) 自动出库（聚水潭）定时调度：守护线程，每 20 秒检查一次到点未执行的分仓
     try:
