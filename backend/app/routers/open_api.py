@@ -26,6 +26,8 @@ SKU 口径（两边靠这个对上）：
 """
 import json
 import re
+import threading
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -38,7 +40,7 @@ from ..config import load_rules
 from ..database import get_sessionmaker, get_warehouses
 from ..maintenance import client_ip
 from ..models import Outbound, OutboundLine, Product, WarehouseIn, WarehouseProduct
-from .report import _summary_of
+from .report import _HEAVY_GATE, _summary_of
 # 入仓品的随货包材结算与「入仓品扣点」都只有一处实现（warehouse_in），这里复用它算每袋包材成本
 from .warehouse_in import _settle_pack_items, _warehouse_deduction
 
@@ -63,6 +65,14 @@ _CACHE: dict = {}
 # 单仓汇总结果缓存（key = (date_from, date_to)）：方案 B 每次请求要用「区间」+「全量」两份
 _SUMMARY_CACHE: dict = {}
 _CACHE_TTL = timedelta(minutes=10)
+# 全量历史汇总（date_from/date_to 都为空）要扫全部分仓全部历史，实测 ~30 秒、瞬时 +100MB，
+# 是最重的 key：单独给 1 小时缓存，并由 start_sku_cost_warmer 后台预热保持常热（见下）。
+_FULL_SUMMARY_TTL = timedelta(hours=1)
+_COLLECT_LOCK = threading.Lock()
+_COLLECT_INFLIGHT: dict = {}
+# 后台预热：启动后延迟一会儿跑首轮，此后每 15 分钟检查一次（缓存没过期就是空操作）
+_WARM_START_DELAY_S = 20.0
+_WARM_INTERVAL_S = 900.0
 
 
 def invalidate_cache() -> None:
@@ -578,24 +588,13 @@ def _merge_into(dst: dict, src: dict) -> dict:
     return dst
 
 
-def _collect(date_from: str, date_to: str, refresh: bool = False) -> dict:
-    """跨全部分仓汇总（单仓读取失败只记一条，不影响其它仓）。
+def _summary_ttl(ck: tuple) -> timedelta:
+    """全量历史汇总（区间为空）很重 → 1 小时；区间汇总 → 10 分钟。"""
+    return _FULL_SUMMARY_TTL if not any(ck) else _CACHE_TTL
 
-    带进程内缓存：方案 B 每次请求都要「区间」和「全量」两份汇总，全量那份很重。
-    缓存按 (date_from, date_to) 分键保存，两份互不挤占，同一份在 TTL 内只算一次。
-    refresh=True（请求带 refresh=1）时先丢掉该分键，强制重算（改完商品资料不用等 10 分钟）。
-    """
-    ck = (date_from, date_to)
-    if refresh:
-        _SUMMARY_CACHE.pop(ck, None)
-    now = datetime.now()
-    # 惰性淘汰过期项即可，不要 clear 整张表：否则「区间」那份会把「全量历史」那份挤掉，
-    # 每次换区间请求都得重算全量历史（实测 ~3.8s，是接口慢的主因）。
-    for k in [k for k, (t, _) in _SUMMARY_CACHE.items() if now - t >= _CACHE_TTL]:
-        _SUMMARY_CACHE.pop(k, None)
-    hit = _SUMMARY_CACHE.get(ck)
-    if hit is not None:
-        return hit[1]
+
+def _collect_compute(date_from: str, date_to: str) -> dict:
+    """真正做跨仓汇总的部分（不碰缓存，由 _collect 在并发闸内调用）。"""
     sale: dict = {}
     wh: dict = {}
     failed: list = []
@@ -614,9 +613,82 @@ def _collect(date_from: str, date_to: str, refresh: bool = False) -> dict:
         finally:
             if db is not None:
                 db.close()
-    out = {"sale": sale, "warehouse": wh, "failed": failed}
-    _SUMMARY_CACHE[ck] = (datetime.now(), out)
-    return out
+    return {"sale": sale, "warehouse": wh, "failed": failed}
+
+
+def _collect(date_from: str, date_to: str, refresh: bool = False) -> dict:
+    """跨全部分仓汇总（单仓读取失败只记一条，不影响其它仓）。
+
+    带进程内缓存 + 单飞 + 全局并发闸（与 /report/summary 等重汇总共用 report._HEAVY_GATE）：
+    - 方案 B 每次请求要「区间」+「全量」两份汇总；全量那份很重（实测 ~30 秒、+100MB），
+      缓存 1 小时并靠后台预热保持常热，区间那份缓存 10 分钟。
+    - 同一 key 并发请求只算一次（其余等结果复用），且全局同一时刻只跑一份重汇总——
+      否则对方超时重试会叠加出多个 30 秒重算，把 1.6G 小机器的内存顶到 MemoryHigh 卡死全站。
+    - refresh=True（请求带 refresh=1）时先丢掉该分键，强制重算（改完商品资料不用等缓存过期）。
+    """
+    ck = (date_from, date_to)
+    if refresh:
+        with _COLLECT_LOCK:
+            _SUMMARY_CACHE.pop(ck, None)
+    now = datetime.now()
+    hit = _SUMMARY_CACHE.get(ck)
+    if hit is not None and now - hit[0] < _summary_ttl(ck):
+        return hit[1]
+    with _COLLECT_LOCK:
+        # 惰性淘汰过期项即可，不要 clear 整张表：否则「区间」那份会把「全量历史」那份挤掉
+        for k in [k for k, (t, _) in _SUMMARY_CACHE.items() if now - t >= _summary_ttl(k)]:
+            _SUMMARY_CACHE.pop(k, None)
+        hit = _SUMMARY_CACHE.get(ck)
+        if hit is not None:
+            return hit[1]
+        ev = _COLLECT_INFLIGHT.get(ck)
+        if ev is None:
+            ev = threading.Event()
+            _COLLECT_INFLIGHT[ck] = ev
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        # 同一个 key 已有请求在算：等它算完复用，绝不重复算（对方重试同一区间时就是这条路径）
+        ev.wait(timeout=600)
+        hit = _SUMMARY_CACHE.get(ck)
+        if hit is not None:
+            return hit[1]
+        # 领导者异常退出且无缓存：退回自己算一次兜底（避免死等）
+        with _HEAVY_GATE:
+            return _collect_compute(date_from, date_to)
+    try:
+        with _HEAVY_GATE:
+            out = _collect_compute(date_from, date_to)
+        with _COLLECT_LOCK:
+            _SUMMARY_CACHE[ck] = (datetime.now(), out)
+        return out
+    finally:
+        with _COLLECT_LOCK:
+            _COLLECT_INFLIGHT.pop(ck, None)
+        ev.set()
+
+
+def _sku_cost_warmer_loop() -> None:
+    """后台预热「全量历史汇总」，让 jd-roi 的请求来了直接命中缓存。
+
+    背景：jd-roi 大约每 2 小时才来一批请求，10 分钟缓存必然已经过期——冷缓存时一次请求要
+    「区间 12 秒 + 全量 30 秒」≈ 40 秒，对方 20 秒超时就断开（nginx 499），随即再重试几条，
+    多个 30 秒重算叠在一起把内存顶到 850M 的 MemoryHigh，全站跟着卡。
+    这里每 15 分钟调一次 _collect("", "")：缓存没过期直接返回（零开销），过期了才在后台重算一次。
+    """
+    time.sleep(_WARM_START_DELAY_S)
+    while True:
+        try:
+            _collect("", "")
+        except Exception as e:  # noqa: BLE001 - 预热失败不影响服务，等下一轮
+            print("[对外成本表] 全量汇总预热失败:", e)
+        time.sleep(_WARM_INTERVAL_S)
+
+
+def start_sku_cost_warmer() -> None:
+    """启动「全量汇总」预热线程（main.py lifespan 调用；重复调用安全）。"""
+    threading.Thread(target=_sku_cost_warmer_loop, name="sku-cost-warmer", daemon=True).start()
 
 
 # ---------------- 输出 ----------------
