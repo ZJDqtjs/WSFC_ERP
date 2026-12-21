@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 
 BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -285,6 +286,46 @@ class TaskQueueAndSyncQueueingTests(unittest.TestCase):
         tq.cancel_task(retried["id"])
         deleted_n = tq.clear_finished("aosidi", include_failed=True)
         self.assertEqual(deleted_n, 1)
+
+    def test_ignore_failed_task_clears_failed_count(self):
+        # 不启动 worker，纯测状态机：失败 → 忽略 → 不再计入 failed，记录仍在历史里
+        t, _dup, _pos = tq.enqueue_task(
+            "doc", "api_call", "失败任务",
+            {"method": "POST", "path": "/api/inbounds/batch", "body": {"items": []}},
+            warehouse_key="aosidi",
+        )
+        # 排队中的任务不能忽略
+        with self.assertRaises(RuntimeError):
+            tq.ignore_task(t["id"])
+        # 模拟任务执行失败（如服务重启中断）
+        db = self.SM()
+        item = db.get(TaskQueueItem, t["id"])
+        item.status = "failed"
+        item.error = "服务重启导致任务中断"
+        item.finished_at = datetime.now()
+        db.commit()
+        db.close()
+
+        data = tq.list_tasks(warehouse_key="aosidi", limit=50)
+        self.assertEqual(data["counts"]["failed"], 1)
+
+        s, _h, d = asyncio.run(_call_asgi(self.app, "POST", f"/api/task-queue/{t['id']}/ignore"))
+        self.assertEqual(s, 200)
+        self.assertEqual(d["task"]["status"], "ignored")
+
+        data = tq.list_tasks(warehouse_key="aosidi", limit=50)
+        self.assertEqual(data["counts"]["failed"], 0)
+        self.assertEqual(data["counts"]["ignored"], 1)
+        self.assertTrue(any(x["id"] == t["id"] and x["status"] == "ignored" for x in data["finished"]))
+
+        # 已忽略任务不能再重试/再忽略
+        with self.assertRaises(RuntimeError):
+            tq.retry_task(t["id"])
+        with self.assertRaises(RuntimeError):
+            tq.ignore_task(t["id"])
+        # 默认「清理已完成」会把已忽略的一起清掉
+        self.assertEqual(tq.clear_finished("aosidi"), 1)
+        self.assertEqual(tq.list_tasks(warehouse_key="aosidi", limit=50)["finished"], [])
 
     def test_doc_channel_executes_api_call_and_ai_doc_submit(self):
         tq.start_task_queue_workers()

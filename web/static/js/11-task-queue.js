@@ -8,6 +8,7 @@
     done: { label: "已完成", cls: "ok" },
     failed: { label: "失败", cls: "danger" },
     cancelled: { label: "已取消", cls: "muted" },
+    ignored: { label: "已忽略", cls: "muted" },
   };
   const _CH_LABEL = { doc: "单据写入", sync: "同步重跑" };
 
@@ -52,7 +53,7 @@
     running: [],
     queued: [],
     finished: [],
-    counts: { running: 0, queued: 0, done: 0, failed: 0, cancelled: 0, active: 0 },
+    counts: { running: 0, queued: 0, done: 0, failed: 0, cancelled: 0, ignored: 0, active: 0 },
     _knownStates: new Map(),
     _initialized: false,
     _polling: false,
@@ -93,7 +94,7 @@
     },
 
     setFilterFinStatus(st) {
-      this._filterFinStatus = ["done", "failed", "cancelled"].includes(st) ? st : "all";
+      this._filterFinStatus = ["done", "failed", "cancelled", "ignored"].includes(st) ? st : "all";
       document.querySelectorAll("#tqFinSeg .seg-item").forEach((b) => {
         b.classList.toggle("active", b.dataset.st === this._filterFinStatus);
       });
@@ -177,7 +178,7 @@
         this.running = Array.isArray(d.running) ? d.running : [];
         this.queued = Array.isArray(d.queued) ? d.queued : [];
         this.finished = Array.isArray(d.finished) ? d.finished : [];
-        this.counts = d.counts || { running: 0, queued: 0, done: 0, failed: 0, cancelled: 0, active: 0 };
+        this.counts = d.counts || { running: 0, queued: 0, done: 0, failed: 0, cancelled: 0, ignored: 0, active: 0 };
 
         // 检查状态跃迁（含页面刷新后仍处于 submitting 的 AI_QUEUE 项）
         const settledNow = [];
@@ -237,7 +238,7 @@
           job.submitted_at = new Date().toISOString();
           job.submit_error = "";
           changed = true;
-        } else if (t.status === "failed" || t.status === "cancelled") {
+        } else if (t.status === "failed" || t.status === "cancelled" || t.status === "ignored") {
           job.status = "done";
           job.submit_error = t.error || "队列任务未完成";
           changed = true;
@@ -372,12 +373,17 @@
         const retryBtn = (t.status === "failed" || t.status === "cancelled")
           ? `<button class="btn sm secondary" onclick="TaskQueue.retry(${t.id})">↻ 重试</button>`
           : "";
-        actionHtml = `${retryBtn}<button class="btn sm ghost" onclick="TaskQueue.remove(${t.id})" title="删除记录">删</button>`;
+        const ignoreBtn = t.status === "failed"
+          ? `<button class="btn sm ghost" onclick="TaskQueue.ignore(${t.id})" title="忽略后不再提示失败，记录保留在列表里">忽略</button>`
+          : "";
+        actionHtml = `${retryBtn}${ignoreBtn}<button class="btn sm ghost" onclick="TaskQueue.remove(${t.id})" title="删除记录">删</button>`;
       }
 
       const detailLine = t.status === "failed"
         ? `<div class="tq-err">❌ ${esc(t.error || "执行失败")}</div>`
-        : (t.result_message ? `<div class="tq-msg">${esc(t.result_message)}</div>` : "");
+        : (t.status === "ignored"
+          ? `<div class="tq-ignored-msg">已忽略，不再提醒${t.error ? ` · 原错误：${esc(t.error)}` : ""}</div>`
+          : (t.result_message ? `<div class="tq-msg">${esc(t.result_message)}</div>` : ""));
 
       const stepLine = (kind === "running" && t.step)
         ? `<div class="tq-step">${esc(t.step)}${t.progress_total > 0 ? `（${t.progress_current}/${t.progress_total}）` : ""}</div>`
@@ -412,7 +418,7 @@
         <div class="stat accent"><div class="label">正在处理</div><div class="value">${c.running || 0}</div><div class="sub">单据 / 同步双通道</div></div>
         <div class="stat warn"><div class="label">等待排队</div><div class="value">${c.queued || 0}</div><div class="sub">按入队顺序依次执行</div></div>
         <div class="stat success"><div class="label">已完成</div><div class="value">${c.done || 0}</div><div class="sub">结果自动刷新到对应页面</div></div>
-        <div class="stat ${(c.failed || 0) > 0 ? "danger" : ""}"><div class="label">失败 / 已取消</div><div class="value">${c.failed || 0} / ${c.cancelled || 0}</div><div class="sub">失败任务支持一键重试</div></div>`;
+        <div class="stat ${(c.failed || 0) > 0 ? "danger" : ""}"><div class="label">失败 / 已取消</div><div class="value">${c.failed || 0} / ${c.cancelled || 0}</div><div class="sub">失败任务支持一键重试，不用管可点「忽略」</div></div>`;
 
       const runBox = $("tqRunningList");
       if (runBox) {
@@ -451,6 +457,18 @@
       });
     },
 
+    async ignore(id) {
+      return ActionGuard.run(`tq:ignore:${id}`, async () => {
+        try {
+          const r = await api(`/api/task-queue/${id}/ignore`, "POST");
+          toast(r.message || "已忽略该任务");
+          await this.poll(true);
+        } catch (e) {
+          toast("忽略失败：" + e.message);
+        }
+      });
+    },
+
     async retry(id) {
       return ActionGuard.run(`tq:retry:${id}`, async () => {
         try {
@@ -476,7 +494,7 @@
     },
 
     async clearFinished(includeFailed = false) {
-      const msg = includeFailed ? "清空所有已结束记录（含失败任务）？" : "清理已完成与已取消的历史任务记录（保留失败任务）？";
+      const msg = includeFailed ? "清空所有已结束记录（含失败任务）？" : "清理已完成、已忽略与已取消的历史任务记录（保留失败任务）？";
       if (!(await uiConfirm(msg))) return;
       return ActionGuard.run("tq:clear", async () => {
         try {

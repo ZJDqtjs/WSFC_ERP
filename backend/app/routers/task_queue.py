@@ -15,6 +15,7 @@ from ..task_queue import (
     clear_finished,
     delete_task,
     enqueue_task,
+    ignore_task,
     is_allowed_api_call,
     list_tasks,
     retry_task,
@@ -109,6 +110,18 @@ def cancel(task_id: int, user: User = Depends(get_current_user)):
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     return {"ok": True, "task": task, "message": "已取消排队"}
+
+
+@router.post("/{task_id}/ignore")
+def ignore(task_id: int, user: User = Depends(get_current_user)):
+    """忽略失败/已取消的任务：记录保留，但不再计入失败提醒（顶部角标恢复普通状态）。"""
+    try:
+        task = ignore_task(task_id)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True, "task": task, "message": "已忽略该任务，不再计入失败提醒"}
 
 
 @router.post("/{task_id}/retry")

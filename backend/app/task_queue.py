@@ -85,7 +85,7 @@ _ALLOWED_API_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 CHANNELS = ("doc", "sync")
 _ACTIVE_STATUSES = ("queued", "running")
-_FINISHED_STATUSES = ("done", "failed", "cancelled")
+_FINISHED_STATUSES = ("done", "failed", "cancelled", "ignored")
 
 # ---------------------------------------------------------------- 运行时状态与测试注入
 _DB_LOCK = threading.Lock()
@@ -377,6 +377,7 @@ def list_tasks(
         done_n = cnt_map.get("done", 0)
         failed_n = cnt_map.get("failed", 0)
         cancelled_n = cnt_map.get("cancelled", 0)
+        ignored_n = cnt_map.get("ignored", 0)
         return {
             "running": running_out,
             "queued": queued_out,
@@ -387,6 +388,7 @@ def list_tasks(
                 "done": done_n,
                 "failed": failed_n,
                 "cancelled": cancelled_n,
+                "ignored": ignored_n,
                 "active": running_n + queued_n,
             },
         }
@@ -408,6 +410,27 @@ def cancel_task(task_id: int) -> dict[str, Any]:
             item.step = "已取消"
             item.finished_at = datetime.now()
             item.result_message = "用户取消排队"
+            db.commit()
+            db.refresh(item)
+            return _serialize(item)
+        finally:
+            db.close()
+
+
+def ignore_task(task_id: int) -> dict[str, Any]:
+    """把失败/已取消的任务标为「已忽略」：记录保留在历史里，但不再计入失败提醒（顶部角标等）。"""
+    with _DB_LOCK:
+        db = _central_session()
+        try:
+            item = db.get(TaskQueueItem, int(task_id))
+            if not item:
+                raise LookupError("任务不存在")
+            if item.status not in ("failed", "cancelled"):
+                raise RuntimeError(f"任务当前状态为「{item.status}」，仅失败或已取消的任务可以忽略")
+            item.status = "ignored"
+            item.step = "已忽略"
+            if not item.finished_at:
+                item.finished_at = datetime.now()
             db.commit()
             db.refresh(item)
             return _serialize(item)
@@ -467,8 +490,8 @@ def delete_task(task_id: int) -> bool:
 
 
 def clear_finished(warehouse_key: str = "", include_failed: bool = False) -> int:
-    """清理已完成（可选含失败/已取消）的历史任务。"""
-    statuses = ("done", "cancelled") if not include_failed else _FINISHED_STATUSES
+    """清理已完成 / 已忽略 / 已取消（可选含失败）的历史任务。"""
+    statuses = ("done", "cancelled", "ignored") if not include_failed else _FINISHED_STATUSES
     wh = (warehouse_key or "").strip()
     with _DB_LOCK:
         db = _central_session()
