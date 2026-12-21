@@ -733,6 +733,11 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
         <div class="field"><label>默认单位 <button type="button" class="help-btn" data-help="重量类按克记账（1斤=500克），计数类按个记账；订单商品固定为「单」。售价与成本均按此单位填写。">?</button></label><select id="pUnit" class="searchable"></select></div>
         <div class="field"><label id="pSalePriceLabel">默认售价（元/${esc(du0)}）</label><input id="pSalePrice" type="number" step="any" value="${saleDisp}" /><div class="field-hint" id="pSalePriceHint"></div></div>
         <div class="field"><label id="pUnitCostLabel">参考成本（元/${esc(du0)}）</label><input id="pUnitCost" type="number" step="any" value="${costDisp}" /><div class="field-hint" id="pUnitCostHint"></div></div>
+        <div class="field" id="pCostEffBox" style="display:${ptype === "order" ? "" : "none"};">
+          <label>代发价生效日期（可选）<button type="button" class="help-btn" data-help="改了参考成本（代发价）并填了日期：保存后自动把该日期起（含当天）的历史代发单按新价重算——出库行成本、单据总成本、代发应付账单一起更新，利润报表随之变化。留空=只影响之后的新单。">?</button></label>
+          <input id="pCostEffDate" type="date" />
+          <div class="field-hint">改价并填日期：保存即自动重算该日期起的历史代发单；留空只影响之后的新单</div>
+        </div>
         <div class="field" id="pWeightBox"><label>单件净重（kg）<button type="button" class="help-btn" data-help="用于计快递费：重量类自动推导，计数类兜底用此净重；代发商品填净重也按净重算快递（不填=代发包邮）。">?</button></label><input id="pWeightKg" type="number" step="any" value="${p?.weight_kg || 0}" /></div>
         <div class="field pm-span-3" id="pUnitChangeBox" style="display:none;">
           <label id="pUnitChangeLabel">换计量单位的换算关系</label>
@@ -1111,6 +1116,7 @@ function pTypeChanged() {
   // 多端商品（多店铺多编码）只对订单商品有意义（平台 SKU 是卖出商品的编码）
   if ($("pMultiBox")) $("pMultiBox").style.display = t === "order" ? "" : "none";
   if ($("pLaborCostBox")) $("pLaborCostBox").style.display = t === "order" ? "" : "none";
+  if ($("pCostEffBox")) $("pCostEffBox").style.display = t === "order" ? "" : "none";
   if ($("pSubConvBox")) $("pSubConvBox").style.display = t === "stock" ? "" : "none";
   initProductUnitSelect(t, $("pUnit").value);
   // 切换类型会改变默认单位（订单商品固定「单」），必须同步换算系数与价格标签，
@@ -1340,6 +1346,8 @@ function collectProductPayload(opts) {
     // PM_UNIT_F 就是当前显示单位对应的换算系数（打开弹窗时设置，切换单位时同步更新）
     sale_price: +((+$("pSalePrice").value || 0) / (PM_UNIT_F || 1)).toFixed(8),
     unit_cost: +((+$("pUnitCost").value || 0) / (PM_UNIT_F || 1)).toFixed(8),
+    // 代发价生效日期：改了参考成本并填了日期 → 后端保存后自动重算该日期起的历史代发单
+    unit_cost_effective_date: ptype === "order" ? (($("pCostEffDate")?.value || "").trim() || null) : null,
     // 跨类别换单位（个↔克）时的换算关系：1 旧基础单位 = N 新基础单位；没换/无历史数据时留空
     unit_change_ratio: parseFloat($("pUnitRatio") ? $("pUnitRatio").value : "") || null,
     weight_kg: +($("pWeightKg").value || 0),
@@ -1379,11 +1387,26 @@ async function saveProduct(pid, opts) {
   if (payload.product_type === "order" && !(payload.stock_links || []).length && !payload.unit_cost) {
     if (!(await uiConfirm("该订单商品未关联库存商品（= 代发），但「参考成本」为 0，代发成本会按 0 计。仍要保存吗？"))) return;
   }
+  // 改了参考成本（代发价）+ 填了生效日期：保存前再确认一次（会重算历史代发单）
+  if (pid && payload.unit_cost_effective_date && PM_EDIT_P
+      && Math.abs((+PM_EDIT_P.unit_cost || 0) - (+payload.unit_cost || 0)) > 1e-9) {
+    if (!(await uiConfirm(`参考成本（代发价）将由 ${fmtMoney(PM_EDIT_P.unit_cost)} 改为 ${fmtMoney(payload.unit_cost)}，`
+      + `并按生效日期 ${payload.unit_cost_effective_date} 起重算之后所有历史代发单的成本与代发应付。继续？`))) return;
+  }
   return ActionGuard.run(`saveProduct:${pid || 0}`, async () => {
     try {
-      if (pid) await api("/api/products/" + pid, "PUT", payload);
+      let res = null;
+      if (pid) res = await api("/api/products/" + pid, "PUT", payload);
       else await api("/api/products", "POST", payload);
-      closeModal(); toast("商品已保存");
+      closeModal();
+      let msg = "商品已保存";
+      const rc = res && res.cost_recalc;
+      if (rc && rc.effective_date) {
+        if (rc.unchanged) msg += "（参考成本未变化，未重算历史代发单）";
+        else if (rc.orders > 0) msg += `；已按 ${rc.effective_date} 起自动重算 ${rc.orders} 张代发单成本（${fmtMoney(rc.old_cogs)} → ${fmtMoney(rc.new_cogs)}）`;
+        else msg += `；${rc.effective_date} 起没有需要重算的历史代发单`;
+      }
+      toast(msg);
       PRODUCTS = await api("/api/products");
       renderProducts();
       if ($("page-stock")?.classList.contains("active") && typeof loadStock === "function") loadStock();

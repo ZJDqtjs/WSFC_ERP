@@ -15,6 +15,7 @@ from ..database import (
 )
 from ..models import (
     CodeMapping,
+    DropshipBill,
     FinanceRecord,
     Inbound,
     Outbound,
@@ -111,6 +112,10 @@ class ProductIn(BaseModel):
     # 编码冲突时是否「替换」：True = 把占用该编码的原商品（主编码 / 多端商品编码）上的那条编码清掉、改给当前商品。
     # 用户点前端弹出的「替换编码」按钮时传；不传就返回 409，让前端弹按钮。
     code_takeover: bool = False
+    # 代发价（参考成本）调整的生效日期 YYYY-MM-DD：改了 unit_cost 且传了它时，
+    # 保存后自动把该日期起（含）的历史代发销售行成本、单据总成本、代发应付账单一起按新价重算。
+    # 不传（None/空）= 只影响之后的新单（原有行为）。
+    unit_cost_effective_date: str | None = None
 
 
 def _last_in_map(db: Session) -> dict[int, dict]:
@@ -647,11 +652,90 @@ def _rescale_base_unit_change(db: Session, p: Product, new_base: str, ratio: flo
     return k
 
 
+def _recalc_dropship_cogs_from(db: Session, pid: int, effective_date: str, unit_cost: float) -> dict:
+    """代发价（参考成本）改动后，按生效日期自动重算该商品的历史代发单。
+
+    口径与出库建单完全一致：代发销售行 cogs = round(quantity_base × 参考成本, 2)；
+    随后同步单据总成本（明细合计）与代发应付账单（amount / unit_cost）。
+    只动 is_dropship=1 的销售行——关联库存大类的订单商品成本来自 FIFO，不受参考成本影响。
+    """
+    eff = (effective_date or "").strip()[:10]
+    try:
+        datetime.strptime(eff, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, "代发价生效日期格式应为 YYYY-MM-DD")
+
+    rows = list(db.execute(
+        select(OutboundLine, Outbound.date)
+        .join(Outbound, Outbound.id == OutboundLine.outbound_id)
+        .where(
+            OutboundLine.product_id == pid,
+            OutboundLine.line_type == "sale",
+            OutboundLine.is_dropship == True,  # noqa: E712 - SQL 条件=1
+            Outbound.date >= eff,
+        )
+        .order_by(Outbound.date, OutboundLine.id)
+    ).all())
+    summary = {"effective_date": eff, "orders": 0, "lines": 0, "old_cogs": 0.0, "new_cogs": 0.0}
+    if not rows:
+        return summary
+
+    affected: dict[int, list[OutboundLine]] = {}
+    old_sum = new_sum = 0.0
+    for line, _day in rows:
+        new_c = round(float(line.quantity_base or 0.0) * float(unit_cost or 0.0), 2)
+        old_sum += float(line.cogs or 0.0)
+        new_sum += new_c
+        line.cogs = new_c
+        affected.setdefault(line.outbound_id, []).append(line)
+    db.flush()
+
+    # 单据总成本 = 明细合计；代发应付账单按 (出库单, 商品, 规格) 汇总刷新金额与单价
+    for oid, lines in affected.items():
+        ob = db.get(Outbound, oid)
+        if ob is not None:
+            total = db.execute(
+                select(func.coalesce(func.sum(OutboundLine.cogs), 0.0)).where(OutboundLine.outbound_id == oid)
+            ).scalar()
+            ob.total_cogs = round(float(total or 0.0), 2)
+        bills = list(db.execute(
+            select(DropshipBill).where(DropshipBill.outbound_id == oid, DropshipBill.product_id == pid)
+        ).scalars())
+        by_spec: dict[str, list[OutboundLine]] = {}
+        for ln in lines:
+            by_spec.setdefault((ln.spec or "").strip(), []).append(ln)
+        for b in bills:
+            grp = by_spec.get((b.spec or "").strip())
+            if not grp:
+                continue
+            amt = round(sum(float(x.cogs or 0.0) for x in grp), 2)
+            qb = sum(float(x.quantity_base or 0.0) for x in grp)
+            b.amount = amt
+            b.unit_cost = round(amt / qb, 6) if qb else 0.0
+    db.flush()
+
+    summary.update({
+        "orders": len(affected),
+        "lines": len(rows),
+        "old_cogs": round(old_sum, 2),
+        "new_cogs": round(new_sum, 2),
+    })
+    return summary
+
+
 @router.put("/products/{pid}")
 def update_product(pid: int, data: ProductIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     p = db.get(Product, pid)
     if not p:
         raise HTTPException(404, "商品不存在")
+    old_unit_cost = float(p.unit_cost or 0.0)
+    # 生效日期先校验：格式不对直接 400，避免改了一半再报错
+    eff_date = (data.unit_cost_effective_date or "").strip()[:10]
+    if eff_date:
+        try:
+            datetime.strptime(eff_date, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(400, "代发价生效日期格式应为 YYYY-MM-DD")
     # 未传（None）= 保留原值，兼容未升级客户端（手机 App 不带这个字段）
     wp = (data.warehouse_party if data.warehouse_party is not None
           else (getattr(p, "warehouse_party", "") or "")).strip()
@@ -717,10 +801,21 @@ def update_product(pid: int, data: ProductIn, db: Session = Depends(get_db), use
     if unit_k:
         # 历史数量已按换算关系折算成新基础单位 → 库存/均价按新单位重算（FIFO，成本总额守恒）
         recompute_product(db, p.id)
+    # 代发价（参考成本）变了且给了生效日期 → 自动重算该日期起的历史代发单（成本 + 代发应付）
+    recalc = None
+    if eff_date and p.product_type == "order":
+        if abs(float(p.unit_cost or 0.0) - old_unit_cost) <= 1e-9:
+            recalc = {"effective_date": eff_date, "orders": 0, "lines": 0,
+                      "old_cogs": 0.0, "new_cogs": 0.0, "unchanged": True}
+        else:
+            recalc = _recalc_dropship_cogs_from(db, p.id, eff_date, float(p.unit_cost or 0.0))
     db.commit()
     db.refresh(p)
     _invalidate_open_api_cache()
-    return _to_dict(p, db, _last_in_map(db))
+    out = _to_dict(p, db, _last_in_map(db))
+    if recalc is not None:
+        out["cost_recalc"] = recalc
+    return out
 
 
 @router.delete("/products/{pid}")
