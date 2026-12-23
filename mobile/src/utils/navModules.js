@@ -4,6 +4,9 @@
  */
 const NAV_KEY = 'erp_nav_hidden'
 
+/** 京东广告分析（jdfenxi 挂载服务的手机版页面，与 ERP 同源，走 nginx 门禁鉴权） */
+export const JD_AD_PHONE_URL = '/jdfenxi/phone/'
+
 export const NAV_MODULES = [
   { key: 'ledger', label: '管理账中心', icon: 'balance-o', to: '/ledger' },
   { key: 'warehouse_in', label: '入仓', icon: 'shop-collect-o', to: '/warehouse-in' },
@@ -11,6 +14,7 @@ export const NAV_MODULES = [
   { key: 'packrules', label: '一单多货', icon: 'logistics', to: '/packrules' },
   { key: 'report', label: '财务报表', icon: 'bar-chart-o', to: '/report' },
   { key: 'adprofit', label: '广告利润', icon: 'chart-trending-o', to: '/adprofit' },
+  { key: 'jdads', label: '京东广告分析', icon: 'fire-o', to: JD_AD_PHONE_URL, external: true },
   { key: 'payables', label: '待付款', icon: 'bill-o', to: '/payables' },
   { key: 'reconcile', label: '代发核对', icon: 'orders-o', to: '/reconcile' },
   { key: 'fresh', label: '鲜货现采', icon: 'bag-o', to: '/fresh' },

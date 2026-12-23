@@ -23,6 +23,7 @@
       <van-cell title="管理账中心" value="AI随手记 / 利润 / 回冲" icon="balance-o" is-link to="/ledger" />
       <van-cell title="财务报表" icon="bar-chart-o" is-link to="/report" />
       <van-cell title="广告利润" value="含广告费" icon="chart-trending-o" is-link to="/adprofit" />
+      <van-cell title="京东广告分析" value="广告效果 / 月度利润" icon="fire-o" is-link @click="openJdAds" />
       <van-cell title="代发核对" value="异步对账" icon="orders-o" is-link to="/reconcile" />
       <van-cell title="待付款账单" icon="bill-o" is-link to="/payables" />
       <van-cell title="其他收支" value="只读归档" icon="balance-list-o" is-link to="/otherexp" />
@@ -54,6 +55,7 @@ import { ref, computed, onMounted } from 'vue'
 import { showConfirmDialog, showToast } from 'vant'
 import { useRouter } from 'vue-router'
 import api from '../api'
+import { JD_AD_PHONE_URL } from '../utils/navModules'
 
 const router = useRouter()
 const user = ref({})
@@ -90,6 +92,10 @@ onMounted(async () => {
       (pop && Number(pop.pending_count) || 0)
   } catch (e) {}
 })
+
+function openJdAds() {
+  window.location.href = JD_AD_PHONE_URL
+}
 
 async function logout() {
   try {

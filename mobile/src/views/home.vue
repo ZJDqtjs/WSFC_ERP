@@ -184,7 +184,7 @@
           :key="m.key"
           :icon="m.icon"
           :text="m.label"
-          @click="$router.push(m.to)"
+          @click="openNav(m)"
         />
       </van-grid>
       <div v-if="!navModules.length" class="muted">
@@ -482,6 +482,13 @@ const feedTab = ref('out')
 // 工作台「全部功能」宫格：按本机偏好显隐（设置 → 模块显示）
 const navHidden = ref(getHiddenNav())
 const navModules = computed(() => NAV_MODULES.filter((m) => !navHidden.value.includes(m.key)))
+function openNav(m) {
+  if (m.external) {
+    window.location.href = m.to
+    return
+  }
+  router.push(m.to)
+}
 
 // AI
 const aiText = ref('')
