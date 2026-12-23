@@ -44,7 +44,7 @@
 <body>
 <h1>SKU 成本接口测试 · <code>GET /api/open/sku-costs</code></h1>
 <div class="sub">按京东 skuId 返回单件成本、单件毛利与所选时间段毛利。<b>Token 走请求头 <code>X-Api-Token</code>，不能拼在 URL 上</b>（拼在 query 里不会被读取）。<br>
-  可填 <code>sku</code> 只查指定 SKU（多个用英文/中文逗号分隔）；留空返回全部。<br>
+  可填 <code>sku</code> 只查指定 SKU（多个用英文/中文逗号分隔）；留空返回全部。数据来自独立日粒度快照库（后台每 60 秒增量同步，<code>refresh=1</code> 强制重建所选区间）。<br>
   多端商品（同一规格多店铺）：商品上开启「多端商品」并维护「编码 + 店铺」后，按出库单的店铺把销量算到该店铺自己的 skuId 上；没匹配到店铺的订单归主编码。</div>
 
 <div class="card">
@@ -62,6 +62,7 @@
     <div class="fld"><label>sku（可选，多个逗号分隔）</label><input id="sku" class="w" placeholder="如 100284897924" /></div>
     <div class="fld"><label>date_from（可选）</label><input id="from" type="date" class="w" /></div>
     <div class="fld"><label>date_to（可选）</label><input id="to" type="date" class="w" /></div>
+    <div class="fld"><label>&nbsp;</label><label style="display:flex;align-items:center;gap:5px;color:var(--tx)"><input type="checkbox" id="refresh" /> refresh=1 强制重建区间</label></div>
     <button class="pri" id="go">发送请求</button>
     <button id="diag">① 先测免登录接口</button>
     <button id="save">② 测带 Token 的成本接口</button>
@@ -253,6 +254,7 @@ var rows = ids.map(function (id) {
       '<span class="badge b-ok">200 OK</span>'
       + '<div class="mini" style="min-width:280px"><span>请求地址</span><b style="font-size:12px;font-weight:500;word-break:break-all">' + esc(url) + "</b></div>"
       + '<div class="mini"><span>接口数据日期</span><b>' + esc(data.updatedAt || "—") + "</b></div>"
+      + (meta.snapshot_updated_at ? '<div class="mini"><span>快照更新时间</span><b style="font-size:12px">' + esc(meta.snapshot_updated_at) + "</b></div>" : "")
       + '<div class="mini" style="min-width:190px"><span>出库统计区间</span><b style="font-size:13px">' + esc(asked) + "</b></div>"
       + '<div class="mini" style="min-width:190px"><span>区间内出库实际落在</span><b style="font-size:13px">' + (rng.length === 2 ? esc(rng[0] + " ~ " + rng[1]) : "—") + "</b></div>"
       + '<div class="mini"><span>有 supply 的 SKU</span><b>' + covered + "</b></div>"
@@ -332,6 +334,7 @@ var rows = ids.map(function (id) {
     if ($("sku").value.trim()) q.push("sku=" + encodeURIComponent($("sku").value.trim()));
     if ($("from").value.trim()) q.push("date_from=" + encodeURIComponent($("from").value.trim()));
     if ($("to").value.trim()) q.push("date_to=" + encodeURIComponent($("to").value.trim()));
+    if ($("refresh").checked) q.push("refresh=1");
     return q.length ? u + (u.indexOf("?") >= 0 ? "&" : "?") + q.join("&") : u;
   }
 
