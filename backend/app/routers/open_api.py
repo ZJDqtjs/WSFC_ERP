@@ -24,8 +24,11 @@ SKU 口径（两边靠这个对上）：
 令牌连续错误按客户端 IP 分级锁定（复用 app/login_guard.py 的规则：每累计 3 次失败依次等待
 1 分钟 → 3 分钟 → 5 分钟 → 1 小时 → 24 小时），锁定期内即使令牌正确也一律拒绝。
 """
+import hashlib
 import json
+import os
 import re
+import sqlite3
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -37,7 +40,7 @@ from sqlalchemy.orm import Session
 
 from .. import login_guard as guard
 from ..config import load_rules
-from ..database import get_sessionmaker, get_warehouses
+from ..database import DATA_DIR, get_sessionmaker, get_warehouses, warehouse_db_path
 from ..maintenance import client_ip
 from ..models import Outbound, OutboundLine, Product, WarehouseIn, WarehouseProduct
 from .report import _HEAVY_GATE, _summary_of
@@ -60,25 +63,41 @@ FALLBACK_DEFAULTS = {
 
 PAID = "paid"
 
-# 进程内短缓存：汇总要扫区间内全部出库单，对方一天可能拉多次，10 分钟内相同参数直接复用
+# 进程内短缓存：仅供「快照未就绪」时的实时回退链路使用（快照就绪后走独立快照库）
 _CACHE: dict = {}
 # 单仓汇总结果缓存（key = (date_from, date_to)）：方案 B 每次请求要用「区间」+「全量」两份
 _SUMMARY_CACHE: dict = {}
 _CACHE_TTL = timedelta(minutes=10)
 # 全量历史汇总（date_from/date_to 都为空）要扫全部分仓全部历史，实测 ~30 秒、瞬时 +100MB，
-# 是最重的 key：单独给 1 小时缓存，并由 start_sku_cost_warmer 后台预热保持常热（见下）。
+# 是最重的 key：单独给 1 小时缓存。
 _FULL_SUMMARY_TTL = timedelta(hours=1)
 _COLLECT_LOCK = threading.Lock()
 _COLLECT_INFLIGHT: dict = {}
-# 后台预热：启动后延迟一会儿跑首轮，此后每 15 分钟检查一次（缓存没过期就是空操作）
+# 旧版后台预热（仅保留给回退链路，不再随服务启动；服务改为启动日粒度快照同步线程）
 _WARM_START_DELAY_S = 20.0
 _WARM_INTERVAL_S = 900.0
 
+# ---------------- 日粒度独立快照库 ----------------
+# 对外成本/毛利接口的只读数据源：按「分仓 × 日期 × SKU」存销售日汇总与入仓日汇总，
+# 与业务 SQLite 库物理隔离（data/openapi_snapshot.db），由后台线程按业务库变更增量重建。
+# 快照是派生缓存：不参与业务备份；删除后会自动全量重建；schema 升级也会自动重建。
+SNAPSHOT_PATH = DATA_DIR / "openapi_snapshot.db"
+_SNAPSHOT_SCHEMA_VERSION = "1"
+_SNAPSHOT_SYNC_INTERVAL_S = 60.0       # 后台检查业务库变更的间隔（秒）
+_SNAPSHOT_SYNC_START_DELAY_S = 3.0     # 启动后首轮同步延迟
+# 同步串行锁（允许同一线程内重入，init 也复用这把锁）
+_SNAPSHOT_SYNC_LOCK = threading.RLock()
+_SNAPSHOT_WAKE = threading.Event()
+_SNAPSHOT_THREAD_STARTED = False
+# 每个分仓一个常驻监听连接：PRAGMA data_version 变化才触发指纹扫描/重建
+_SNAPSHOT_WATCHERS: dict[str, dict] = {}
+
 
 def invalidate_cache() -> None:
-    """清空进程内汇总与响应缓存（商品编码/多端分档变更后调用，立即生效）。"""
+    """清空进程内汇总/响应缓存，并尽快触发一次快照同步（商品编码/多端分档变更后调用）。"""
     _CACHE.clear()
     _SUMMARY_CACHE.clear()
+    _SNAPSHOT_WAKE.set()
 
 
 def _configured_token() -> str:
@@ -295,16 +314,23 @@ def _sku_rows_sale(db: Session, date_from: str, date_to: str, key: str) -> dict:
         gross = float(r.get("gross_sales") or 0) or amount  # 扣点前销售金额
         d = out.setdefault(code, {
             "_qty": 0.0, "_amount": 0.0, "_gross": 0.0, "_labor": 0.0,
-            "_material": 0.0, "_express": 0.0, "_cogs": 0.0, "_profit": 0.0,
-            "_name": "", "_tier": "",
+            "_material": 0.0, "_material_only": 0.0, "_other": 0.0,
+            "_express": 0.0, "_cogs": 0.0, "_brush": 0.0, "_settle": 0.0,
+            "_profit": 0.0, "_name": "", "_tier": "",
         })
         d["_qty"] += qty
         d["_amount"] += amount
         d["_gross"] += gross
         d["_labor"] += float(r.get("labor_cogs") or 0)
-        d["_material"] += float(r.get("material_cogs") or 0) + float(r.get("other_cogs") or 0)
+        mat = float(r.get("material_cogs") or 0)
+        oth = float(r.get("other_cogs") or 0)
+        d["_material_only"] += mat
+        d["_other"] += oth
+        d["_material"] += mat + oth
         d["_express"] += float(r.get("express_cogs") or 0)
         d["_cogs"] += float(r.get("goods_cogs") or 0)
+        d["_brush"] += float(r.get("brush_cogs") or 0)
+        d["_settle"] += float(r.get("settle_income") or 0)
         # 毛利直接取报表商品行的 gross_profit（= 收入 + 客户代收关联结算 − 总成本，含刷单结算），
         # 口径与财务报表/广告利润「按 SKU」完全一致，不在对外接口另算一套
         d["_profit"] += float(r.get("gross_profit") or 0)
@@ -717,6 +743,664 @@ def _collect(date_from: str, date_to: str, refresh: bool = False) -> dict:
         ev.set()
 
 
+# ==================== 日粒度独立快照库：存储 / 同步 ====================
+_SNAPSHOT_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS sale_daily (
+    wh_key TEXT NOT NULL,
+    date TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    qty REAL NOT NULL DEFAULT 0,
+    amount REAL NOT NULL DEFAULT 0,
+    gross_sales REAL NOT NULL DEFAULT 0,
+    goods_cogs REAL NOT NULL DEFAULT 0,
+    labor_cogs REAL NOT NULL DEFAULT 0,
+    material_cogs REAL NOT NULL DEFAULT 0,
+    other_cogs REAL NOT NULL DEFAULT 0,
+    express_cogs REAL NOT NULL DEFAULT 0,
+    brush_cogs REAL NOT NULL DEFAULT 0,
+    settle_income REAL NOT NULL DEFAULT 0,
+    profit REAL NOT NULL DEFAULT 0,
+    pos_qty REAL NOT NULL DEFAULT 0,
+    pos_amount REAL NOT NULL DEFAULT 0,
+    pos_gross REAL NOT NULL DEFAULT 0,
+    price_date TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    tier TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (wh_key, date, sku)
+);
+CREATE INDEX IF NOT EXISTS idx_sale_daily_date ON sale_daily(date);
+CREATE INDEX IF NOT EXISTS idx_sale_daily_sku_date ON sale_daily(sku, date);
+CREATE TABLE IF NOT EXISTS warehouse_daily (
+    wh_key TEXT NOT NULL,
+    date TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    qty REAL NOT NULL DEFAULT 0,
+    amount REAL NOT NULL DEFAULT 0,
+    gross_sales REAL NOT NULL DEFAULT 0,
+    freight REAL NOT NULL DEFAULT 0,
+    pack REAL NOT NULL DEFAULT 0,
+    fixed REAL NOT NULL DEFAULT 0,
+    cogs REAL NOT NULL DEFAULT 0,
+    profit REAL NOT NULL DEFAULT 0,
+    deduction REAL NOT NULL DEFAULT 0,
+    pos_qty REAL NOT NULL DEFAULT 0,
+    pos_amount REAL NOT NULL DEFAULT 0,
+    pos_gross REAL NOT NULL DEFAULT 0,
+    pos_deduction REAL NOT NULL DEFAULT 0,
+    name TEXT NOT NULL DEFAULT '',
+    freight_fallback REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (wh_key, date, sku)
+);
+CREATE INDEX IF NOT EXISTS idx_warehouse_daily_date ON warehouse_daily(date);
+CREATE INDEX IF NOT EXISTS idx_warehouse_daily_sku_date ON warehouse_daily(sku, date);
+CREATE TABLE IF NOT EXISTS warehouse_spec (
+    wh_key TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    purchase_price REAL NOT NULL DEFAULT 0,
+    freight REAL NOT NULL DEFAULT 0,
+    fixed_cost REAL NOT NULL DEFAULT 0,
+    pack_cost REAL NOT NULL DEFAULT 0,
+    deduction REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (wh_key, sku)
+);
+CREATE TABLE IF NOT EXISTS sync_state (
+    wh_key TEXT NOT NULL,
+    date TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY (wh_key, date)
+);
+"""
+
+_SALE_DAILY_COLS = (
+    "wh_key, date, sku, qty, amount, gross_sales, goods_cogs, labor_cogs, material_cogs, "
+    "other_cogs, express_cogs, brush_cogs, settle_income, profit, pos_qty, pos_amount, "
+    "pos_gross, price_date, name, tier"
+)
+_WAREHOUSE_DAILY_COLS = (
+    "wh_key, date, sku, qty, amount, gross_sales, freight, pack, fixed, cogs, profit, "
+    "deduction, pos_qty, pos_amount, pos_gross, pos_deduction, name, freight_fallback"
+)
+_WAREHOUSE_SPEC_COLS = "wh_key, sku, name, purchase_price, freight, fixed_cost, pack_cost, deduction"
+
+
+def _snapshot_conn() -> sqlite3.Connection:
+    p = Path(SNAPSHOT_PATH)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(p), timeout=30.0)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
+    con.execute("PRAGMA busy_timeout=30000")
+    return con
+
+
+def _init_snapshot_db_locked() -> None:
+    con = _snapshot_conn()
+    try:
+        con.executescript(_SNAPSHOT_SCHEMA_SQL)
+        con.commit()
+        cur = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        ver = cur[0] if cur else ""
+        if ver and ver != _SNAPSHOT_SCHEMA_VERSION:
+            # 快照是派生数据，口径升级直接清空重建
+            for t in ("meta", "sale_daily", "warehouse_daily", "warehouse_spec", "sync_state"):
+                con.execute(f"DROP TABLE IF EXISTS {t}")
+            con.commit()
+            con.executescript(_SNAPSHOT_SCHEMA_SQL)
+            con.commit()
+        con.execute(
+            "INSERT INTO meta(key,value) VALUES('schema_version',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_SNAPSHOT_SCHEMA_VERSION,),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def init_snapshot_db() -> None:
+    """确保快照库表结构存在（启动/同步前调用；重复调用安全）。"""
+    with _SNAPSHOT_SYNC_LOCK:
+        _init_snapshot_db_locked()
+
+
+def _meta_get(con, key: str, default: str = "") -> str:
+    row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return str(row[0]) if row else default
+
+
+def _meta_set(con, key: str, value: str) -> None:
+    con.execute(
+        "INSERT INTO meta(key,value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, str(value)),
+    )
+
+
+def snapshot_ready() -> bool:
+    """快照是否已完成过至少一次全量构建（完成前接口走实时回退链路）。"""
+    try:
+        con = _snapshot_conn()
+        try:
+            return _meta_get(con, "initialized") == "1"
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001 - 快照文件缺失/损坏都回退实时链路
+        return False
+
+
+def _rows_fingerprint(rows) -> str:
+    h = hashlib.sha1()
+    for row in rows:
+        h.update(repr(tuple(row)).encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _products_fingerprint(db: Session) -> str:
+    """商品表里参与 SKU 映射/单位换算/成本分类的字段指纹（排除库存等易变字段）。"""
+    rows = db.execute(
+        select(
+            Product.id, Product.code, Product.multi_code, Product.codes, Product.name,
+            Product.category, Product.base_unit, Product.default_unit, Product.conversions,
+            Product.warehouse_party,
+        ).order_by(Product.id)
+    ).all()
+    return _rows_fingerprint(rows)
+
+
+def _warehouse_products_fingerprint(db: Session) -> str:
+    rows = db.execute(
+        select(
+            WarehouseProduct.id, WarehouseProduct.sku, WarehouseProduct.name,
+            WarehouseProduct.purchase_price, WarehouseProduct.freight,
+            WarehouseProduct.fixed_cost, WarehouseProduct.pack_items,
+            WarehouseProduct.is_active,
+        ).order_by(WarehouseProduct.id)
+    ).all()
+    return _rows_fingerprint(rows)
+
+
+def _warehouse_ins_fingerprint(db: Session) -> str:
+    rows = db.execute(
+        select(
+            WarehouseIn.date, WarehouseIn.product_id, WarehouseIn.quantity,
+            WarehouseIn.amount, WarehouseIn.unit_price, WarehouseIn.freight_total,
+            WarehouseIn.pack_cost, WarehouseIn.cogs, WarehouseIn.profit,
+            WarehouseIn.deduction_percent, WarehouseIn.pay_status,
+        ).order_by(WarehouseIn.id)
+    ).all()
+    return _rows_fingerprint(rows)
+
+
+def _outbound_date_fingerprints(db: Session) -> dict[str, str]:
+    """单仓出库单按日期指纹：出库单头 + 明细行的数量/金额/成本/归属/店铺/备注等变化都能感知。"""
+    ob_rows = db.execute(
+        select(
+            Outbound.date,
+            func.count(),
+            func.coalesce(func.sum(Outbound.id), 0),
+            func.coalesce(func.sum(func.length(func.coalesce(Outbound.customer, ""))), 0),
+            func.coalesce(func.sum(func.length(func.coalesce(Outbound.remark, ""))), 0),
+            func.coalesce(func.sum(Outbound.total_amount), 0),
+            func.coalesce(func.sum(Outbound.total_cogs), 0),
+            func.coalesce(func.sum(Outbound.adjust_amount), 0),
+            func.coalesce(func.sum(Outbound.total_fee), 0),
+            func.coalesce(func.sum(func.coalesce(Outbound.settle_income, 0)), 0),
+            func.coalesce(func.sum(func.coalesce(Outbound.brush_cost, 0)), 0),
+            func.coalesce(func.sum(func.coalesce(Outbound.brush_fee, 0)), 0),
+            func.coalesce(func.sum(func.coalesce(Outbound.brush_auto_fee, 0)), 0),
+            func.coalesce(func.sum(case((func.coalesce(Outbound.pay_status, PAID) == "unpaid", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((func.coalesce(Outbound.is_return, 0) == 1, 1), else_=0)), 0),
+            func.count(func.distinct(Outbound.customer)),
+            func.max(Outbound.id),
+        ).group_by(Outbound.date)
+    ).all()
+    ln_rows = db.execute(
+        select(
+            Outbound.date,
+            func.count(OutboundLine.id),
+            func.coalesce(func.sum(OutboundLine.id), 0),
+            func.coalesce(func.sum(OutboundLine.product_id), 0),
+            func.coalesce(func.sum(OutboundLine.quantity), 0),
+            func.coalesce(func.sum(OutboundLine.quantity_base), 0),
+            func.coalesce(func.sum(OutboundLine.unit_price), 0),
+            func.coalesce(func.sum(OutboundLine.amount), 0),
+            func.coalesce(func.sum(OutboundLine.cogs), 0),
+            func.coalesce(func.sum(OutboundLine.gross_sales), 0),
+            func.coalesce(func.sum(OutboundLine.pack_fee), 0),
+            func.coalesce(func.sum(case((OutboundLine.line_type == "pack", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((func.coalesce(OutboundLine.is_labor, 0) == 1, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((func.coalesce(OutboundLine.is_dropship, 0) == 1, 1), else_=0)), 0),
+            func.coalesce(func.sum(func.coalesce(OutboundLine.sale_product_id, 0)), 0),
+            func.coalesce(func.sum(func.length(func.coalesce(OutboundLine.spec, ""))), 0),
+            func.coalesce(func.sum(func.length(func.coalesce(OutboundLine.unit, ""))), 0),
+        )
+        .select_from(OutboundLine)
+        .join(Outbound, Outbound.id == OutboundLine.outbound_id)
+        .group_by(Outbound.date)
+    ).all()
+    ob_map = {str(r[0] or ""): list(r)[1:] for r in ob_rows}
+    ln_map = {str(r[0] or ""): list(r)[1:] for r in ln_rows}
+    out: dict[str, str] = {}
+    for d in set(ob_map) | set(ln_map):
+        if not d:
+            continue
+        h = hashlib.sha1()
+        h.update(repr(ob_map.get(d)).encode("utf-8"))
+        h.update(b"|")
+        h.update(repr(ln_map.get(d)).encode("utf-8"))
+        out[d] = h.hexdigest()
+    return out
+
+
+def _build_sale_day_rows(db: Session, key: str, day: str) -> list[tuple]:
+    """用现有报表口径算某仓某天的 SKU 日汇总（复用 _sku_rows_sale，不另写分摊规则）。"""
+    rows = _sku_rows_sale(db, day, day, key)
+    out = []
+    for sku, d in rows.items():
+        qty = float(d.get("_qty") or 0.0)
+        if not qty:
+            continue
+        price_date = str(d.get("_priceDate") or "")
+        out.append((
+            key, day, sku, qty,
+            float(d.get("_amount") or 0.0),
+            float(d.get("_gross") or 0.0),
+            float(d.get("_cogs") or 0.0),
+            float(d.get("_labor") or 0.0),
+            float(d.get("_material_only") or 0.0),
+            float(d.get("_other") or 0.0),
+            float(d.get("_express") or 0.0),
+            float(d.get("_brush") or 0.0),
+            float(d.get("_settle") or 0.0),
+            float(d.get("_profit") or 0.0),
+            float(d.get("_latestQty") or 0.0) if price_date else 0.0,
+            float(d.get("_latestAmount") or 0.0) if price_date else 0.0,
+            float(d.get("_latestGross") or 0.0) if price_date else 0.0,
+            price_date,
+            str(d.get("_name") or ""),
+            str(d.get("_tier") or ""),
+        ))
+    return out
+
+
+def _build_warehouse_daily_rows(db: Session, key: str) -> list[tuple]:
+    """按入仓品 sku × 日期汇总入仓记录（口径同 _sku_rows_warehouse / _sku_rows_warehouse_period）。"""
+    pos = WarehouseIn.quantity > 0
+    rows = db.execute(
+        select(
+            WarehouseIn.date,
+            WarehouseProduct.sku,
+            func.coalesce(func.sum(WarehouseIn.quantity), 0.0),
+            func.coalesce(func.sum(WarehouseIn.amount), 0.0),
+            func.coalesce(func.sum(WarehouseIn.unit_price * WarehouseIn.quantity), 0.0),
+            func.coalesce(func.sum(WarehouseIn.freight_total), 0.0),
+            func.coalesce(func.sum(WarehouseIn.pack_cost), 0.0),
+            func.coalesce(func.sum(func.coalesce(WarehouseProduct.fixed_cost, 0.0) * WarehouseIn.quantity), 0.0),
+            func.coalesce(func.sum(WarehouseIn.cogs), 0.0),
+            func.coalesce(func.sum(WarehouseIn.profit), 0.0),
+            func.coalesce(func.max(WarehouseIn.deduction_percent), 0.0),
+            func.coalesce(func.max(WarehouseProduct.name), ""),
+            func.coalesce(func.max(WarehouseProduct.freight), 0.0),
+            func.coalesce(func.sum(case((pos, WarehouseIn.quantity), else_=0.0)), 0.0),
+            func.coalesce(func.sum(case((pos, WarehouseIn.amount), else_=0.0)), 0.0),
+            func.coalesce(func.sum(case((pos, WarehouseIn.unit_price * WarehouseIn.quantity), else_=0.0)), 0.0),
+            func.coalesce(func.max(case((pos, WarehouseIn.deduction_percent))), 0.0),
+        )
+        .select_from(WarehouseIn)
+        .join(WarehouseProduct, WarehouseProduct.id == WarehouseIn.product_id, isouter=True)
+        .where(func.coalesce(WarehouseIn.pay_status, PAID) != "unpaid")
+        .group_by(WarehouseIn.date, WarehouseProduct.sku)
+    ).all()
+    out = []
+    for (d_date, sku, qty, amount, gross, freight, pack, fixed, cogs, profit,
+         ded_pct, name, fb_freight, pos_qty, pos_amount, pos_gross, pos_ded_pct) in rows:
+        code = str(sku or "").strip()
+        date_s = str(d_date or "").strip()
+        if not code or not date_s:
+            continue
+        out.append((
+            key, date_s, code, float(qty or 0.0), float(amount or 0.0), float(gross or 0.0),
+            float(freight or 0.0), float(pack or 0.0), float(fixed or 0.0), float(cogs or 0.0),
+            float(profit or 0.0), round(float(ded_pct or 0.0) / 100.0, 6),
+            float(pos_qty or 0.0), float(pos_amount or 0.0), float(pos_gross or 0.0),
+            round(float(pos_ded_pct or 0.0) / 100.0, 6),
+            str(name or ""), float(fb_freight or 0.0),
+        ))
+    return out
+
+
+def _build_warehouse_spec_rows(db: Session, key: str) -> list[tuple]:
+    """入仓品「只有资料、没有入仓记录」的兜底快照（口径同 _sku_rows_warehouse 的 spec 分支）。"""
+    rec_skus = {
+        str(s or "").strip()
+        for (s, qty) in db.execute(
+            select(
+                WarehouseProduct.sku,
+                func.coalesce(func.sum(WarehouseIn.quantity), 0.0),
+            )
+            .select_from(WarehouseIn)
+            .join(WarehouseProduct, WarehouseProduct.id == WarehouseIn.product_id, isouter=True)
+            .where(func.coalesce(WarehouseIn.pay_status, PAID) != "unpaid")
+            .group_by(WarehouseProduct.sku)
+        ).all()
+        if str(s or "").strip() and float(qty or 0.0)
+    }
+    ded = float(_warehouse_deduction(db) or 0.0) / 100.0
+    out = []
+    for wp in db.execute(
+        select(WarehouseProduct)
+        .where(func.coalesce(WarehouseProduct.is_active, 1) != 0)
+        .order_by(WarehouseProduct.id)
+    ).scalars():
+        code = str(wp.sku or "").strip()
+        if not code or code in rec_skus:
+            continue
+        if not (wp.purchase_price or 0):
+            continue
+        _items, pack_cost = _settle_pack_items(db, wp, 1.0)
+        out.append((
+            key, code, str(wp.name or ""), float(wp.purchase_price or 0.0),
+            float(wp.freight or 0.0), float(getattr(wp, "fixed_cost", 0.0) or 0.0),
+            float(pack_cost or 0.0), round(ded, 6),
+        ))
+    return out
+
+
+def _watcher_changed(key: str) -> bool:
+    """检测分仓业务库是否有新提交（SQLite data_version / 文件被替换）。首次检查视为变化以校验。"""
+    path = warehouse_db_path(key)
+    try:
+        st = os.stat(path)
+        mtime, size = st.st_mtime_ns, st.st_size
+    except OSError:
+        mtime, size = 0, 0
+    w = _SNAPSHOT_WATCHERS.get(key)
+    if w is None or w.get("mtime") != mtime or w.get("size") != size:
+        if not path.exists():
+            return True   # 库文件不存在/尚未创建：由调用方读取时报错重试，不在这里建空文件
+        try:
+            con = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
+            con.execute("PRAGMA busy_timeout=30000")
+            dv = con.execute("PRAGMA data_version").fetchone()[0]
+        except Exception:  # noqa: BLE001 - 库文件损坏/打不开由调用方报错
+            return True
+        old = _SNAPSHOT_WATCHERS.get(key)
+        if old and old.get("con") is not None:
+            try:
+                old["con"].close()
+            except Exception:  # noqa: BLE001
+                pass
+        _SNAPSHOT_WATCHERS[key] = {
+            "con": con, "dv": dv, "mtime": mtime, "size": size, "pending": True,
+        }
+        return True
+    try:
+        dv = w["con"].execute("PRAGMA data_version").fetchone()[0]
+    except Exception:  # noqa: BLE001 - 连接失效重开
+        try:
+            w["con"].close()
+        except Exception:  # noqa: BLE001
+            pass
+        _SNAPSHOT_WATCHERS.pop(key, None)
+        return True
+    if w.get("pending") or dv != w.get("dv"):
+        w["pending"] = True
+        w["dv"] = dv
+        return True
+    return False
+
+
+def _watcher_ack(key: str) -> None:
+    w = _SNAPSHOT_WATCHERS.get(key)
+    if not w:
+        return
+    w["pending"] = False
+    try:
+        st = os.stat(warehouse_db_path(key))
+        w["mtime"], w["size"] = st.st_mtime_ns, st.st_size
+    except OSError:
+        pass
+
+
+def _load_sync_state(con, wh_key: str) -> dict[str, str]:
+    return {
+        str(r[0]): str(r[1])
+        for r in con.execute(
+            "SELECT date, fingerprint FROM sync_state WHERE wh_key=?", (wh_key,)
+        ).fetchall()
+    }
+
+
+def _apply_warehouse_snapshot(
+    key: str,
+    *,
+    sale_dates_rebuilt: list[str],
+    sale_rows: list[tuple],
+    sale_state_updates: dict[str, str],
+    sale_dates_deleted: list[str],
+    warehouse_rows: list[tuple] | None,
+    spec_rows: list[tuple] | None,
+    meta_updates: dict[str, str],
+) -> bool:
+    """把单个分仓的日表变更原子写入快照库（先算完再单事务替换，读侧一致）。"""
+    wrote = False
+    con = _snapshot_conn()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        if sale_dates_rebuilt or sale_dates_deleted:
+            for d in sale_dates_rebuilt:
+                con.execute("DELETE FROM sale_daily WHERE wh_key=? AND date=?", (key, d))
+                wrote = True
+            for d in sale_dates_deleted:
+                con.execute("DELETE FROM sale_daily WHERE wh_key=? AND date=?", (key, d))
+                wrote = True
+            if sale_rows:
+                con.executemany(
+                    f"INSERT OR REPLACE INTO sale_daily ({_SALE_DAILY_COLS}) "
+                    f"VALUES ({','.join('?' * 20)})",
+                    sale_rows,
+                )
+                wrote = True
+            for d in sale_dates_deleted:
+                con.execute("DELETE FROM sync_state WHERE wh_key=? AND date=?", (key, d))
+            for d, fp in sale_state_updates.items():
+                con.execute(
+                    "INSERT INTO sync_state(wh_key,date,fingerprint) VALUES(?,?,?) "
+                    "ON CONFLICT(wh_key,date) DO UPDATE SET fingerprint=excluded.fingerprint",
+                    (key, d, fp),
+                )
+        if warehouse_rows is not None:
+            con.execute("DELETE FROM warehouse_daily WHERE wh_key=?", (key,))
+            if warehouse_rows:
+                con.executemany(
+                    f"INSERT OR REPLACE INTO warehouse_daily ({_WAREHOUSE_DAILY_COLS}) "
+                    f"VALUES ({','.join('?' * 18)})",
+                    warehouse_rows,
+                )
+            wrote = True
+        if spec_rows is not None:
+            con.execute("DELETE FROM warehouse_spec WHERE wh_key=?", (key,))
+            if spec_rows:
+                con.executemany(
+                    f"INSERT OR REPLACE INTO warehouse_spec ({_WAREHOUSE_SPEC_COLS}) "
+                    f"VALUES ({','.join('?' * 8)})",
+                    spec_rows,
+                )
+            wrote = True
+        for mk, mv in meta_updates.items():
+            _meta_set(con, mk, mv)
+        con.commit()
+        return wrote
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def _within_range(day: str, df: str, dt: str) -> bool:
+    if df and day < df:
+        return False
+    if dt and day > dt:
+        return False
+    return True
+
+
+def sync_snapshot(force_range: tuple[str, str] | None = None, force: bool = False) -> bool:
+    """增量同步日粒度快照库。
+
+    - 后台线程按分仓业务库 data_version 检测变更，配合「日期指纹 + 商品/入仓品指纹」只重建变更日期；
+    - 商品编码/多端配置变化会影响全部历史映射 → 该仓销售日表全量重建；
+    - 入仓品资料/入仓记录变化 → 重建该仓入仓日表；任何变更都会顺带刷新 spec 兜底表；
+    - ``force_range=(df, dt)``：强制重建该日期区间（供 refresh=1），空串表示全量；
+    - ``force=True``：所有分仓全量重建。
+    首次完整构建成功（无错误）后写 ``initialized=1``，接口据此从实时回退链路切到快照。
+    """
+    df, dt = force_range if force_range is not None else ("", "")
+    with _SNAPSHOT_SYNC_LOCK:
+        _init_snapshot_db_locked()
+        con0 = _snapshot_conn()
+        try:
+            initialized = _meta_get(con0, "initialized") == "1"
+            wh_keys = [str(w.get("key") or "") for w in get_warehouses()]
+            stale: set[str] = set()
+            for tbl in ("sale_daily", "warehouse_daily", "warehouse_spec", "sync_state"):
+                for (k,) in con0.execute(f"SELECT DISTINCT wh_key FROM {tbl}").fetchall():
+                    if k not in wh_keys:
+                        stale.add(str(k))
+        finally:
+            con0.close()
+
+        any_change = False
+        if stale:
+            con = _snapshot_conn()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                for k in stale:
+                    for tbl in ("sale_daily", "warehouse_daily", "warehouse_spec", "sync_state"):
+                        con.execute(f"DELETE FROM {tbl} WHERE wh_key=?", (k,))
+                con.commit()
+                any_change = True
+            finally:
+                con.close()
+
+        errors: list[dict] = []
+        initial_full = not initialized
+        for w in get_warehouses():
+            key = str(w.get("key") or "")
+            try:
+                changed = (
+                    force or initial_full or force_range is not None or _watcher_changed(key)
+                )
+                if not changed:
+                    continue
+                db = get_sessionmaker(key)()
+                try:
+                    date_fps = _outbound_date_fingerprints(db)
+                    prod_fp = _products_fingerprint(db)
+                    whprod_fp = _warehouse_products_fingerprint(db)
+                    whin_fp = _warehouse_ins_fingerprint(db)
+                    con = _snapshot_conn()
+                    try:
+                        prev_state = _load_sync_state(con, key)
+                        prev_prod = _meta_get(con, f"prod_fp:{key}")
+                        prev_whprod = _meta_get(con, f"whprod_fp:{key}")
+                        prev_whin = _meta_get(con, f"whin_fp:{key}")
+                    finally:
+                        con.close()
+
+                    full_sale = force or initial_full or (prev_prod != prod_fp)
+                    if full_sale:
+                        rebuild_dates = {d for d in date_fps if d}
+                    else:
+                        rebuild_dates = {
+                            d for d, fp in date_fps.items() if d and prev_state.get(d) != fp
+                        }
+                    delete_dates = {d for d in prev_state if d not in date_fps}
+                    if force_range is not None:
+                        rebuild_dates |= {
+                            d for d in date_fps if d and _within_range(d, df, dt)
+                        }
+
+                    sale_rows: list[tuple] = []
+                    for day in sorted(rebuild_dates):
+                        with _HEAVY_GATE:
+                            sale_rows.extend(_build_sale_day_rows(db, key, day))
+
+                    rebuild_wh = (
+                        force or initial_full or prev_whin != whin_fp or prev_whprod != whprod_fp
+                    )
+                    warehouse_rows = _build_warehouse_daily_rows(db, key) if rebuild_wh else None
+                    # spec 表很小，但包材成本取 FIFO 批次，任何业务变更都可能影响 → 每次同步都刷新
+                    spec_rows = _build_warehouse_spec_rows(db, key)
+
+                    wrote = _apply_warehouse_snapshot(
+                        key,
+                        sale_dates_rebuilt=sorted(rebuild_dates),
+                        sale_rows=sale_rows,
+                        sale_state_updates={d: date_fps[d] for d in rebuild_dates if d in date_fps},
+                        sale_dates_deleted=sorted(delete_dates),
+                        warehouse_rows=warehouse_rows,
+                        spec_rows=spec_rows,
+                        meta_updates={
+                            f"prod_fp:{key}": prod_fp,
+                            f"whprod_fp:{key}": whprod_fp,
+                            f"whin_fp:{key}": whin_fp,
+                        },
+                    )
+                    _watcher_ack(key)
+                    if wrote:
+                        any_change = True
+                finally:
+                    db.close()
+            except Exception as e:  # noqa: BLE001 - 单仓失败不阻塞其它仓，下轮重试
+                errors.append({"key": key, "error": f"读取失败：{e}"})
+                print(f"[对外快照] {key} 同步失败:", e)
+
+        con = _snapshot_conn()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            if not errors:
+                _meta_set(con, "initialized", "1")
+            _meta_set(con, "last_check_at", datetime.now().isoformat(timespec="seconds"))
+            if any_change:
+                _meta_set(con, "data_updated_at", datetime.now().isoformat(timespec="seconds"))
+            _meta_set(con, "last_errors", json.dumps(errors, ensure_ascii=False))
+            con.commit()
+        finally:
+            con.close()
+        return any_change
+
+
+def _snapshot_sync_loop() -> None:
+    """后台同步线程：按变更增量重建快照；invalidate_cache 可提前唤醒。"""
+    time.sleep(_SNAPSHOT_SYNC_START_DELAY_S)
+    while True:
+        try:
+            sync_snapshot()
+        except Exception as e:  # noqa: BLE001 - 同步失败不影响服务，下轮重试
+            print("[对外快照] 同步失败:", e)
+        _SNAPSHOT_WAKE.wait(timeout=_SNAPSHOT_SYNC_INTERVAL_S)
+        _SNAPSHOT_WAKE.clear()
+
+
+def start_snapshot_sync() -> None:
+    """启动快照后台同步线程（main.py lifespan 调用；重复调用安全）。"""
+    global _SNAPSHOT_THREAD_STARTED
+    with _SNAPSHOT_SYNC_LOCK:
+        init_snapshot_db()
+        if _SNAPSHOT_THREAD_STARTED:
+            return
+        _SNAPSHOT_THREAD_STARTED = True
+    threading.Thread(target=_snapshot_sync_loop, name="openapi-snapshot-sync", daemon=True).start()
+
+
 def _sku_cost_warmer_loop() -> None:
     """后台预热「全量历史汇总」，让 jd-roi 的请求来了直接命中缓存。
 
@@ -910,78 +1594,18 @@ def _warehouse_item(d: dict, period_profit: float | None = None,
     }
 
 
-def _filter_payload(payload: dict, wanted: list[str]) -> dict:
-    """按请求指定的 sku 过滤响应（进程缓存里始终存全量，避免按 sku 分键把缓存打爆）。"""
-    if not wanted:
-        return payload
-    all_skus = payload.get("skus") or {}
-    wanted_set = set(wanted)
-    filtered = {code: item for code, item in all_skus.items() if code in wanted_set}
-    meta = dict(payload.get("meta") or {})
-    meta["sku_filter"] = wanted
-    meta["sku_missing"] = [c for c in wanted if c not in all_skus]
-    meta["sku_count"] = len(filtered)
-    return {**payload, "skus": filtered, "meta": meta}
-
-
-@router.get("/sku-costs")
-def sku_costs(
-    request: Request,
-    date_from: str = "",
-    date_to: str = "",
-    sku: str = "",     # 只查指定 skuId（可多个：英文/中文逗号或空格分隔）；留空返回全部
-    refresh: int = 0,   # 1 = 跳过 10 分钟进程缓存，强制重算（改完商品编码/店铺后立即生效）
-    x_api_token: str = Header(""),
-    authorization: str = Header(""),
-):
-    """按京东 skuId 返回单件成本口径（对方成本表的直接替代），并给出单件毛利 / 时间段毛利。
-
-    查询参数：
-    - ``date_from`` / ``date_to``：统计区间，``YYYY-MM-DD``（前导零可省，也支持 ``2026/10/1``）。
-      只影响**出库商品**的单件均值与时间段毛利，留空表示全量历史。
-      入仓品不按区间过滤（采购价是快照，用最近已知价），但会给出 ``_lastDate`` 标明价格日期。
-    - ``sku``：只返回指定京东 skuId（支持多个，英文/中文逗号或空格分隔）；不传返回全部。
-      过滤只作用于响应，不改变任何口径；未命中的 skuId 列在 ``meta.sku_missing``。
-    - 每个 SKU 额外返回 ``unitProfit``（单件毛利，元/件）与 ``periodProfit``（所选时间段毛利合计，元）：
-      毛利口径与财务报表一致（收入 + 客户代收关联结算 − 商品/包材/人工/快递/刷单成本）。
-    - 区间内**没有出库记录**的商品仍会返回（``_period=all``，成本用全量历史兜底）；每个出库商品
-      都带 ``_firstDate`` / ``_lastDate``，可用来确认数据到底落在哪几天。
-    - ``refresh=1``：跳过 10 分钟进程缓存强制重算（改完多端商品的编码/店铺后立即生效）。
-
-    鉴权：请求头 ``X-Api-Token: <token>``（或 ``Authorization: Bearer <token>``）。
-    令牌连续错误按客户端 IP 分级锁定（见 app/login_guard.py）。
-    """
-    _require_token(request, x_api_token, authorization)
-
-    # 规范化日期：库里是 YYYY-MM-DD 字符串、区间走字符串比较，
-    # 传 2026-10-1 会让 10-01~10-09 被整段过滤掉（详见 _norm_date 注释）
-    df = _norm_date(date_from, "date_from")
-    dt = _norm_date(date_to, "date_to")
-    if df and dt and df > dt:
-        df, dt = dt, df
-    wanted = list(dict.fromkeys(
-        x for x in re.split(r"[,，\s]+", (sku or "").strip()) if x
-    ))
-
-    ck = (df, dt)
-    now = datetime.now()
-    # 同 _collect：按区间分键缓存，过期项惰性淘汰，不要 clear 整张表
-    for k in [k for k, (t, _) in _CACHE.items() if now - t >= _CACHE_TTL]:
-        _CACHE.pop(k, None)
-    if refresh:
-        _CACHE.pop(ck, None)
-    hit = _CACHE.get(ck)
-    if hit is not None:
-        return _filter_payload(hit[1], wanted)
-
-    # 方案 B：区间汇总 + 全量历史汇总。
-    # 区间内没卖的商品也用全量历史给出成本（不让对方回落全店口径），并标 _period=all 让人看得见。
+def _assemble_payload(
+    rng: dict,
+    full: dict,
+    df: str,
+    dt: str,
+    date_from_raw: str,
+    date_to_raw: str,
+    snapshot_updated_at: str | None = None,
+    sale_stats: dict | None = None,
+) -> dict:
+    """把「区间 + 全量」两份汇总组装成对外响应（实时链路与快照链路共用同一套输出逻辑）。"""
     has_range = bool(df or dt)
-    rng = _collect(df, dt, refresh=bool(refresh)) if has_range else None
-    full = _collect("", "", refresh=bool(refresh))
-    if rng is None:
-        rng = full
-
     skus: dict = {}
     wh_period = rng.get("warehouse_period") or {}
     for code, d in full["warehouse"].items():
@@ -1020,52 +1644,430 @@ def sku_costs(
 
     wh_spec = sum(1 for d in full["warehouse"].values() if d.get("_specOnly"))
     range_dates = sorted({v.get("_lastDate") or "" for v in rng["sale"].values() if v.get("_lastDate")})
-    payload = {
+    meta = {
+        # 回显规范化后的区间：调用方据此就能发现「自己传的 2026-10-1 被当成别的区间」
+        "date_from": df,
+        "date_to": dt,
+        "date_from_raw": date_from_raw,
+        "date_to_raw": date_to_raw,
+        # 区间内出库数据实际落在哪几天（可能比所选区间窄，也可能为空）
+        "sale_date_range": [range_dates[0], range_dates[-1]] if range_dates else [],
+        "warehouse_count": len(get_warehouses()),
+        "sku_count": len(skus),
+        # cost_period_range_count：成本取自所选区间；cost_period_all_count：区间内没卖、用全量历史兜底
+        "cost_period_range_count": period_count["range"],
+        "cost_period_all_count": period_count["all"],
+        "sale_sku_count": len(rng["sale"]),
+        "sale_sku_total": len(full["sale"]),
+        "warehouse_sku_count": len(full["warehouse"]),
+        # 入仓品里：有实际入仓记录的 / 只有资料价（还没录入仓记录）
+        "warehouse_record_count": len(full["warehouse"]) - wh_spec,
+        "warehouse_spec_count": wh_spec,
+        "failed": full["failed"],
+        "note": "supply/supplyGross/platformRate 取该 SKU 最近一个有效结算日（_priceDate）的单日价"
+                "（无正向有效成交时回落区间/全量均价）；avgSupply/avgSupplyGross 为区间（或全量兜底）加权均价；"
+                "多端多编码支持按店铺名与参考采购价分档（如一般货/中等货/优质货），同店铺多档时按每笔成交单价就近归入对应 SKU；"
+                "price 留空请用报表真实客单价；null 回落到 default；"
+                "_period=range 成本取自所选区间，=all 区间内没卖用全量历史兜底，"
+                "=spec 入仓品只有资料、还没录入仓记录（用的是资料上的采购价）；"
+                "_qty/_turnover 是区间内销量，_totalQty/_totalTurnover 是全量历史（判断样本大小用）；"
+                "入仓品不按区间过滤，看 _lastDate / _priceDate 判断采购价日期；"
+                "入仓品的 package 已并入「固定成本」（资料上的每袋打包费/难量化包材），"
+                "同时单独给出 fixed 字段，两者不要重复相加；"
+                "shipping 统一为每件运费：出库商品**按该 SKU 的历史记录均值**（不随所选区间变，"
+                "历史无快递结算才退用区间值，仍无则 null 回落 default.shipping），"
+                "入仓品**一律取「入仓品资料」里维护的运费(元/袋)**（不再用运输账单重算的实际运费，那个按单摊到每袋波动太大），"
+                "资料没维护时给 null 回落 default.shipping；"
+                "unitProfit 为单件毛利（元/件；毛利=收入+客户代收关联结算−商品/包材/人工/快递/刷单成本，与财务报表口径一致）："
+                "出库商品口径同 _period（区间有出库取区间实际毛利÷区间销量，区间无出库用全量历史兜底并标 _period=all），"
+                "入仓品区间有入仓记录取区间毛利÷区间袋数，否则取全部入仓记录毛利÷袋数（_period=spec 时为 null）；"
+                "periodProfit 为所选时间段毛利合计（元）：出库按所选区间实际毛利、入仓品按所选区间入仓记录毛利，"
+                "区间内无记录为 0，未传日期时为全量历史合计；"
+                "sku 参数只过滤返回的 skus（多个用逗号/空格分隔），未命中的列在 meta.sku_missing；"
+                "meta.sku_count 为本次返回的 SKU 数，其余计数（sale_sku_count 等）仍为全量汇总口径",
+    }
+    if sale_stats:
+        meta["cost_period_range_count"] = int(sale_stats.get("range", meta["cost_period_range_count"]))
+        meta["cost_period_all_count"] = int(sale_stats.get("all", meta["cost_period_all_count"]))
+        meta["sale_sku_count"] = int(sale_stats.get("sale_sku_count", meta["sale_sku_count"]))
+        meta["sale_sku_total"] = int(sale_stats.get("sale_sku_total", meta["sale_sku_total"]))
+        if "sale_date_range" in sale_stats:
+            meta["sale_date_range"] = sale_stats["sale_date_range"]
+    if snapshot_updated_at is not None:
+        meta["snapshot_updated_at"] = snapshot_updated_at
+    return {
         "updatedAt": date.today().isoformat(),
         "default": _defaults(),
         "skus": skus,
-        "meta": {
-            # 回显规范化后的区间：调用方据此就能发现「自己传的 2026-10-1 被当成别的区间」
-            "date_from": df,
-            "date_to": dt,
-            "date_from_raw": date_from,
-            "date_to_raw": date_to,
-            # 区间内出库数据实际落在哪几天（可能比所选区间窄，也可能为空）
-            "sale_date_range": [range_dates[0], range_dates[-1]] if range_dates else [],
-            "warehouse_count": len(get_warehouses()),
-            "sku_count": len(skus),
-            # cost_period_range_count：成本取自所选区间；cost_period_all_count：区间内没卖、用全量历史兜底
-            "cost_period_range_count": period_count["range"],
-            "cost_period_all_count": period_count["all"],
-            "sale_sku_count": len(rng["sale"]),
-            "sale_sku_total": len(full["sale"]),
-            "warehouse_sku_count": len(full["warehouse"]),
-            # 入仓品里：有实际入仓记录的 / 只有资料价（还没录入仓记录）
-            "warehouse_record_count": len(full["warehouse"]) - wh_spec,
-            "warehouse_spec_count": wh_spec,
-            "failed": full["failed"],
-            "note": "supply/supplyGross/platformRate 取该 SKU 最近一个有效结算日（_priceDate）的单日价"
-                    "（无正向有效成交时回落区间/全量均价）；avgSupply/avgSupplyGross 为区间（或全量兜底）加权均价；"
-                    "多端多编码支持按店铺名与参考采购价分档（如一般货/中等货/优质货），同店铺多档时按每笔成交单价就近归入对应 SKU；"
-                    "price 留空请用报表真实客单价；null 回落到 default；"
-                    "_period=range 成本取自所选区间，=all 区间内没卖用全量历史兜底，"
-                    "=spec 入仓品只有资料、还没录入仓记录（用的是资料上的采购价）；"
-                    "_qty/_turnover 是区间内销量，_totalQty/_totalTurnover 是全量历史（判断样本大小用）；"
-                    "入仓品不按区间过滤，看 _lastDate / _priceDate 判断采购价日期；"
-                    "入仓品的 package 已并入「固定成本」（资料上的每袋打包费/难量化包材），"
-                    "同时单独给出 fixed 字段，两者不要重复相加；"
-                    "shipping 统一为每件运费：出库商品**按该 SKU 的历史记录均值**（不随所选区间变，"
-                    "历史无快递结算才退用区间值，仍无则 null 回落 default.shipping），"
-                    "入仓品**一律取「入仓品资料」里维护的运费(元/袋)**（不再用运输账单重算的实际运费，那个按单摊到每袋波动太大），"
-                    "资料没维护时给 null 回落 default.shipping；"
-                    "unitProfit 为单件毛利（元/件；毛利=收入+客户代收关联结算−商品/包材/人工/快递/刷单成本，与财务报表口径一致）："
-                    "出库商品口径同 _period（区间有出库取区间实际毛利÷区间销量，区间无出库用全量历史兜底并标 _period=all），"
-                    "入仓品区间有入仓记录取区间毛利÷区间袋数，否则取全部入仓记录毛利÷袋数（_period=spec 时为 null）；"
-                    "periodProfit 为所选时间段毛利合计（元）：出库按所选区间实际毛利、入仓品按所选区间入仓记录毛利，"
-                    "区间内无记录为 0，未传日期时为全量历史合计；"
-                    "sku 参数只过滤返回的 skus（多个用逗号/空格分隔），未命中的列在 meta.sku_missing；"
-                    "meta.sku_count 为本次返回的 SKU 数，其余计数（sale_sku_count 等）仍为全量汇总口径",
-        },
+        "meta": meta,
     }
+
+
+def _snapshot_sale_collected(con, wanted: list[str] | None,
+                             df: str = "", dt: str = "") -> dict:
+    """从销售日表聚合出与 _sku_rows_sale 合并后相同形状的 dict（跨仓按 _merge_into 口径合并）。"""
+    conds: list[str] = []
+    params: list = []
+    if wanted:
+        conds.append("sku IN (" + ",".join("?" * len(wanted)) + ")")
+        params.extend(wanted)
+    if df:
+        conds.append("date >= ?")
+        params.append(df)
+    if dt:
+        conds.append("date <= ?")
+        params.append(dt)
+    sql = f"SELECT {_SALE_DAILY_COLS} FROM sale_daily"
+    if conds:
+        sql += " WHERE " + " AND ".join(conds)
+    by_wh: dict[str, dict[str, dict]] = {}
+    for r in con.execute(sql, params):
+        (wh, d_date, sku, qty, amount, gross, goods, labor, mat, oth, exp, brush, settle,
+         profit, pos_qty, pos_amount, pos_gross, price_date, name, tier) = r
+        per = by_wh.setdefault(str(wh), {})
+        d = per.get(str(sku))
+        if d is None:
+            d = per[str(sku)] = {
+                "_qty": 0.0, "_amount": 0.0, "_gross": 0.0, "_labor": 0.0,
+                "_material": 0.0, "_material_only": 0.0, "_other": 0.0,
+                "_express": 0.0, "_cogs": 0.0, "_brush": 0.0, "_settle": 0.0,
+                "_profit": 0.0, "_name": "", "_tier": "", "_firstDate": "", "_lastDate": "",
+                "_source": "sale",
+            }
+        d["_qty"] += float(qty or 0.0)
+        d["_amount"] += float(amount or 0.0)
+        d["_gross"] += float(gross or 0.0)
+        d["_cogs"] += float(goods or 0.0)
+        d["_labor"] += float(labor or 0.0)
+        mat_f = float(mat or 0.0)
+        oth_f = float(oth or 0.0)
+        d["_material_only"] += mat_f
+        d["_other"] += oth_f
+        d["_material"] += mat_f + oth_f
+        d["_express"] += float(exp or 0.0)
+        d["_brush"] += float(brush or 0.0)
+        d["_settle"] += float(settle or 0.0)
+        d["_profit"] += float(profit or 0.0)
+        date_s = str(d_date or "")
+        if date_s:
+            if not d["_firstDate"] or date_s < d["_firstDate"]:
+                d["_firstDate"] = date_s
+            if date_s > d["_lastDate"]:
+                d["_lastDate"] = date_s
+        pq = float(pos_qty or 0.0)
+        pg = float(pos_gross or 0.0)
+        pa = float(pos_amount or 0.0)
+        if pq > 0 and (pg > 0 or pa > 0):
+            pd_s = str(price_date or date_s)
+            if not d.get("_priceDate") or pd_s > d["_priceDate"]:
+                d["_priceDate"] = pd_s
+                d["_latestQty"] = pq
+                d["_latestAmount"] = pa
+                d["_latestGross"] = pg
+        if not d["_name"] and name:
+            d["_name"] = str(name)
+        if not d["_tier"] and tier:
+            d["_tier"] = str(tier)
+    out: dict = {}
+    wh_order = [str(w.get("key") or "") for w in get_warehouses()]
+    seen: set[str] = set()
+    for wh in wh_order + [k for k in by_wh if k not in wh_order]:
+        if wh in seen:
+            continue
+        seen.add(wh)
+        per = by_wh.get(wh)
+        if not per:
+            continue
+        for sku, d in per.items():
+            if not d["_qty"]:
+                continue   # 与 _sku_rows_sale 一致：区间净销量为 0 的桶不输出
+            _merge_into(out, {sku: d})
+    return out
+
+
+def _snapshot_warehouse_full(daily_rows: list, spec_rows: list) -> dict:
+    """从入仓日表 + spec 表还原「全量历史」入仓品汇总（形状同 _sku_rows_warehouse 合并结果）。"""
+    acc: dict[tuple[str, str], dict] = {}
+    for r in daily_rows:
+        (wh, d_date, sku, qty, amount, gross, freight, pack, fixed, cogs, profit,
+         deduction, pos_qty, pos_amount, pos_gross, pos_deduction, name, fb_freight) = r
+        k = (str(wh), str(sku))
+        a = acc.get(k)
+        if a is None:
+            a = acc[k] = {
+                "qty": 0.0, "amount": 0.0, "gross": 0.0, "freight": 0.0, "pack": 0.0,
+                "fixed": 0.0, "cogs": 0.0, "profit": 0.0, "deduction": 0.0,
+                "first": "", "last": "", "name": "", "fb": 0.0,
+                "price_date": "", "latest_qty": 0.0, "latest_amount": 0.0,
+                "latest_gross": 0.0, "latest_deduction": 0.0,
+            }
+        a["qty"] += float(qty or 0.0)
+        a["amount"] += float(amount or 0.0)
+        a["gross"] += float(gross or 0.0)
+        a["freight"] += float(freight or 0.0)
+        a["pack"] += float(pack or 0.0)
+        a["fixed"] += float(fixed or 0.0)
+        a["cogs"] += float(cogs or 0.0)
+        a["profit"] += float(profit or 0.0)
+        a["deduction"] = max(a["deduction"], float(deduction or 0.0))
+        a["fb"] = max(a["fb"], float(fb_freight or 0.0))
+        date_s = str(d_date or "")
+        if date_s:
+            if not a["first"] or date_s < a["first"]:
+                a["first"] = date_s
+            if date_s > a["last"]:
+                a["last"] = date_s
+        pq = float(pos_qty or 0.0)
+        pg = float(pos_gross or 0.0)
+        pa = float(pos_amount or 0.0)
+        if pq > 0 and (pg > 0 or pa > 0) and date_s > (a["price_date"] or ""):
+            a["price_date"] = date_s
+            a["latest_qty"] = pq
+            a["latest_amount"] = pa
+            a["latest_gross"] = pg
+            a["latest_deduction"] = float(pos_deduction or 0.0)
+        if str(name or "") > a["name"]:
+            a["name"] = str(name or "")
+
+    by_wh: dict[str, dict[str, dict]] = {}
+    for (wh, sku), a in acc.items():
+        if not a["qty"]:
+            continue   # 与 _sku_rows_warehouse 一致：全量入仓袋数为 0 的 sku 不输出
+        d = {
+            "_qty": a["qty"], "_amount": a["amount"], "_gross": a["gross"],
+            "_freight": a["freight"], "_freightFallback": a["fb"], "_pack": a["pack"],
+            "_fixed": a["fixed"], "_cogs": a["cogs"], "_profit": a["profit"],
+            "_deduction": round(a["deduction"], 6), "_name": a["name"],
+            "_source": "warehouse", "_lastDate": a["last"],
+        }
+        if a["price_date"]:
+            d["_priceDate"] = a["price_date"]
+            d["_latestQty"] = a["latest_qty"]
+            d["_latestAmount"] = a["latest_amount"]
+            d["_latestGross"] = a["latest_gross"]
+            d["_latestDeduction"] = round(a["latest_deduction"], 6)
+        by_wh.setdefault(wh, {})[sku] = d
+
+    spec_by_wh: dict[str, list] = {}
+    for r in spec_rows:
+        wh, sku, name, purchase_price, freight, fixed_cost, pack_cost, deduction = r
+        spec_by_wh.setdefault(str(wh), []).append(r)
+
+    out: dict = {}
+    wh_order = [str(w.get("key") or "") for w in get_warehouses()]
+    seen: set[str] = set()
+    for wh in wh_order + [k for k in set(by_wh) | set(spec_by_wh) if k not in wh_order]:
+        if wh in seen:
+            continue
+        seen.add(wh)
+        part: dict = {}
+        for sku, d in (by_wh.get(wh) or {}).items():
+            part[sku] = d
+        for (wkey, sku, name, purchase_price, freight, fixed_cost, pack_cost, deduction) in (spec_by_wh.get(wh) or []):
+            code = str(sku or "").strip()
+            if not code or code in part:
+                continue
+            pp = float(purchase_price or 0.0)
+            dd = float(deduction or 0.0)
+            part[code] = {
+                "_qty": 1.0,
+                "_amount": round(pp * (1 - dd), 6),
+                "_gross": pp,
+                "_freight": float(freight or 0.0),
+                "_freightFallback": float(freight or 0.0),
+                "_pack": float(pack_cost or 0.0),
+                "_fixed": float(fixed_cost or 0.0),
+                "_cogs": 0.0,
+                "_profit": 0.0,
+                "_deduction": round(dd, 6),
+                "_name": str(name or ""),
+                "_source": "warehouse",
+                "_specOnly": True,
+                "_lastDate": "",
+            }
+        if part:
+            _merge_into(out, part)
+    return out
+
+
+def _snapshot_warehouse_period(daily_rows: list, df: str, dt: str) -> dict:
+    """所选时间段内按入仓日表汇总各 sku 的入仓毛利/袋数（形状同 _sku_rows_warehouse_period 合并结果）。"""
+    out: dict[str, dict] = {}
+    for r in daily_rows:
+        wh, d_date, sku = r[0], r[1], r[2]
+        if df and str(d_date) < df:
+            continue
+        if dt and str(d_date) > dt:
+            continue
+        p = out.get(str(sku))
+        if p is None:
+            p = out[str(sku)] = {"_qty": 0.0, "_profit": 0.0}
+        p["_qty"] += float(r[3] or 0.0)
+        p["_profit"] += float(r[10] or 0.0)
+    return out
+
+
+def _payload_from_snapshot(df: str, dt: str, wanted: list[str],
+                           date_from_raw: str, date_to_raw: str) -> dict:
+    """完全从独立快照库组装响应（不触碰业务数据库）。"""
+    has_range = bool(df or dt)
+    con = _snapshot_conn()
+    try:
+        snapshot_updated_at = _meta_get(con, "data_updated_at") or _meta_get(con, "last_check_at")
+        try:
+            failed = json.loads(_meta_get(con, "last_errors") or "[]")
+            if not isinstance(failed, list):
+                failed = []
+        except Exception:  # noqa: BLE001
+            failed = []
+        sale_stats = None
+        if wanted:
+            # 指定 sku 时销售日表可在 SQL 侧过滤，但 meta 里的总数仍按全量口径给出
+            full_skus = {
+                str(r[0]) for r in con.execute("SELECT DISTINCT sku FROM sale_daily").fetchall()
+            }
+            if has_range:
+                lo, hi = df or "0000-00-00", dt or "9999-99-99"
+                range_skus = {
+                    str(r[0]) for r in con.execute(
+                        "SELECT DISTINCT sku FROM sale_daily WHERE date>=? AND date<=?",
+                        (lo, hi),
+                    ).fetchall()
+                }
+                dr = con.execute(
+                    "SELECT MIN(date), MAX(date) FROM sale_daily WHERE date>=? AND date<=?",
+                    (lo, hi),
+                ).fetchone()
+            else:
+                range_skus = set(full_skus)
+                dr = con.execute("SELECT MIN(date), MAX(date) FROM sale_daily").fetchone()
+            sale_stats = {
+                "range": len(range_skus),
+                "all": len(full_skus - range_skus),
+                "sale_sku_count": len(range_skus),
+                "sale_sku_total": len(full_skus),
+                "sale_date_range": [dr[0], dr[1]] if dr and dr[0] and dr[1] else [],
+            }
+        sale_full = _snapshot_sale_collected(con, wanted or None, "", "")
+        sale_rng = (
+            _snapshot_sale_collected(con, wanted or None, df, dt) if has_range else sale_full
+        )
+        wh_rows = con.execute(
+            f"SELECT {_WAREHOUSE_DAILY_COLS} FROM warehouse_daily"
+        ).fetchall()
+        spec_rows = con.execute(
+            f"SELECT {_WAREHOUSE_SPEC_COLS} FROM warehouse_spec"
+        ).fetchall()
+    finally:
+        con.close()
+    full = {
+        "sale": sale_full,
+        "warehouse": _snapshot_warehouse_full(wh_rows, spec_rows),
+        "failed": failed,
+    }
+    if has_range:
+        rng = {
+            "sale": sale_rng,
+            "warehouse": {},
+            "warehouse_period": _snapshot_warehouse_period(wh_rows, df, dt),
+        }
+    else:
+        rng = full
+    return _assemble_payload(
+        rng, full, df, dt, date_from_raw, date_to_raw,
+        snapshot_updated_at=snapshot_updated_at or None,
+        sale_stats=sale_stats,
+    )
+
+
+def _filter_payload(payload: dict, wanted: list[str]) -> dict:
+    """按请求指定的 sku 过滤响应（进程缓存里始终存全量，避免按 sku 分键把缓存打爆）。"""
+    if not wanted:
+        return payload
+    all_skus = payload.get("skus") or {}
+    wanted_set = set(wanted)
+    filtered = {code: item for code, item in all_skus.items() if code in wanted_set}
+    meta = dict(payload.get("meta") or {})
+    meta["sku_filter"] = wanted
+    meta["sku_missing"] = [c for c in wanted if c not in all_skus]
+    meta["sku_count"] = len(filtered)
+    return {**payload, "skus": filtered, "meta": meta}
+
+
+@router.get("/sku-costs")
+def sku_costs(
+    request: Request,
+    date_from: str = "",
+    date_to: str = "",
+    sku: str = "",     # 只查指定 skuId（可多个：英文/中文逗号或空格分隔）；留空返回全部
+    refresh: int = 0,   # 1 = 跳过 10 分钟进程缓存，强制重算（改完商品编码/店铺后立即生效）
+    x_api_token: str = Header(""),
+    authorization: str = Header(""),
+):
+    """按京东 skuId 返回单件成本口径（对方成本表的直接替代），并给出单件毛利 / 时间段毛利。
+
+    查询参数：
+    - ``date_from`` / ``date_to``：统计区间，``YYYY-MM-DD``（前导零可省，也支持 ``2026/10/1``）。
+      只影响**出库商品**的单件均值与时间段毛利，留空表示全量历史。
+      入仓品不按区间过滤（采购价是快照，用最近已知价），但会给出 ``_lastDate`` 标明价格日期。
+    - ``sku``：只返回指定京东 skuId（支持多个，英文/中文逗号或空格分隔）；不传返回全部。
+      过滤只作用于响应，不改变任何口径；未命中的 skuId 列在 ``meta.sku_missing``。
+    - 每个 SKU 额外返回 ``unitProfit``（单件毛利，元/件）与 ``periodProfit``（所选时间段毛利合计，元）：
+      毛利口径与财务报表一致（收入 + 客户代收关联结算 − 商品/包材/人工/快递/刷单成本）。
+    - 区间内**没有出库记录**的商品仍会返回（``_period=all``，成本用全量历史兜底）；每个出库商品
+      都带 ``_firstDate`` / ``_lastDate``，可用来确认数据到底落在哪几天。
+    - ``refresh=1``：强制同步重建所选区间（不传日期=全量）的快照数据后再返回（改完商品编码/店铺后立即生效）。
+
+    数据源：优先读独立的日粒度快照库 ``data/openapi_snapshot.db``（按分仓×日期×SKU 预汇总，
+    后台线程每 60 秒按业务库变更增量同步）；快照首次构建尚未完成或读取异常时自动回退实时计算。
+
+    鉴权：请求头 ``X-Api-Token: <token>``（或 ``Authorization: Bearer <token>``）。
+    令牌连续错误按客户端 IP 分级锁定（见 app/login_guard.py）。
+    """
+    _require_token(request, x_api_token, authorization)
+
+    # 规范化日期：库里是 YYYY-MM-DD 字符串、区间走字符串比较，
+    # 传 2026-10-1 会让 10-01~10-09 被整段过滤掉（详见 _norm_date 注释）
+    df = _norm_date(date_from, "date_from")
+    dt = _norm_date(date_to, "date_to")
+    if df and dt and df > dt:
+        df, dt = dt, df
+    wanted = list(dict.fromkeys(
+        x for x in re.split(r"[,，\s]+", (sku or "").strip()) if x
+    ))
+
+    # 快照库就绪：直接按日粒度日表聚合（毫秒级），refresh=1 强制同步重建所选区间
+    if snapshot_ready():
+        if refresh:
+            try:
+                sync_snapshot(force_range=(df, dt))
+            except Exception as e:  # noqa: BLE001 - 同步异常仍尝试读现有快照
+                print("[对外快照] refresh 同步失败:", e)
+        try:
+            payload = _payload_from_snapshot(df, dt, wanted, date_from, date_to)
+            return _filter_payload(payload, wanted)
+        except Exception as e:  # noqa: BLE001 - 快照读取异常回退实时链路，保证接口可用
+            print("[对外快照] 读取失败，回退实时计算:", e)
+
+    # ---- 以下为实时回退链路（快照未就绪/异常时使用，口径与快照完全一致） ----
+    ck = (df, dt)
+    now = datetime.now()
+    # 同 _collect：按区间分键缓存，过期项惰性淘汰，不要 clear 整张表
+    for k in [k for k, (t, _) in _CACHE.items() if now - t >= _CACHE_TTL]:
+        _CACHE.pop(k, None)
+    if refresh:
+        _CACHE.pop(ck, None)
+    hit = _CACHE.get(ck)
+    if hit is not None:
+        return _filter_payload(hit[1], wanted)
+
+    # 方案 B：区间汇总 + 全量历史汇总。
+    # 区间内没卖的商品也用全量历史给出成本（不让对方回落全店口径），并标 _period=all 让人看得见。
+    has_range = bool(df or dt)
+    rng = _collect(df, dt, refresh=bool(refresh)) if has_range else None
+    full = _collect("", "", refresh=bool(refresh))
+    if rng is None:
+        rng = full
+    payload = _assemble_payload(rng, full, df, dt, date_from, date_to)
     _CACHE[ck] = (datetime.now(), payload)
     return _filter_payload(payload, wanted)

@@ -1,4 +1,6 @@
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -136,6 +138,23 @@ def _make_product(
 def _reset_caches():
     open_api._CACHE.clear()
     open_api._SUMMARY_CACHE.clear()
+
+
+def _temp_snapshot_path():
+    """给测试一个独立的临时快照库路径（避免读写真实的 backend/data/openapi_snapshot.db）。"""
+    d = tempfile.mkdtemp(prefix="openapi_snap_")
+    return Path(d) / "openapi_snapshot.db", d
+
+
+def _close_snapshot_watchers():
+    for w in list(open_api._SNAPSHOT_WATCHERS.values()):
+        con = w.get("con")
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    open_api._SNAPSHOT_WATCHERS.clear()
 
 
 def test_price_change_latest_day_4117360():
@@ -427,6 +446,8 @@ def test_sku_costs_endpoint_fallback_and_refresh():
     orig_lock = open_api.guard.locked_left
     orig_fail = open_api.guard.record_fail
     orig_reset = open_api.guard.reset
+    orig_snap = open_api.SNAPSHOT_PATH
+    open_api.SNAPSHOT_PATH, snap_dir = _temp_snapshot_path()
 
     open_api.get_warehouses = lambda: [{"key": "mock_wh", "name": "测试仓"}]
     open_api.get_sessionmaker = lambda key: sm
@@ -481,6 +502,9 @@ def test_sku_costs_endpoint_fallback_and_refresh():
         open_api.guard.locked_left = orig_lock
         open_api.guard.record_fail = orig_fail
         open_api.guard.reset = orig_reset
+        open_api.SNAPSHOT_PATH = orig_snap
+        _close_snapshot_watchers()
+        shutil.rmtree(snap_dir, ignore_errors=True)
         _reset_caches()
 
 
@@ -812,6 +836,8 @@ def test_sku_costs_endpoint_sku_filter_and_profit():
     orig_lock = open_api.guard.locked_left
     orig_fail = open_api.guard.record_fail
     orig_reset = open_api.guard.reset
+    orig_snap = open_api.SNAPSHOT_PATH
+    open_api.SNAPSHOT_PATH, snap_dir = _temp_snapshot_path()
 
     open_api.get_warehouses = lambda: [{"key": "mock_wh", "name": "测试仓"}]
     open_api.get_sessionmaker = lambda key: sm
@@ -871,7 +897,255 @@ def test_sku_costs_endpoint_sku_filter_and_profit():
         open_api.guard.locked_left = orig_lock
         open_api.guard.record_fail = orig_fail
         open_api.guard.reset = orig_reset
+        open_api.SNAPSHOT_PATH = orig_snap
+        _close_snapshot_watchers()
+        shutil.rmtree(snap_dir, ignore_errors=True)
         _reset_caches()
+
+
+def test_snapshot_sync_query_and_refresh():
+    """独立快照库：首次全量构建、接口命中快照且与实时口径一致、增量同步、refresh=1 强制重建。"""
+    sm = _make_sessionmaker()
+    db = sm()
+    try:
+        box = _make_product(db, name="纸箱", code="", base_unit="个", default_unit="个")
+        box.category = "包材"
+        express = _make_product(db, name="快递费", code="", base_unit="单", default_unit="单")
+        express.category = "快递"
+        db.commit()
+
+        p_a = _make_product(db, name="快照A品", code="SNAP_A")
+        # 12-10：10 件收 200，商品成本 120 + 包材 10 + 人工 5 + 快递 15 = 150 → 毛利 50
+        ob = Outbound(code="SA1", customer="测试店", operator="测试", date="2026-12-10",
+                      total_amount=200.0, pay_status="paid")
+        db.add(ob)
+        db.flush()
+        db.add_all([
+            OutboundLine(outbound_id=ob.id, product_id=p_a.id, line_type="sale",
+                         unit="单", quantity=10, quantity_base=10,
+                         unit_price=20.0, amount=200.0, gross_sales=200.0, cogs=120.0),
+            OutboundLine(outbound_id=ob.id, product_id=box.id, line_type="pack",
+                         sale_product_id=p_a.id, unit="个", quantity=10, quantity_base=10, cogs=10.0),
+            OutboundLine(outbound_id=ob.id, product_id=p_a.id, line_type="pack",
+                         sale_product_id=p_a.id, is_labor=True, unit="单", quantity=1, quantity_base=1, cogs=5.0),
+            OutboundLine(outbound_id=ob.id, product_id=express.id, line_type="pack",
+                         sale_product_id=None, unit="单", quantity=1, quantity_base=1, cogs=15.0),
+        ])
+        db.commit()
+        _add_sale_with_cogs(db, p_a, code="SA2", dt="2026-12-15", qty=5, amount=100.0, cogs=50.0)
+
+        p_b = _make_product(db, name="快照B品", code="SNAP_B")
+        _add_sale_with_cogs(db, p_b, code="SB1", dt="2026-11-20", qty=4, amount=80.0, cogs=40.0)
+
+        db.add(Deduction(category="入仓品", percent=5.0))
+        wp = WarehouseProduct(name="入仓快照品", sku="WH_SNAP", purchase_price=25.0, freight=1.5, is_active=True)
+        wp_spec = WarehouseProduct(name="仅资料快照品", sku="WH_SPEC_SNAP", purchase_price=30.0,
+                                   freight=2.0, is_active=True)
+        db.add_all([wp, wp_spec])
+        db.flush()
+        db.add_all([
+            WarehouseIn(code="SW1", product_id=wp.id, product_name=wp.name, quantity=10, unit_price=25.0,
+                        deduction_percent=5.0, amount=237.5, cogs=100.0, profit=137.5,
+                        date="2026-11-10", pay_status="paid"),
+            WarehouseIn(code="SW2", product_id=wp.id, product_name=wp.name, quantity=20, unit_price=25.0,
+                        deduction_percent=5.0, amount=450.0, cogs=120.0, profit=330.0,
+                        date="2026-12-10", pay_status="paid"),
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    orig = (
+        open_api.get_warehouses, open_api.get_sessionmaker, open_api._configured_token,
+        open_api.guard.locked_left, open_api.guard.record_fail, open_api.guard.reset,
+        open_api.SNAPSHOT_PATH, open_api._watcher_changed, open_api._watcher_ack,
+    )
+    snap_path, snap_dir = _temp_snapshot_path()
+    watch = {"changed": True}
+    open_api.SNAPSHOT_PATH = snap_path
+    open_api.get_warehouses = lambda: [{"key": "mock_wh", "name": "测试仓"}]
+    open_api.get_sessionmaker = lambda key: sm
+    open_api._configured_token = lambda: "test-token"
+    open_api.guard.locked_left = lambda *a: 0
+    open_api.guard.record_fail = lambda *a: 0
+    open_api.guard.reset = lambda *a: None
+    open_api._watcher_changed = lambda key: watch["changed"]
+    open_api._watcher_ack = lambda key: None
+    _reset_caches()
+    _close_snapshot_watchers()
+
+    req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers={})
+    try:
+        assert not open_api.snapshot_ready()
+        wrote = open_api.sync_snapshot()
+        assert wrote and open_api.snapshot_ready()
+
+        # 首次构建后日表有数据
+        import sqlite3
+        con = sqlite3.connect(str(snap_path))
+        try:
+            sale_days = con.execute("SELECT date, sku, qty, profit FROM sale_daily ORDER BY date, sku").fetchall()
+            wh_rows = con.execute("SELECT date, sku, qty, profit FROM warehouse_daily ORDER BY date").fetchall()
+            spec_rows = con.execute("SELECT sku FROM warehouse_spec").fetchall()
+        finally:
+            con.close()
+        assert ("2026-12-10", "SNAP_A", 10.0, 50.0) in sale_days, sale_days
+        assert ("2026-12-15", "SNAP_A", 5.0, 50.0) in sale_days, sale_days
+        assert ("2026-12-10", "WH_SNAP", 20.0, 330.0) in wh_rows, wh_rows
+        assert ("WH_SPEC_SNAP",) in spec_rows, spec_rows
+
+        # 快照响应 vs 实时汇总口径对比（2026-12-01~2026-12-31）
+        df, dt = "2026-12-01", "2026-12-31"
+        snap_res = open_api.sku_costs(
+            req, date_from=df, date_to=dt, refresh=0, x_api_token="test-token", authorization="",
+        )
+        assert snap_res["meta"].get("snapshot_updated_at"), snap_res["meta"]
+        live_rng = open_api._collect(df, dt, refresh=True)
+        live_full = open_api._collect("", "", refresh=True)
+        live_res = open_api._assemble_payload(live_rng, live_full, df, dt, df, dt)
+        assert set(snap_res["skus"]) == set(live_res["skus"]), (snap_res["skus"].keys(), live_res["skus"].keys())
+        for sku, s_item in snap_res["skus"].items():
+            l_item = live_res["skus"][sku]
+            for field in ("supply", "supplyGross", "avgSupply", "avgSupplyGross", "shipping",
+                          "package", "fixed", "labor", "platformRate", "unitProfit", "periodProfit",
+                          "_qty", "_turnover", "_totalQty", "_totalTurnover", "_period",
+                          "_priceDate", "_lastDate", "_source", "_marginRate"):
+                sv, lv = s_item.get(field), l_item.get(field)
+                if isinstance(sv, (int, float)) and isinstance(lv, (int, float)):
+                    assert abs(float(sv) - float(lv)) <= 0.02, (sku, field, sv, lv)
+                else:
+                    assert sv == lv, (sku, field, sv, lv)
+        for k in ("date_from", "date_to", "cost_period_range_count", "cost_period_all_count",
+                  "sale_sku_count", "sale_sku_total", "warehouse_sku_count",
+                  "warehouse_record_count", "warehouse_spec_count", "sale_date_range"):
+            assert snap_res["meta"][k] == live_res["meta"][k], (k, snap_res["meta"][k], live_res["meta"][k])
+
+        a = snap_res["skus"]["SNAP_A"]
+        assert a["_period"] == "range" and a["periodProfit"] == 100.0 and a["unitProfit"] == round(100 / 15, 4), a
+        b = snap_res["skus"]["SNAP_B"]
+        assert b["_period"] == "all" and b["periodProfit"] == 0.0 and b["unitProfit"] == 10.0, b
+        w = snap_res["skus"]["WH_SNAP"]
+        assert w["periodProfit"] == 330.0 and w["unitProfit"] == round(330 / 20, 4), w
+        w_spec = snap_res["skus"]["WH_SPEC_SNAP"]
+        assert w_spec["_period"] == "spec" and w_spec["unitProfit"] is None, w_spec
+
+        # sku 过滤命中快照路径：meta 其余计数仍是全量口径
+        filt = open_api.sku_costs(
+            req, date_from=df, date_to=dt, sku="SNAP_A，NOPE", refresh=0,
+            x_api_token="test-token", authorization="",
+        )
+        assert set(filt["skus"]) == {"SNAP_A"}, filt["skus"].keys()
+        assert filt["meta"]["sku_missing"] == ["NOPE"] and filt["meta"]["sku_count"] == 1, filt["meta"]
+        assert filt["meta"]["sale_sku_total"] == 2, filt["meta"]
+
+        # 增量同步：新增一天成交，检测到变化后只补该日并更新快照响应
+        db2 = sm()
+        try:
+            pa = db2.query(Product).filter_by(code="SNAP_A").one()
+            _add_sale_with_cogs(db2, pa, code="SA3", dt="2026-12-20", qty=3, amount=63.0, cogs=30.0)
+        finally:
+            db2.close()
+        watch["changed"] = True
+        assert open_api.sync_snapshot()
+        inc = open_api.sku_costs(
+            req, date_from=df, date_to=dt, refresh=0, x_api_token="test-token", authorization="",
+        )
+        assert inc["skus"]["SNAP_A"]["periodProfit"] == 133.0, inc["skus"]["SNAP_A"]
+        assert inc["skus"]["SNAP_A"]["unitProfit"] == round(133.0 / 18.0, 4), inc["skus"]["SNAP_A"]
+
+        # refresh=1：即使监听未报变化，也强制重建所选区间
+        watch["changed"] = False
+        db3 = sm()
+        try:
+            pa = db3.query(Product).filter_by(code="SNAP_A").one()
+            _add_sale_with_cogs(db3, pa, code="SA4", dt="2026-12-21", qty=2, amount=50.0, cogs=20.0)
+        finally:
+            db3.close()
+        forced = open_api.sku_costs(
+            req, date_from=df, date_to=dt, refresh=1, x_api_token="test-token", authorization="",
+        )
+        assert forced["skus"]["SNAP_A"]["periodProfit"] == 163.0, forced["skus"]["SNAP_A"]
+        assert forced["skus"]["SNAP_A"]["unitProfit"] == round(163.0 / 20.0, 4), forced["skus"]["SNAP_A"]
+
+        # 删除某天出库单 → 该日快照行被清掉，区间毛利减少
+        db_del = sm()
+        try:
+            ob_del = db_del.query(Outbound).filter_by(code="SA4").one()
+            db_del.delete(ob_del)
+            db_del.commit()
+        finally:
+            db_del.close()
+        watch["changed"] = True
+        assert open_api.sync_snapshot()
+        after_del = open_api.sku_costs(
+            req, date_from=df, date_to=dt, refresh=0, x_api_token="test-token", authorization="",
+        )
+        assert after_del["skus"]["SNAP_A"]["periodProfit"] == 133.0, after_del["skus"]["SNAP_A"]
+        con2 = sqlite3.connect(str(snap_path))
+        try:
+            n_del = con2.execute(
+                "SELECT COUNT(*) FROM sale_daily WHERE date='2026-12-21' AND sku='SNAP_A'"
+            ).fetchone()[0]
+        finally:
+            con2.close()
+        assert n_del == 0
+
+        # 商品编码变化 → 商品指纹变化触发该仓销售日表全量重建（所有历史 SKU 映射更新）
+        db4 = sm()
+        try:
+            pa = db4.query(Product).filter_by(code="SNAP_A").one()
+            pa.code = "SNAP_A_NEW"
+            db4.commit()
+        finally:
+            db4.close()
+        watch["changed"] = True
+        assert open_api.sync_snapshot()
+        renamed = open_api.sku_costs(
+            req, date_from=df, date_to=dt, refresh=0, x_api_token="test-token", authorization="",
+        )
+        assert "SNAP_A" not in renamed["skus"] and "SNAP_A_NEW" in renamed["skus"], renamed["skus"].keys()
+        assert renamed["skus"]["SNAP_A_NEW"]["periodProfit"] == 133.0, renamed["skus"]["SNAP_A_NEW"]
+    finally:
+        (
+            open_api.get_warehouses, open_api.get_sessionmaker, open_api._configured_token,
+            open_api.guard.locked_left, open_api.guard.record_fail, open_api.guard.reset,
+            open_api.SNAPSHOT_PATH, open_api._watcher_changed, open_api._watcher_ack,
+        ) = orig
+        _close_snapshot_watchers()
+        shutil.rmtree(snap_dir, ignore_errors=True)
+        _reset_caches()
+
+
+def test_snapshot_watcher_detects_file_change():
+    """真实文件库：PRAGMA data_version 监听能识别其它连接的提交，ack 后不重复触发。"""
+    import sqlite3
+
+    d = tempfile.mkdtemp(prefix="snap_watch_")
+    db_path = Path(d) / "w.db"
+    c = sqlite3.connect(str(db_path))
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("CREATE TABLE t (x INTEGER)")
+    c.commit()
+    c.close()
+
+    orig_path = open_api.warehouse_db_path
+    open_api.warehouse_db_path = lambda key: db_path
+    _close_snapshot_watchers()
+    try:
+        assert open_api._watcher_changed("w") is True   # 首次建立监听视为待校验
+        open_api._watcher_ack("w")
+        assert open_api._watcher_changed("w") is False
+        c2 = sqlite3.connect(str(db_path))
+        c2.execute("INSERT INTO t VALUES (1)")
+        c2.commit()
+        c2.close()
+        assert open_api._watcher_changed("w") is True
+        open_api._watcher_ack("w")
+        assert open_api._watcher_changed("w") is False
+    finally:
+        open_api.warehouse_db_path = orig_path
+        _close_snapshot_watchers()
+        shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":
@@ -888,4 +1162,6 @@ if __name__ == "__main__":
     test_products_norm_codes_and_cache_invalidation()
     test_profit_fields_sale_and_warehouse_period()
     test_sku_costs_endpoint_sku_filter_and_profit()
-    print("OK: all 13 sku-costs tests passed")
+    test_snapshot_sync_query_and_refresh()
+    test_snapshot_watcher_detects_file_change()
+    print("OK: all 15 sku-costs tests passed")

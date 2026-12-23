@@ -738,7 +738,7 @@ def match_product_for_ledger(query: str, warehouse_key: str = "") -> dict | None
 def _invalidate_open_cost_cache() -> None:
     try:
         from .routers import open_api
-        open_api._CACHE.clear()
+        open_api.invalidate_cache()
     except Exception:
         pass
 

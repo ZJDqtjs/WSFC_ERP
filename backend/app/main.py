@@ -180,12 +180,12 @@ async def lifespan(app: FastAPI):
         print("[队列中心] 双通道后台任务队列已启动（doc / sync）")
     except Exception as e:  # noqa: BLE001
         print("[队列中心] 启动失败:", e)
-    # 8) 对外成本表「全量历史汇总」后台预热：jd-roi 请求基本都是冷缓存，30 秒重算 × 并发重试
-    #    会把内存顶到 MemoryHigh 卡死全站（2026-12-21 中午事故），预热让它随时是热的。
+    # 8) 对外成本表日粒度独立快照库：后台线程启动首轮全量/增量同步，接口直接按日表聚合，
+    #    不再在请求链路里跑全量出库报表（2026-12-21 重算拖垮全站事故的根治方案）。
     try:
-        open_api.start_sku_cost_warmer()
+        open_api.start_snapshot_sync()
     except Exception as e:  # noqa: BLE001
-        print("[对外成本表] 预热线程启动失败:", e)
+        print("[对外快照] 同步线程启动失败:", e)
     yield
     stop_task_queue_workers()
     task.cancel()
