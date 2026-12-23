@@ -1293,6 +1293,17 @@ select.searchable[data-scombo="1"] { display: none !important; }
 .conv-row, .pack-row, .stock-link-row, .pr-item-row, .pr-box-row { display: grid; gap: 8px; align-items: center; margin-bottom: 8px; }
 .conv-row { grid-template-columns: 1fr 1.2fr 0.8fr auto; }
 .pack-row { grid-template-columns: 1.6fr 1fr 1fr auto; }
+/* 包材 → 关联结算 反向关联：默认折叠，展开后可滚动，避免撑高弹窗 / 列表行 */
+.pack-orders-toggle { background: none; border: none; padding: 0; font: inherit; color: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+.pack-orders-toggle:hover { color: var(--primary, #2563eb); }
+.pack-orders-arrow { display: inline-block; transition: transform .15s; }
+.pack-orders-open .pack-orders-arrow { transform: rotate(90deg); }
+#packOrderRows { max-height: 340px; overflow-y: auto; padding-right: 4px; }
+.pack-refs summary { cursor: pointer; color: var(--primary, #2563eb); white-space: nowrap; user-select: none; list-style: none; font-size: 12px; }
+.pack-refs summary::-webkit-details-marker { display: none; }
+.pack-refs summary::before { content: "▸ "; }
+.pack-refs[open] summary::before { content: "▾ "; }
+.pack-refs-list { margin-top: 4px; max-height: 180px; overflow-y: auto; line-height: 1.6; white-space: normal; }
 .stock-link-row { grid-template-columns: 1.8fr 1fr auto; }
 .pr-item-row { grid-template-columns: 1.7fr 1.4fr 0.8fr auto; }
 .pr-box-row { grid-template-columns: 1.7fr 1.3fr 0.8fr auto; }

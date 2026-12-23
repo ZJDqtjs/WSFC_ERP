@@ -496,8 +496,11 @@ async function renderProducts() {
         return `${esc(m ? m.name : "?")}×${fmtNum(it.quantity)}${it.unit}`;
       }).join("，");
       const revRefs = (p.product_type === "stock" && p.category === "包材") ? (packOrderRefs.get(p.id) || []) : [];
-      const revTxt = revRefs.map((r) => `${r.name}×${fmtNum(r.quantity)}${r.unit}`).join("，");
-      const packs = ownPacks || (revTxt ? `被：${revTxt}` : "");
+      // 反向关联默认折叠：只显示数量，点击展开明细，避免包材列表行被撑得很高
+      const revHtml = revRefs.length
+        ? `<details class="pack-refs"><summary>被 ${revRefs.length} 个关联结算使用</summary><div class="pack-refs-list">${revRefs.map((r) => `${esc(r.name)}×${fmtNum(r.quantity)}${esc(r.unit)}`).join("，")}</div></details>`
+        : "";
+      const packs = ownPacks || (revHtml || "");
       const typeBadge = p.product_type === "order"
         ? '<span class="badge income">订单</span>'
         : '<span class="badge adjust">库存</span>';
@@ -536,7 +539,7 @@ async function renderProducts() {
         <td><b>${typeBadge} ${esc(p.name)}</b>${p.warehouse_party
           ? ` <span class="badge adjust" title="仓储方：聚水潭导入按它区分同名商品">${esc(p.warehouse_party)}</span>` : ""}<div class="muted" style="font-size:12px;">${linkInfoFull}</div></td>
         <td>${esc(p.category) ? `<span class="badge adjust">${esc(p.category)}</span>` : "—"}</td>
-        <td class="muted" style="max-width:170px;">${esc(packs) || "—"}</td>
+        <td class="muted" style="max-width:170px;">${ownPacks ? esc(packs) : (packs || "—")}</td>
         <td class="num mono" title="${esc(refCostTitle(p))}">${refCostHtml(p)}</td>
         <td class="num">${feeCell}</td>
         <td class="num mono">${stockShown}</td>
@@ -655,7 +658,7 @@ function packOrderRowHtml(it, keys) {
     <select class="po-product searchable">${packOrderOptionsHtml(it.product_id)}</select>
     <select class="po-unit searchable">${packOrderUnitOptionsHtml(it.unit, keys)}</select>
     <input type="number" step="any" min="0" class="po-qty" value="${it.quantity != null ? it.quantity : 1}" />
-    <button class="btn danger sm" type="button" onclick="this.closest('.pack-row').remove()">删</button>
+    <button class="btn danger sm" type="button" onclick="removePackOrderRow(this)">删</button>
   </div>`;
 }
 function packOrderRowsHtml(links, keys) {
@@ -663,14 +666,53 @@ function packOrderRowsHtml(links, keys) {
   rows.push(packOrderRowHtml(null, keys));   // 末尾留一空行，方便直接添加
   return rows.join("");
 }
+/** 展开/收起「关联结算（被哪些关联结算使用）」区域（默认折叠） */
+function togglePackOrdersBox(force) {
+  const wrap = $("packOrderRowsWrap");
+  const btn = $("packOrdersToggle");
+  if (!wrap) return;
+  const open = typeof force === "boolean" ? force : wrap.style.display === "none";
+  wrap.style.display = open ? "" : "none";
+  if (btn) btn.classList.toggle("pack-orders-open", open);
+  updatePackOrderCount();
+}
+function updatePackOrderCount() {
+  const el = $("packOrderCount");
+  if (!el) return;
+  el.textContent = `已关联 ${collectPackOrderLinks().length} 个`;
+}
+function removePackOrderRow(btn) {
+  const row = btn.closest(".pack-row");
+  if (row) row.remove();
+  updatePackOrderCount();
+}
 function addPackOrderRow() {
+  const wrap = $("packOrderRowsWrap");
+  const wasClosed = !wrap || wrap.style.display === "none";
+  togglePackOrdersBox(true);
   const box = $("packOrderRows");
   if (!box) return;
+  // 从折叠状态点「添加」：直接定位到已有的空行，避免多出一条重复空行
+  if (wasClosed) {
+    const blank = [...box.querySelectorAll(".pack-row")].find((r) => {
+      const s = r.querySelector(".po-product");
+      return s && !s.value;
+    });
+    if (blank) {
+      if (blank.scrollIntoView) blank.scrollIntoView({ block: "nearest" });
+      const inp = blank.querySelector(".scombo-input");
+      if (inp) inp.focus();
+      return;
+    }
+  }
   const ptype = $("pType") ? $("pType").value : "stock";
   const unit = $("pUnit") && $("pUnit").options.length ? $("pUnit").value : "个";
   const keys = Object.keys(deriveUnitPayload(ptype, unit, PM_EDIT_P).conversions || {});
   box.insertAdjacentHTML("beforeend", packOrderRowHtml(null, keys));
   bindSearchable(box);
+  updatePackOrderCount();
+  const last = box.querySelector(".pack-row:last-child");
+  if (last && last.scrollIntoView) last.scrollIntoView({ block: "nearest" });
 }
 /** 默认单位变化时，刷新包材反向关联行的单位候选（保留已选值） */
 function refreshPackOrderUnits() {
@@ -918,11 +960,20 @@ async function openProductModal(pid = 0, prefillName = "", draft = null) {
 
     <div id="pPackOrdersBox" class="pm-section" style="display:${isPackMaterial ? "" : "none"};">
       <div class="pm-sec-head">
-        <h4>关联结算（被哪些关联结算使用） <button type="button" class="help-btn" data-help="在这里选择「关联结算」（订单商品）并填每单用量：保存后会自动写进对应订单商品的「出库关联结算清单」，不用再去关联结算页搜包材；在关联结算页修改也会同步回这里。">?</button></h4>
+        <h4>
+          <button type="button" id="packOrdersToggle" class="pack-orders-toggle" onclick="togglePackOrdersBox()" title="点击展开/收起">
+            <span class="pack-orders-arrow">▸</span>
+            <span>关联结算（被哪些关联结算使用）</span>
+            <span id="packOrderCount" class="muted" style="font-weight:400;font-size:12px;">已关联 ${linkedOrders.length} 个</span>
+          </button>
+          <button type="button" class="help-btn" data-help="在这里选择「关联结算」（订单商品）并填每单用量：保存后会自动写进对应订单商品的「出库关联结算清单」，不用再去关联结算页搜包材；在关联结算页修改也会同步回这里。">?</button>
+        </h4>
         <button class="btn secondary sm" type="button" onclick="addPackOrderRow()">＋ 添加关联结算</button>
       </div>
-      <div id="packOrderRows">${packOrderRowsHtml(linkedOrders, Object.keys(up0.conversions || {}))}</div>
-      <div class="muted" style="font-size:11.5px;margin-top:6px;">每售出 1 单所选「关联结算」时自动扣减本包材库存；与「关联结算」页的出库关联结算清单双向同步，删掉某行保存即解除对应关联。</div>
+      <div id="packOrderRowsWrap" style="display:none;">
+        <div id="packOrderRows">${packOrderRowsHtml(linkedOrders, Object.keys(up0.conversions || {}))}</div>
+        <div class="muted" style="font-size:11.5px;margin-top:6px;">每售出 1 单所选「关联结算」时自动扣减本包材库存；与「关联结算」页的出库关联结算清单双向同步，删掉某行保存即解除对应关联。</div>
+      </div>
     </div>
 
     <div class="modal-foot">
