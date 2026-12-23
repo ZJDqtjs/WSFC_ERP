@@ -68,6 +68,42 @@ def _add_sale(
     db.commit()
 
 
+def _add_sale_with_cogs(
+    db,
+    product: Product,
+    *,
+    code: str,
+    dt: str,
+    qty: float,
+    amount: float,
+    gross_sales: float | None = None,
+    cogs: float = 0.0,
+    customer: str = "测试店",
+):
+    """建一张只有一条销售行的出库单（带商品成本），用来验毛利口径。"""
+    ob = Outbound(
+        code=code, customer=customer, operator="测试", date=dt,
+        total_amount=amount, pay_status="paid",
+    )
+    db.add(ob)
+    db.flush()
+    db.add(
+        OutboundLine(
+            outbound_id=ob.id,
+            product_id=product.id,
+            line_type="sale",
+            unit=product.default_unit or product.base_unit,
+            quantity=qty,
+            quantity_base=qty,
+            unit_price=round(amount / qty, 6) if qty else 0.0,
+            amount=amount,
+            gross_sales=amount if gross_sales is None else gross_sales,
+            cogs=cogs,
+        )
+    )
+    db.commit()
+
+
 def _make_product(
     db,
     *,
@@ -658,6 +694,186 @@ def test_products_norm_codes_and_cache_invalidation():
     assert not open_api._CACHE and not open_api._SUMMARY_CACHE
 
 
+def test_profit_fields_sale_and_warehouse_period():
+    """单件毛利/时间段毛利：出库按报表毛利口径（含包材/人工/快递），入仓按日期过滤且单件口径为全量。"""
+    sm = _make_sessionmaker()
+    db = sm()
+    try:
+        box = _make_product(db, name="纸箱", code="", base_unit="个", default_unit="个")
+        box.category = "包材"
+        express = _make_product(db, name="快递费", code="", base_unit="单", default_unit="单")
+        express.category = "快递"
+        db.commit()
+
+        p = _make_product(db, name="毛利测试品", code="SKU_PROFIT_A")
+        # 12-10：10 件收 200，商品成本 120 + 包材 10 + 人工 5 + 快递 15 = 150 → 毛利 50
+        ob = Outbound(code="P1", customer="测试店", operator="测试", date="2026-12-10",
+                      total_amount=200.0, pay_status="paid")
+        db.add(ob)
+        db.flush()
+        db.add_all([
+            OutboundLine(outbound_id=ob.id, product_id=p.id, line_type="sale",
+                         unit="单", quantity=10, quantity_base=10,
+                         unit_price=20.0, amount=200.0, gross_sales=200.0, cogs=120.0),
+            OutboundLine(outbound_id=ob.id, product_id=box.id, line_type="pack",
+                         sale_product_id=p.id, unit="个", quantity=10, quantity_base=10, cogs=10.0),
+            OutboundLine(outbound_id=ob.id, product_id=p.id, line_type="pack",
+                         sale_product_id=p.id, is_labor=True, unit="单", quantity=1, quantity_base=1, cogs=5.0),
+            OutboundLine(outbound_id=ob.id, product_id=express.id, line_type="pack",
+                         sale_product_id=None, unit="单", quantity=1, quantity_base=1, cogs=15.0),
+        ])
+        db.commit()
+        # 11-20：4 件收 80，商品成本 40，无关联成本 → 毛利 40
+        _add_sale_with_cogs(db, p, code="P0", dt="2026-11-20", qty=4, amount=80.0,
+                            gross_sales=80.0, cogs=40.0)
+
+        rows = open_api._sku_rows_sale(db, "2026-12-01", "2026-12-31", "wh01")
+        d = rows["SKU_PROFIT_A"]
+        assert d["_profit"] == 50.0, d
+        it = open_api._sale_item(d, "range", d["_qty"], d["_amount"], d["_qty"], d["_amount"],
+                                 period_profit=d["_profit"])
+        assert it["unitProfit"] == 5.0 and it["periodProfit"] == 50.0, it
+        # 不传 period_profit 时按 cost 口径兜底（测试调用兼容）
+        assert open_api._sale_item(d, "range", d["_qty"], d["_amount"], d["_qty"], d["_amount"])["periodProfit"] == 50.0
+
+        # 区间内无出库：periodProfit=0，unitProfit 用全量历史毛利（50+40）/（10+4）
+        full_rows = open_api._sku_rows_sale(db, "", "", "wh01")
+        fd = full_rows["SKU_PROFIT_A"]
+        assert fd["_profit"] == 90.0, fd
+        it_all = open_api._sale_item(fd, "all", 0.0, 0.0, fd["_qty"], fd["_amount"], period_profit=0.0)
+        assert it_all["periodProfit"] == 0.0, it_all
+        assert it_all["unitProfit"] == round(90.0 / 14.0, 4), it_all
+
+        # 入仓品：时间段毛利按入仓日期过滤，单件毛利仍为全部入仓记录口径
+        db.add(Deduction(category="入仓品", percent=5.0))
+        wp = WarehouseProduct(name="入仓毛利品", sku="WH_PROFIT", purchase_price=25.0, freight=1.5, is_active=True)
+        wp2 = WarehouseProduct(name="仅资料", sku="WH_SPEC_ONLY", purchase_price=30.0, freight=2.0, is_active=True)
+        db.add_all([wp, wp2])
+        db.flush()
+        db.add_all([
+            WarehouseIn(code="W1", product_id=wp.id, product_name=wp.name, quantity=10, unit_price=25.0,
+                        deduction_percent=6.0, amount=235.0, cogs=100.0, profit=135.0,
+                        date="2026-11-10", pay_status="paid"),
+            WarehouseIn(code="W2", product_id=wp.id, product_name=wp.name, quantity=20, unit_price=22.3,
+                        deduction_percent=5.0, amount=446.0, cogs=200.0, profit=223.7,
+                        date="2026-12-19", pay_status="paid"),
+        ])
+        db.commit()
+
+        wp_period = open_api._sku_rows_warehouse_period(db, "2026-12-01", "2026-12-31")
+        assert wp_period["WH_PROFIT"] == {"_qty": 20.0, "_profit": 223.7}, wp_period
+
+        wh_rows = open_api._sku_rows_warehouse(db)
+        iw = open_api._warehouse_item(wh_rows["WH_PROFIT"], wp_period["WH_PROFIT"]["_profit"],
+                                      wp_period["WH_PROFIT"]["_qty"])
+        assert iw["periodProfit"] == 223.7, iw
+        assert iw["unitProfit"] == round(223.7 / 20.0, 4), iw
+        # 不传区间 / 区间无记录：单元毛利回落到全部入仓记录口径（358.7 / 30）
+        iw_all = open_api._warehouse_item(wh_rows["WH_PROFIT"])
+        assert iw_all["periodProfit"] == 358.7, iw_all
+        assert iw_all["unitProfit"] == round(358.7 / 30.0, 4), iw_all
+        iw_empty = open_api._warehouse_item(wh_rows["WH_PROFIT"], 0.0, 0.0)
+        assert iw_empty["periodProfit"] == 0.0, iw_empty
+        assert iw_empty["unitProfit"] == round(358.7 / 30.0, 4), iw_empty
+
+        iw_spec = open_api._warehouse_item(wh_rows["WH_SPEC_ONLY"], 0.0, 0.0)
+        assert iw_spec["unitProfit"] is None and iw_spec["periodProfit"] == 0.0, iw_spec
+    finally:
+        db.close()
+
+
+def test_sku_costs_endpoint_sku_filter_and_profit():
+    """sku 参数过滤响应（不污染全量缓存）、meta.sku_missing、出库/入仓毛利字段。"""
+    sm = _make_sessionmaker()
+    db = sm()
+    try:
+        p_a = _make_product(db, name="A品", code="SKU_A")
+        p_b = _make_product(db, name="B品", code="SKU_B")
+        _add_sale_with_cogs(db, p_a, code="A1", dt="2026-12-10", qty=10, amount=200.0, cogs=120.0)
+        _add_sale_with_cogs(db, p_b, code="B1", dt="2026-12-11", qty=5, amount=100.0, cogs=70.0)
+        wp = WarehouseProduct(name="入仓品", sku="WH_1", purchase_price=25.0, freight=1.5, is_active=True)
+        db.add(wp)
+        db.flush()
+        db.add_all([
+            WarehouseIn(code="W1", product_id=wp.id, product_name=wp.name, quantity=10, unit_price=25.0,
+                        deduction_percent=5.0, amount=237.5, cogs=100.0, profit=137.5,
+                        date="2026-11-10", pay_status="paid"),
+            WarehouseIn(code="W2", product_id=wp.id, product_name=wp.name, quantity=20, unit_price=25.0,
+                        deduction_percent=5.0, amount=450.0, cogs=120.0, profit=330.0,
+                        date="2026-12-10", pay_status="paid"),
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    orig_wh = open_api.get_warehouses
+    orig_sm = open_api.get_sessionmaker
+    orig_tok = open_api._configured_token
+    orig_lock = open_api.guard.locked_left
+    orig_fail = open_api.guard.record_fail
+    orig_reset = open_api.guard.reset
+
+    open_api.get_warehouses = lambda: [{"key": "mock_wh", "name": "测试仓"}]
+    open_api.get_sessionmaker = lambda key: sm
+    open_api._configured_token = lambda: "test-token"
+    open_api.guard.locked_left = lambda *a: 0
+    open_api.guard.record_fail = lambda *a: 0
+    open_api.guard.reset = lambda *a: None
+    _reset_caches()
+
+    req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers={})
+    try:
+        res = open_api.sku_costs(
+            req, date_from="2026-12-01", date_to="2026-12-31", sku="SKU_A， WH_1, NOPE",
+            refresh=0, x_api_token="test-token", authorization="",
+        )
+        assert set(res["skus"]) == {"SKU_A", "WH_1"}, res["skus"].keys()
+        assert res["meta"]["sku_filter"] == ["SKU_A", "WH_1", "NOPE"], res["meta"]
+        assert res["meta"]["sku_missing"] == ["NOPE"], res["meta"]
+        assert res["meta"]["sku_count"] == 2, res["meta"]
+
+        a = res["skus"]["SKU_A"]
+        assert a["periodProfit"] == 80.0 and a["unitProfit"] == 8.0, a
+        assert a["_qty"] == 10.0 and a["_turnover"] == 200.0, a
+
+        # 入仓品：时间段毛利只算 12 月（330.0），单件毛利按区间毛利 ÷ 区间袋数（330 ÷ 20）
+        w = res["skus"]["WH_1"]
+        assert w["periodProfit"] == 330.0, w
+        assert w["unitProfit"] == round(330.0 / 20.0, 4), w
+
+        # 不传日期 = 全量历史：单位毛利取全部入仓记录口径（(137.5+330) ÷ 30）
+        res_full = open_api.sku_costs(
+            req, sku="WH_1", refresh=0, x_api_token="test-token", authorization="",
+        )
+        w_full = res_full["skus"]["WH_1"]
+        assert w_full["periodProfit"] == 467.5, w_full
+        assert w_full["unitProfit"] == round(467.5 / 30.0, 4), w_full
+
+        # 缓存命中路径同样按 sku 过滤；再查全部仍是完整 3 个 SKU（缓存没被过滤污染）
+        res_b = open_api.sku_costs(
+            req, date_from="2026-12-01", date_to="2026-12-31", sku="SKU_B",
+            refresh=0, x_api_token="test-token", authorization="",
+        )
+        assert set(res_b["skus"]) == {"SKU_B"}, res_b["skus"].keys()
+        assert res_b["skus"]["SKU_B"]["periodProfit"] == 30.0, res_b["skus"]["SKU_B"]
+        assert res_b["skus"]["SKU_B"]["unitProfit"] == 6.0, res_b["skus"]["SKU_B"]
+
+        res_all = open_api.sku_costs(
+            req, date_from="2026-12-01", date_to="2026-12-31", refresh=0,
+            x_api_token="test-token", authorization="",
+        )
+        assert set(res_all["skus"]) == {"SKU_A", "SKU_B", "WH_1"}, res_all["skus"].keys()
+        assert "sku_filter" not in res_all["meta"], res_all["meta"]
+    finally:
+        open_api.get_warehouses = orig_wh
+        open_api.get_sessionmaker = orig_sm
+        open_api._configured_token = orig_tok
+        open_api.guard.locked_left = orig_lock
+        open_api.guard.record_fail = orig_fail
+        open_api.guard.reset = orig_reset
+        _reset_caches()
+
+
 if __name__ == "__main__":
     test_price_change_latest_day_4117360()
     test_returns_and_zero_price_boundaries()
@@ -670,4 +886,6 @@ if __name__ == "__main__":
     test_price_tiers_three_grades_and_slight_price_drift()
     test_price_tiers_mixed_shops_returns_dual_lines_and_zero_gift()
     test_products_norm_codes_and_cache_invalidation()
-    print("OK: all 11 sku-costs tests passed")
+    test_profit_fields_sale_and_warehouse_period()
+    test_sku_costs_endpoint_sku_filter_and_profit()
+    print("OK: all 13 sku-costs tests passed")

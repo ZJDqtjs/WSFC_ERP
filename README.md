@@ -135,7 +135,7 @@ uv run python dev.py
 
 ### 对外只读接口（open_api）
 
-`GET /api/open/sku-costs` 给外部投放工具按 SKU 取单件成本，鉴权用请求头 `X-Api-Token`（兼容 `Authorization: Bearer`）。
+`GET /api/open/sku-costs` 给外部投放工具按 SKU 取单件成本、单件毛利与所选时间段毛利（支持 `sku` 指定单个/多个 SKU，`date_from`/`date_to` 指定区间），鉴权用请求头 `X-Api-Token`（兼容 `Authorization: Bearer`）。
 
 - 令牌读 `config.local.json` 的 `open_api.token`；**未配置时接口返回 503**（不会无鉴权裸奔）。
 - 令牌缺失或错误返回 401，连续错误会按 IP 逐步锁定（429）。

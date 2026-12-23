@@ -275,6 +275,10 @@ def _sku_rows_sale(db: Session, date_from: str, date_to: str, key: str) -> dict:
     )
     out: dict = {}
     for r in data.get("by_product") or []:
+        # 入仓台账（备货入库）不是出库销售，由 _sku_rows_warehouse 单独按入仓品 sku 汇总；
+        # 它的 product_id 是 warehouse_products.id，与 products.id 可能撞号，不能并进出库 SKU
+        if r.get("is_warehouse_in"):
+            continue
         pid = r.get("product_id")
         # 价格分档商品优先用 _summary_of 逐行分档解析出的 sku_code；否则按店铺选编码
         code = str(r.get("sku_code") or "").strip()
@@ -291,7 +295,8 @@ def _sku_rows_sale(db: Session, date_from: str, date_to: str, key: str) -> dict:
         gross = float(r.get("gross_sales") or 0) or amount  # 扣点前销售金额
         d = out.setdefault(code, {
             "_qty": 0.0, "_amount": 0.0, "_gross": 0.0, "_labor": 0.0,
-            "_material": 0.0, "_express": 0.0, "_cogs": 0.0, "_name": "", "_tier": "",
+            "_material": 0.0, "_express": 0.0, "_cogs": 0.0, "_profit": 0.0,
+            "_name": "", "_tier": "",
         })
         d["_qty"] += qty
         d["_amount"] += amount
@@ -300,6 +305,9 @@ def _sku_rows_sale(db: Session, date_from: str, date_to: str, key: str) -> dict:
         d["_material"] += float(r.get("material_cogs") or 0) + float(r.get("other_cogs") or 0)
         d["_express"] += float(r.get("express_cogs") or 0)
         d["_cogs"] += float(r.get("goods_cogs") or 0)
+        # 毛利直接取报表商品行的 gross_profit（= 收入 + 客户代收关联结算 − 总成本，含刷单结算），
+        # 口径与财务报表/广告利润「按 SKU」完全一致，不在对外接口另算一套
+        d["_profit"] += float(r.get("gross_profit") or 0)
         if not d["_name"]:
             d["_name"] = r.get("name") or ""
         if not d["_tier"]:
@@ -529,6 +537,38 @@ def _sku_rows_warehouse(db: Session) -> dict:
     return out
 
 
+def _sku_rows_warehouse_period(db: Session, date_from: str, date_to: str) -> dict:
+    """按入仓品 sku 汇总所选时间段的入仓毛利 → ``{sku: {"_qty": 袋数, "_profit": 毛利合计}}``。
+
+    只给对外接口的 ``periodProfit``（所选时间段毛利）用：成本字段仍按 ``_sku_rows_warehouse``
+    的全量口径（采购价是快照），不按区间过滤。口径与入仓台账/报表一致：
+    只算已付款（非 unpaid）记录，毛利取 ``WarehouseIn.profit``
+    （= 收入 − 商品成本 − 运费 − 随货包材 − 固定成本）。
+    """
+    q = (
+        select(
+            WarehouseProduct.sku,
+            func.coalesce(func.sum(WarehouseIn.quantity), 0.0),
+            func.coalesce(func.sum(WarehouseIn.profit), 0.0),
+        )
+        .select_from(WarehouseIn)
+        .join(WarehouseProduct, WarehouseProduct.id == WarehouseIn.product_id, isouter=True)
+        .where(func.coalesce(WarehouseIn.pay_status, PAID) != "unpaid")
+        .group_by(WarehouseProduct.sku)
+    )
+    if date_from:
+        q = q.where(WarehouseIn.date >= date_from)
+    if date_to:
+        q = q.where(WarehouseIn.date <= date_to)
+    out: dict = {}
+    for sku, qty, profit in db.execute(q).all():
+        code = str(sku or "").strip()
+        if not code:
+            continue
+        out[code] = {"_qty": float(qty or 0), "_profit": float(profit or 0)}
+    return out
+
+
 def _merge_latest_price(cur: dict, d: dict, include_deduction: bool = False) -> None:
     """合并两个分仓的「最近有效结算日」价：日期较新者覆盖，同日按量额加权合并。"""
     pd = d.get("_priceDate") or ""
@@ -597,6 +637,7 @@ def _collect_compute(date_from: str, date_to: str) -> dict:
     """真正做跨仓汇总的部分（不碰缓存，由 _collect 在并发闸内调用）。"""
     sale: dict = {}
     wh: dict = {}
+    whp: dict = {}
     failed: list = []
     for w in get_warehouses():
         key = w["key"]
@@ -607,13 +648,20 @@ def _collect_compute(date_from: str, date_to: str) -> dict:
                 d["_source"] = "sale"
                 _merge_into(sale, {code: d})
             _merge_into(wh, _sku_rows_warehouse(db))
+            for code, d in _sku_rows_warehouse_period(db, date_from, date_to).items():
+                cur = whp.get(code)
+                if cur is None:
+                    whp[code] = {"_qty": d["_qty"], "_profit": d["_profit"]}
+                else:
+                    cur["_qty"] += d["_qty"]
+                    cur["_profit"] += d["_profit"]
         except Exception as e:  # noqa: BLE001 - 单仓失败不拖累整体
             failed.append({"key": key, "error": f"读取失败：{e}"})
             print(f"[对外成本表] {key} 读取失败:", e)
         finally:
             if db is not None:
                 db.close()
-    return {"sale": sale, "warehouse": wh, "failed": failed}
+    return {"sale": sale, "warehouse": wh, "warehouse_period": whp, "failed": failed}
 
 
 def _collect(date_from: str, date_to: str, refresh: bool = False) -> dict:
@@ -697,7 +745,8 @@ def _r(v, n: int = 4):
 
 
 def _sale_item(cost: dict, period: str, rq: float, ra: float, tq: float, ta: float,
-               hist_express: float = 0.0, hist_qty: float = 0.0) -> dict:
+               hist_express: float = 0.0, hist_qty: float = 0.0,
+               period_profit: float | None = None) -> dict:
     """订单商品 → 对方成本表的一行。
 
     参数说明（方案 B：区间内没卖的商品也要有成本，否则对方回落全店口径算歪保本线）：
@@ -706,7 +755,9 @@ def _sale_item(cost: dict, period: str, rq: float, ra: float, tq: float, ta: flo
     - ``tq`` / ``ta``：全量历史销量与成交额，给对方判断这个成本样本有多大；
     - ``hist_express`` / ``hist_qty``：全量历史的快递结算额与销量 —— **shipping 按它的均值算**
       （快递费与重量/目的地相关，单期波动大，用历史均值才是「这个 SKU 算好了的」口径；
-      历史也是 0 才退用当前口径的值，仍为 0 则给 null 让对方回落 default.shipping）。
+      历史也是 0 才退用当前口径的值，仍为 0 则给 null 让对方回落 default.shipping）；
+    - ``period_profit``：所选时间段内的毛利合计（元）。区间内没有出库时为 0（与 ``rq``/``ra`` 同口径），
+      不传则按 ``cost`` 口径取（period=range 时取 cost 的毛利，否则 0）。
     """
     qty = cost["_qty"]
     amount = cost["_amount"]
@@ -730,6 +781,11 @@ def _sale_item(cost: dict, period: str, rq: float, ra: float, tq: float, ta: flo
         ship = hist_express / hist_qty
     elif qty and cost["_express"] > 0:
         ship = cost["_express"] / qty
+    # 毛利：与 _period 同口径（区间有出库取区间实际毛利，否则全量历史兜底）；单件毛利 = 毛利 ÷ 销量
+    profit_total = float(cost.get("_profit") or 0.0)
+    if period_profit is None:
+        period_profit = profit_total if period == "range" else 0.0
+    unit_profit = _r(profit_total / qty, 4) if qty else None
     return {
         # 最近一个有效结算日的单件结算价（无正向成交时回落到区间/全量均价）
         "supply": _r(cur_supply),
@@ -747,6 +803,9 @@ def _sale_item(cost: dict, period: str, rq: float, ra: float, tq: float, ta: flo
         # 按取价口径（最近结算日，回落区间均价）反推真实扣点比例
         "platformRate": _r((cur_gross - cur_supply) / cur_gross, 6) if cur_gross else None,
         "returnRate": None,   # ERP 不记退货率，交给对方 default
+        # 真实毛利（报表口径：收入 + 客户代收关联结算 − 商品/包材/人工/快递/刷单成本）
+        "unitProfit": unit_profit,                 # 单件毛利（元/件），口径同 _period
+        "periodProfit": _r(period_profit, 2),      # 所选时间段毛利合计（元），区间无出库为 0
         # 以下为附带信息，便于人工核对（对方可忽略）
         "_name": cost["_name"],
         "_source": "sale",
@@ -767,7 +826,8 @@ def _sale_item(cost: dict, period: str, rq: float, ra: float, tq: float, ta: flo
     }
 
 
-def _warehouse_item(d: dict) -> dict:
+def _warehouse_item(d: dict, period_profit: float | None = None,
+                    period_qty: float | None = None) -> dict:
     """入仓品 → 对方成本表的一行。
 
     固定成本（入仓品资料上的「每袋打包费 / 难量化的包材或额外费用」）并入 ``package``，
@@ -777,6 +837,10 @@ def _warehouse_item(d: dict) -> dict:
     不再用《运输转运费》账单重算出来的实际运费 —— 账单是按「采购单」结算再摊到每袋的，
     摊下来波动很大，对方做保本核算时不可用。资料没维护（0）→ ``null``，对方回落
     ``default.shipping``，**绝不给 0**：0 会被当成「包邮」压低保本线。
+
+    ``period_profit`` / ``period_qty``：所选时间段内该入仓品 sku 的毛利合计（元）与袋数，
+    由调用方按入仓日期过滤后传入；区间内有入仓记录时 ``unitProfit`` 按区间毛利 ÷ 区间袋数算，
+    否则（未传区间或区间内无记录）回落到全部入仓记录口径。
     """
     qty = d["_qty"]
     spec_only = bool(d.get("_specOnly"))
@@ -799,6 +863,17 @@ def _warehouse_item(d: dict) -> dict:
     # 运费：只用资料上维护的每袋运费；没维护 → None（回落 default.shipping）
     fb = float(d.get("_freightFallback") or 0)
     ship = fb if fb > 0 else None
+    # 单件毛利：区间内有入仓记录取区间实际毛利 ÷ 区间袋数；否则取全部入仓记录口径
+    # （_period=spec 只有资料价、没有实际入仓，返回 null）
+    if spec_only:
+        unit_profit = None
+    elif (period_qty is not None and period_qty > 0
+          and period_profit is not None):
+        unit_profit = _r(float(period_profit) / float(period_qty), 4)
+    else:
+        unit_profit = _r(float(d.get("_profit") or 0.0) / qty, 4) if qty else None
+    if period_profit is None:
+        period_profit = 0.0 if spec_only else float(d.get("_profit") or 0.0)
     return {
         # 最近一个有效入仓日的单件采购价（仅有资料价或无有效正向入仓记录时回落原口径）
         "supply": _r(cur_supply),
@@ -814,6 +889,9 @@ def _warehouse_item(d: dict) -> dict:
         "labor": 0.0,          # 入仓品没有出库时的打包人工
         "platformRate": _r(ded_rate, 6),
         "returnRate": None,
+        # 真实毛利（入仓台账口径：收入 − 商品成本 − 运费 − 随货包材 − 固定成本）
+        "unitProfit": unit_profit,                 # 单件（每袋）毛利（元/袋），区间有记录按区间、否则全部记录口径
+        "periodProfit": _r(period_profit, 2),      # 所选时间段毛利合计（元），区间无入仓为 0
         "_name": d["_name"],
         "_source": "warehouse",
         # all=按入仓记录汇总；spec=只有入仓品资料、还没录入仓记录，用的是资料上的采购价
@@ -832,23 +910,42 @@ def _warehouse_item(d: dict) -> dict:
     }
 
 
+def _filter_payload(payload: dict, wanted: list[str]) -> dict:
+    """按请求指定的 sku 过滤响应（进程缓存里始终存全量，避免按 sku 分键把缓存打爆）。"""
+    if not wanted:
+        return payload
+    all_skus = payload.get("skus") or {}
+    wanted_set = set(wanted)
+    filtered = {code: item for code, item in all_skus.items() if code in wanted_set}
+    meta = dict(payload.get("meta") or {})
+    meta["sku_filter"] = wanted
+    meta["sku_missing"] = [c for c in wanted if c not in all_skus]
+    meta["sku_count"] = len(filtered)
+    return {**payload, "skus": filtered, "meta": meta}
+
+
 @router.get("/sku-costs")
 def sku_costs(
     request: Request,
     date_from: str = "",
     date_to: str = "",
+    sku: str = "",     # 只查指定 skuId（可多个：英文/中文逗号或空格分隔）；留空返回全部
     refresh: int = 0,   # 1 = 跳过 10 分钟进程缓存，强制重算（改完商品编码/店铺后立即生效）
     x_api_token: str = Header(""),
     authorization: str = Header(""),
 ):
-    """按京东 skuId 返回单件成本口径（对方成本表的直接替代）。
+    """按京东 skuId 返回单件成本口径（对方成本表的直接替代），并给出单件毛利 / 时间段毛利。
 
     查询参数：
     - ``date_from`` / ``date_to``：统计区间，``YYYY-MM-DD``（前导零可省，也支持 ``2026/10/1``）。
-      只影响**出库商品**的单件均值，留空表示全量历史。
+      只影响**出库商品**的单件均值与时间段毛利，留空表示全量历史。
       入仓品不按区间过滤（采购价是快照，用最近已知价），但会给出 ``_lastDate`` 标明价格日期。
-    - 区间内**没有出库记录**的商品不会出现在结果里；每个出库商品都带 ``_firstDate`` /
-      ``_lastDate``，可用来确认数据到底落在哪几天。
+    - ``sku``：只返回指定京东 skuId（支持多个，英文/中文逗号或空格分隔）；不传返回全部。
+      过滤只作用于响应，不改变任何口径；未命中的 skuId 列在 ``meta.sku_missing``。
+    - 每个 SKU 额外返回 ``unitProfit``（单件毛利，元/件）与 ``periodProfit``（所选时间段毛利合计，元）：
+      毛利口径与财务报表一致（收入 + 客户代收关联结算 − 商品/包材/人工/快递/刷单成本）。
+    - 区间内**没有出库记录**的商品仍会返回（``_period=all``，成本用全量历史兜底）；每个出库商品
+      都带 ``_firstDate`` / ``_lastDate``，可用来确认数据到底落在哪几天。
     - ``refresh=1``：跳过 10 分钟进程缓存强制重算（改完多端商品的编码/店铺后立即生效）。
 
     鉴权：请求头 ``X-Api-Token: <token>``（或 ``Authorization: Bearer <token>``）。
@@ -862,6 +959,9 @@ def sku_costs(
     dt = _norm_date(date_to, "date_to")
     if df and dt and df > dt:
         df, dt = dt, df
+    wanted = list(dict.fromkeys(
+        x for x in re.split(r"[,，\s]+", (sku or "").strip()) if x
+    ))
 
     ck = (df, dt)
     now = datetime.now()
@@ -872,7 +972,7 @@ def sku_costs(
         _CACHE.pop(ck, None)
     hit = _CACHE.get(ck)
     if hit is not None:
-        return hit[1]
+        return _filter_payload(hit[1], wanted)
 
     # 方案 B：区间汇总 + 全量历史汇总。
     # 区间内没卖的商品也用全量历史给出成本（不让对方回落全店口径），并标 _period=all 让人看得见。
@@ -883,8 +983,16 @@ def sku_costs(
         rng = full
 
     skus: dict = {}
+    wh_period = rng.get("warehouse_period") or {}
     for code, d in full["warehouse"].items():
-        skus[code] = _warehouse_item(d)
+        if has_range:
+            p = wh_period.get(code)
+            pp = float(p["_profit"]) if p else 0.0
+            pq = float(p["_qty"]) if p else 0.0
+        else:
+            # 未传区间：时间段毛利 = 全量历史毛利（与 _warehouse_item 默认口径一致）
+            pp = pq = None
+        skus[code] = _warehouse_item(d, pp, pq)
     sale_codes = set(full["sale"]) | set(rng["sale"])
     period_count = {"range": 0, "all": 0}
     for code in sorted(sale_codes):
@@ -907,7 +1015,8 @@ def sku_costs(
         # shipping 按该 SKU 的历史记录（全量）均值：区间里快递费波动大，历史均值才是「算好了的」
         hist = fd if fd is not None else rd
         skus[code] = _sale_item(cost, period, rq, ra, tq, ta,
-                                hist["_express"], hist["_qty"])
+                                hist["_express"], hist["_qty"],
+                                period_profit=float(rd["_profit"]) if rd is not None else 0.0)
 
     wh_spec = sum(1 for d in full["warehouse"].values() if d.get("_specOnly"))
     range_dates = sorted({v.get("_lastDate") or "" for v in rng["sale"].values() if v.get("_lastDate")})
@@ -948,8 +1057,15 @@ def sku_costs(
                     "shipping 统一为每件运费：出库商品**按该 SKU 的历史记录均值**（不随所选区间变，"
                     "历史无快递结算才退用区间值，仍无则 null 回落 default.shipping），"
                     "入仓品**一律取「入仓品资料」里维护的运费(元/袋)**（不再用运输账单重算的实际运费，那个按单摊到每袋波动太大），"
-                    "资料没维护时给 null 回落 default.shipping",
+                    "资料没维护时给 null 回落 default.shipping；"
+                    "unitProfit 为单件毛利（元/件；毛利=收入+客户代收关联结算−商品/包材/人工/快递/刷单成本，与财务报表口径一致）："
+                    "出库商品口径同 _period（区间有出库取区间实际毛利÷区间销量，区间无出库用全量历史兜底并标 _period=all），"
+                    "入仓品区间有入仓记录取区间毛利÷区间袋数，否则取全部入仓记录毛利÷袋数（_period=spec 时为 null）；"
+                    "periodProfit 为所选时间段毛利合计（元）：出库按所选区间实际毛利、入仓品按所选区间入仓记录毛利，"
+                    "区间内无记录为 0，未传日期时为全量历史合计；"
+                    "sku 参数只过滤返回的 skus（多个用逗号/空格分隔），未命中的列在 meta.sku_missing；"
+                    "meta.sku_count 为本次返回的 SKU 数，其余计数（sale_sku_count 等）仍为全量汇总口径",
         },
     }
     _CACHE[ck] = (datetime.now(), payload)
-    return payload
+    return _filter_payload(payload, wanted)

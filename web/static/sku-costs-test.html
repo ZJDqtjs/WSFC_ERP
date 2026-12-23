@@ -43,7 +43,8 @@
 </head>
 <body>
 <h1>SKU 成本接口测试 · <code>GET /api/open/sku-costs</code></h1>
-<div class="sub">按京东 skuId 返回单件成本口径。<b>Token 走请求头 <code>X-Api-Token</code>，不能拼在 URL 上</b>（拼在 query 里不会被读取）。<br>
+<div class="sub">按京东 skuId 返回单件成本、单件毛利与所选时间段毛利。<b>Token 走请求头 <code>X-Api-Token</code>，不能拼在 URL 上</b>（拼在 query 里不会被读取）。<br>
+  可填 <code>sku</code> 只查指定 SKU（多个用英文/中文逗号分隔）；留空返回全部。<br>
   多端商品（同一规格多店铺）：商品上开启「多端商品」并维护「编码 + 店铺」后，按出库单的店铺把销量算到该店铺自己的 skuId 上；没匹配到店铺的订单归主编码。</div>
 
 <div class="card">
@@ -58,6 +59,7 @@
     </div>
   </div>
   <div class="row" style="margin-top:10px">
+    <div class="fld"><label>sku（可选，多个逗号分隔）</label><input id="sku" class="w" placeholder="如 100284897924" /></div>
     <div class="fld"><label>date_from（可选）</label><input id="from" type="date" class="w" /></div>
     <div class="fld"><label>date_to（可选）</label><input id="to" type="date" class="w" /></div>
     <button class="pri" id="go">发送请求</button>
@@ -83,6 +85,7 @@
       <th class="l">skuId</th><th class="l">名称</th><th class="l">来源</th>
       <th>supply<br>结算单价(最近日)</th><th>supplyGross<br>扣点前(最近日)</th><th>platformRate<br>扣点率</th>
       <th>shipping<br>运费</th><th>package<br>包材</th><th>labor<br>人工</th>
+      <th>unitProfit<br>单件毛利</th><th>periodProfit<br>时间段毛利</th>
       <th>销量</th><th>成交额</th><th>数据日期</th><th>毛利率<br>（我方）</th>
     </tr></thead><tbody></tbody></table></div>
   </details>
@@ -221,6 +224,8 @@ var rows = ids.map(function (id) {
         + '<td class="num">' + num(r.shipping) + "</td>"
         + '<td class="num">' + num(r.package) + "</td>"
         + '<td class="num">' + num(r.labor) + "</td>"
+        + '<td class="num"' + (num0(r.unitProfit) < 0 ? ' style="color:#b42318;font-weight:600"' : "") + ">" + num(r.unitProfit, 4) + "</td>"
+        + '<td class="num"' + (num0(r.periodProfit) < 0 ? ' style="color:#b42318;font-weight:600"' : "") + ">" + num(r.periodProfit) + "</td>"
         + '<td class="num" title="' + esc(qtyTip(r)) + '">' + num(r._qty, 0) + "</td>"
         + '<td class="num" title="' + esc(qtyTip(r)) + '">' + num(r._turnover) + "</td>"
         + '<td class="num" style="font-size:11.5px;color:#6b7280">' + dateTxt(r) + "</td>"
@@ -273,6 +278,9 @@ var rows = ids.map(function (id) {
       tips.push("有 <b>" + meta.warehouse_spec_count + "</b> 个入仓品<b>只有资料、还没录入仓记录</b>，" +
         "成本用的是资料上的采购价（标「入仓品·资料价」）。录入仓记录后会自动改为按实际结算价。");
     }
+    if ((meta.sku_missing || []).length) {
+      tips.push("以下 sku 未找到：" + esc((meta.sku_missing || []).join("、")) + "（可能无此编码，或你的商品编码未维护）");
+    }
     if (tips.length) addTip(tips.join("<br>"), "#b54708");
     renderTable(data);
     $("raw").textContent = JSON.stringify(data, null, 2);
@@ -321,6 +329,7 @@ var rows = ids.map(function (id) {
   function costUrl() {
     var u = $("url").value.trim();
     var q = [];
+    if ($("sku").value.trim()) q.push("sku=" + encodeURIComponent($("sku").value.trim()));
     if ($("from").value.trim()) q.push("date_from=" + encodeURIComponent($("from").value.trim()));
     if ($("to").value.trim()) q.push("date_to=" + encodeURIComponent($("to").value.trim()));
     return q.length ? u + (u.indexOf("?") >= 0 ? "&" : "?") + q.join("&") : u;
