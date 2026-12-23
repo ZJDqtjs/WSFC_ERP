@@ -452,8 +452,18 @@ const batchStore = {
               @click="toggleNavModule(m.key)"
             />
           </div>
+          <div class="divider"></div>
+          <div class="bold" style="margin-bottom:6px;">工作台卡片</div>
+          <div v-for="c in HOME_CARDS" :key="c.key" class="row" style="padding:8px 0;border-bottom:1px solid #f5f5f5;">
+            <span class="grow">{{ c.label }}</span>
+            <van-checkbox
+              :model-value="!!cardVisible[c.key]"
+              shape="square"
+              @click="toggleHomeCard(c.key)"
+            />
+          </div>
           <div class="row" style="gap:8px;margin-top:10px;">
-            <van-button size="small" plain @click="resetNavModules">恢复全部显示</van-button>
+            <van-button size="small" plain @click="resetNavModules">恢复默认显示</van-button>
           </div>
         </div>
       </template>
@@ -605,7 +615,10 @@ import { useRoute, useRouter } from 'vue-router'
 import { showToast, showConfirmDialog } from 'vant'
 import api, { upload, downloadFile, downloadJson } from '../api'
 import { fmtMoney, fmtNum, num } from '../utils/format'
-import { NAV_MODULES, getHiddenNav, setHiddenNav } from '../utils/navModules'
+import {
+  NAV_MODULES, HOME_CARDS, getHiddenNav, setHiddenNav,
+  getHomeCardVisible, setHomeCardVisible, resetHomeCards,
+} from '../utils/navModules'
 
 const route = useRoute()
 const router = useRouter()
@@ -928,16 +941,29 @@ async function runPopBackfill() {
 }
 
 /* ==================== 模块显示（工作台功能宫格显隐） ==================== */
+const whKey = ref('')
 const navHidden = ref(getHiddenNav())
+const cardVisible = ref({})
+function refreshCardVisible() {
+  const o = {}
+  HOME_CARDS.forEach((c) => { o[c.key] = getHomeCardVisible(c.key, whKey.value) })
+  cardVisible.value = o
+}
 function toggleNavModule(key) {
   const set = new Set(navHidden.value)
   if (set.has(key)) set.delete(key)
   else set.add(key)
-  navHidden.value = setHiddenNav([...set])
+  navHidden.value = setHiddenNav([...set], whKey.value)
+}
+function toggleHomeCard(key) {
+  const next = !cardVisible.value[key]
+  cardVisible.value = { ...cardVisible.value, [key]: setHomeCardVisible(key, next, whKey.value) }
 }
 function resetNavModules() {
-  navHidden.value = setHiddenNav([])
-  showToast('已恢复显示全部模块')
+  navHidden.value = setHiddenNav([], whKey.value)
+  resetHomeCards(whKey.value)
+  refreshCardVisible()
+  showToast('已恢复默认显示')
 }
 
 /* ==================== 分仓 ==================== */
@@ -1426,10 +1452,16 @@ async function exportMappings() {
 }
 
 /* ==================== 初始化 ==================== */
-onMounted(() => {
+onMounted(async () => {
   const p = route.query.panel
   if (p && panels.some((x) => x.key === p)) panel.value = String(p)
   switchPanel(panel.value)
+  try {
+    const me = await api('/api/auth/me')
+    whKey.value = (me && me.warehouse && me.warehouse.key) || ''
+  } catch (e) { /* 未取到分仓时退回全局偏好 */ }
+  navHidden.value = getHiddenNav(whKey.value)
+  refreshCardVisible()
 })
 </script>
 

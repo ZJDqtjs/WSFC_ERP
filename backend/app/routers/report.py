@@ -408,22 +408,24 @@ def dashboard(db: Session = Depends(get_db), user: User = Depends(get_current_us
             for r in rows
         ]
 
-    def outbound_snapshot():
-        # 最近一批出库（窗口内取足够多行以覆盖近期批次+手动单）
-        recent = list(db.execute(select(Outbound).order_by(Outbound.id.desc()).limit(200)).scalars())
-        groups: dict[str, list] = {}
-        singles = []
-        for r in recent:
-            if r.import_group:
-                groups.setdefault(r.import_group, []).append(r)
-            else:
-                singles.append(r)
+    def outbound_snapshot(limit: int = 20):
+        # 最近出库动态：批次按 import_group 合并为一条「批量 · N单」。
+        # 不能先取最近 N 条原始出库再分组——大批次会占满窗口把更早的批次挤掉
+        # （如 wh01 有一批 677 单，固定 200 行窗口只能看到当天 3 个批次，漏掉第 4 个）。
+        group_rows = db.execute(
+            select(Outbound.import_group, func.max(Outbound.id))
+            .where(func.coalesce(Outbound.import_group, "") != "")
+            .group_by(Outbound.import_group)
+            .order_by(func.max(Outbound.id).desc())
+            .limit(limit)
+        ).all()
+        keys = [gk for gk, _ in group_rows]
+        max_ids = [int(mid) for _, mid in group_rows]
         entries = []
-        keys = list(groups.keys())
-        stats: dict[str, tuple] = {}
         if keys:
             # 各批次的真实规模与合计：一条 group by 查完（原来每个批次两条 SQL，批次一多就是 N+1）
-            for gk, cnt, amt, net in db.execute(
+            stats: dict[str, tuple] = {}
+            for gk, cnt, amt, net, max_date in db.execute(
                 select(
                     Outbound.import_group,
                     func.count(),
@@ -433,21 +435,39 @@ def dashboard(db: Session = Depends(get_db), user: User = Depends(get_current_us
                         _income_expr() - Outbound.total_cogs - Outbound.total_fee
                         - brush_adjust_sql(Outbound)
                     ), 0),
+                    func.max(Outbound.date),
                 ).where(Outbound.import_group.in_(keys)).group_by(Outbound.import_group)
             ):
-                stats[gk] = (int(cnt), float(amt), float(net))
-        for gk, g in groups.items():
-            cnt, amt, net = stats.get(gk, (len(g), 0.0, 0.0))
-            ls = g[:6]  # recent 已按 id 倒序，组内前几条即该批次最近的几单
-            entries.append({
-                "code": f"批量 · {cnt}单",
-                "customer": "/".join(dict.fromkeys(x.customer for x in ls if x.customer)),
-                "date": max(x.date for x in ls),
-                "operator": ls[0].operator,
-                "amount": round(float(amt), 2),
-                "net": round(float(net), 2),
-                "_sort": max(x.id for x in ls),
-            })
+                stats[gk] = (int(cnt), float(amt), float(net), max_date or "")
+            latest_ops = {
+                r.id: r.operator
+                for r in db.execute(select(Outbound).where(Outbound.id.in_(max_ids))).scalars()
+            }
+            customers: dict[str, list] = {}
+            for gk, cust in db.execute(
+                select(Outbound.import_group, Outbound.customer)
+                .where(Outbound.import_group.in_(keys), func.coalesce(Outbound.customer, "") != "")
+                .distinct()
+                .order_by(Outbound.import_group, Outbound.customer)
+            ):
+                customers.setdefault(gk, []).append(cust)
+            for gk, mid in group_rows:
+                cnt, amt, net, max_date = stats.get(gk, (0, 0.0, 0.0, ""))
+                entries.append({
+                    "code": f"批量 · {cnt}单",
+                    "customer": "/".join(customers.get(gk, [])),
+                    "date": max_date,
+                    "operator": latest_ops.get(int(mid), ""),
+                    "amount": round(float(amt), 2),
+                    "net": round(float(net), 2),
+                    "_sort": int(mid),
+                })
+        singles = list(db.execute(
+            select(Outbound)
+            .where(func.coalesce(Outbound.import_group, "") == "")
+            .order_by(Outbound.id.desc())
+            .limit(limit)
+        ).scalars())
         for s in singles:
             entries.append({
                 "code": s.code, "customer": s.customer, "date": s.date, "operator": s.operator,
@@ -456,7 +476,7 @@ def dashboard(db: Session = Depends(get_db), user: User = Depends(get_current_us
                 "_sort": s.id,
             })
         entries.sort(key=lambda e: -e["_sort"])
-        return [{k: v for k, v in e.items() if k != "_sort"} for e in entries[:6]]
+        return [{k: v for k, v in e.items() if k != "_sort"} for e in entries[:limit]]
 
     return {
         "user_name": user.name,

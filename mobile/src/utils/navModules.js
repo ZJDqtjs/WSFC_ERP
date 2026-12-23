@@ -14,7 +14,6 @@ export const NAV_MODULES = [
   { key: 'packrules', label: '一单多货', icon: 'logistics', to: '/packrules' },
   { key: 'report', label: '财务报表', icon: 'bar-chart-o', to: '/report' },
   { key: 'adprofit', label: '广告利润', icon: 'chart-trending-o', to: '/adprofit' },
-  { key: 'jdads', label: '京东广告分析', icon: 'fire-o', to: JD_AD_PHONE_URL, external: true },
   { key: 'payables', label: '待付款', icon: 'bill-o', to: '/payables' },
   { key: 'reconcile', label: '代发核对', icon: 'orders-o', to: '/reconcile' },
   { key: 'fresh', label: '鲜货现采', icon: 'bag-o', to: '/fresh' },
@@ -22,8 +21,50 @@ export const NAV_MODULES = [
   { key: 'deduction', label: '扣点', icon: 'gold-coin-o', to: '/deduction' },
   { key: 'express', label: '快递费', icon: 'send-gift-o', to: '/express' },
   { key: 'eva', label: '待办中心', icon: 'bell-o', to: '/eva' },
+  { key: 'jdads', label: '京东广告分析', icon: 'fire-o', to: JD_AD_PHONE_URL, external: true },
   { key: 'settings', label: '设置', icon: 'setting-o', to: '/settings' },
 ]
+
+/** 工作台卡片类模块（不在「全部功能」宫格里，单独控制显隐；默认隐藏的需手动开启） */
+export const HOME_CARDS = [
+  { key: 'low_stock', label: '缺货预警', defaultVisible: false },
+]
+
+const CARD_KEY = 'erp_home_cards'
+
+function cardKeyFor(whKey) {
+  return whKey ? `${CARD_KEY}:${whKey}` : CARD_KEY
+}
+
+/** 工作台卡片是否显示（未设置过时按模块默认值，缺货预警默认隐藏） */
+export function getHomeCardVisible(key, whKey = '') {
+  const def = HOME_CARDS.find((c) => c.key === key)
+  const fallback = def ? def.defaultVisible !== false : true
+  try {
+    const raw = (whKey && localStorage.getItem(cardKeyFor(whKey))) || localStorage.getItem(CARD_KEY)
+    if (!raw) return fallback
+    const obj = JSON.parse(raw)
+    return obj && typeof obj[key] === 'boolean' ? obj[key] : fallback
+  } catch (e) { return fallback }
+}
+
+export function setHomeCardVisible(key, visible, whKey = '') {
+  let obj = {}
+  try {
+    const raw = (whKey && localStorage.getItem(cardKeyFor(whKey))) || localStorage.getItem(CARD_KEY)
+    if (raw) {
+      const v = JSON.parse(raw)
+      if (v && typeof v === 'object' && !Array.isArray(v)) obj = v
+    }
+  } catch (e) { /* 忽略坏值 */ }
+  obj[key] = !!visible
+  try { localStorage.setItem(cardKeyFor(whKey), JSON.stringify(obj)) } catch (e) { /* 隐私模式忽略 */ }
+  return !!visible
+}
+
+export function resetHomeCards(whKey = '') {
+  try { localStorage.removeItem(cardKeyFor(whKey)) } catch (e) { /* 忽略 */ }
+}
 
 function keyFor(whKey) {
   return whKey ? `${NAV_KEY}:${whKey}` : NAV_KEY

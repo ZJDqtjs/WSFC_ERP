@@ -123,8 +123,8 @@
       </div>
     </div>
 
-    <!-- 缺货预警 -->
-    <div class="card">
+    <!-- 缺货预警（默认隐藏，可在 设置 → 模块显示 开启） -->
+    <div v-if="showLowStock" class="card">
       <div class="card-title">
         <van-icon name="warning-o" color="#ff976a" />
         <span class="grow">缺货预警</span>
@@ -462,7 +462,7 @@ import { showToast, showConfirmDialog, showImagePreview } from 'vant'
 import api, { aiStream, assetUrl } from '../api'
 import ProductPicker from '../components/ProductPicker.vue'
 import { fmtMoney, fmtNum, fmtStock, num, unitFactor, defaultUnit, todayStr } from '../utils/format'
-import { NAV_MODULES, getHiddenNav } from '../utils/navModules'
+import { NAV_MODULES, getHiddenNav, getHomeCardVisible } from '../utils/navModules'
 
 const router = useRouter()
 const userName = ref('')
@@ -482,6 +482,7 @@ const feedTab = ref('out')
 // 工作台「全部功能」宫格：按本机偏好显隐（设置 → 模块显示）
 const navHidden = ref(getHiddenNav())
 const navModules = computed(() => NAV_MODULES.filter((m) => !navHidden.value.includes(m.key)))
+const showLowStock = ref(getHomeCardVisible('low_stock'))
 function openNav(m) {
   if (m.external) {
     window.location.href = m.to
@@ -527,6 +528,7 @@ const load = async () => {
       whKey.value = me.warehouse.key
       navHidden.value = getHiddenNav(whKey.value)
     }
+    showLowStock.value = getHomeCardVisible('low_stock', whKey.value)
     const d = await api('/api/dashboard')
     userName.value = d.user_name || ''
     yesterdayStats.value = d.yesterday_summary || d.today_summary || {}
