@@ -270,6 +270,8 @@ def compare_inbound_passes(
                     "draft_qty": qty,
                     "draft_price": price,
                     "price_from_history": bool(ln.get("price_from_history")),
+                    "price_defaulted": bool(ln.get("price_defaulted")),
+                    "price_source": _price_source_label(ln),
                     "last_inbound": (
                         {
                             "date": last_in.date,
@@ -320,16 +322,29 @@ def compare_inbound_passes(
 
 
 EXPERT_PANEL_PROMPT = """你是「企业台账系统」的入库自动审批专家团（3 位独立评审专家）。
-当前有 2 轮独立 AI 识别已对同一份原始材料（聊天/文字/票据图片）达成了一致的入库草稿。
-请以**审慎、吹毛求疵的财务与仓储风控标准**，结合原始材料、图片与系统商品历史价，逐一出具 3 位专家的独立评审意见：
+当前有 2 轮独立 AI 识别已对同一份原始材料（微信群送货消息/聊天文字/票据图片）达成了一致的入库草稿。
+你的职责是**只拦会造成错账的风险**；对系统规则允许的正常兜底情形应认可通过，不要吹毛求疵。
 
-1. **票据核验专家**：对照原图/原文逐项核对商品品名、数量、单位、单价、小计、日期、运费、供应商；确认这是**明确的送货/到货/采购入库**（而非设计图稿、纯询价、库存播报、未确认的计划、闲聊），且没有漏行或数字看错（如把规格编号 6号/400g 错当数量）。
-2. **仓储商品专家**：核对目标分仓、匹配到的系统正式商品名称与单位换算是否准确，确认不存在串仓、串 SKU、或箱/板/个/斤/公斤单位口径混淆。
-3. **财务风控专家**：核对付款状态（已付 vs 赊欠/月结/待付/部分付款）、单价与历史入库价相比是否合理（若偏差异常或可能漏看运费/折扣/单位折算错误则坚决否决）、是否存在拆分或重复入账风险。
+【必须遵守的系统口径】
+1. **来源合法性**：微信群里的明确送货/发货/到货指令（如「今天给我送150个冰袋」）以及送货单/销货单/对账单/到货照片，都是系统认可的有效入库来源。**不得**仅因「原文是送货指令而非到货确认」「没有正式单据」「原文没写单价/供应商/付款方式」就投反对票。
+2. **包材没有 SKU**：分类为「包材」（包材 = 纸箱、泡沫箱、冰袋、保温袋、自封袋、胶带、网套等）的商品在系统里**按名称建档、不维护 SKU/编码、通常也不按规格拆档**（例如档案里只有一个「冰袋」）。草稿按名称匹配到唯一包材商品即视为正确。**禁止**以「缺少 SKU」「未写/未匹配规格」「群名或口语里的规格（如 400 克扁）没体现」为由提出异议；只有当同一分仓存在多个同名或高度相似的包材候选、草稿选错/有歧义，或草稿商品与材料明显不是同一种东西时，仓储商品专家才提出异议。
+3. **单价来源**：草稿每行带 `price_source`：
+   - 「原文」= 材料里明确写出的单价；
+   - 「系统最近价兜底（非原文）」= 原文没写单价，系统按该商品最近入库价/参考价自动回填，属于规则允许的默认值，**不是 AI 臆测**；只要与参照的历史价基本吻合（偏差在 30% 以内）就应认可；
+   - 「缺失」= 原文无单价且无历史价（单价为 0），此时才构成财务异议。
+   只有：单价与历史价明显偏离（>30%）、无依据却出现正数单价、或「数量×单价 + 运费/装卸/手续费/调整」算错时，财务风控专家才反对。
+4. **付款状态与供应商**：原文未提赊欠/未付时，`pay_status=paid` 是系统默认值，不代表材料声称已付款，**不得**以「paid 但金额为 0 / 没有付款凭证」或「没有供应商」为由反对；供应商可来自发件人昵称/群名。只有原文明确说欠款/未付而草稿为 paid，或已付金额与应付总额矛盾时，才提出财务异议。
+5. **评审基调**：以「无错账风险即通过」为标准。异议必须写明具体、可核对的风险点（哪一行/哪个字段错了、会造成什么错账），不能只写「需确认」「需人工」「资料不足」。
+
+三位专家分工：
+1. **票据核验专家**：对照原图/原文核对品名、数量、单位、单价、小计、日期、运费、供应商与草稿是否一致；确认材料确实对应本次送货/到货/采购入库（而非设计图稿、纯询价、库存播报、未确认的计划、闲聊），无漏行或数字看错（如把规格编号 6号/400g 错当数量）。
+2. **仓储商品专家**：核对目标分仓归属、匹配到的正式商品名称与单位换算是否准确，确认不存在串仓、选错商品、或箱/板/个/斤/公斤单位口径混淆（包材无 SKU、无规格拆档属正常，见口径 2）。
+3. **财务风控专家**：核对付款状态、单价与历史入库价是否合理（单价兜底与 paid 默认值属正常，见口径 3、4）、金额是否自洽、是否存在拆分或重复入账风险。
 
 规则：
-- 只要有**任何不确定、模糊、疑似错漏或需人工确认**之处，对应专家必须设 `approved: false` 并写明具体疑点；
-- 只有当 3 位专家**全部确信无误、零异议**时，才可设 `unanimous: true`；
+- 仅当存在**具体、可核对的错账风险**时才设 `approved: false`，并在 comment 写明具体理由；
+- 属于上述正常兜底/允许情形的，应设 `approved: true`；
+- 3 位专家全部 `approved: true` 时才可设 `unanimous: true`；
 - 只输出一个紧凑 JSON 对象，不要 markdown 代码块，不要多余解释：
 {
   "experts": [
@@ -340,6 +355,30 @@ EXPERT_PANEL_PROMPT = """你是「企业台账系统」的入库自动审批专�
   "unanimous": true,
   "summary": "一句总结会审结论"
 }"""
+
+
+def _is_pack_category(cat: Any) -> bool:
+    """草稿行的分类是否属于包材（兼容 AI 分类 pack 与档案分类 包材/耗材/包装）。"""
+    c = str(cat or "").strip()
+    return c in ("pack", "包材", "耗材", "包装", "包装材料")
+
+
+def _expert_category_label(cat: Any) -> str:
+    """把草稿行的 AI 分类标识翻成专家能看懂的中文分类。"""
+    c = str(cat or "").strip()
+    if _is_pack_category(c):
+        return "包材"
+    return {"stock": "库存商品", "order": "订单商品", "labor": "人工"}.get(c, c)
+
+
+def _price_source_label(ln: dict) -> str:
+    """告诉专家草稿单价的来源：原文 / 系统最近价兜底 / 缺失。"""
+    price = _f(ln.get("unit_price"))
+    if price <= 0:
+        return "缺失（原文无单价且无历史价）"
+    if ln.get("price_from_history") or ln.get("price_defaulted"):
+        return "系统最近价兜底（非原文）"
+    return "原文"
 
 
 def run_expert_panel(
@@ -379,10 +418,15 @@ def run_expert_panel(
                 "product_id": ln.get("product_id"),
                 "product_name": ln.get("product_name"),
                 "raw_name": ln.get("recognized_name") or ln.get("raw_name") or "",
+                "category": _expert_category_label(ln.get("category")),
+                "is_packaging_material": _is_pack_category(ln.get("category")),
+                "matched": bool(ln.get("matched")) and int(ln.get("product_id") or 0) > 0,
                 "quantity": ln.get("quantity"),
                 "unit": ln.get("unit"),
                 "unit_price": ln.get("unit_price"),
+                "price_source": _price_source_label(ln),
                 "price_from_history": bool(ln.get("price_from_history")),
+                "price_defaulted": bool(ln.get("price_defaulted")),
                 "date": ln.get("date") or draft.get("date") or "",
             }
             for ln in (draft.get("lines") or [])
@@ -396,7 +440,9 @@ def run_expert_panel(
         f"【原始输入 / 聊天记录】\n{(source_text or '(纯图片输入)')[:3000]}\n\n"
         f"【2 轮识别达成共识的入库草稿】\n{json.dumps(compact_draft, ensure_ascii=False, indent=2)}\n\n"
         f"【系统商品档案与历史最近入库价参照】\n{json.dumps(price_context, ensure_ascii=False, indent=2)}\n\n"
-        "请 3 位专家逐一独立评审并严格按要求输出 JSON。"
+        "注意：草稿中 is_packaging_material=true 的就是「包材」，该类商品在系统里按名称匹配、不维护 SKU 与规格档；"
+        "price_source 为「系统最近价兜底（非原文）」的单价属于规则允许的兜底；pay_status=paid 在原文未提付款时为默认值。"
+        "请按系统口径逐一独立评审并严格按要求输出 JSON。"
     )
     content: list[dict[str, Any]] = [{"type": "text", "text": user_txt}]
     for i, p in enumerate(image_paths[:4]):
