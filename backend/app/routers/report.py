@@ -2760,6 +2760,143 @@ def _sales_by_spec_all(date_from: str, date_to: str) -> dict:
     }
 
 
+@router.get("/report/inventory-consumption")
+def inventory_consumption(
+    date_from: str = "",
+    date_to: str = "",
+    wh: str = "",
+    db: Session = Depends(get_db_wh),
+    user: User = Depends(get_current_user),
+):
+    """关联结算库存消耗排行：按库存商品汇总被关联结算扣减的数量、平均成本与总金额。
+
+    口径：库存流水 move_type='pack_out'（负向实物消耗，来自出库单关联结算 + 入仓随货包材），
+    不含服务类（人工/快递走 work 正向工作量）与正常销售出库（out）。
+    与 sales-by-spec 一致，统计区间内全部单据，不区分是否已收款。
+    """
+    if wh == ALL_WH:
+        return _inventory_consumption_all(date_from, date_to)
+    return _inventory_consumption_of(db, date_from, date_to, resolve_key(wh))
+
+
+def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: str) -> dict:
+    conds = [
+        StockMovement.move_type == "pack_out",
+        StockMovement.quantity_base < 0,
+        StockMovement.ref_type.in_(("outbound", "warehouse_in")),
+    ]
+    if date_from:
+        conds.append(StockMovement.date >= date_from)
+    if date_to:
+        conds.append(StockMovement.date <= date_to)
+    agg = db.execute(
+        select(
+            StockMovement.product_id,
+            Product.name,
+            Product.category,
+            Product.default_unit,
+            Product.base_unit,
+            Product.conversions,
+            func.count(StockMovement.id),
+            func.coalesce(func.sum(StockMovement.quantity_base), 0.0),
+            func.coalesce(func.sum(StockMovement.amount), 0.0),
+        )
+        .select_from(StockMovement)
+        .join(Product, Product.id == StockMovement.product_id)
+        .where(*conds)
+        .group_by(
+            StockMovement.product_id, Product.name, Product.category,
+            Product.default_unit, Product.base_unit, Product.conversions,
+        )
+    ).all()
+
+    items: list[dict] = []
+    for pid, name, cat, default_unit, base_unit, conversions, cnt, qty_base, amount in agg:
+        base = (base_unit or "").strip()
+        du = (default_unit or "").strip() or base
+        factor = 1.0
+        if du and du != base:
+            try:
+                factor = float((conversions or {}).get(du) or 1) or 1.0
+            except Exception:
+                factor = 1.0
+        qty = abs(float(qty_base or 0.0)) / factor
+        amt = float(amount or 0.0)
+        if qty <= 0 and abs(amt) < 0.005:
+            continue
+        items.append({
+            "product_id": int(pid),
+            "name": (name or "").strip() or f"商品#{pid}",
+            "category": (cat or "").strip(),
+            "unit": du,
+            "qty": round(qty, 4),
+            "amount": round(amt, 2),
+            "avg_cost": round(amt / qty, 6) if qty > 0 else 0.0,
+            "movement_count": int(cnt or 0),
+        })
+    items.sort(key=lambda x: (-x["qty"], -x["amount"], x["name"]))
+    return {
+        "date_from": date_from,
+        "date_to": date_to,
+        "warehouse": {"key": key, "name": current_warehouse_name(key)},
+        "items": items,
+        "totals": {
+            "item_count": len(items),
+            "amount": round(sum(x["amount"] for x in items), 2),
+            "movement_count": sum(x["movement_count"] for x in items),
+        },
+    }
+
+
+def _inventory_consumption_all(date_from: str, date_to: str) -> dict:
+    """全仓合计的库存消耗排行：各分仓独立账套按「商品名 + 分类 + 单位」合并后重算平均成本。"""
+    parts, failed = _each_warehouse(
+        lambda db, key, name: _inventory_consumption_of(db, date_from, date_to, key)
+    )
+    acc: dict[tuple, dict] = {}
+    for p in parts:
+        for it in p.get("items") or []:
+            k = (it.get("name") or "", it.get("category") or "", it.get("unit") or "")
+            a = acc.get(k)
+            if not a:
+                a = acc[k] = {
+                    "name": k[0], "category": k[1], "unit": k[2],
+                    "qty": 0.0, "amount": 0.0, "movement_count": 0,
+                }
+            a["qty"] += float(it.get("qty") or 0.0)
+            a["amount"] += float(it.get("amount") or 0.0)
+            a["movement_count"] += int(it.get("movement_count") or 0)
+    items: list[dict] = []
+    for a in acc.values():
+        qty = round(a["qty"], 4)
+        amt = round(a["amount"], 2)
+        items.append({
+            "product_id": 0,
+            "name": a["name"],
+            "category": a["category"],
+            "unit": a["unit"],
+            "qty": qty,
+            "amount": amt,
+            "avg_cost": round(amt / qty, 6) if qty > 0 else 0.0,
+            "movement_count": a["movement_count"],
+        })
+    items.sort(key=lambda x: (-x["qty"], -x["amount"], x["name"]))
+    return {
+        "date_from": date_from,
+        "date_to": date_to,
+        "warehouse": {"key": ALL_WH, "name": "全仓合计"},
+        "is_all": True,
+        "warehouse_count": len(parts),
+        "failed": failed,
+        "items": items,
+        "totals": {
+            "item_count": len(items),
+            "amount": round(sum(x["amount"] for x in items), 2),
+            "movement_count": sum(x["movement_count"] for x in items),
+        },
+    }
+
+
 def _overview_of(db: Session, key: str, name: str, date_from: str, date_to: str, exclude_other: bool = False) -> dict:
     """单个分仓的「收入 / 支出 / 利润」总览（口径与 /report/summary 完全一致：只含已付款单据）。
 

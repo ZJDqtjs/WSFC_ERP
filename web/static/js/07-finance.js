@@ -932,6 +932,7 @@ function renderRevenueBreakdown(rep) {
    输入即过滤、点表头排序都只重渲染这张表，不再请求后端；筛选词在重新查询后保留。 */
 let REP_PROD_ROWS = null;   // 最近一次报表的商品明细原始行（未筛选、未排序）
 let REP_BRUSH_EXCLUDED = null;   // 商品明细里被排除的刷单单汇总 {orders,qty,amount,cogs,brush_cost}
+let REP_GOODS_EXPORT = null;     // 商品销售明细当前视图（筛选+排序后）导出的 {headers, rows}
 
 /* 出库方式：入仓送货（入仓送货口径 / 备货台账）/ 刷单（刷单出库与放单仓）/ 货款回收 / 代发 / 库存出库。
    来源（后端 by_product.source）：手动出库 / 聚水潭出库 / 导入出库 / 入仓
@@ -998,7 +999,8 @@ function renderReportGoods() {
     pt.innerHTML = `<tr><td class="empty" colspan="10">${all.length ? `没有匹配「${esc(kw)}」的商品，换个关键词试试` : "本期无销售"}</td></tr>`;
     pt._rows = [];
     pt._render = renderReportGoods;
-    if (REP_SPEC_DATA) renderSpecView();
+    REP_GOODS_EXPORT = null;
+    if (REP_SPEC_DATA || REP_CONS_DATA) renderSpecView();
     return;
   }
   const sum = prodRows.reduce((a, p) => {
@@ -1018,6 +1020,7 @@ function renderReportGoods() {
   const sumColor = sumGp >= 0 ? "var(--green)" : "var(--red)";
   const sumRevenue = sum.amount + sum.settle;
   const sumGoodsRate = sumRevenue ? (sum.goods / sumRevenue) * 100 : null;
+  const exportRows = [];
   pt.innerHTML = `<thead><tr>
     <th data-key="name">商品${sortArrow("repProductTable", "name")}</th>
     <th data-key="_way">出库方式${sortArrow("repProductTable", "_way")}</th>
@@ -1050,6 +1053,14 @@ function renderReportGoods() {
       // 不显示规格时两行看起来就是重复，必须显式标出来
       const specText = (p.spec || "").trim()
         ? `<div class="muted" style="font-size:12px;">规格 ${esc(p.spec)}</div>` : "";
+      exportRows.push([
+        p.name || "", p.spec || "", wayTextOf(p), p.source || "",
+        Number(p.qty) || 0, p.unit || "", Number(p.weight_kg) || 0,
+        Number(rowRevenue.toFixed(2)), Number(settle.toFixed(2)),
+        Number(total.toFixed(2)), Number(goods.toFixed(2)), Number((Number(p.freight_fee) || 0).toFixed(2)),
+        splitText, goodsRate == null ? "" : Number(goodsRate.toFixed(2)),
+        Number(gp.toFixed(2)), gpRateOf(p) === "—" ? "" : gpRateOf(p).replace("%", ""),
+      ]);
       return `<tr>
       <td>${esc(p.name)}${specText}${split}</td>
       <td>${wayCell}</td>
@@ -1077,7 +1088,19 @@ function renderReportGoods() {
     </tr></tfoot>`;
   pt._rows = prodRows;
   pt._render = renderReportGoods;   // 点表头排序 / 再输入关键词都只重渲染这张表
-  if (REP_SPEC_DATA) renderSpecView();
+  REP_GOODS_EXPORT = {
+    headers: ["商品名称", "规格", "出库方式", "来源", "销量", "单位", "重量(kg)", "收入",
+      "其中代收关联结算", "总成本", "商品成本", "本商品运卸费", "成本构成", "货款占比(%)", "毛利", "毛利率(%)"],
+    rows: exportRows,
+  };
+  if (REP_SPEC_DATA || REP_CONS_DATA) renderSpecView();
+}
+/** 导出当前商品销售明细视图（当前关键词筛选 + 表头排序）为 CSV */
+function repExportGoodsCsv() {
+  const ex = REP_GOODS_EXPORT;
+  if (!ex || !ex.rows || !ex.rows.length) return toast("当前没有可导出的商品明细（请先查询或调整筛选）");
+  downloadCsvFile(`商品销售明细_${reportRangeTag()}.csv`, ex.headers, ex.rows);
+  toast(`已导出 ${ex.rows.length} 行 CSV`);
 }
 /** 清空商品名称筛选 */
 function clearRepGoodsKw() {
@@ -1086,17 +1109,48 @@ function clearRepGoodsKw() {
   renderReportGoods();
 }
 
+/** 下载 CSV（带 UTF-8 BOM，Excel 可直接双击打开不乱码）；headers/rows 均为二维数组或表头数组 */
+function downloadCsvFile(filename, headers, rows, title) {
+  const q = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
+  const lines = [];
+  if (title) lines.push(q(title));
+  lines.push(headers.map(q).join(","));
+  rows.forEach((r) => lines.push(r.map(q).join(",")));
+  const blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename.endsWith(".csv") ? filename : `${filename}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
+}
+
+/** 报表导出的文件名时间后缀（取当前查询区间） */
+function reportRangeTag() {
+  const f = ($("repDateFrom") && $("repDateFrom").value) || "";
+  const t = ($("repDateTo") && $("repDateTo").value) || "";
+  return (f || t) ? [f || "最早", t || "最新"].join("_") : "全部";
+}
+
 let REP_SPEC_DATA = null;
-let REP_SPEC_VIEW = "rank";       // "rank" 规格排行 | "day" 按日汇总
+let REP_SPEC_VIEW = "rank";       // "rank" 规格排行 | "day" 按日汇总 | "consume" 库存消耗排行
 let REP_SPEC_TYPE = "all";        // "all" 全部 | "self" 自发 | "dropship" 代发
 let REP_SPEC_EXPANDED = new Set();
+let REP_SPEC_EXPORT = null;       // 当前视图导出的 { headers, rows }
+let REP_CONS_DATA = null;         // 库存消耗排行数据（/report/inventory-consumption）
+let REP_CONS_KEY = "";            // 消耗排行已加载的 区间+分仓 key
 
 function repSpecSetView(v) {
   REP_SPEC_VIEW = v || "rank";
   REP_SPEC_EXPANDED.clear();
   document.querySelectorAll("#repSpecViewSeg .seg-item").forEach((b) =>
     b.classList.toggle("active", b.dataset.view === REP_SPEC_VIEW));
+  const typeSeg = $("repSpecTypeSeg");
+  if (typeSeg) typeSeg.style.display = REP_SPEC_VIEW === "consume" ? "none" : "";
+  const titleEl = $("repSpecTitle");
+  if (titleEl) titleEl.textContent = REP_SPEC_VIEW === "consume" ? "库存消耗排行" : "规格出库排行";
   renderSpecView();
+  if (REP_SPEC_VIEW === "consume") loadInventoryConsumption(false);
 }
 
 function repSpecSetType(t) {
@@ -1126,16 +1180,153 @@ async function renderSalesBySpec(from, to, whQs) {
     REP_SPEC_DATA = null;
     const sb = $("repSpecSumBar");
     if (sb) sb.style.display = "none";
-    t.innerHTML = `<tr><td class="empty">加载失败：${esc(e.message)}</td></tr>`;
+    if (REP_SPEC_VIEW !== "consume") t.innerHTML = `<tr><td class="empty">加载失败：${esc(e.message)}</td></tr>`;
   }
+  if (REP_SPEC_VIEW === "consume") await loadInventoryConsumption(true);
+}
+
+/** 当前报表查询区间的 日期+分仓 串（与 loadReport 请求参数同口径） */
+function specQueryParts() {
+  const from = ($("repDateFrom") && $("repDateFrom").value) || "";
+  const to = ($("repDateTo") && $("repDateTo").value) || "";
+  const whQs = REP_SCOPE === "all" ? "&wh=all" : (REP_WH ? `&wh=${encodeURIComponent(REP_WH)}` : "");
+  return { from, to, whQs };
+}
+
+/** 库存消耗排行：按需加载「关联结算」扣减的库存商品（出库关联结算 + 入仓随货包材） */
+async function loadInventoryConsumption(force) {
+  const { from, to, whQs } = specQueryParts();
+  const key = `${from}|${to}|${whQs}`;
+  if (!force && REP_CONS_DATA && REP_CONS_KEY === key) {
+    if (REP_SPEC_VIEW === "consume") renderSpecView();
+    return;
+  }
+  const t = $("repSpecTable");
+  if (t && REP_SPEC_VIEW === "consume" && !REP_CONS_DATA) {
+    t.innerHTML = `<tr><td class="empty">正在汇总库存消耗排行…</td></tr>`;
+  }
+  try {
+    const d = await api(`/api/report/inventory-consumption?date_from=${from || ""}&date_to=${to || ""}${whQs}`);
+    REP_CONS_DATA = d || { items: [], totals: {} };
+    REP_CONS_KEY = key;
+  } catch (e) {
+    REP_CONS_DATA = null;
+    REP_CONS_KEY = "";
+    if (REP_SPEC_VIEW === "consume") {
+      const sb = $("repSpecSumBar");
+      if (sb) sb.style.display = "none";
+      if (t) t.innerHTML = `<tr><td class="empty">库存消耗排行加载失败：${esc(e.message)}</td></tr>`;
+    }
+    return;
+  }
+  if (REP_SPEC_VIEW === "consume") renderSpecView();
+}
+
+/** 库存消耗排行视图：列出关联结算所关联的库存商品，按被扣减数量排行（附平均成本、总金额） */
+function renderConsumeView() {
+  const t = $("repSpecTable");
+  const sb = $("repSpecSumBar");
+  if (!t) return;
+  const d = REP_CONS_DATA;
+  if (!d) {
+    if (sb) sb.style.display = "none";
+    t.innerHTML = `<tr><td class="empty">正在汇总库存消耗排行…</td></tr>`;
+    REP_SPEC_EXPORT = null;
+    return;
+  }
+  const allItems = d.items || [];
+  const tot = d.totals || {};
+  const kwEl = $("repGoodsKw");
+  const kw = ((kwEl && kwEl.value) || "").trim();
+  const kws = splitSearchKeywords(kw);
+  const items = kws.length
+    ? allItems.filter((it) => searchHit(
+        `${it.name || ""} ${it.category || ""} ${it.unit || ""}`, kws,
+        prodCatsOf(0, it.name, it.category)))
+    : allItems;
+  const listAmt = items.reduce((a, it) => a + (Number(it.amount) || 0), 0);
+  const listMoves = items.reduce((a, it) => a + (Number(it.movement_count) || 0), 0);
+
+  if (sb) {
+    sb.style.display = "";
+    sb.innerHTML =
+      `<span>库存商品 <b>${items.length}</b>${kws.length ? ` / 共 ${allItems.length} 种` : " 种"}</span>` +
+      `<span>消耗总金额 <b style="color:var(--red)">${fmtMoney(listAmt)}</b></span>` +
+      `<span>扣减流水 <b>${fmtNum(listMoves)}</b> 笔</span>` +
+      `<span class="muted" style="margin-left:auto;font-size:12px;">含全部出库单关联结算 + 入仓随货包材扣减（不区分是否已收款）· 按扣减数量从高到低</span>`;
+  }
+  if (!items.length) {
+    t.innerHTML = `<tr><td class="empty">没有匹配的库存消耗记录（区间内没有关联结算扣减库存）</td></tr>`;
+    REP_SPEC_EXPORT = null;
+    return;
+  }
+  const totalAmt = listAmt;
+  const baseAmt = totalAmt || 1;
+  const exportRows = [];
+  const bodyHtml = items.map((it, idx) => {
+    const rank = idx + 1;
+    const rankCls = rank <= 3 ? ` rank-${rank}` : "";
+    const qty = Number(it.qty) || 0;
+    const amt = Number(it.amount) || 0;
+    const avg = Number(it.avg_cost) || 0;
+    const unit = it.unit || "";
+    const pct = (amt / baseAmt) * 100;
+    exportRows.push([rank, it.name || "", it.category || "", qty, unit, avg, amt]);
+    return `<tr>
+      <td><span class="rank-num${rankCls}">${rank}</span></td>
+      <td><b>${esc(it.name || "")}</b></td>
+      <td>${esc(it.category || "")}</td>
+      <td class="num mono"><b>${fmtNum(qty)}</b> ${esc(unit)}</td>
+      <td class="num mono">${avg ? `${fmtMoney(avg)}/${esc(unit)}` : "—"}</td>
+      <td class="num mono"><b>${fmtMoney(amt)}</b></td>
+      <td class="mono"><span class="grp-pct-bar"><i style="width:${Math.max(2, pct).toFixed(1)}%;background:var(--amber)"></i></span>${pct.toFixed(1)}%</td>
+    </tr>`;
+  }).join("");
+  t.innerHTML = `<thead><tr>
+    <th style="width:48px;">#</th>
+    <th>库存商品</th>
+    <th>分类</th>
+    <th class="num">扣减数量</th>
+    <th class="num">平均成本</th>
+    <th class="num">总金额</th>
+    <th style="width:130px;">金额占比</th>
+  </tr></thead><tbody>${bodyHtml}</tbody>
+  <tfoot><tr>
+    <td></td>
+    <td><b>合计</b> <span class="muted">${items.length} 种库存商品</span></td>
+    <td></td>
+    <td></td>
+    <td class="muted" style="font-size:12px;">平均成本 = 总金额 ÷ 扣减数量</td>
+    <td class="num mono"><b>${fmtMoney(totalAmt)}</b></td>
+    <td></td>
+  </tr></tfoot>`;
+  REP_SPEC_EXPORT = {
+    headers: ["排名", "库存商品", "分类", "扣减数量", "单位", "平均成本", "总金额"],
+    rows: exportRows,
+  };
+}
+
+/** 导出当前规格出库视图（规格排行 / 按日汇总 / 库存消耗排行，含当前筛选）为 CSV */
+function repExportSpecCsv() {
+  const ex = REP_SPEC_EXPORT;
+  if (!ex || !ex.rows || !ex.rows.length) return toast("当前没有可导出的数据（请先查询或调整筛选）");
+  const viewName = REP_SPEC_VIEW === "consume" ? "库存消耗排行" : (REP_SPEC_VIEW === "day" ? "规格出库按日汇总" : "规格出库排行");
+  downloadCsvFile(`${viewName}_${reportRangeTag()}.csv`, ex.headers, ex.rows);
+  toast(`已导出 ${ex.rows.length} 行 CSV`);
 }
 
 function renderSpecView() {
   const t = $("repSpecTable");
   const sb = $("repSpecSumBar");
   if (!t) return;
+  if (REP_SPEC_VIEW === "consume") { renderConsumeView(); return; }
   const d = REP_SPEC_DATA;
-  if (!d) return;
+  if (!d) {
+    if (sb) sb.style.display = "none";
+    t.innerHTML = `<tr><td class="empty">正在加载规格出库数据…</td></tr>`;
+    REP_SPEC_EXPORT = null;
+    return;
+  }
   const allSpecs = d.specs || [];
   const rows = d.rows || [];
   const tot = d.totals || {};
@@ -1143,6 +1334,7 @@ function renderSpecView() {
   if (!rows.length || !allSpecs.length) {
     if (sb) sb.style.display = "none";
     t.innerHTML = `<tr><td class="empty">本期无出库</td></tr>`;
+    REP_SPEC_EXPORT = null;
     return;
   }
 
@@ -1193,6 +1385,7 @@ function renderSpecView() {
     const cols = multiDay ? 8 : 6;
     if (!specs.length) {
       t.innerHTML = `<tr><td colspan="${cols}" class="empty">没有匹配的规格，试试调整筛选条件</td></tr>`;
+      REP_SPEC_EXPORT = null;
       return;
     }
     const baseOrders = filtOrders || 1;
@@ -1202,6 +1395,7 @@ function renderSpecView() {
     const sumDropQty = specs.reduce((a, s) => a + (Number(s.dropship_qty) || 0), 0);
 
     let bodyHtml = "";
+    const exportRows = [];
     specs.forEach((s, idx) => {
       const rank = idx + 1;
       const rankCls = rank <= 3 ? ` rank-${rank}` : "";
@@ -1210,6 +1404,10 @@ function renderSpecView() {
       const dropQty = Number(s.dropship_qty) || 0;
       const selfQty = Math.max(0, qty - dropQty);
       const pct = (orders / baseOrders) * 100;
+      exportRows.push([
+        rank, s.name || "", orders, qty, s.unit || "", Number(pct.toFixed(1)), selfQty, dropQty,
+        ...(multiDay ? [Number((orders / daysCount).toFixed(1))] : []),
+      ]);
       const wayHtml = dropQty > 0
         ? (selfQty > 0
           ? `<span class="badge adjust">自发 ${fmtNum(selfQty)}</span> <span class="badge income">代发 ${fmtNum(dropQty)}</span>`
@@ -1285,6 +1483,11 @@ function renderSpecView() {
       <td class="muted" style="font-size:12px;">自发 ${fmtNum(Math.max(0, sumQty - sumDropQty))} · 代发 ${fmtNum(sumDropQty)}</td>
       ${multiDay ? `<td class="num mono"><b>${(filtOrders / daysCount).toFixed(1)} 单/天</b></td><td></td>` : ""}
     </tr></tfoot>`;
+    REP_SPEC_EXPORT = {
+      headers: ["排名", "规格名称", "单数", "数量", "单位", "单数占比(%)", "自发数量", "代发数量",
+        ...(multiDay ? ["日均单数"] : [])],
+      rows: exportRows,
+    };
     return;
   }
 
@@ -1292,6 +1495,7 @@ function renderSpecView() {
   const rowsDesc = [...rows].sort((a, b) => (a.date < b.date ? 1 : -1));
   let bodyHtml = "";
   let sumOrd = 0, sumQty = 0, sumAmt = 0, sumDropQ = 0, sumDropC = 0;
+  const exportRows = [];
 
   rowsDesc.forEach((r) => {
     const cells = r.cells || {};
@@ -1315,6 +1519,12 @@ function renderSpecView() {
     const topChips = daySpecs.slice(0, 3).map((x) =>
       `<span class="spec-chip">${esc(x.name)} <b>${fmtNum(x.orders)}单</b></span>`
     ).join("") + (daySpecs.length > 3 ? `<span class="muted" style="font-size:11.5px;">+${daySpecs.length - 3}种</span>` : "");
+    exportRows.push([
+      r.date || "", dOrders, dQty, dSelfQ, dDropQ,
+      isFiltered ? "" : Number(dAmt.toFixed(2)),
+      (!isFiltered && dDropC) ? Number(dDropC.toFixed(2)) : "",
+      daySpecs.slice(0, 3).map((x) => `${x.name} ${x.orders}单`).join("、"),
+    ]);
 
     const expKey = "d:" + r.date;
     const isExp = REP_SPEC_EXPANDED.has(expKey);
@@ -1352,6 +1562,7 @@ function renderSpecView() {
 
   if (!bodyHtml) {
     t.innerHTML = `<tr><td colspan="8" class="empty">没有匹配的按日出库记录</td></tr>`;
+    REP_SPEC_EXPORT = null;
     return;
   }
 
@@ -1375,6 +1586,10 @@ function renderSpecView() {
     <td class="num mono" style="color:var(--red)"><b>${(!isFiltered && sumDropC) ? fmtMoney(sumDropC) : "—"}</b></td>
     <td colspan="2"></td>
   </tr></tfoot>`;
+  REP_SPEC_EXPORT = {
+    headers: ["日期", "当日单数", "当日数量", "自发数量", "代发数量", "当日金额", "代发成本", "当日热门规格(Top3)"],
+    rows: exportRows,
+  };
 }
 
 /* 报表分区 tab：利润表 / 现金流量表 / 余额表 / 支出 / 商品 / 流水（日期条件常驻，作用于所有分区） */

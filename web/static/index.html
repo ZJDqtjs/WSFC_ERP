@@ -1422,15 +1422,17 @@
                   <div class="grow"></div>
                   <input id="repGoodsKw" placeholder="筛选商品 / 规格 / 货款回收 / 刷单…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:240px;" />
                   <button class="btn sm ghost" onclick="clearRepGoodsKw()">清除</button>
+                  <button class="btn sm ghost" onclick="repExportGoodsCsv()" title="导出当前筛选与排序后的表格（CSV，Excel 可直接打开）">导出 CSV</button>
                 </div>
                 <div class="table-wrap"><table id="repProductTable"></table></div>
               </div>
               <div class="card">
                 <div class="card-head">
-                  <h3>规格出库排行</h3>
+                  <h3 id="repSpecTitle">规格出库排行</h3>
                   <div class="seg" id="repSpecViewSeg" style="margin-bottom:0;">
                     <button class="seg-item active" data-view="rank" onclick="repSpecSetView('rank')">规格排行</button>
                     <button class="seg-item" data-view="day" onclick="repSpecSetView('day')">按日汇总</button>
+                    <button class="seg-item" data-view="consume" onclick="repSpecSetView('consume')">库存消耗排行</button>
                   </div>
                   <div class="seg" id="repSpecTypeSeg" style="margin-bottom:0;">
                     <button class="seg-item active" data-type="all" onclick="repSpecSetType('all')">全部</button>
@@ -1440,6 +1442,7 @@
                   <div class="grow"></div>
                   <span class="muted" id="repSpecHint" style="display:none;"></span>
                   <button class="btn sm ghost" onclick="goPage('outbound')">出库记录 →</button>
+                  <button class="btn sm ghost" onclick="repExportSpecCsv()" title="导出当前视图（当前页签 + 筛选后的表格，CSV，Excel 可直接打开）">导出 CSV</button>
                 </div>
                 <div class="pay-sum" id="repSpecSumBar" style="display:none;"></div>
                 <div class="table-wrap"><table id="repSpecTable"></table></div>
