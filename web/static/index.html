@@ -1284,22 +1284,37 @@
             <!-- 利润表 -->
             <div id="rep-panel-summary">
               <div class="stat-grid" id="repStats"></div>
+              <div class="alert info" id="repCaliberNote">
+                <b>口径说明：</b>「销售收入」＝ 已付款出库单实收（出库销售：库存出库 / 代发 / 货款回收 / 刷单）＋ 已付款入仓记录金额。
+                本页的「入仓」都是<b>入仓送货口径</b>（来自「入仓」页的备货台账：按送仓日期、袋数 × 采购价扣点确认，成本含入仓货品成本 ＋ 运费 ＋ 随货包材 ＋ 固定成本），
+                <b>不等于京东实际卖出的成交额</b>；<b>入仓销售口径（京东实际成交）</b>只在「广告利润 → 成交口径 / SKU 明细」中统计，不重复计入本页。
+              </div>
               <div class="card">
                 <div class="card-head">
                   <h3>
                     利润桥
-                    <button type="button" class="help-btn" data-help="收入 → 结转成本 → 毛利 → 期间费用 → 净利润。本页不含广告费（广告费见「广告利润」）。">?</button>
+                    <button type="button" class="help-btn" data-help="收入 → 结转成本 → 毛利 → 期间费用 → 净利润。销售收入 = 已付款出库单实收（库存出库/代发/货款回收/刷单）+ 已付款入仓送货记录（备货台账，按送仓日期确认，不是京东实际成交）。结转成本 = 出库商品成本 + 出库关联结算 + 入仓送货成本（入仓货品成本 + 运费 + 随货包材 + 固定成本）；刷单成本单列；本页不含广告费（广告费见「广告利润」）。">?</button>
                   </h3>
                 </div>
                 <div class="table-wrap"><table id="repBridge"></table></div>
               </div>
               <div class="grid-2">
                 <div class="card">
-                  <div class="card-head"><h3>收入构成</h3><span class="muted" id="repRevHint"></span></div>
+                  <div class="card-head">
+                    <h3>收入构成
+                      <button type="button" class="help-btn" data-help="按渠道拆分销售收入：库存出库 / 代发 / 入仓送货 / 货款回收 / 刷单。其中「入仓送货」是入仓送货口径（备货台账），不是京东实际成交（入仓销售口径见「广告利润 → 成交口径」）。">?</button>
+                    </h3>
+                    <span class="muted" id="repRevHint"></span>
+                  </div>
                   <div id="repRevBreak"></div>
                 </div>
                 <div class="card">
-                  <div class="card-head"><h3>销售成本构成</h3><span class="muted" id="repCostHint"></span></div>
+                  <div class="card-head">
+                    <h3>销售成本构成
+                      <button type="button" class="help-btn" data-help="出库商品成本 + 出库关联结算（包材/人工/快递）+ 入仓送货成本（入仓货品成本 + 入仓运费 + 随货包材 + 固定成本）+ 刷单成本。入仓送货成本来自备货台账，按送仓记录结转。">?</button>
+                    </h3>
+                    <span class="muted" id="repCostHint"></span>
+                  </div>
                   <div id="repCostBreak"></div>
                 </div>
               </div>
@@ -1516,7 +1531,7 @@
               <div class="card-head">
                 <h3>
                   利润表 · 财务口径
-                  <button type="button" class="help-btn" data-help="与财务报表同口径，额外扣减广告费；已包含入仓台账备货结算。">?</button>
+                  <button type="button" class="help-btn" data-help="与财务报表同口径，额外扣减广告费；含入仓送货口径（备货台账结算），不含入仓销售口径（京东实际成交）。">?</button>
                 </h3>
               </div>
               <div class="table-wrap"><table id="adpBridge"></table></div>
@@ -1538,8 +1553,8 @@
           <div class="card" id="adpWhInCard" style="display:none;">
             <div class="card-head">
               <h3>
-                入仓台账（备货结算）
-                <button type="button" class="help-btn" data-help="备货入仓结算口径，已计入财务口径，不重复计入成交口径。">?</button>
+                入仓送货台账（备货结算）
+                <button type="button" class="help-btn" data-help="入仓送货口径（备货台账）：按送仓日期、袋数 × 采购价扣点确认，已计入财务口径；不是京东实际成交，不计入下方成交口径（入仓销售口径），避免重复。">?</button>
               </h3>
             </div>
             <div class="table-wrap"><table id="adpWhInTable"></table></div>
@@ -1549,7 +1564,7 @@
             <div class="card-head">
               <h3>
                 利润表 · 成交口径
-                <button type="button" class="help-btn" data-help="ERP 出库销售 + 入仓品京东实际成交，不含入仓备货台账，合计对应下方 SKU 明细。">?</button>
+                <button type="button" class="help-btn" data-help="入仓销售口径（京东实际成交）：ERP 出库销售 + 入仓品在京东的实际成交（jdfenxi 月度利润），不含入仓送货台账（备货结算），合计对应下方 SKU 明细。">?</button>
               </h3>
             </div>
             <div class="table-wrap"><table id="adpDealTable"></table></div>

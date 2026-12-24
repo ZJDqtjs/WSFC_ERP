@@ -524,17 +524,19 @@ async function _loadReportInner() {
   }
   const packTotal = rep.pack_cost_total || 0;
   const pre = all ? "全仓" : "";   // 全仓总览给统计卡加前缀，避免和单仓混淆
-  // 入仓（入仓品卖到京东）：收入/成本已并入上面的口径，这里把拆分显示出来便于核对
+  // 入仓（入仓送货口径 / 备货台账）：收入/成本已并入上面的口径，这里把拆分显示出来便于核对。
+  // 注意：本页的「入仓」全部指「入仓送货」——货送到京东仓时按采购价×袋数×(1−扣点%)确认，
+  // 不是京东实际成交（入仓销售口径，见「广告利润 → 成交口径 / SKU 明细」）。
   const wiRev = rep.warehouse_in_revenue || 0;
   const wiCogs = rep.warehouse_in_cogs || 0;
   const wiCnt = rep.warehouse_in_count || 0;
   const wiParts = [
-    wiCnt ? `入仓 ${wiCnt} 条` : "",
+    wiCnt ? `入仓送货 ${wiCnt} 条` : "",
     wiRev ? fmtMoney(wiRev) : "",
   ].filter(Boolean).join(" ");
   $("repStats").innerHTML = `
-    <div class="stat blue"><div class="label">${pre}销售收入</div><div class="value">${fmtMoney(rep.revenue)}</div><div class="sub">${rep.order_count} 单${wiParts ? ` · ${wiParts}` : ""}${all ? ` · ${rep.warehouse_count || 0} 个分仓` : ""}</div></div>
-    <div class="stat amber"><div class="label">${pre}结转成本</div><div class="value">${fmtMoney(rep.cogs)}</div><div class="sub">含关联结算 ${fmtMoney(packTotal)}${wiCogs ? ` · 含入仓 ${fmtMoney(wiCogs)}` : ""}</div></div>
+    <div class="stat blue" title="销售收入 = 已付款出库单实收（出库销售：库存出库 / 代发 / 货款回收 / 刷单）+ 已付款入仓送货记录金额（入仓送货口径，备货台账）。不含京东实际成交（入仓销售口径，见广告利润）。"><div class="label">${pre}销售收入</div><div class="value">${fmtMoney(rep.revenue)}</div><div class="sub">出库 ${rep.order_count} 单${wiParts ? ` · ${wiParts}` : ""}${all ? ` · ${rep.warehouse_count || 0} 个分仓` : ""}</div></div>
+    <div class="stat amber" title="结转成本 = 出库商品成本 + 出库关联结算（包材/人工/快递）+ 入仓送货成本（入仓货品成本 + 入仓运费 + 随货包材 + 固定成本）。刷单成本单列，不进本行。"><div class="label">${pre}结转成本</div><div class="value">${fmtMoney(rep.cogs)}</div><div class="sub">含出库关联结算 ${fmtMoney(packTotal)}${wiCogs ? ` · 含入仓送货成本 ${fmtMoney(wiCogs)}` : ""}</div></div>
     ${rep.brush_cost ? `<div class="stat red"><div class="label">${pre}刷单成本</div><div class="value">${fmtMoney(rep.brush_cost)}</div><div class="sub">芳谊放单仓 · 已从毛利扣减</div></div>` : ""}
     <div class="stat green"><div class="label">${pre}毛利</div><div class="value">${fmtMoney(rep.gross_profit)}</div><div class="sub">${rep.revenue ? ((rep.gross_profit / rep.revenue) * 100).toFixed(1) + "%" : "—"}</div></div>
     <div class="stat red"><div class="label">${pre}期间费用</div><div class="value">${fmtMoney(rep.expense)}</div><div class="sub">其他收支 ${fmtMoney(rep.other_expense)} · 手工记账 ${fmtMoney(rep.manual_expense)}${adPrepayNote(rep)}</div></div>
@@ -741,30 +743,38 @@ function renderCostBreakdown(rep) {
   const cogs = rep.cogs || 0;
   const packs = rep.pack_costs || {};
   const packTotal = rep.pack_cost_total || 0;
-  const goods = rep.goods_cogs != null ? rep.goods_cogs : cogs - packTotal;
+  const goodsCogs = Number(rep.goods_cogs != null ? rep.goods_cogs : cogs - packTotal) || 0;
+  // 入仓送货成本（备货台账）：backend 的 goods_cogs 已含「入仓货品成本」，以前把它和「入仓成本」
+  // 并列会让货品成本被算两遍；这里按 出库商品 / 入仓货品 / 出库关联 / 入仓运杂包材固定 拆开，
+  // 各项相加正好等于「结转成本」。
+  const wiGoods = Number(rep.warehouse_in_goods_cogs) || 0;
+  const wiFreight = Number(rep.warehouse_in_freight) || 0;
+  const wiPack = Number(rep.warehouse_in_pack) || 0;
+  const wiCogsTotal = Number(rep.warehouse_in_cogs) || 0;
+  const wiFixed = Math.max(0, Number((wiCogsTotal - wiGoods - wiFreight - wiPack).toFixed(2)));
+  const outGoods = Math.max(0, Number((goodsCogs - wiGoods).toFixed(2)));
   // 芳谊放单仓刷单结算：不在 cogs 里（cogs 仍是商品/包材/快递的结转成本），单独一项展示并计入合计口径
   const brush = rep.brush_cost || 0;
   const total = cogs + brush;
+  const wiCost = wiCogsTotal;   // 入仓送货成本合计（已含在 cogs 里）
   const hint = $("repCostHint");
-  if (hint) hint.textContent = total ? `合计 ${fmtMoney(total)}${brush ? `（含刷单 ${fmtMoney(brush)}）` : ""}` : "";
+  if (hint) hint.textContent = total ? `合计 ${fmtMoney(total)}${wiCost ? ` · 含入仓送货 ${fmtMoney(wiCost)}` : ""}${brush ? `（含刷单 ${fmtMoney(brush)}）` : ""}` : "";
 
   if (!total) {
     box.innerHTML = `<div class="empty">本期无销售成本</div>`;
     return;
   }
   const pctOf = (v) => (total ? (v / total) * 100 : 0);
-  const COLORS = { "包材耗材": "#ff976a", "人工打包费": "#7232dd", "快递运费": "#07c160", "其他关联结算": "#969799", "刷单成本": "#ee0a24", "入仓运费": "#00b8d9", "入仓包材": "#ffc400" };
-  // 入仓（入仓品卖到京东）的运费/随货包材：同样已计入结转成本，单独列出让成本构成相加等于成本合计
-  const wiFreight = rep.warehouse_in_freight || 0;
-  const wiPack = rep.warehouse_in_pack || 0;
-  const wiCost = wiFreight + wiPack;
+  const COLORS = { "出库商品成本": "#1989fa", "入仓货品成本": "#ffb900", "包材耗材": "#ff976a", "人工打包费": "#7232dd", "快递运费": "#07c160", "其他关联结算": "#969799", "刷单成本": "#ee0a24", "入仓运费": "#00b8d9", "入仓包材": "#ffc400", "入仓固定成本": "#e879f9" };
   const rows = [
-    { name: "商品成本", value: goods, color: "#1989fa", tag: "" },
+    { name: "出库商品成本", value: outGoods, color: COLORS["出库商品成本"], tag: "" },
+    ...(wiGoods ? [{ name: "入仓货品成本", value: wiGoods, color: COLORS["入仓货品成本"], tag: "入仓送货" }] : []),
     ...Object.entries(packs)
       .sort((a, b) => b[1] - a[1])
       .map(([k, v]) => ({ name: k, value: v, color: COLORS[k] || "#969799", tag: "自动结算" })),
-    ...(wiFreight ? [{ name: "入仓运费", value: wiFreight, color: COLORS["入仓运费"], tag: "入仓" }] : []),
-    ...(wiPack ? [{ name: "入仓包材", value: wiPack, color: COLORS["入仓包材"], tag: "入仓" }] : []),
+    ...(wiFreight ? [{ name: "入仓运费", value: wiFreight, color: COLORS["入仓运费"], tag: "入仓送货" }] : []),
+    ...(wiPack ? [{ name: "入仓包材", value: wiPack, color: COLORS["入仓包材"], tag: "入仓送货" }] : []),
+    ...(wiFixed ? [{ name: "入仓固定成本", value: wiFixed, color: COLORS["入仓固定成本"], tag: "入仓送货" }] : []),
     ...(brush ? [{ name: "刷单成本", value: brush, color: COLORS["刷单成本"], tag: "放单仓" }] : []),
   ];
   box.innerHTML = `
@@ -781,14 +791,16 @@ function renderCostBreakdown(rep) {
         <td class="num mono">${pctOf(r.value).toFixed(1)}%</td>
         <td class="muted">${r.name === "刷单成本"
           ? "芳谊放单仓：导入确认时按单填写的刷单成本（+ 快递包装固定费覆盖差），已从毛利扣减"
-          : r.tag === "入仓" ? "入仓（入仓品卖到京东）：每袋运费 / 随货包材，已计入入仓成本"
-          : r.tag ? "出库时按包装清单自动结算，已计入结转成本" : "销售商品本身的先进先出成本"}</td>
+          : r.tag === "入仓送货" ? (r.name === "入仓货品成本"
+            ? "入仓送货口径（备货台账）：入仓品的货品成本，随送仓记录确认"
+            : "入仓送货口径（备货台账）：每袋运费 / 随货包材 / 固定成本，已计入入仓送货成本")
+          : r.tag ? "出库时按包装清单自动结算，已计入结转成本" : "出库销售商品的先进先出成本"}</td>
       </tr>`).join("")}</tbody>
       <tfoot><tr>
         <td><b>成本合计</b></td>
         <td class="num mono"><b>${fmtMoney(total)}</b></td>
         <td class="num mono">100%</td>
-        <td class="muted">关联结算 ${fmtMoney(packTotal)}${wiCost ? ` · 入仓 ${fmtMoney(wiCost)}` : ""}${brush ? ` · 刷单 ${fmtMoney(brush)}` : ""}</td>
+        <td class="muted">出库商品 ${fmtMoney(outGoods)} · 出库关联结算 ${fmtMoney(packTotal)}${wiCost ? ` · 入仓送货成本 ${fmtMoney(wiCost)}` : ""}${brush ? ` · 刷单成本 ${fmtMoney(brush)}` : ""}</td>
       </tr></tfoot>
     </table></div>
     ${packTotal || wiCost ? "" : `<div class="alert warn" style="margin-top:10px;">本期没有包材 / 人工 / 快递等关联结算成本。若商品已配置包装清单，请确认出库时是否生成了关联结算行。</div>`}`;
@@ -809,13 +821,21 @@ function renderReportBridge(rep) {
   const settle = Number(rep.settle_income) || 0;
   const wiRev = Number(rep.warehouse_in_revenue) || 0;
   const wiCogs = Number(rep.warehouse_in_cogs) || 0;
+  const wiGoods = Number(rep.warehouse_in_goods_cogs) || 0;
+  const packTotal = Number(rep.pack_cost_total) || 0;
+  const goodsCogs = Number(rep.goods_cogs) || 0;
+  const outGoods = Math.max(0, Number((goodsCogs - wiGoods).toFixed(2)));
+  const wiOther = Math.max(0, Number((wiCogs - wiGoods).toFixed(2)));
   const brush = Number(rep.brush_cost) || 0;
-  const revDesc = `商品销售 ${fmtMoney(rev - settle - wiRev)}`
+  const revDesc = `出库销售 ${fmtMoney(rev - settle - wiRev)}`
     + (settle ? ` · 客户代收关联结算 ${fmtMoney(settle)}` : "")
-    + (wiRev ? ` · 入仓 ${fmtMoney(wiRev)}` : "");
-  const costDesc = `商品成本 ${fmtMoney(rep.goods_cogs)}`
-    + (Number(rep.pack_cost_total) ? ` · 关联结算 ${fmtMoney(rep.pack_cost_total)}` : "")
-    + (wiCogs ? ` · 入仓成本 ${fmtMoney(wiCogs)}` : "");
+    + (wiRev ? ` · 入仓送货 ${fmtMoney(wiRev)}（备货台账，按送仓日期确认，不是京东实际成交）` : "");
+  // 入仓送货成本 = 入仓货品成本 + 入仓运费/随货包材/固定成本；
+  // 其中入仓货品成本已包含在后端返回的 goods_cogs 里，这里从 goods_cogs 中拆出，
+  // 避免「商品成本」与「入仓成本」并列时把入仓货品成本算两遍。
+  const costDesc = `出库商品成本 ${fmtMoney(outGoods)}`
+    + (packTotal ? ` · 出库关联结算 ${fmtMoney(packTotal)}` : "")
+    + (wiCogs ? ` · 入仓送货成本 ${fmtMoney(wiCogs)}（货品 ${fmtMoney(wiGoods)} + 运费/包材/固定 ${fmtMoney(wiOther)}）` : "");
   const otherDesc = rep.exclude_other_expense
     ? `已排除其他收支 ${fmtMoney(rep.excluded_other_expense)}`
     : `其他收支 ${fmtMoney(rep.other_expense)}`;
@@ -850,14 +870,14 @@ function renderRevenueBreakdown(rep) {
   const CH = [
     { name: "库存出库", color: "#0067c0" },
     { name: "代发", color: "#107c10" },
-    { name: "入仓", color: "#ffb900" },
+    { name: "入仓送货", color: "#ffb900", title: "入仓送货口径（备货台账，按送仓日期与袋数 × 采购价扣点确认），不是京东实际成交；入仓销售口径（京东实际成交）见「广告利润 → 成交口径」" },
     { name: "货款回收", color: "#7c3aed" },
     { name: "刷单", color: "#e11d48" },
   ];
-  const chOf = (p) => (p.is_warehouse_in ? "入仓" : (p.is_brush ? "刷单" : (p.is_recovery ? "货款回收" : (p.is_dropship ? "代发" : "库存出库"))));
-  const chSum = { "库存出库": 0, "代发": 0, "入仓": 0, "货款回收": 0, "刷单": 0 };
+  const chOf = (p) => (p.is_warehouse_in ? "入仓送货" : (p.is_brush ? "刷单" : (p.is_recovery ? "货款回收" : (p.is_dropship ? "代发" : "库存出库"))));
+  const chSum = { "库存出库": 0, "代发": 0, "入仓送货": 0, "货款回收": 0, "刷单": 0 };
   for (const p of rows) chSum[chOf(p)] += revOf(p);
-  const activeCH = CH.filter((c) => chSum[c.name] > 0 || ["库存出库", "代发", "入仓"].includes(c.name));
+  const activeCH = CH.filter((c) => chSum[c.name] > 0 || ["库存出库", "代发", "入仓送货"].includes(c.name));
   // 商品 TOP10：同名多规格合并（报表按「商品+规格」分行，这里看商品整体）
   const byName = new Map();
   for (const p of rows) {
@@ -879,7 +899,7 @@ function renderRevenueBreakdown(rep) {
     </div>
     <div class="table-wrap"><table>
       <thead><tr><th>渠道</th><th class="num">收入</th><th class="num">占收入</th><th style="width:22%;">占比</th></tr></thead>
-      <tbody>${activeCH.map((c) => `<tr>
+      <tbody>${activeCH.map((c) => `<tr${c.title ? ` title="${esc(c.title)}"` : ""}>
         <td><span class="cost-dot" style="background:${c.color};"></span>${c.name}</td>
         <td class="num mono">${fmtMoney(chSum[c.name] || 0)}</td>
         <td class="num mono">${pct(chSum[c.name] || 0)}</td>
@@ -913,19 +933,19 @@ function renderRevenueBreakdown(rep) {
 let REP_PROD_ROWS = null;   // 最近一次报表的商品明细原始行（未筛选、未排序）
 let REP_BRUSH_EXCLUDED = null;   // 商品明细里被排除的刷单单汇总 {orders,qty,amount,cogs,brush_cost}
 
-/* 出库方式：入仓（入仓品卖到京东）/ 刷单（刷单出库与放单仓）/ 货款回收（出库页货款回收）/ 代发 / 库存出库。
+/* 出库方式：入仓送货（入仓送货口径 / 备货台账）/ 刷单（刷单出库与放单仓）/ 货款回收 / 代发 / 库存出库。
    来源（后端 by_product.source）：手动出库 / 聚水潭出库 / 导入出库 / 入仓
    —— 手动建单没有导入分组；聚水潭导入的备注里带「聚水潭导入」。
-   搜索栏输入「入仓」「刷单」「货款回收」「代发」「库存」「手动」「聚水潭」都能筛出对应行。 */
+   搜索栏输入「入仓」「送货」「刷单」「货款回收」「代发」「库存」「手动」「聚水潭」都能筛出对应行。 */
 const isWarehouseIn = (p) => !!p.is_warehouse_in;
 const wayTextOf = (p) => (
-  isWarehouseIn(p) ? "入仓"
+  isWarehouseIn(p) ? "入仓送货"
     : p.is_brush ? "刷单"
       : p.is_recovery ? "货款回收"
         : (p.is_dropship ? "代发" : "库存出库")
 );
 const wayBadgeOf = (p) => (
-  isWarehouseIn(p) ? '<span class="badge pack">入仓</span>'
+  isWarehouseIn(p) ? '<span class="badge pack" title="入仓送货口径（备货台账，按送仓记录确认），不是京东实际成交；入仓销售口径见「广告利润 → 成交口径」">入仓送货</span>'
     : p.is_brush ? '<span class="badge brush">刷单</span>'
       : p.is_recovery ? '<span class="badge recovery">货款回收</span>'
         : (p.is_dropship ? '<span class="badge income">代发</span>' : '<span class="badge adjust">库存出库</span>')

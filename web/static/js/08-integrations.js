@@ -3761,7 +3761,7 @@ function renderAdProfit(d) {
   renderAdpDealTable();
 }
 
-/* 入仓台账（备货结算）单独一张表：财务口径里含它，但成交口径不含它 */
+/* 入仓送货台账（备货结算）单独一张表：财务口径（入仓送货口径）含它，但成交口径（入仓销售口径 / 京东实际成交）不含它 */
 function renderAdpWhIn() {
   const t = $("adpWhInTable");
   if (!t) return;
@@ -3782,7 +3782,7 @@ function renderAdpWhIn() {
   t.innerHTML = `<thead><tr>
       <th>入仓品</th><th class="num">数量</th><th class="num">入仓收入</th>
       <th class="num">入仓成本</th><th class="num">入仓毛利</th>
-    </tr></thead><tbody>${body || `<tr><td colspan="5" class="empty">所选区间没有入仓台账</td></tr>`}</tbody>
+    </tr></thead><tbody>${body || `<tr><td colspan="5" class="empty">所选区间没有入仓送货记录</td></tr>`}</tbody>
     <tfoot><tr>
       <td><strong>合计</strong> <span class="muted">共 ${Number(wi.count) || 0} 单</span></td>
       <td class="num mono"><strong>${fmtNum(wi.qty)}</strong></td>
@@ -3826,18 +3826,18 @@ function renderAdpDealTable() {
 
   t.innerHTML = `<thead><tr><th>项目</th><th class="num">金额</th><th>说明</th></tr></thead><tbody>` +
     section("一、利润表（成交口径）") +
-    line("销售收入", rev, "ERP 出库销售 + 入仓品京东实际成交") +
+    line("销售收入", rev, "ERP 出库销售 + 入仓品京东实际成交（入仓销售口径）") +
     line("结转成本", -cogs, "商品成本 + 打包/快递 + 刷单结算") +
     line("毛利（广告前）", gross, "销售收入 − 结转成本") +
     line("广告费合计", -ads, "CPS + 京准通（与财务口径同一份缓存）") +
     `<tr><td><strong>广告后毛利</strong></td><td class="num mono"><strong>${fmtMoney(after)}</strong></td><td class="muted">毛利 − 广告费</td></tr>` +
     section("二、与财务口径对账（差额来源）") +
-    line("财务口径毛利（广告前）", fGross, "含入仓台账备货结算") +
-    line("减：入仓台账毛利", -whGross, "备货入仓/结算，不在成交口径") +
-    line("加：入仓品京东成交毛利", dealWhGross, "入仓品实际卖出部分（jdfenxi 月度利润）") +
+    line("财务口径毛利（广告前）", fGross, "含入仓送货台账（入仓送货口径 / 备货结算）") +
+    line("减：入仓送货台账毛利", -whGross, "入仓送货口径（备货台账），不在成交口径（入仓销售口径）") +
+    line("加：入仓品京东成交毛利", dealWhGross, "入仓销售口径（京东实际成交部分，jdfenxi 月度利润）") +
     `<tr><td><strong>成交口径毛利（广告前）</strong></td><td class="num mono"><strong>${fmtMoney(gross)}</strong></td><td class="muted">与第一节一致（0.01 尾差为逐行四舍五入）</td></tr>` +
     line("广告费差异", ads - (Number(fp.ads_total) || 0), "两边读同一份花费缓存，应为 0") +
-    line("广告后毛利差额（财务 − 成交）", fAfter - after, "= 入仓台账毛利 − 入仓品成交毛利") +
+    line("广告后毛利差额（财务 − 成交）", fAfter - after, "= 入仓送货台账毛利 − 入仓品京东成交毛利") +
     line("财务口径净利润（广告后）另扣期间费用", expense, "净利润 = 毛利 − 期间费用；成交口径只到毛利") +
     `</tbody>`;
 }

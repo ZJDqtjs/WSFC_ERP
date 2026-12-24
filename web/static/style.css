@@ -914,6 +914,7 @@ th[data-key] .sort-arrow { color: var(--primary); }
 .alert.warn { background: var(--amber-light); color: var(--amber); border-color: rgba(217, 119, 6, 0.3); }
 .alert.ok { background: var(--green-light); color: var(--green); border-color: rgba(5, 150, 105, 0.3); }
 .alert.err { background: var(--red-light); color: var(--red); border-color: rgba(220, 38, 38, 0.3); }
+.alert.info { background: var(--primary-light); color: var(--primary-dark); border-color: rgba(37, 99, 235, 0.25); }
 .note { margin: 10px 0 0; padding: 8px 12px; font-size: 12px; line-height: 1.6; color: var(--muted); background: var(--bg-soft); border-left: 3px solid var(--primary); border-radius: var(--radius-sm); }
 
 /* ============ Modal ============ */
