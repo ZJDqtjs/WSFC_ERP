@@ -87,6 +87,14 @@ CHANNELS = ("doc", "sync")
 _ACTIVE_STATUSES = ("queued", "running")
 _FINISHED_STATUSES = ("done", "failed", "cancelled", "ignored")
 
+# 会写「分仓库」SQLite 库的 sync 通道任务类型：这些任务跑的时候一直占着那个库的写锁
+# （聚水潭补单一次几百张单要跑几分钟），同仓的 doc 通道任务这时去写就会 database is locked。
+# 广告补抓等只写中央库，不在此列（不该挡住单据任务）。
+_SYNC_WAREHOUSE_WRITERS = frozenset({
+    "jst_rematch", "jst_resolve", "jst_run", "jst_push_warehouse",
+    "pop_run", "fresh_sync_jst",
+})
+
 # ---------------------------------------------------------------- 运行时状态与测试注入
 _DB_LOCK = threading.Lock()
 _WAKE_EVENTS: dict[str, threading.Event] = {
@@ -1264,18 +1272,60 @@ def _execute_task(item_id: int, snapshot: dict[str, Any]) -> tuple[dict[str, Any
 
 
 # ---------------------------------------------------------------- 双通道工作线程
+def _other_channel_writer(db, channel: str, wh_key: str) -> TaskQueueItem | None:
+    """另一条通道是否正有「同一个分仓库」的写库任务在跑。
+
+    SQLite 分仓库单写锁：sync 通道的聚水潭补单在一个事务里连建几百张单（几分钟），
+    同一时刻 doc 通道的入库/出库去写同一个库会直接报 database is locked
+    （而且事务里先读后写在 WAL 下连 busy_timeout 都不等，立刻失败）。
+    所以两条通道在同一分仓上互斥：对方在写，这边就先排队，等它跑完自动接着执行。
+    """
+    rows = db.scalars(
+        select(TaskQueueItem)
+        .where(TaskQueueItem.channel != channel, TaskQueueItem.status == "running")
+        .order_by(TaskQueueItem.id.asc())
+    ).all()
+    for r in rows:
+        if (r.warehouse_key or DEFAULT_WAREHOUSE_KEY) != (wh_key or DEFAULT_WAREHOUSE_KEY):
+            continue
+        if channel == "doc" and (r.task_type or "") not in _SYNC_WAREHOUSE_WRITERS:
+            continue   # sync 通道只写中央库的任务（广告补抓等）不挡单据
+        return r
+    return None
+
+
 def _claim_next(channel: str) -> dict[str, Any] | None:
     with _DB_LOCK:
         db = _central_session()
         try:
-            item = db.scalar(
-                select(TaskQueueItem)
-                .where(TaskQueueItem.channel == channel, TaskQueueItem.status == "queued")
-                .order_by(TaskQueueItem.id.asc())
-                .limit(1)
+            queued = list(
+                db.scalars(
+                    select(TaskQueueItem)
+                    .where(TaskQueueItem.channel == channel, TaskQueueItem.status == "queued")
+                    .order_by(TaskQueueItem.id.asc())
+                ).all()
             )
-            if not item:
+            if not queued:
                 return None
+            picked: TaskQueueItem | None = None
+            blocker: TaskQueueItem | None = None
+            for cand in queued:
+                hit = _other_channel_writer(db, channel, cand.warehouse_key or DEFAULT_WAREHOUSE_KEY)
+                if hit is not None:
+                    blocker = blocker or hit
+                    continue
+                picked = cand
+                break
+            if picked is None:
+                # 都被另一条通道的写库任务挡着：把原因写到排队行上，前端能看到为什么还没开始
+                other = "同步" if channel == "doc" else "单据"
+                head = queued[0]
+                why = f"等待同仓{other}任务 #{blocker.id} 写库完成，完成后自动执行…"
+                if (head.step or "") != why:
+                    head.step = why
+                    db.commit()
+                return None
+            item = picked
             item.status = "running"
             item.started_at = datetime.now()
             item.step = "正在启动…"
@@ -1287,12 +1337,14 @@ def _claim_next(channel: str) -> dict[str, Any] | None:
 
 
 def _finish_task(item_id: int, *, ok: bool, result: dict[str, Any] | None = None, message: str = "", error: str = "") -> None:
+    finished_ch = ""
     with _DB_LOCK:
         db = _central_session()
         try:
             item = db.get(TaskQueueItem, int(item_id))
             if not item:
                 return
+            finished_ch = item.channel or "doc"
             item.status = "done" if ok else "failed"
             item.step = "已完成" if ok else "执行失败"
             item.finished_at = datetime.now()
@@ -1308,6 +1360,10 @@ def _finish_task(item_id: int, *, ok: bool, result: dict[str, Any] | None = None
             db.commit()
         finally:
             db.close()
+    # 任务结束（成功/失败）→ 叫醒另一条通道：被同仓写任务挡住的排队任务可以立刻接着跑
+    for ch, ev in _WAKE_EVENTS.items():
+        if ch != finished_ch:
+            ev.set()
 
 
 def _worker_loop(channel: str) -> None:

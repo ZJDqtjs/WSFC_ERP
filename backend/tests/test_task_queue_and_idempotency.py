@@ -437,6 +437,65 @@ class TaskQueueAndSyncQueueingTests(unittest.TestCase):
             self.assertEqual(done2["status"], "done", done2.get("error"))
             self.assertEqual(order, [("start", "t-a"), ("end", "t-a"), ("start", "t-b"), ("end", "t-b")])
 
+    def test_doc_task_queues_behind_same_warehouse_sync_task(self):
+        # 同一分仓库：sync 通道聚水潭重跑正在写库时，doc 通道的批量入库要排队等它跑完，
+        # 不能再并发写同一个 SQLite 库（会直接 database is locked 失败）；不同分仓不受影响。
+        release = threading.Event()
+        ev = []
+
+        def fake_resolve(wh_key, tid, **kwargs):
+            ev.append(("sync_start", tid))
+            release.wait(5)
+            ev.append(("sync_end", tid))
+            return {"ok": True, "message": f"{tid} 完成", "stats": {"created": 1, "unmapped": []}}
+
+        try:
+            with patch.object(jst_router.runner, "resolve_pending", side_effect=fake_resolve):
+                tq.start_task_queue_workers()
+                sync_task, _d, _p = tq.enqueue_task(
+                    "sync", "jst_rematch", "同仓补单", {"task_id": "t-x"},
+                    warehouse_key="wh01", operator="测试员", user_id=7,
+                )
+                # 等 sync 任务真正开始跑
+                deadline = time.time() + 5
+                while time.time() < deadline and tq.get_task(sync_task["id"])["status"] != "running":
+                    time.sleep(0.05)
+                self.assertEqual(tq.get_task(sync_task["id"])["status"], "running")
+
+                doc_same, _d2, _p2 = tq.enqueue_task(
+                    "doc", "api_call", "同仓批量入库",
+                    {"method": "POST", "path": "/api/inbounds/batch", "body": {"items": [{"product_id": 1, "quantity": 2}]}},
+                    warehouse_key="wh01", operator="测试员", user_id=7,
+                )
+                doc_other, _d3, _p3 = tq.enqueue_task(
+                    "doc", "api_call", "别的仓批量入库",
+                    {"method": "POST", "path": "/api/inbounds/batch", "body": {"items": [{"product_id": 3, "quantity": 1}]}},
+                    warehouse_key="wh02", operator="测试员", user_id=7,
+                )
+
+                # 别的仓的 doc 任务照常执行完
+                done_other = self._wait_done(doc_other["id"])
+                self.assertEqual(done_other["status"], "done", done_other.get("error"))
+                # 同仓的 doc 任务必须还在排队，且 step 写明在等同仓同步任务（doc 线程最多 2s 轮询一次）
+                deadline = time.time() + 4
+                same_now = tq.get_task(doc_same["id"])
+                while time.time() < deadline and "等待同仓同步任务" not in (same_now.get("step") or ""):
+                    time.sleep(0.1)
+                    same_now = tq.get_task(doc_same["id"])
+                self.assertEqual(same_now["status"], "queued", "同仓写库里还没跑完，单据任务不应开始")
+                self.assertIn("等待同仓同步任务", same_now["step"])
+                self.assertEqual(len(self.created_inbounds), 1)  # 只有别的仓那条执行了
+
+                # 放行 sync 任务 → 同仓 doc 任务自动接着执行
+                release.set()
+                self.assertEqual(self._wait_done(sync_task["id"])["status"], "done")
+                done_same = self._wait_done(doc_same["id"])
+                self.assertEqual(done_same["status"], "done", done_same.get("error"))
+                self.assertEqual(len(self.created_inbounds), 2)
+                self.assertEqual(ev, [("sync_start", "t-x"), ("sync_end", "t-x")])
+        finally:
+            release.set()
+
 
 if __name__ == "__main__":
     unittest.main()

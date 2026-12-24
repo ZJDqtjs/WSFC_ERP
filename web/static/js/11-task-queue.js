@@ -387,7 +387,9 @@
 
       const stepLine = (kind === "running" && t.step)
         ? `<div class="tq-step">${esc(t.step)}${t.progress_total > 0 ? `（${t.progress_current}/${t.progress_total}）` : ""}</div>`
-        : "";
+        : ((kind === "queued" && t.step && t.step !== "排队等待中")
+          ? `<div class="tq-step">${esc(t.step)}</div>`
+          : "");
 
       const barHtml = kind === "running"
         ? `<div class="tq-bar"><div class="tq-bar-fill ${t.progress_total > 0 ? "" : "indeterminate"}" style="width:${t.progress_total > 0 ? pct : 38}%"></div></div>`
