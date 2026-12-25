@@ -1426,14 +1426,17 @@
                   <h3>商品业务明细</h3>
                   <span class="muted" id="repGoodsHint"></span>
                   <div class="grow"></div>
-                  <select id="repGoodsBusiness" onchange="renderReportGoods()" title="按单据业务类型筛选商品明细">
+                  <select id="repGoodsBusiness" onchange="repApplyGoodsFilters()" title="同时筛选商品和库存消耗的业务来源">
                     <option value="all">全部业务</option><option value="stock">库存出库</option><option value="dropship">代发</option>
                     <option value="delivery">入仓送货</option><option value="brush">刷单</option><option value="recovery">货款回收</option>
                   </select>
+                  <label class="goods-filter-check"><input id="repGoodsOnly" type="checkbox" onchange="repApplyGoodsFilters()" /> 仅商品本体</label>
+                  <label class="goods-filter-check" id="repGoodsNoDeliveryLabel"><input id="repGoodsNoDelivery" type="checkbox" onchange="repApplyGoodsFilters()" /> 排除入仓送货</label>
                   <input id="repGoodsKw" placeholder="搜索本表商品 / 规格 / 来源…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:240px;" />
                   <button class="btn sm ghost" onclick="clearRepGoodsKw()">清除</button>
                   <button class="btn sm ghost" onclick="repExportGoodsCsv()" title="导出当前筛选与排序后的表格（CSV，Excel 可直接打开）">导出 CSV</button>
                 </div>
+                <p class="muted">业务来源与商品范围同时作用于商品明细和库存消耗排行。商品成本列为商品结转成本，总成本仍包含关联费用。混合单中无法归属的费用仅在全部业务下显示。</p>
                 <div class="table-wrap"><table id="repProductTable"></table></div>
               </div>
               <div class="card">
@@ -1452,10 +1455,7 @@
                   <div class="seg" id="repConsumeKindSeg" style="display:none;margin-bottom:0;"></div>
                   <div class="grow"></div>
                   <span class="muted" id="repSpecHint" style="display:none;"></span>
-                  <select id="repConsumeScope" style="display:none;" onchange="loadInventoryConsumption(false)" title="库存流水来源">
-                    <option value="all">全部流水来源</option><option value="normal_outbound">正常出库</option>
-                    <option value="delivery">入仓送货</option><option value="recovery">货款回收</option>
-                  </select>
+                  <span id="repConsumeFollow" class="muted" style="display:none;">跟随上方业务与商品筛选</span>
                   <input id="repSpecKw" placeholder="筛选本表商品…" title="仅筛选下方排行" oninput="renderSpecView()" style="width:150px;" />
                   <button class="btn sm ghost" onclick="goPage('outbound')">出库记录 →</button>
                   <button class="btn sm ghost" onclick="repExportSpecCsv()" title="导出当前视图（当前页签 + 筛选后的表格，CSV，Excel 可直接打开）">导出 CSV</button>

@@ -293,6 +293,27 @@ PACK_FIELD_OF_CAT = {
 PACK_FIELD_OF_CATNAME = {cat: PACK_FIELD_OF_CAT[fee] for cat, fee in PACK_COST_CATS.items()}
 
 
+def _is_goods_category(category: str | None) -> bool:
+    """有明确商品分类且不属于包材、人工或快递分类。"""
+    category = (category or "").strip()
+    return bool(category) and category not in PACK_COST_CATS
+
+
+def _pure_goods_exclusion(move_type: str, category: str | None, product_type: str | None) -> str:
+    """返回纯库存商品流水的排除原因，空串表示纳入。"""
+    if move_type == "pack_out":
+        return "随货包材"
+    if move_type == "work":
+        return "人工或快递工作量"
+    if product_type != "stock":
+        return "非库存商品资料"
+    if not (category or "").strip():
+        return "未分类商品"
+    if not _is_goods_category(category):
+        return "作为商品出库的包材或服务"
+    return ""
+
+
 def _pack_cost_breakdown(outbounds: list[Outbound]) -> dict[str, float]:
     """按费用类别汇总出库单的关联结算成本。
 
@@ -1837,6 +1858,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
                 "sku_code": d.get("sku_code") or "",
                 "name": d["name"],
                 "category": cat_map.get(d["product_id"], ""),
+                "is_goods_category": _is_goods_category(cat_map.get(d["product_id"], "")),
                 # 商品编码：订单商品上一般填的是平台 SKU（京东为数字 skuId）
                 "code": d.get("code") or "",
                 # 销量（已折算成商品默认单位）与单位：前端「销量」列直接拼成「20公斤」
@@ -1983,6 +2005,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             "source": "入仓",          # 来源列：入仓台账（对面是 手动出库 / 聚水潭出库 / 导入出库）
             "name": b["name"] or "（未命名入仓品）",
             "category": b.get("category") or "",
+            "is_goods_category": _is_goods_category(b.get("category")),
             "code": "",
             "unit": b["unit"],         # 入仓按「袋」计；出库行没有这个字段
             "qty": round(b["qty"], 4),
@@ -2382,6 +2405,8 @@ def _merge_summaries(parts: list[dict], date_from: str, date_to: str, failed: li
                 d["_srcs"] = set()
                 d["_cats"] = set()
                 buckets[k] = d
+            else:
+                d["is_goods_category"] = bool(d.get("is_goods_category")) and bool(r.get("is_goods_category"))
             for f in num_fields:
                 d[f] = float(d.get(f) or 0) + float(r.get(f) or 0)
             # 来源跨分仓取并集（同一商品在不同分仓可能是手动建单或聚水潭导入）
@@ -2767,6 +2792,9 @@ def inventory_consumption(
     date_to: str = "",
     wh: str = "",
     scope: str = "all",
+    business: str = "",
+    goods_only: bool = False,
+    exclude_delivery: bool = False,
     db: Session = Depends(get_db_wh),
     user: User = Depends(get_current_user),
 ):
@@ -2780,9 +2808,64 @@ def inventory_consumption(
     """
     if scope not in ("all", "normal_outbound", "delivery", "recovery"):
         raise HTTPException(status_code=400, detail="未知统计范围")
+    if business and business not in ("all", "stock", "dropship", "delivery", "brush", "recovery"):
+        raise HTTPException(status_code=400, detail="未知业务来源")
     if wh == ALL_WH:
-        return _inventory_consumption_all(date_from, date_to, scope)
-    return _inventory_consumption_of(db, date_from, date_to, resolve_key(wh), scope)
+        return _inventory_consumption_all(date_from, date_to, scope, business, goods_only, exclude_delivery)
+    return _inventory_consumption_of(db, date_from, date_to, resolve_key(wh), scope, business, goods_only, exclude_delivery)
+
+
+def _goods_ledger_page(db: Session, key: str, date_from: str, date_to: str,
+                       cursor_date: str, cursor_wh: str, cursor_id: int, limit: int,
+                       product_name: str = "", product_category: str = "", product_unit: str = "") -> list[dict]:
+    category = func.trim(func.coalesce(Product.category, ""))
+    q = select(StockMovement.id, StockMovement.date, StockMovement.quantity_base, StockMovement.amount,
+               Product.name, Product.category, Product.base_unit, Outbound.code)\
+        .select_from(StockMovement).join(Product, Product.id == StockMovement.product_id)\
+        .join(Outbound, Outbound.id == StockMovement.ref_id)\
+        .where(StockMovement.ref_type == "outbound", StockMovement.move_type == "out",
+               StockMovement.quantity_base < 0, Product.product_type == "stock", category != "",
+               ~category.in_(tuple(PACK_COST_CATS)), _shared_consumption_condition("stock", False))
+    if date_from:
+        q = q.where(StockMovement.date >= date_from)
+    if date_to:
+        q = q.where(StockMovement.date <= date_to)
+    if product_name:
+        q = q.where(func.trim(Product.name) == product_name, category == product_category,
+                    func.coalesce(func.nullif(func.trim(Product.default_unit), ""), func.trim(Product.base_unit)) == product_unit)
+    if cursor_date:
+        same_day = (literal(key) < cursor_wh) if key != cursor_wh else StockMovement.id < cursor_id
+        q = q.where(or_(StockMovement.date < cursor_date, and_(StockMovement.date == cursor_date, same_day)))
+    q = q.order_by(StockMovement.date.desc(), StockMovement.id.desc()).limit(limit)
+    return [{"warehouse": current_warehouse_name(key), "warehouse_key": key, "id": mid, "date": day,
+             "code": code, "product": name, "category": cat, "unit": unit,
+             "quantity": abs(float(qty or 0)), "amount": float(amount or 0)}
+            for mid, day, qty, amount, name, cat, unit, code in db.execute(q)]
+
+
+@router.get("/report/inventory-goods-ledger")
+def inventory_goods_ledger(date_from: str = "", date_to: str = "", wh: str = "", cursor_date: str = "",
+                           cursor_wh: str = "", cursor_id: int = 0, limit: int = 100,
+                           product_name: str = "", category: str = "", product_unit: str = "",
+                           db: Session = Depends(get_db_wh), user: User = Depends(get_current_user)):
+    """正常出库的纯商品库存流水，按流水日期及分仓、流水 ID 倒序分页。"""
+    if limit < 1 or limit > 500 or (cursor_date and (not cursor_wh or cursor_id < 1)):
+        raise HTTPException(status_code=400, detail="分页参数无效")
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
+    def page(session, key):
+        return _goods_ledger_page(session, key, date_from, date_to, cursor_date, cursor_wh, cursor_id, limit + 1,
+                                  product_name, category, product_unit)
+    if wh == ALL_WH:
+        parts, failed = _each_warehouse(lambda session, key, name: page(session, key))
+        rows = sorted((r for part in parts for r in part), key=lambda r: (r["date"], r["warehouse_key"], r["id"]), reverse=True)
+    else:
+        rows, failed = page(db, resolve_key(wh)), []
+    more = len(rows) > limit
+    rows = rows[:limit]
+    last = rows[-1] if more else None
+    cursor = {"cursor_date": last["date"], "cursor_wh": last["warehouse_key"], "cursor_id": last["id"]} if last else None
+    return {"items": rows, "next_cursor": cursor, "failed": failed}
 
 
 _CONSUME_KIND_ORDER = {"包材": 0, "快递费": 1, "商品库存": 2, "人工": 3}
@@ -3005,7 +3088,46 @@ def _consume_kind_order(kind: str) -> int:
     return _CONSUME_KIND_ORDER.get(kind, 99)
 
 
-def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: str, scope: str = "all") -> dict:
+def _shared_consumption_condition(business: str, exclude_delivery: bool):
+    """商品页共享业务筛选。库存扣减按关联销售行归属，无法拆分的混合单费用不强行归类。"""
+    brush = or_(brush_adjust_sql(Outbound) != 0,
+                *[func.coalesce(Outbound.remark, "").like(f"%{w}%") for w in BRUSH_WAREHOUSES])
+    recovery = func.coalesce(Outbound.remark, "").like("货款回收%")
+    order = [Outbound.id == StockMovement.ref_id, func.coalesce(Outbound.pay_status, PAID) != "unpaid"]
+    if business == "brush":
+        order.append(brush)
+    elif business == "recovery":
+        order.extend([~brush, recovery])
+    elif business in ("stock", "dropship"):
+        order.extend([~brush, ~recovery])
+        line, sale = aliased(OutboundLine), aliased(OutboundLine)
+        drop = business == "dropship"
+        def has_sale(is_drop, product=None):
+            q = select(sale.id).where(sale.outbound_id == StockMovement.ref_id, sale.line_type == "sale",
+                                     func.coalesce(sale.is_dropship, 0) == int(is_drop))
+            if product is not None:
+                q = q.where(sale.product_id == product)
+            return q.correlate(StockMovement, line).exists()
+        direct = select(line.id).where(
+            line.id == StockMovement.line_id, line.outbound_id == StockMovement.ref_id,
+            or_(and_(line.line_type == "sale", func.coalesce(line.is_dropship, 0) == int(drop)),
+                and_(line.line_type == "pack", line.sale_product_id.is_not(None),
+                     has_sale(drop, line.sale_product_id), ~has_sale(not drop, line.sale_product_id)))
+        ).correlate(StockMovement).exists()
+        order.append(or_(direct, and_(has_sale(drop), ~has_sale(not drop))))
+    outbound = and_(StockMovement.ref_type == "outbound", select(Outbound.id).where(*order).correlate(StockMovement).exists())
+    delivery = and_(StockMovement.ref_type.in_(("warehouse_in", "warehouse_in_goods")),
+                    select(WarehouseIn.id).where(WarehouseIn.id == StockMovement.ref_id,
+                        func.coalesce(WarehouseIn.pay_status, PAID) != "unpaid").correlate(StockMovement).exists())
+    if business == "delivery":
+        return delivery
+    if business == "all" and not exclude_delivery:
+        return or_(outbound, delivery)
+    return outbound
+
+
+def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: str, scope: str = "all",
+                              business: str = "", goods_only: bool = False, exclude_delivery: bool = False) -> dict:
     conds = [
         or_(
             and_(StockMovement.move_type == "pack_out", StockMovement.quantity_base < 0),
@@ -3015,7 +3137,9 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
         StockMovement.ref_type.in_(("outbound", "warehouse_in", "warehouse_in_goods")),
     ]
     sales_cost = None
-    if scope == "normal_outbound":
+    if business:
+        conds.append(_shared_consumption_condition(business, exclude_delivery))
+    elif scope == "normal_outbound":
         brush = or_(brush_adjust_sql(Outbound) != 0,
                     *[func.coalesce(Outbound.remark, "").like(f"%{w}%") for w in BRUSH_WAREHOUSES])
         normal_order = select(Outbound.id).where(
@@ -3025,16 +3149,21 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
             ~func.coalesce(Outbound.remark, "").like("货款回收%"),
         ).correlate(StockMovement).exists()
         conds.extend([StockMovement.ref_type == "outbound", normal_order])
-        sale_conds = [OutboundLine.line_type == "sale", func.coalesce(OutboundLine.is_dropship, 0) == 0,
-                      func.coalesce(Outbound.pay_status, PAID) != "unpaid", ~brush,
-                      ~func.coalesce(Outbound.remark, "").like("货款回收%")]
-        if date_from:
-            sale_conds.append(Outbound.date >= date_from)
-        if date_to:
-            sale_conds.append(Outbound.date <= date_to)
-        sales_cost = round(float(db.scalar(select(func.coalesce(func.sum(OutboundLine.cogs), 0))
-            .select_from(OutboundLine).join(Outbound, Outbound.id == OutboundLine.outbound_id)
-            .where(*sale_conds)) or 0), 2)
+        if goods_only:
+            # 销售行与库存商品可能多对多，不能直接作为纯库存金额比较。
+            sale_conds = None
+        else:
+            sale_conds = [OutboundLine.line_type == "sale", func.coalesce(OutboundLine.is_dropship, 0) == 0,
+                          func.coalesce(Outbound.pay_status, PAID) != "unpaid", ~brush,
+                          ~func.coalesce(Outbound.remark, "").like("货款回收%")]
+        if sale_conds is not None:
+            if date_from:
+                sale_conds.append(Outbound.date >= date_from)
+            if date_to:
+                sale_conds.append(Outbound.date <= date_to)
+            sales_cost = round(float(db.scalar(select(func.coalesce(func.sum(OutboundLine.cogs), 0))
+                .select_from(OutboundLine).join(Outbound, Outbound.id == OutboundLine.outbound_id)
+                .where(*sale_conds)) or 0), 2)
     elif scope == "delivery":
         conds.append(StockMovement.ref_type.in_(("warehouse_in", "warehouse_in_goods")))
     elif scope == "recovery":
@@ -3056,6 +3185,7 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
             Product.default_unit,
             Product.base_unit,
             Product.conversions,
+            Product.product_type,
             func.count(StockMovement.id),
             func.coalesce(func.sum(StockMovement.quantity_base), 0.0),
             func.coalesce(func.sum(StockMovement.amount), 0.0),
@@ -3066,12 +3196,20 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
         .group_by(
             StockMovement.product_id, StockMovement.move_type,
             Product.name, Product.category,
-            Product.default_unit, Product.base_unit, Product.conversions,
+            Product.default_unit, Product.base_unit, Product.conversions, Product.product_type,
         )
     ).all()
 
     items: list[dict] = []
-    for pid, move_type, name, cat, default_unit, base_unit, conversions, cnt, qty_base, amount in agg:
+    excluded = {}
+    for pid, move_type, name, cat, default_unit, base_unit, conversions, product_type, cnt, qty_base, amount in agg:
+        if goods_only:
+            reason = _pure_goods_exclusion(move_type, cat, product_type)
+            if reason:
+                item = excluded.setdefault(reason, {"count": 0, "amount": 0.0})
+                item["count"] += int(cnt or 0)
+                item["amount"] += float(amount or 0)
+                continue
         base = (base_unit or "").strip()
         du = (default_unit or "").strip() or base
         factor = 1.0
@@ -3094,6 +3232,7 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
             "unit": du,
             "qty": round(qty, 4),
             "amount": round(amt, 2),
+            **({"amount_raw": amt} if goods_only else {}),
             "avg_cost": round(amt / qty, 6) if qty > 0 else 0.0,
             "movement_count": int(cnt or 0),
         })
@@ -3103,22 +3242,29 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
         "date_to": date_to,
         "warehouse": {"key": key, "name": current_warehouse_name(key)},
         "sales_goods_cost": sales_cost,
+        "excluded": {k: {"count": v["count"], "amount": round(v["amount"], 2)} for k, v in excluded.items()},
         "items": items,
         "totals": {
             "item_count": len(items),
-            "amount": round(sum(x["amount"] for x in items), 2),
+            "amount": round(sum(x.get("amount_raw", x["amount"]) for x in items), 2),
             "movement_count": sum(x["movement_count"] for x in items),
         },
     }
 
 
-def _inventory_consumption_all(date_from: str, date_to: str, scope: str = "all") -> dict:
+def _inventory_consumption_all(date_from: str, date_to: str, scope: str = "all", business: str = "",
+                               goods_only: bool = False, exclude_delivery: bool = False) -> dict:
     """全仓合计的库存消耗排行：各分仓独立账套按「商品名 + 分类 + 单位 + 消耗类型」合并后重算平均成本。"""
     parts, failed = _each_warehouse(
-        lambda db, key, name: _inventory_consumption_of(db, date_from, date_to, key, scope)
+        lambda db, key, name: _inventory_consumption_of(db, date_from, date_to, key, scope, business, goods_only, exclude_delivery)
     )
     acc: dict[tuple, dict] = {}
+    excluded = {}
     for p in parts:
+        for reason, v in (p.get("excluded") or {}).items():
+            a = excluded.setdefault(reason, {"count": 0, "amount": 0.0})
+            a["count"] += v["count"]
+            a["amount"] += v["amount"]
         for it in p.get("items") or []:
             k = (it.get("name") or "", it.get("category") or "", it.get("unit") or "", it.get("kind") or "其他")
             a = acc.get(k)
@@ -3128,7 +3274,7 @@ def _inventory_consumption_all(date_from: str, date_to: str, scope: str = "all")
                     "qty": 0.0, "amount": 0.0, "movement_count": 0,
                 }
             a["qty"] += float(it.get("qty") or 0.0)
-            a["amount"] += float(it.get("amount") or 0.0)
+            a["amount"] += float(it.get("amount_raw", it.get("amount")) or 0.0)
             a["movement_count"] += int(it.get("movement_count") or 0)
     items: list[dict] = []
     for a in acc.values():
@@ -3142,6 +3288,7 @@ def _inventory_consumption_all(date_from: str, date_to: str, scope: str = "all")
             "unit": a["unit"],
             "qty": qty,
             "amount": amt,
+            **({"amount_raw": a["amount"]} if goods_only else {}),
             "avg_cost": round(amt / qty, 6) if qty > 0 else 0.0,
             "movement_count": a["movement_count"],
         })
@@ -3154,10 +3301,11 @@ def _inventory_consumption_all(date_from: str, date_to: str, scope: str = "all")
         "warehouse_count": len(parts),
         "failed": failed,
         "sales_goods_cost": round(sum(p.get("sales_goods_cost") or 0 for p in parts), 2) if scope == "normal_outbound" else None,
+        "excluded": {k: {"count": v["count"], "amount": round(v["amount"], 2)} for k, v in excluded.items()},
         "items": items,
         "totals": {
             "item_count": len(items),
-            "amount": round(sum(x["amount"] for x in items), 2),
+            "amount": round(sum(x.get("amount_raw", x["amount"]) for x in items), 2),
             "movement_count": sum(x["movement_count"] for x in items),
         },
     }

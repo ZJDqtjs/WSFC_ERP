@@ -893,6 +893,8 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .basis-table th.num, .basis-table td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .basis-table .basis-subtotal td { background: var(--primary-light); font-weight: 700; border-top: 1px solid var(--border); }
 .basis-table .basis-subtotal td.num { color: var(--primary); }
+.goods-filter-check { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; font-size: 13px; color: var(--text-secondary); }
+.goods-filter-check input { width: 15px; height: 15px; margin: 0; accent-color: var(--primary); }
 th.cb-col, td.cb-col { width: 36px; text-align: center; }
 th.cb-col input, td.cb-col input { width: 15px; height: 15px; accent-color: var(--primary); cursor: pointer; }
 .empty { text-align: center; color: var(--muted); padding: 36px 16px; font-size: 13px; }

@@ -520,6 +520,10 @@
           <button v-for="b in businessOptions" :key="b.value" type="button" class="chip-btn"
             :class="{ active: goodsBusiness === b.value }" @click="goodsBusiness = b.value">{{ b.label }}</button>
         </div>
+        <div class="row mt8" style="gap:12px;">
+          <label><input type="checkbox" v-model="goodsOnly" /> 仅商品本体</label>
+          <label v-if="goodsBusiness === 'all'"><input type="checkbox" v-model="excludeDelivery" /> 排除入仓送货</label>
+        </div>
         <div v-if="gkwQ" class="row" style="margin-bottom:6px;">
           <span class="grow muted" style="font-size:12px;">
             匹配「{{ gkwTrim }}」<b>{{ byProduct.length }}</b> / {{ byProductAll.length }} 个商品
@@ -732,13 +736,15 @@ let inited = false
 const gkw = ref('')
 const gkwTrim = computed(() => gkw.value.trim())
 const gkwQ = computed(() => gkwTrim.value.toLowerCase())
-function clearGkw() { gkw.value = ''; goodsBusiness.value = 'all' }
+function clearGkw() { gkw.value = ''; goodsBusiness.value = 'all'; goodsOnly.value = false; excludeDelivery.value = false }
 
 const byProductAll = computed(() => rep.value.by_product || [])
 /** 出库方式：入仓（入仓品卖到京东）/ 刷单 / 货款回收 / 代发（别人发货）/ 库存出库 */
 const isWarehouseIn = (p) => !!p.is_warehouse_in
 const wayOf = (p) => (isWarehouseIn(p) ? '入仓' : (p.is_brush ? '刷单' : (p.is_recovery ? '货款回收' : (p.is_dropship ? '代发' : '库存出库'))))
 const goodsBusiness = ref('all')
+const goodsOnly = ref(false)
+const excludeDelivery = ref(false)
 const businessOptions = [
   { value: 'all', label: '全部业务' }, { value: 'stock', label: '库存出库' },
   { value: 'dropship', label: '代发' }, { value: 'delivery', label: '入仓送货' },
@@ -750,6 +756,8 @@ const byProduct = computed(() => {
   const s = gkwQ.value
   const labels = { stock: '库存出库', dropship: '代发', delivery: '入仓', brush: '刷单', recovery: '货款回收' }
   return byProductAll.value.filter(p => (goodsBusiness.value === 'all' || wayOf(p) === labels[goodsBusiness.value])
+    && (!goodsOnly.value || p.is_goods_category)
+    && (!(goodsBusiness.value === 'all' && excludeDelivery.value) || !isWarehouseIn(p))
     && (!s || `${p.name || ''} ${p.spec || ''}`.toLowerCase().includes(s)))
 })
 /** 筛选结果的合计：销量 / 销售额 / 总成本 / 毛利 / 毛利率 */
