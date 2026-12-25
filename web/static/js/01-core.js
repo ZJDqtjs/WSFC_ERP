@@ -843,9 +843,32 @@ function applyHashRoute() {
 }
 window.addEventListener("hashchange", applyHashRoute);
 /* =============== 快递费规则（多快递公司） =============== */
-let EXPRESS_CFG = null;        // {default_carrier, carriers:[{id,name,mode,first_kg,first_kg_fee,extra_step_kg,per_extra_kg,tiers,rate_per_kg,round_up,note}]}
+let EXPRESS_CFG = null;        // {default_carrier, carriers:[{id,name,mode,first_kg,first_kg_fee,extra_step_kg,per_extra_kg,tiers,rate_per_kg,round_up,zones,label_fee,vol_divisor,note}]}
 let EXPRESS_EDIT_ID = null;    // 正在编辑的快递公司 id（null=新增中）
 
+function expressNormProv(s) {
+  let t = String(s || "").trim();
+  for (const suf of ["维吾尔自治区", "壮族自治区", "回族自治区", "自治区", "特别行政区", "省", "市"]) {
+    if (t.length > suf.length && t.endsWith(suf)) { t = t.slice(0, -suf.length); break; }
+  }
+  return t;
+}
+function expressNormZones(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  raw.forEach((z) => {
+    if (!z || typeof z !== "object") return;
+    const name = String(z.name || "").trim();
+    if (!name) return;
+    const provRaw = Array.isArray(z.provinces) ? z.provinces : String(z.provinces || "").split(/[\s,，、;；/]+/);
+    const provinces = [...new Set(provRaw.map(expressNormProv).filter(Boolean))];
+    const overMode = z.over_mode === "step" ? "step" : "per_kg";
+    const step = Number(z.over_step_kg) > 0 ? Number(z.over_step_kg) : 1;
+    const price = Math.max(0, Number(z.over_price) || 0);
+    out.push({ name, provinces, tiers: expressNormTiers(z.tiers), over_mode: overMode, over_step_kg: step, over_price: price });
+  });
+  return out;
+}
 function expressNormTiers(raw) {
   if (!Array.isArray(raw)) return [];
   const map = new Map();
@@ -859,11 +882,32 @@ function expressNormTiers(raw) {
 function expressModeLabel(mode) {
   if (mode === "flat") return "每 kg 单价";
   if (mode === "steps") return "分段阶梯";
+  if (mode === "zone") return "区域阶梯";
   return "首重 + 续重";
 }
 function expressCarrierSummary(c) {
   const mode = c.mode || "tiered";
-  if (mode === "flat") return `每 kg ¥${fmtNum(c.rate_per_kg)}`;
+  const extras = [];
+  if (Number(c.label_fee) > 0) extras.push(`面单费 ¥${fmtNum(c.label_fee)}/单`);
+  if (Number(c.vol_divisor) > 0) extras.push(`计泡系数 ${fmtNum(c.vol_divisor)}`);
+  const extraTail = extras.length ? `；${extras.join("；")}` : "";
+  if (mode === "zone") {
+    const zones = expressNormZones(c.zones);
+    if (!zones.length) return "按目的区域阶梯（未配置区域）" + extraTail;
+    const parts = zones.map((z) => {
+      const first = z.tiers.length ? z.tiers[0].fee : 0;
+      const last = z.tiers.length ? z.tiers[z.tiers.length - 1] : null;
+      let tail = "";
+      if (z.over_price > 0) {
+        tail = z.over_mode === "step"
+          ? `，续重每${fmtNum(z.over_step_kg)}kg ¥${fmtNum(z.over_price)}`
+          : `${last ? `，超${fmtNum(last.max_kg)}kg` : ""} ¥${fmtNum(z.over_price)}/kg×重量`;
+      }
+      return `${z.name} ¥${fmtNum(first)}起${z.tiers.length > 1 ? `~${fmtNum(last.fee)}` : ""}${tail}`;
+    });
+    return `按目的区域阶梯（${zones.length} 区）：${parts.join("；")}${extraTail}`;
+  }
+  if (mode === "flat") return `每 kg ¥${fmtNum(c.rate_per_kg)}${extraTail}`;
   const step = Number(c.extra_step_kg) > 0 ? Number(c.extra_step_kg) : 1;
   const extra = Number(c.per_extra_kg) || 0;
   if (mode === "steps") {
@@ -874,11 +918,11 @@ function expressCarrierSummary(c) {
       const tail = extra > 0
         ? `；超 ${fmtNum(lastKg)}kg 每超 ${fmtNum(step)}kg ¥${fmtNum(extra)}${c.round_up ? "（向上取整）" : ""}`
         : "";
-      return segs + tail;
+      return segs + tail + extraTail;
     }
   }
   const fk = Number(c.first_kg) > 0 ? Number(c.first_kg) : 1;
-  return `${fmtNum(fk)}kg 内 ¥${fmtNum(c.first_kg_fee)} + 每超 ${fmtNum(step)}kg ¥${fmtNum(extra)}${c.round_up ? "（续重向上取整）" : ""}`;
+  return `${fmtNum(fk)}kg 内 ¥${fmtNum(c.first_kg_fee)} + 每超 ${fmtNum(step)}kg ¥${fmtNum(extra)}${c.round_up ? "（续重向上取整）" : ""}${extraTail}`;
 }
 function renderExpressCarrierTable() {
   const t = $("exprCarrierTable");
@@ -945,6 +989,144 @@ function expressApplyTierPreset() {
   if ($("expStepKg") && !(parseFloat($("expStepKg").value) > 0)) $("expStepKg").value = 1;
   previewExpress();
 }
+/* ---------- 区域阶梯（zone 模式）：按目的省份分组，每组一套重量分段价目表 ---------- */
+function expressZoneTierRowHtml(maxKg = "", fee = "") {
+  return `<div class="expr-tier-row expr-zone-tier-row">
+    <span class="muted">≤</span>
+    <input class="exp-zt-kg" type="number" step="any" min="0.01" value="${maxKg === "" ? "" : maxKg}" placeholder="kg" oninput="previewExpress()" />
+    <span class="muted">kg →</span>
+    <input class="exp-zt-fee" type="number" step="0.01" min="0" value="${fee === "" ? "" : fee}" placeholder="元" oninput="previewExpress()" />
+    <span class="muted">元</span>
+    <button class="btn sm danger" type="button" onclick="this.closest('.expr-zone-tier-row').remove();previewExpress();">删</button>
+  </div>`;
+}
+function expressZoneCardHtml(z) {
+  const tiers = Array.isArray(z?.tiers) ? z.tiers : [];
+  const provinces = Array.isArray(z?.provinces) ? z.provinces.join("、") : String(z?.provinces || "");
+  const overMode = z?.over_mode === "step" ? "step" : "per_kg";
+  const tierRows = tiers.map((t) => expressZoneTierRowHtml(t.max_kg, t.fee)).join("");
+  return `<div class="expr-zone-card">
+    <div class="expr-zone-head">
+      <input class="exp-z-name" placeholder="区域名如 普通地区 / 北上深 / 内蒙" value="${esc(z?.name || "")}" oninput="previewExpress()" />
+      <button class="btn sm danger" type="button" onclick="this.closest('.expr-zone-card').remove();previewExpress();">删除区域</button>
+    </div>
+    <div class="expr-zone-prov">
+      <span class="muted">包含省份（顿号/逗号/空格分隔；未匹配到的省份按第一个区域算）</span>
+      <input class="exp-z-prov" placeholder="如 北京、上海、广东" value="${esc(provinces)}" oninput="previewExpress()" />
+    </div>
+    <div class="expr-zone-tiers">
+      <div class="expr-subhead" style="margin-bottom:4px;">
+        <span>重量分段固定价</span>
+        <button class="btn sm secondary" type="button" onclick="expressAddZoneTier(this)">＋ 添加重量段</button>
+      </div>
+      <div class="exp-z-tiers">${tierRows || '<div class="muted exp-z-empty" style="font-size:12px;">暂无分段（按下方超重规则直接计费）</div>'}</div>
+    </div>
+    <div class="expr-zone-over">
+      <span class="muted">超过最高分段后</span>
+      <select class="exp-z-overmode" onchange="expressZoneOverChanged(this)">
+        <option value="per_kg"${overMode === "per_kg" ? " selected" : ""}>按整体重量 × 单价（元/KG，如 5.01kg 以上 重量×2）</option>
+        <option value="step"${overMode === "step" ? " selected" : ""}>每续 N kg 加收（如 6+6 / 14+14）</option>
+      </select>
+      <span class="muted">单价 ¥</span>
+      <input class="exp-z-overprice" type="number" step="0.01" min="0" value="${z?.over_price ?? ""}" placeholder="如 2" oninput="previewExpress()" />
+      <span class="exp-z-overstep-wrap" style="display:${overMode === "step" ? "inline-flex" : "none"};align-items:center;gap:4px;">
+        <span class="muted">每续</span>
+        <input class="exp-z-overstep" type="number" step="any" min="0.01" value="${z?.over_step_kg ?? 1}" placeholder="1" oninput="previewExpress()" />
+        <span class="muted">kg</span>
+      </span>
+    </div>
+  </div>`;
+}
+function renderExpressZones(zones) {
+  const box = $("expZoneList");
+  if (!box) return;
+  const list = Array.isArray(zones) ? zones : [];
+  box.innerHTML = list.length
+    ? list.map(expressZoneCardHtml).join("")
+    : '<div class="muted" style="font-size:12px;">还没有目的区域，点上方「＋ 添加区域」，或点「圆通价目表模板」一键填入。</div>';
+}
+function expressAddZone() {
+  const box = $("expZoneList");
+  if (!box) return;
+  if (!box.querySelector(".expr-zone-card")) box.innerHTML = "";
+  box.insertAdjacentHTML("beforeend", expressZoneCardHtml({ name: "", provinces: "", tiers: [], over_mode: "per_kg", over_step_kg: 1, over_price: 0 }));
+  previewExpress();
+}
+function expressAddZoneTier(btn) {
+  const card = btn.closest(".expr-zone-card");
+  if (!card) return;
+  const box = card.querySelector(".exp-z-tiers");
+  if (!box) return;
+  box.querySelector(".exp-z-empty")?.remove();
+  const existing = [...box.querySelectorAll(".exp-zt-kg")]
+    .map((inp) => parseFloat(inp.value)).filter((v) => v > 0);
+  const last = existing.length ? Math.max(...existing) : 0;
+  const nextKg = last === 0 ? 1 : (last < 3 ? last + 1 : last + 2);
+  box.insertAdjacentHTML("beforeend", expressZoneTierRowHtml(nextKg, ""));
+  previewExpress();
+}
+function expressZoneOverChanged(sel) {
+  const card = sel.closest(".expr-zone-card");
+  const wrap = card?.querySelector(".exp-z-overstep-wrap");
+  if (wrap) wrap.style.display = sel.value === "step" ? "inline-flex" : "none";
+  previewExpress();
+}
+function collectExpressZones(keepRaw = false) {
+  const box = $("expZoneList");
+  if (!box) return [];
+  const zones = [];
+  box.querySelectorAll(".expr-zone-card").forEach((card) => {
+    const name = (card.querySelector(".exp-z-name")?.value || "").trim();
+    if (!name) return;
+    const provText = (card.querySelector(".exp-z-prov")?.value || "").trim();
+    const provinces = provText ? provText.split(/[\s,，、;；/]+/).map(expressNormProv).filter(Boolean) : [];
+    const rawTiers = [];
+    card.querySelectorAll(".expr-zone-tier-row").forEach((row) => {
+      const kgStr = (row.querySelector(".exp-zt-kg")?.value || "").trim();
+      const feeStr = (row.querySelector(".exp-zt-fee")?.value || "").trim();
+      if (!kgStr && !feeStr) return;
+      rawTiers.push({ max_kg: parseFloat(kgStr), fee: parseFloat(feeStr) });
+    });
+    const over_mode = card.querySelector(".exp-z-overmode")?.value === "step" ? "step" : "per_kg";
+    const over_price = Math.max(0, parseFloat(card.querySelector(".exp-z-overprice")?.value) || 0);
+    const overStepRaw = parseFloat(card.querySelector(".exp-z-overstep")?.value);
+    const over_step_kg = Number.isFinite(overStepRaw) && overStepRaw > 0 ? overStepRaw : 1;
+    zones.push({
+      name, provinces: [...new Set(provinces)],
+      tiers: keepRaw ? rawTiers : expressNormTiers(rawTiers),
+      over_mode, over_step_kg, over_price,
+    });
+  });
+  return zones;
+}
+/** 李总家圆通价目表模板（真实计费）：按区域分段 + 5.01kg 以上 重量×单价 / 内蒙 6+6 / 偏远 14+14，面单费 4.15，计泡 8000 */
+function expressApplyZonePreset() {
+  const preset = [
+    { name: "普通地区",
+      provinces: "天津、重庆、河北、山西、江苏、浙江、安徽、福建、江西、山东、河南、湖北、湖南、广西、四川、贵州、云南、陕西、台湾、香港、澳门",
+      tiers: [{ max_kg: 1, fee: 1.6 }, { max_kg: 2, fee: 2.25 }, { max_kg: 3, fee: 2.7 }, { max_kg: 5, fee: 3.9 }],
+      over_mode: "per_kg", over_price: 2, over_step_kg: 1 },
+    { name: "北上深", provinces: "北京、上海、广东",
+      tiers: [{ max_kg: 1, fee: 2.6 }, { max_kg: 2, fee: 3.25 }, { max_kg: 3, fee: 3.7 }, { max_kg: 5, fee: 5.7 }],
+      over_mode: "per_kg", over_price: 2.5, over_step_kg: 1 },
+    { name: "东三省", provinces: "辽宁、吉林、黑龙江",
+      tiers: [{ max_kg: 1, fee: 2.6 }, { max_kg: 2, fee: 3.25 }, { max_kg: 3, fee: 3.7 }, { max_kg: 5, fee: 5.7 }],
+      over_mode: "per_kg", over_price: 2.5, over_step_kg: 1 },
+    { name: "西北、海南", provinces: "海南、甘肃、青海、宁夏",
+      tiers: [{ max_kg: 1, fee: 3 }, { max_kg: 2, fee: 4 }, { max_kg: 3, fee: 5 }, { max_kg: 5, fee: 8 }],
+      over_mode: "per_kg", over_price: 3.5, over_step_kg: 1 },
+    { name: "内蒙", provinces: "内蒙古",
+      tiers: [{ max_kg: 1, fee: 6 }],
+      over_mode: "step", over_price: 6, over_step_kg: 1 },
+    { name: "偏远地区", provinces: "西藏、新疆",
+      tiers: [{ max_kg: 1, fee: 14 }],
+      over_mode: "step", over_price: 14, over_step_kg: 1 },
+  ];
+  renderExpressZones(preset);
+  if ($("expLabelFee") && !(parseFloat($("expLabelFee").value) > 0)) $("expLabelFee").value = "4.15";
+  if ($("expVolDivisor") && !(parseFloat($("expVolDivisor").value) > 0)) $("expVolDivisor").value = "8000";
+  previewExpress();
+}
 function collectExpressTiers(keepRaw = false) {
   const box = $("expTierRows");
   if (!box) return [];
@@ -963,6 +1145,7 @@ function syncExpressModeUI() {
   if ($("expStepsBox")) $("expStepsBox").style.display = mode === "steps" ? "" : "none";
   if ($("expExtraBox")) $("expExtraBox").style.display = (mode === "tiered" || mode === "steps") ? "" : "none";
   if ($("expFlatBox")) $("expFlatBox").style.display = mode === "flat" ? "" : "none";
+  if ($("expZoneBox")) $("expZoneBox").style.display = mode === "zone" ? "" : "none";
   if ($("expExtraBoxTitle")) {
     $("expExtraBoxTitle").textContent = mode === "steps" ? "超过最高段后续重规则" : "续重规则";
   }
@@ -984,7 +1167,7 @@ function expressModeChanged() {
 }
 function fillExpressForm(c) {
   EXPRESS_EDIT_ID = c ? c.id : null;
-  const mode = c && ["tiered", "steps", "flat"].includes(c.mode) ? c.mode : "tiered";
+  const mode = c && ["tiered", "steps", "flat", "zone"].includes(c.mode) ? c.mode : "tiered";
   $("expName").value = c ? c.name : "";
   $("expMode").value = mode;
   if ($("expFirstKg")) $("expFirstKg").value = c && Number(c.first_kg) > 0 ? c.first_kg : 1;
@@ -993,8 +1176,11 @@ function fillExpressForm(c) {
   $("expExtra").value = c ? c.per_extra_kg : 1;
   $("expRate").value = c ? c.rate_per_kg : 3.6;
   $("expRoundUp").checked = c ? !!c.round_up : true;
+  if ($("expLabelFee")) $("expLabelFee").value = c && Number(c.label_fee) > 0 ? c.label_fee : 0;
+  if ($("expVolDivisor")) $("expVolDivisor").value = c && Number(c.vol_divisor) > 0 ? c.vol_divisor : 0;
   $("expNote").value = c ? (c.note || "") : "";
   renderExpressTierRows(c && Array.isArray(c.tiers) ? c.tiers : []);
+  renderExpressZones(c && Array.isArray(c.zones) ? c.zones : []);
   if ($("expCarrierTitle")) {
     const isDef = !!(c && EXPRESS_CFG && c.id === EXPRESS_CFG.default_carrier);
     $("expCarrierTitle").innerHTML = c
@@ -1011,6 +1197,8 @@ function fillExpressForm(c) {
 function currentExprCfg() {
   const fk = parseFloat($("expFirstKg")?.value);
   const step = parseFloat($("expStepKg")?.value);
+  const labelFee = parseFloat($("expLabelFee")?.value);
+  const volDiv = parseFloat($("expVolDivisor")?.value);
   return {
     id: EXPRESS_EDIT_ID || "",
     name: ($("expName").value || "").trim(),
@@ -1023,12 +1211,53 @@ function currentExprCfg() {
     tiers: collectExpressTiers(false),
     rate_per_kg: parseFloat($("expRate").value) || 0,
     round_up: $("expRoundUp").checked,
+    zones: collectExpressZones(false),
+    label_fee: Number.isFinite(labelFee) && labelFee > 0 ? labelFee : 0,
+    vol_divisor: Number.isFinite(volDiv) && volDiv > 0 ? volDiv : 0,
   };
 }
-function exprFee(cfg, w) {
-  const weight = Math.max(0, Number(w) || 0);
+function exprFee(cfg, w, zone, volumeCm3) {
+  if (!cfg) return 0;
+  let weight = Math.max(0, Number(w) || 0);
+  const vd = Number(cfg.vol_divisor) || 0;
+  const vol = Number(volumeCm3) || 0;
+  if (vd > 0 && vol > 0) weight = Math.max(weight, Math.round((vol / vd) * 1000) / 1000);
+  const labelFee = Math.max(0, Number(cfg.label_fee) || 0);
   const mode = cfg.mode || "tiered";
-  if (mode === "flat") return Math.round(weight * (Number(cfg.rate_per_kg) || 0) * 100) / 100;
+  if (mode === "zone") {
+    const zones = expressNormZones(cfg.zones);
+    if (!zones.length) return Math.round(labelFee * 100) / 100;
+    let z = null;
+    const key = String(zone || "").trim();
+    if (key) {
+      z = zones.find((x) => x.name === key);
+      if (!z) {
+        const nk = expressNormProv(key);
+        z = zones.find((x) => (x.provinces || []).some((p) => {
+          const np = expressNormProv(p);
+          return np && (np === nk || key.includes(np) || np.includes(nk));
+        }));
+      }
+    }
+    if (!z) z = zones[0];
+    let base = 0;
+    const hit = z.tiers.find((t) => weight <= t.max_kg + 1e-9);
+    if (hit) base = hit.fee;
+    else if (z.over_mode === "step") {
+      const last = z.tiers.length ? z.tiers[z.tiers.length - 1] : null;
+      const step = Number(z.over_step_kg) > 0 ? Number(z.over_step_kg) : 1;
+      if (last) {
+        const over = Math.max(0, weight - last.max_kg);
+        base = last.fee + Math.ceil(Math.round((over / step) * 1e9) / 1e9) * z.over_price;
+      } else {
+        base = Math.ceil(Math.round((weight / step) * 1e9) / 1e9) * z.over_price;
+      }
+    } else {
+      base = weight * z.over_price;
+    }
+    return Math.round((base + labelFee) * 100) / 100;
+  }
+  if (mode === "flat") return Math.round((weight * (Number(cfg.rate_per_kg) || 0) + labelFee) * 100) / 100;
   const step = Number(cfg.extra_step_kg) > 0 ? Number(cfg.extra_step_kg) : 1;
   const extra = Number(cfg.per_extra_kg) || 0;
   const roundUp = cfg.round_up !== false;
@@ -1036,21 +1265,21 @@ function exprFee(cfg, w) {
     const tiers = expressNormTiers(cfg.tiers);
     if (tiers.length) {
       for (const t of tiers) {
-        if (weight <= t.max_kg + 1e-9) return Math.round(t.fee * 100) / 100;
+        if (weight <= t.max_kg + 1e-9) return Math.round((t.fee + labelFee) * 100) / 100;
       }
       const last = tiers[tiers.length - 1];
       const over = Math.max(0, weight - last.max_kg);
-      if (over <= 1e-9) return Math.round(last.fee * 100) / 100;
+      if (over <= 1e-9) return Math.round((last.fee + labelFee) * 100) / 100;
       const units = roundUp ? Math.ceil(Math.round((over / step) * 1e9) / 1e9) : (over / step);
-      return Math.round((last.fee + units * extra) * 100) / 100;
+      return Math.round((last.fee + units * extra + labelFee) * 100) / 100;
     }
   }
   const fk = Number(cfg.first_kg) > 0 ? Number(cfg.first_kg) : 1;
   const firstFee = Number(cfg.first_kg_fee) || 0;
   const over = Math.max(0, weight - fk);
-  if (over <= 1e-9) return Math.round(firstFee * 100) / 100;
+  if (over <= 1e-9) return Math.round((firstFee + labelFee) * 100) / 100;
   const units = roundUp ? Math.ceil(Math.round((over / step) * 1e9) / 1e9) : (over / step);
-  return Math.round((firstFee + units * extra) * 100) / 100;
+  return Math.round((firstFee + units * extra + labelFee) * 100) / 100;
 }
 function previewExpress() {
   const cfg = currentExprCfg();
@@ -1061,14 +1290,42 @@ function previewExpress() {
   if ($("expExtraFeeLabel")) $("expExtraFeeLabel").textContent = `每超 ${stepTxt}kg 加收（元）`;
   if ($("expRoundStepLbl")) $("expRoundStepLbl").textContent = stepTxt;
 
-  // 自定义试算（输入商品净重 → 自动 +0.1kg 箱重 → 算出毛重与运费）
+  // 区域阶梯模式：试算条里选择目的区域
+  const zoneWrap = $("expCalcZoneWrap");
+  const zoneSel = $("expCalcZone");
+  let calcZone = "";
+  if (zoneWrap && zoneSel) {
+    if (cfg.mode === "zone" && (cfg.zones || []).length) {
+      const prev = zoneSel.value;
+      zoneWrap.style.display = "inline-flex";
+      zoneSel.innerHTML = cfg.zones.map((z) => `<option value="${esc(z.name)}">${esc(z.name)}</option>`).join("");
+      if (prev && cfg.zones.some((z) => z.name === prev)) zoneSel.value = prev;
+      calcZone = zoneSel.value || cfg.zones[0].name;
+    } else {
+      zoneWrap.style.display = "none";
+    }
+  }
+
+  // 自定义试算（输入商品净重 → 自动 +0.1kg 箱重 → 算出毛重/体积重/计费重与运费）
   const calcOut = $("expCalcOut");
   if (calcOut && $("expCalcKg")) {
     const raw = ($("expCalcKg").value || "").trim();
     const net = parseFloat(raw);
     if (raw !== "" && isFinite(net) && net >= 0) {
       const gross = Math.round((net + 0.1) * 1000) / 1000;
-      calcOut.innerHTML = `→ 毛重 <b>${fmtNum(gross)}kg</b>：<b>${fmtMoney(exprFee(cfg, gross))}</b>`;
+      const l = parseFloat($("expCalcL")?.value);
+      const wi = parseFloat($("expCalcW")?.value);
+      const h = parseFloat($("expCalcH")?.value);
+      const vol = (l > 0 && wi > 0 && h > 0) ? l * wi * h : 0;
+      let charge = gross;
+      let volTxt = "";
+      if (vol > 0 && cfg.vol_divisor > 0) {
+        const vw = Math.round((vol / cfg.vol_divisor) * 1000) / 1000;
+        charge = Math.max(gross, vw);
+        volTxt = `，体积重 ${fmtNum(vw)}kg`;
+      }
+      const zoneTxt = cfg.mode === "zone" && calcZone ? ` · 区域「${esc(calcZone)}」` : "";
+      calcOut.innerHTML = `→ 计费重 <b>${fmtNum(charge)}kg</b>（毛重 ${fmtNum(gross)}kg${volTxt}）${zoneTxt}：<b>${fmtMoney(exprFee(cfg, gross, calcZone, vol))}</b>`;
     } else {
       calcOut.textContent = "";
     }
@@ -1076,6 +1333,23 @@ function previewExpress() {
 
   const el = $("expPreview");
   if (!el) return;
+  const head = cfg.name ? `<div class="muted" style="width:100%;font-size:12px;">按「${esc(cfg.name)}」的规则：${esc(expressCarrierSummary(cfg))}</div>` : "";
+  if (cfg.mode === "zone") {
+    const zones = cfg.zones || [];
+    if (!zones.length) {
+      el.innerHTML = head + '<div class="muted" style="font-size:12px;">请先添加目的区域（或点上方「圆通价目表模板」一键填充）</div>';
+      return;
+    }
+    const wSet = new Set([1, 2, 3, 5, 6, 10]);
+    zones.forEach((z) => (z.tiers || []).forEach((t) => { if (t.max_kg <= 20) wSet.add(t.max_kg); }));
+    const weights = [...wSet].filter((v) => v > 0).sort((a, b) => a - b).slice(0, 9);
+    const rows = zones.map((z) => `<tr>
+      <td><b>${esc(z.name)}</b><div class="muted" style="font-size:11px;">${esc((z.provinces || []).join("、"))}</div></td>
+      ${weights.map((w) => `<td class="mono">${fmtMoney(exprFee(cfg, w, z.name))}</td>`).join("")}
+    </tr>`).join("");
+    el.innerHTML = head + `<div style="width:100%;overflow-x:auto;"><table class="expr-zone-preview"><thead><tr><th style="text-align:left;">目的区域</th>${weights.map((w) => `<th>${fmtNum(w)}kg</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`;
+    return;
+  }
   const wSet = new Set([0.5, 1, 1.5, 2, 3, 5, 10]);
   if (cfg.mode === "tiered" && cfg.first_kg > 0) {
     wSet.add(cfg.first_kg);
@@ -1086,7 +1360,6 @@ function previewExpress() {
     wSet.add(Math.round((last + cfg.extra_step_kg) * 1000) / 1000);
   }
   const weights = [...wSet].filter((v) => v > 0).sort((a, b) => a - b).slice(0, 8);
-  const head = cfg.name ? `<div class="muted" style="width:100%;font-size:12px;">按「${esc(cfg.name)}」的规则：${esc(expressCarrierSummary(cfg))}</div>` : "";
   el.innerHTML = head + weights.map((w) =>
     `<div class="expr-item"><span class="expr-w">毛重 ${fmtNum(w)}kg</span><span class="expr-fee">${fmtMoney(exprFee(cfg, w))}</span></div>`
   ).join("");
@@ -1141,6 +1414,21 @@ async function saveExpressRule() {
     const rawStep = parseFloat($("expStepKg")?.value);
     if (!(rawStep > 0)) { toast("续重步长必须大于 0"); return; }
     if (isNaN(cfg.per_extra_kg) || cfg.per_extra_kg < 0) { toast("续重加收费用需 ≥ 0"); return; }
+  } else if (cfg.mode === "zone") {
+    const zones = collectExpressZones(true);
+    if (!zones.length) { toast("区域阶梯模式至少需要配置一个目的区域"); return; }
+    const names = new Set();
+    for (const z of zones) {
+      if (!z.name) { toast("区域名称不能为空"); return; }
+      if (names.has(z.name)) { toast(`区域名称「${z.name}」重复`); return; }
+      names.add(z.name);
+      if (z.tiers.some((t) => !(t.max_kg > 0) || isNaN(t.fee) || t.fee < 0)) {
+        toast(`区域「${z.name}」的重量段请填写完整（重量需 >0、费用需 ≥0）`); return;
+      }
+      if (!(z.over_price >= 0) || isNaN(z.over_price)) { toast(`区域「${z.name}」的超重单价需 ≥ 0`); return; }
+      if (z.over_mode === "step" && !(z.over_step_kg > 0)) { toast(`区域「${z.name}」的续重步长需 > 0`); return; }
+      if (!z.tiers.length && !(z.over_price > 0)) { toast(`区域「${z.name}」没有重量段时必须填写大于 0 的超重单价`); return; }
+    }
   } else if (isNaN(cfg.rate_per_kg) || cfg.rate_per_kg < 0) {
     toast("请填写正确的每 kg 单价（≥0）"); return;
   }

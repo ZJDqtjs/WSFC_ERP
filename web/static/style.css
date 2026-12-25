@@ -1049,7 +1049,23 @@ body.notice-on .sidebar { top: 36px; height: calc(100vh - 36px); }
 .expr-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
 .expr-calc-bar { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .expr-calc-bar input { width: 78px; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm, 6px); background: var(--card); color: var(--text); font-size: 12.5px; }
+.expr-calc-bar select { padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm, 6px); background: var(--card); color: var(--text); font-size: 12.5px; }
 .expr-calc-out { font-size: 12.5px; color: var(--red); }
+.expr-zone-list { display: flex; flex-direction: column; gap: 8px; }
+.expr-zone-card { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); display: flex; flex-direction: column; gap: 6px; }
+.expr-zone-head { display: flex; align-items: center; gap: 8px; }
+.expr-zone-head .exp-z-name { flex: 1; min-width: 0; padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm, 6px); background: var(--bg-soft); color: var(--text); font-size: 13px; font-weight: 600; }
+.expr-zone-prov { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
+.expr-zone-prov .exp-z-prov { padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm, 6px); background: var(--bg-soft); color: var(--text); font-size: 12.5px; }
+.expr-zone-tiers { display: flex; flex-direction: column; gap: 4px; }
+.expr-zone-tiers .exp-z-tiers { display: flex; flex-direction: column; gap: 4px; }
+.expr-zone-over { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px; }
+.expr-zone-over input { width: 82px; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm, 6px); background: var(--bg-soft); color: var(--text); font-size: 12.5px; }
+.expr-zone-over select { padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm, 6px); background: var(--bg-soft); color: var(--text); font-size: 12.5px; max-width: 360px; }
+.expr-zone-preview { width: 100%; border-collapse: collapse; font-size: 12px; }
+.expr-zone-preview th, .expr-zone-preview td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.expr-zone-preview th:first-child, .expr-zone-preview td:first-child { text-align: left; white-space: normal; }
+.expr-zone-preview thead th { color: var(--text-secondary); font-weight: 600; }
 .shop-cat-row { display: flex; gap: 8px; align-items: center; }
 .shop-cat-row input { border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 10px; font-size: 13px; background: var(--card); color: var(--text); }
 

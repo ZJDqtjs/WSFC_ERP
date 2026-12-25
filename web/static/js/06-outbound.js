@@ -4,6 +4,7 @@ let OUT_PREVIEW = null;  // 最近一次服务端出库预览（含先进先出�
 let OUT_FEE_MANUAL = false;  // 固定费用合计是否被手动改过（改过就别让「预览结算」覆盖掉）
 let OUT_EXPRESS_MANUAL = null;  // 快递费手动改过的金额（null=按整单毛重自动算）
 let OUT_EXPRESS_CARRIER = null; // 本单选用的快递公司 id（null=默认快递）；在「关联结算」的快递费行里切换
+let OUT_EXPRESS_ZONE = null;    // 区域阶梯模式的目的区域名（null=该规则第一个区域/普通地区）
 let EXPRESS_CARRIER_LIST = [];  // 快递公司规则缓存（快递费页 + 出库单的快递费行共用）
 let EXPRESS_CARRIER_DEFAULT = ""; // 默认快递公司 id
 
@@ -182,6 +183,7 @@ async function previewOutbound() {
       settle_cats: settleCats(),   // 实收含哪些关联结算（后端据此回 settle_income）
       express_fee: OUT_EXPRESS_MANUAL,   // 手动改过快递费：预览也按这个金额算，和提交保持一致
       express_carrier: outExpressCarrierId(),   // 关联结算里绑定的快递公司（不选=默认快递）
+      express_zone: outExpressZoneId(),         // 区域阶梯模式的目的区域（不选=第一区域/普通地区）
     });
     renderPackPreview(r);
   } catch (e) { toast("预览失败：" + e.message); }
@@ -201,8 +203,13 @@ function expressCarrierPick(sel) {
   const tr = sel.closest("tr");
   OUT_EXPRESS_CARRIER = sel.value || null;
   OUT_EXPRESS_MANUAL = null;   // 换了公司：手填金额作废，改按新公司的规则算
+  OUT_EXPRESS_ZONE = null;     // 换了公司：区域回到新公司的第一个区域
   if (tr) tr.querySelector(".pl-exp-reset")?.remove();
   const cfg = EXPRESS_CARRIER_LIST.find((c) => c.id === OUT_EXPRESS_CARRIER);
+  const hadZone = !!(tr && tr.querySelector(".pl-zone"));
+  // 区域阶梯模式要按新公司重新带出区域下拉并重算，统一走一次服务端预览
+  if (cfg && cfg.mode === "zone") { previewOutbound(); return; }
+  if (hadZone) { previewOutbound(); return; }
   const w = parseFloat(tr?.dataset?.weight || "");
   if (!cfg || !(w > 0) || !tr) { previewOutbound(); return; }
   const fee = exprFee(cfg, w);
@@ -219,6 +226,44 @@ function expressCarrierPick(sel) {
   if (amt) amt.textContent = fmtMoney(fee * qty);
   calcOutboundTotals();
   toast(`本单快递费已改按「${cfg.name}」计：${fmtMoney(fee)}`);
+}
+/** 快递费行里的「目的区域」下拉选项（区域阶梯模式才有） */
+function expressZoneOptions(cfg, cur) {
+  const zones = (cfg && Array.isArray(cfg.zones)) ? cfg.zones : [];
+  if (!zones.length) return "";
+  const sel = cur || zones[0].name;
+  return zones.map((z) => `<option value="${esc(z.name)}"${z.name === sel ? " selected" : ""}>${esc(z.name)}</option>`).join("");
+}
+/** 本单选用的目的区域：显式选的 > 快递费行下拉当前值 > null（由后端用第一个区域） */
+function outExpressZoneId() {
+  if (OUT_EXPRESS_ZONE) return OUT_EXPRESS_ZONE;
+  const sel = document.querySelector("#outPackBody tr[data-express='1'] .pl-zone");
+  return (sel && sel.value) || null;
+}
+/** 关联结算里换目的区域：按新区域立刻重算本单快递费 */
+function expressZonePick(sel) {
+  const tr = sel.closest("tr");
+  OUT_EXPRESS_ZONE = sel.value || null;
+  OUT_EXPRESS_MANUAL = null;
+  if (tr) tr.querySelector(".pl-exp-reset")?.remove();
+  const cid = (tr?.querySelector(".pl-carrier")?.value) || OUT_EXPRESS_CARRIER || EXPRESS_CARRIER_DEFAULT;
+  const cfg = EXPRESS_CARRIER_LIST.find((c) => c.id === cid);
+  const w = parseFloat(tr?.dataset?.weight || "");
+  if (!cfg || !(w > 0) || !tr) { previewOutbound(); return; }
+  const fee = exprFee(cfg, w, OUT_EXPRESS_ZONE);
+  const td = tr.querySelector("td[data-auto-fee]");
+  if (td) td.dataset.autoFee = String(fee);
+  const inp = tr.querySelector(".pl-up");
+  if (inp) {
+    inp.value = fee;
+    inp.title = `按「${cfg.name}」${OUT_EXPRESS_ZONE ? `区域「${OUT_EXPRESS_ZONE}」` : ""}整单毛重 ${w}kg 自动算：¥${fmtNum(fee)}/单；不对可手填本单实际快递费`;
+  }
+  tr.dataset.up = String(fee);
+  const qty = parseFloat(tr.querySelector(".pl-qty")?.value) || 1;
+  const amt = tr.querySelector(".pl-amount");
+  if (amt) amt.textContent = fmtMoney(fee * qty);
+  calcOutboundTotals();
+  toast(`本单快递费已改按「${cfg.name}」${OUT_EXPRESS_ZONE ? `· ${OUT_EXPRESS_ZONE}` : ""}计：${fmtMoney(fee)}`);
 }
 /** 本单选用的快递公司 id：
  *  用户在关联结算里显式改过 → 用它；否则沿用上一次预览算出来的那家；
@@ -252,13 +297,18 @@ function renderPackPreview(r) {
     const carrierPick = isAutoExpress
       ? `<div style="margin-top:4px;"><select class="pl-carrier" style="max-width:140px;" onchange="expressCarrierPick(this)" title="这单按哪家快递公司的规则计费（在「快递费」页维护规则）">${expressCarrierOptions(pl.express_carrier_id)}</select></div>`
       : "";
+    // 区域阶梯模式：按收货省份选目的区域（不选=第一个区域/普通地区）
+    const carrierCfg = EXPRESS_CARRIER_LIST.find((c) => c.id === (pl.express_carrier_id || OUT_EXPRESS_CARRIER || EXPRESS_CARRIER_DEFAULT));
+    const zonePick = (isAutoExpress && carrierCfg && carrierCfg.mode === "zone")
+      ? `<div style="margin-top:4px;"><select class="pl-zone" style="max-width:140px;" onchange="expressZonePick(this)" title="目的区域（按收货省份选择，决定这单快递费）">${expressZoneOptions(carrierCfg, pl.express_zone || OUT_EXPRESS_ZONE)}</select></div>`
+      : "";
     return `<tr data-idx="${i}" data-pid="${pl.product_id}" data-unit="${esc(pl.unit)}" data-up="${pl.unit_price}" data-weight="${pl.express_weight != null ? pl.express_weight : ""}"${isManual ? ' data-manual="1"' : ""}${isExpress ? ' data-express="1"' : ""}${isInlineLabor ? ' data-labor="1"' : ""}${pl.sale_product_id != null ? ` data-spid="${pl.sale_product_id}"` : ""}>
-      <td><b>${esc(pl.product_name)}</b>${isManual ? ' <span class="badge" style="background:var(--primary-light);color:var(--primary);">手动</span>' : ""}${carrierPick}</td>
+      <td><b>${esc(pl.product_name)}</b>${isManual ? ' <span class="badge" style="background:var(--primary-light);color:var(--primary);">手动</span>' : ""}${carrierPick}${zonePick}</td>
       <td><select class="searchable pl-unit" onchange="packLineUnitChanged(this)">${isInlineLabor ? `<option value="单" selected>单</option>` : (m ? unitOptions(m, pl.unit) : `<option>${pl.unit}</option>`)}</select></td>
       <td><input class="pl-qty" type="number" step="any" value="${pl.quantity}" oninput="packLineChanged(this)" style="width:90px;" /></td>
       <td><span class="badge pack">${isExpress ? "快递费" : (isLaborLine ? "人工打包" : "包装消耗")}</span></td>
       ${isExpress
-        ? `<td class="num mono" data-auto-fee="${pl.auto_express_fee != null ? pl.auto_express_fee : pl.unit_price}"><input class="pl-up" type="number" step="any" min="0" value="${OUT_EXPRESS_MANUAL != null ? OUT_EXPRESS_MANUAL : pl.unit_price}" oninput="expressFeeChanged(this)" style="width:100px;" title="按${pl.express_carrier ? `「${esc(pl.express_carrier)}」` : ""}整单毛重${pl.express_weight != null ? ` ${pl.express_weight}kg` : ""}自动算：¥${fmtNum(pl.auto_express_fee != null ? pl.auto_express_fee : pl.unit_price)}/单；不对可手填本单实际快递费" /> /单${OUT_EXPRESS_MANUAL != null ? ` · <a class="pl-exp-reset" href="javascript:;" onclick="outExpressReset()">恢复自动</a>` : ""}</td>`
+        ? `<td class="num mono" data-auto-fee="${pl.auto_express_fee != null ? pl.auto_express_fee : pl.unit_price}"><input class="pl-up" type="number" step="any" min="0" value="${OUT_EXPRESS_MANUAL != null ? OUT_EXPRESS_MANUAL : pl.unit_price}" oninput="expressFeeChanged(this)" style="width:100px;" title="按${pl.express_carrier ? `「${esc(pl.express_carrier)}」` : ""}${pl.express_zone ? `区域「${esc(pl.express_zone)}」` : ""}整单毛重${pl.express_weight != null ? ` ${pl.express_weight}kg` : ""}自动算：¥${fmtNum(pl.auto_express_fee != null ? pl.auto_express_fee : pl.unit_price)}/单；不对可手填本单实际快递费" /> /单${OUT_EXPRESS_MANUAL != null ? ` · <a class="pl-exp-reset" href="javascript:;" onclick="outExpressReset()">恢复自动</a>` : ""}</td>`
         : `<td class="num mono">¥${fmtNum(pl.unit_price)}/${esc(pl.unit)}</td>`}
       <td class="num pl-amount">${fmtMoney(pl.amount)}</td>
       <td><button class="btn sm danger" title="删除该结算项" onclick="removePackRow(this)">✕</button></td></tr>`;
@@ -477,6 +527,7 @@ function clearPreview() {
   OUT_FEE_MANUAL = false;
   OUT_EXPRESS_MANUAL = null;
   OUT_EXPRESS_CARRIER = null;   // 下一单回到默认快递
+  OUT_EXPRESS_ZONE = null;      // 下一单回到默认区域（第一区域/普通地区）
   if ($("outAdjust")) $("outAdjust").value = "";
   if ($("outFeeHint")) $("outFeeHint").textContent = "";
 }
@@ -1045,6 +1096,7 @@ async function submitOutbound() {
         auto_express: autoExpressOn(),
         express_fee: OUT_EXPRESS_MANUAL,
         express_carrier: outExpressCarrierId(),
+        express_zone: outExpressZoneId(),
         pay_status: payStatus, adjust_amount: adjust,
         settle_cats: settleCats(),
       };

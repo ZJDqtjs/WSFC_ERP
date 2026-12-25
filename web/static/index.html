@@ -2045,6 +2045,7 @@
                     <option value="tiered">首重 + 续重</option>
                     <option value="steps">分段阶梯 + 续重</option>
                     <option value="flat">每 kg 单价</option>
+                    <option value="zone">区域阶梯（按目的省份）</option>
                   </select>
                 </div>
                 <div class="field"><label>备注</label><input id="expNote" placeholder="渠道 / 时效说明" /></div>
@@ -2109,6 +2110,40 @@
                 </div>
               </div>
 
+              <!-- 模式 4：区域阶梯（按目的省份分区，每区一套重量分段价目表） -->
+              <div id="expZoneBox" class="expr-subbox" style="display:none;">
+                <div class="expr-subhead">
+                  <span>目的区域阶梯价目表</span>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button class="btn sm ghost" type="button" onclick="expressApplyZonePreset()" title="一键填入李总家圆通真实价目表：6 个区域分段价 + 内蒙 6+6 / 偏远 14+14 + 面单费 4.15 + 计泡 8000">圆通价目表模板</button>
+                    <button class="btn sm secondary" type="button" onclick="expressAddZone()">＋ 添加区域</button>
+                  </div>
+                </div>
+                <div id="expZoneList" class="expr-zone-list"></div>
+                <div class="muted" style="font-size:11.5px;margin-top:6px;">
+                  每个区域先填「重量分段固定价」（如 ≤1kg / ≤2kg / ≤3kg / ≤5kg），超过最高分段后按「超重规则」计费：
+                  按整体重量×单价（如 5.01kg 以上 重量×2 元/KG），或每续 N kg 加收（如内蒙 6+6、偏远 14+14）。未匹配到的省份按第一个区域算。
+                </div>
+              </div>
+
+              <!-- 所有模式共用：面单费与计泡系数 -->
+              <div id="expCommonBox" class="expr-subbox">
+                <div class="expr-subhead">
+                  <span>附加费与计泡</span>
+                  <span class="muted" style="font-size:12px;">面单费每单固定加收；计泡系数 0 表示不计泡</span>
+                </div>
+                <div class="form-grid compact-grid">
+                  <div class="field">
+                    <label>每单附加费 / 面单费（元/单）</label>
+                    <input id="expLabelFee" type="number" step="0.01" min="0" value="0" placeholder="如 4.15；不加收填 0" oninput="previewExpress()" />
+                  </div>
+                  <div class="field">
+                    <label>计泡系数（如 8000；0 = 不计泡）</label>
+                    <input id="expVolDivisor" type="number" step="any" min="0" value="0" placeholder="体积重kg = 长×宽×高cm ÷ 系数" oninput="previewExpress()" />
+                  </div>
+                </div>
+              </div>
+
               <div class="toolbar" style="margin-top:12px;">
                 <button class="btn sm green" onclick="saveExpressRule()"><svg class="ic"><use href="#i-save"/></svg> 保存规则</button>
                 <button class="btn sm secondary" id="expSetDefBtn" onclick="expressSetDefault()">设为默认</button>
@@ -2121,6 +2156,17 @@
                   <span class="muted" style="font-size:12px;">试算净重</span>
                   <input id="expCalcKg" type="number" step="any" min="0" placeholder="如 0.4" oninput="previewExpress()" />
                   <span class="muted" style="font-size:12px;">kg</span>
+                  <span id="expCalcZoneWrap" style="display:none;align-items:center;gap:4px;">
+                    <span class="muted" style="font-size:12px;">目的区域</span>
+                    <select id="expCalcZone" onchange="previewExpress()"></select>
+                  </span>
+                  <span class="muted" style="font-size:12px;">长</span>
+                  <input id="expCalcL" type="number" step="any" min="0" placeholder="cm" style="width:62px;" oninput="previewExpress()" />
+                  <span class="muted" style="font-size:12px;">× 宽</span>
+                  <input id="expCalcW" type="number" step="any" min="0" placeholder="cm" style="width:62px;" oninput="previewExpress()" />
+                  <span class="muted" style="font-size:12px;">× 高</span>
+                  <input id="expCalcH" type="number" step="any" min="0" placeholder="cm" style="width:62px;" oninput="previewExpress()" />
+                  <span class="muted" style="font-size:12px;">cm（可选，计泡用）</span>
                   <span id="expCalcOut" class="expr-calc-out"></span>
                 </div>
               </div>
