@@ -2765,6 +2765,7 @@ def inventory_consumption(
     date_from: str = "",
     date_to: str = "",
     wh: str = "",
+    scope: str = "all",
     db: Session = Depends(get_db_wh),
     user: User = Depends(get_current_user),
 ):
@@ -2776,9 +2777,11 @@ def inventory_consumption(
     - 商品库存：move_type='out' 的负向消耗（出库销售扣减的库存商品 + 入仓发货）；
     与 sales-by-spec 一致，统计区间内全部单据，不区分是否已收款。
     """
+    if scope not in ("all", "normal_outbound"):
+        raise HTTPException(status_code=400, detail="未知统计范围")
     if wh == ALL_WH:
-        return _inventory_consumption_all(date_from, date_to)
-    return _inventory_consumption_of(db, date_from, date_to, resolve_key(wh))
+        return _inventory_consumption_all(date_from, date_to, scope)
+    return _inventory_consumption_of(db, date_from, date_to, resolve_key(wh), scope)
 
 
 _CONSUME_KIND_ORDER = {"包材": 0, "快递费": 1, "商品库存": 2, "人工": 3}
@@ -2804,7 +2807,7 @@ def _consume_kind_order(kind: str) -> int:
     return _CONSUME_KIND_ORDER.get(kind, 99)
 
 
-def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: str) -> dict:
+def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: str, scope: str = "all") -> dict:
     conds = [
         or_(
             and_(StockMovement.move_type == "pack_out", StockMovement.quantity_base < 0),
@@ -2813,6 +2816,27 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
         ),
         StockMovement.ref_type.in_(("outbound", "warehouse_in", "warehouse_in_goods")),
     ]
+    sales_cost = None
+    if scope == "normal_outbound":
+        brush = or_(brush_adjust_sql(Outbound) != 0,
+                    *[func.coalesce(Outbound.remark, "").like(f"%{w}%") for w in BRUSH_WAREHOUSES])
+        normal_order = select(Outbound.id).where(
+            Outbound.id == StockMovement.ref_id,
+            func.coalesce(Outbound.pay_status, PAID) != "unpaid",
+            ~brush,
+            ~func.coalesce(Outbound.remark, "").like("货款回收%"),
+        ).correlate(StockMovement).exists()
+        conds.extend([StockMovement.ref_type == "outbound", normal_order])
+        sale_conds = [OutboundLine.line_type == "sale", func.coalesce(OutboundLine.is_dropship, 0) == 0,
+                      func.coalesce(Outbound.pay_status, PAID) != "unpaid", ~brush,
+                      ~func.coalesce(Outbound.remark, "").like("货款回收%")]
+        if date_from:
+            sale_conds.append(Outbound.date >= date_from)
+        if date_to:
+            sale_conds.append(Outbound.date <= date_to)
+        sales_cost = round(float(db.scalar(select(func.coalesce(func.sum(OutboundLine.cogs), 0))
+            .select_from(OutboundLine).join(Outbound, Outbound.id == OutboundLine.outbound_id)
+            .where(*sale_conds)) or 0), 2)
     if date_from:
         conds.append(StockMovement.date >= date_from)
     if date_to:
@@ -2872,6 +2896,7 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
         "date_from": date_from,
         "date_to": date_to,
         "warehouse": {"key": key, "name": current_warehouse_name(key)},
+        "sales_goods_cost": sales_cost,
         "items": items,
         "totals": {
             "item_count": len(items),
@@ -2881,10 +2906,10 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
     }
 
 
-def _inventory_consumption_all(date_from: str, date_to: str) -> dict:
+def _inventory_consumption_all(date_from: str, date_to: str, scope: str = "all") -> dict:
     """全仓合计的库存消耗排行：各分仓独立账套按「商品名 + 分类 + 单位 + 消耗类型」合并后重算平均成本。"""
     parts, failed = _each_warehouse(
-        lambda db, key, name: _inventory_consumption_of(db, date_from, date_to, key)
+        lambda db, key, name: _inventory_consumption_of(db, date_from, date_to, key, scope)
     )
     acc: dict[tuple, dict] = {}
     for p in parts:
@@ -2922,6 +2947,7 @@ def _inventory_consumption_all(date_from: str, date_to: str) -> dict:
         "is_all": True,
         "warehouse_count": len(parts),
         "failed": failed,
+        "sales_goods_cost": round(sum(p.get("sales_goods_cost") or 0 for p in parts), 2) if scope == "normal_outbound" else None,
         "items": items,
         "totals": {
             "item_count": len(items),

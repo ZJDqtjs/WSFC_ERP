@@ -1139,6 +1139,8 @@ let REP_SPEC_EXPANDED = new Set();
 let REP_SPEC_EXPORT = null;       // 当前视图导出的 { headers, rows }
 let REP_CONS_DATA = null;         // 库存消耗排行数据（/report/inventory-consumption）
 let REP_CONS_KEY = "";            // 消耗排行已加载的 区间+分仓 key
+let REP_CONS_REQUEST = 0;
+let REP_CONS_PENDING = "";
 let REP_CONSUME_KIND = "all";     // 库存消耗细分：all / 包材 / 快递费 / 商品库存 / 人工…
 const CONS_KIND_ORDER = ["包材", "快递费", "商品库存", "人工"];
 
@@ -1146,6 +1148,18 @@ const CONS_KIND_ORDER = ["包材", "快递费", "商品库存", "人工"];
 function consumeSearchText(it) {
   const aliases = it.kind === "商品库存" ? "库存出库 自发" : "";
   return `${it.name || ""} ${it.kind || ""} ${it.category || ""} ${it.unit || ""} ${aliases}`;
+}
+
+function consumeScope() {
+  const words = splitSearchKeywords($("repGoodsKw")?.value || "");
+  const wayWords = ["库存出库", "库存", "自发", "代发"];
+  return words.includes("库存出库") && words.every(w => wayWords.includes(w))
+    ? "normal_outbound" : "all";
+}
+
+function consumeQueryKey() {
+  const { from, to, whQs } = specQueryParts();
+  return `${from}|${to}|${whQs}|${consumeScope()}`;
 }
 
 function repSpecSetView(v) {
@@ -1211,20 +1225,26 @@ function specQueryParts() {
 /** 库存消耗排行：按需加载「关联结算」扣减的库存商品（出库关联结算 + 入仓随货包材） */
 async function loadInventoryConsumption(force) {
   const { from, to, whQs } = specQueryParts();
-  const key = `${from}|${to}|${whQs}`;
+  const scope = consumeScope();
+  const key = consumeQueryKey();
   if (!force && REP_CONS_DATA && REP_CONS_KEY === key) {
     if (REP_SPEC_VIEW === "consume") renderSpecView();
     return;
   }
+  if (!force && REP_CONS_PENDING === key) return;
+  const request = ++REP_CONS_REQUEST;
+  REP_CONS_PENDING = key;
   const t = $("repSpecTable");
   if (t && REP_SPEC_VIEW === "consume" && !REP_CONS_DATA) {
     t.innerHTML = `<tr><td class="empty">正在汇总库存消耗排行…</td></tr>`;
   }
   try {
-    const d = await api(`/api/report/inventory-consumption?date_from=${from || ""}&date_to=${to || ""}${whQs}`);
+    const d = await api(`/api/report/inventory-consumption?date_from=${from || ""}&date_to=${to || ""}${whQs}&scope=${scope}`);
+    if (request !== REP_CONS_REQUEST) return;
     REP_CONS_DATA = d || { items: [], totals: {} };
     REP_CONS_KEY = key;
   } catch (e) {
+    if (request !== REP_CONS_REQUEST) return;
     REP_CONS_DATA = null;
     REP_CONS_KEY = "";
     if (REP_SPEC_VIEW === "consume") {
@@ -1233,6 +1253,8 @@ async function loadInventoryConsumption(force) {
       if (t) t.innerHTML = `<tr><td class="empty">库存消耗排行加载失败：${esc(e.message)}</td></tr>`;
     }
     return;
+  } finally {
+    if (request === REP_CONS_REQUEST) REP_CONS_PENDING = "";
   }
   if (REP_SPEC_VIEW === "consume") renderSpecView();
 }
@@ -1291,6 +1313,10 @@ function renderConsumeView() {
     const amt = arr.reduce((a, it) => a + (Number(it.amount) || 0), 0);
     return `${k} ${fmtMoney(amt)}`;
   }).join(" · ");
+  const salesCost = d.sales_goods_cost;
+  const stockMovementCost = allItems.filter(it => it.kind === "商品库存")
+    .reduce((sum, it) => sum + (Number(it.amount) || 0), 0);
+  const costDifference = Number(salesCost) - stockMovementCost;
 
   if (sb) {
     sb.style.display = "";
@@ -1298,8 +1324,10 @@ function renderConsumeView() {
       `<span>消耗项 <b>${items.length}</b>${(kws.length || REP_CONSUME_KIND !== "all") ? ` / 共 ${allItems.length} 项` : " 项"}</span>` +
       `<span>消耗总金额 <b style="color:var(--red)">${fmtMoney(listAmt)}</b></span>` +
       `<span>扣减流水 <b>${fmtNum(listMoves)}</b> 笔</span>` +
+      (salesCost != null ? `<span>本范围销售商品成本 <b>${fmtMoney(salesCost)}</b> · 商品库存流水 ${fmtMoney(stockMovementCost)} · 差额 ${fmtMoney(costDifference)}</span>` : "") +
+      ((d.failed || []).length ? `<span style="color:var(--red);">部分仓库读取失败，合计不完整</span>` : "") +
       (kindBreak ? `<span class="muted" style="font-size:12px;">按类别：${kindBreak}</span>` : "") +
-      `<span class="muted" style="margin-left:auto;font-size:12px;">含全部出库单：关联结算包材 + 快递费 + 人工 + 商品库存扣减 + 入仓随货包材（不区分是否已收款）· 按类别内扣减数量从高到低</span>`;
+      `<span class="muted" style="margin-left:auto;font-size:12px;">${consumeScope() === "normal_outbound" ? "正常出库消耗，排除入仓、刷单、货款回收及未付款单 · 按库存流水金额统计" : "含全部出库单及入仓消耗（不区分是否已收款）· 按类别内扣减数量从高到低"}</span>`;
   }
   if (!items.length) {
     t.innerHTML = `<tr><td class="empty">${allItems.length ? "没有匹配的库存消耗记录，请调整上方关键词或消耗分类" : "本期没有库存消耗记录"}</td></tr>`;
@@ -1369,7 +1397,15 @@ function renderSpecView() {
   const t = $("repSpecTable");
   const sb = $("repSpecSumBar");
   if (!t) return;
-  if (REP_SPEC_VIEW === "consume") { renderConsumeView(); return; }
+  if (REP_SPEC_VIEW === "consume") {
+    if (REP_CONS_KEY !== consumeQueryKey()) {
+      t.innerHTML = `<tr><td class="empty">正在汇总库存消耗排行…</td></tr>`;
+      if (sb) sb.style.display = "none";
+      REP_SPEC_EXPORT = null;
+      loadInventoryConsumption(false);
+    } else renderConsumeView();
+    return;
+  }
   const d = REP_SPEC_DATA;
   if (!d) {
     if (sb) sb.style.display = "none";
