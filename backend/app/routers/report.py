@@ -2768,10 +2768,12 @@ def inventory_consumption(
     db: Session = Depends(get_db_wh),
     user: User = Depends(get_current_user),
 ):
-    """关联结算库存消耗排行：按库存商品汇总被关联结算扣减的数量、平均成本与总金额。
+    """库存消耗排行（按类别细分）：包材 / 快递费 / 商品库存 / 人工。
 
-    口径：库存流水 move_type='pack_out'（负向实物消耗，来自出库单关联结算 + 入仓随货包材），
-    不含服务类（人工/快递走 work 正向工作量）与正常销售出库（out）。
+    口径：
+    - 包材：move_type='pack_out' 的负向实物消耗（出库关联结算 + 入仓随货包材）；
+    - 快递费 / 人工：move_type='work' 的正向工作量（出库自动结算的快递费、打包人工）；
+    - 商品库存：move_type='out' 的负向消耗（出库销售扣减的库存商品 + 入仓发货）；
     与 sales-by-spec 一致，统计区间内全部单据，不区分是否已收款。
     """
     if wh == ALL_WH:
@@ -2779,11 +2781,37 @@ def inventory_consumption(
     return _inventory_consumption_of(db, date_from, date_to, resolve_key(wh))
 
 
+_CONSUME_KIND_ORDER = {"包材": 0, "快递费": 1, "商品库存": 2, "人工": 3}
+
+
+def _consume_kind_of(move_type: str, category: str) -> str:
+    """把库存流水归类为消耗排行里的细分类型。"""
+    if move_type == "pack_out":
+        return "包材"
+    if move_type == "out":
+        return "商品库存"
+    if move_type == "work":
+        c = (category or "").strip()
+        if c == "快递":
+            return "快递费"
+        if c == "人工":
+            return "人工"
+        return c or "其他"
+    return "其他"
+
+
+def _consume_kind_order(kind: str) -> int:
+    return _CONSUME_KIND_ORDER.get(kind, 99)
+
+
 def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: str) -> dict:
     conds = [
-        StockMovement.move_type == "pack_out",
-        StockMovement.quantity_base < 0,
-        StockMovement.ref_type.in_(("outbound", "warehouse_in")),
+        or_(
+            and_(StockMovement.move_type == "pack_out", StockMovement.quantity_base < 0),
+            and_(StockMovement.move_type == "work", StockMovement.quantity_base > 0),
+            and_(StockMovement.move_type == "out", StockMovement.quantity_base < 0),
+        ),
+        StockMovement.ref_type.in_(("outbound", "warehouse_in", "warehouse_in_goods")),
     ]
     if date_from:
         conds.append(StockMovement.date >= date_from)
@@ -2792,6 +2820,7 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
     agg = db.execute(
         select(
             StockMovement.product_id,
+            StockMovement.move_type,
             Product.name,
             Product.category,
             Product.default_unit,
@@ -2805,13 +2834,14 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
         .join(Product, Product.id == StockMovement.product_id)
         .where(*conds)
         .group_by(
-            StockMovement.product_id, Product.name, Product.category,
+            StockMovement.product_id, StockMovement.move_type,
+            Product.name, Product.category,
             Product.default_unit, Product.base_unit, Product.conversions,
         )
     ).all()
 
     items: list[dict] = []
-    for pid, name, cat, default_unit, base_unit, conversions, cnt, qty_base, amount in agg:
+    for pid, move_type, name, cat, default_unit, base_unit, conversions, cnt, qty_base, amount in agg:
         base = (base_unit or "").strip()
         du = (default_unit or "").strip() or base
         factor = 1.0
@@ -2824,8 +2854,11 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
         amt = float(amount or 0.0)
         if qty <= 0 and abs(amt) < 0.005:
             continue
+        kind = _consume_kind_of(move_type, cat)
         items.append({
             "product_id": int(pid),
+            "kind": kind,
+            "move_type": move_type,
             "name": (name or "").strip() or f"商品#{pid}",
             "category": (cat or "").strip(),
             "unit": du,
@@ -2834,7 +2867,7 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
             "avg_cost": round(amt / qty, 6) if qty > 0 else 0.0,
             "movement_count": int(cnt or 0),
         })
-    items.sort(key=lambda x: (-x["qty"], -x["amount"], x["name"]))
+    items.sort(key=lambda x: (_consume_kind_order(x["kind"]), -x["qty"], -x["amount"], x["name"]))
     return {
         "date_from": date_from,
         "date_to": date_to,
@@ -2849,18 +2882,18 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
 
 
 def _inventory_consumption_all(date_from: str, date_to: str) -> dict:
-    """全仓合计的库存消耗排行：各分仓独立账套按「商品名 + 分类 + 单位」合并后重算平均成本。"""
+    """全仓合计的库存消耗排行：各分仓独立账套按「商品名 + 分类 + 单位 + 消耗类型」合并后重算平均成本。"""
     parts, failed = _each_warehouse(
         lambda db, key, name: _inventory_consumption_of(db, date_from, date_to, key)
     )
     acc: dict[tuple, dict] = {}
     for p in parts:
         for it in p.get("items") or []:
-            k = (it.get("name") or "", it.get("category") or "", it.get("unit") or "")
+            k = (it.get("name") or "", it.get("category") or "", it.get("unit") or "", it.get("kind") or "其他")
             a = acc.get(k)
             if not a:
                 a = acc[k] = {
-                    "name": k[0], "category": k[1], "unit": k[2],
+                    "name": k[0], "category": k[1], "unit": k[2], "kind": k[3],
                     "qty": 0.0, "amount": 0.0, "movement_count": 0,
                 }
             a["qty"] += float(it.get("qty") or 0.0)
@@ -2872,6 +2905,7 @@ def _inventory_consumption_all(date_from: str, date_to: str) -> dict:
         amt = round(a["amount"], 2)
         items.append({
             "product_id": 0,
+            "kind": a["kind"],
             "name": a["name"],
             "category": a["category"],
             "unit": a["unit"],
@@ -2880,7 +2914,7 @@ def _inventory_consumption_all(date_from: str, date_to: str) -> dict:
             "avg_cost": round(amt / qty, 6) if qty > 0 else 0.0,
             "movement_count": a["movement_count"],
         })
-    items.sort(key=lambda x: (-x["qty"], -x["amount"], x["name"]))
+    items.sort(key=lambda x: (_consume_kind_order(x["kind"]), -x["qty"], -x["amount"], x["name"]))
     return {
         "date_from": date_from,
         "date_to": date_to,

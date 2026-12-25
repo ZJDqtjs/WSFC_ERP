@@ -1139,6 +1139,8 @@ let REP_SPEC_EXPANDED = new Set();
 let REP_SPEC_EXPORT = null;       // 当前视图导出的 { headers, rows }
 let REP_CONS_DATA = null;         // 库存消耗排行数据（/report/inventory-consumption）
 let REP_CONS_KEY = "";            // 消耗排行已加载的 区间+分仓 key
+let REP_CONSUME_KIND = "all";     // 库存消耗细分：all / 包材 / 快递费 / 商品库存 / 人工…
+const CONS_KIND_ORDER = ["包材", "快递费", "商品库存", "人工"];
 
 function repSpecSetView(v) {
   REP_SPEC_VIEW = v || "rank";
@@ -1147,10 +1149,17 @@ function repSpecSetView(v) {
     b.classList.toggle("active", b.dataset.view === REP_SPEC_VIEW));
   const typeSeg = $("repSpecTypeSeg");
   if (typeSeg) typeSeg.style.display = REP_SPEC_VIEW === "consume" ? "none" : "";
+  const kindSeg = $("repConsumeKindSeg");
+  if (kindSeg) kindSeg.style.display = REP_SPEC_VIEW === "consume" ? "" : "none";
   const titleEl = $("repSpecTitle");
   if (titleEl) titleEl.textContent = REP_SPEC_VIEW === "consume" ? "库存消耗排行" : "规格出库排行";
   renderSpecView();
   if (REP_SPEC_VIEW === "consume") loadInventoryConsumption(false);
+}
+
+function repConsumeSetKind(k) {
+  REP_CONSUME_KIND = k || "all";
+  renderSpecView();
 }
 
 function repSpecSetType(t) {
@@ -1226,37 +1235,69 @@ async function loadInventoryConsumption(force) {
 function renderConsumeView() {
   const t = $("repSpecTable");
   const sb = $("repSpecSumBar");
+  const kindSeg = $("repConsumeKindSeg");
   if (!t) return;
   const d = REP_CONS_DATA;
   if (!d) {
     if (sb) sb.style.display = "none";
+    if (kindSeg) { kindSeg.style.display = "none"; kindSeg.innerHTML = ""; }
     t.innerHTML = `<tr><td class="empty">正在汇总库存消耗排行…</td></tr>`;
     REP_SPEC_EXPORT = null;
     return;
   }
   const allItems = d.items || [];
-  const tot = d.totals || {};
+  // 细分类型（包材 / 快递费 / 商品库存 / 人工…）+ 数量 → 顶部页签
+  const kindCounts = {};
+  for (const it of allItems) { const k = it.kind || "其他"; kindCounts[k] = (kindCounts[k] || 0) + 1; }
+  const kinds = Object.keys(kindCounts).sort((a, b) => {
+    const ia = CONS_KIND_ORDER.indexOf(a), ib = CONS_KIND_ORDER.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+  });
+  if (REP_CONSUME_KIND !== "all" && !kinds.includes(REP_CONSUME_KIND)) REP_CONSUME_KIND = "all";
+  if (kindSeg) {
+    kindSeg.style.display = "";
+    kindSeg.innerHTML =
+      `<button class="seg-item${REP_CONSUME_KIND === "all" ? " active" : ""}" onclick="repConsumeSetKind('all')">全部</button>` +
+      kinds.map((k) => `<button class="seg-item${REP_CONSUME_KIND === k ? " active" : ""}" onclick="repConsumeSetKind('${esc(k)}')">${esc(k)} <span class="muted" style="font-weight:400;">${kindCounts[k]}</span></button>`).join("");
+  }
+  const kindFiltered = REP_CONSUME_KIND === "all"
+    ? allItems
+    : allItems.filter((it) => (it.kind || "其他") === REP_CONSUME_KIND);
   const kwEl = $("repGoodsKw");
   const kw = ((kwEl && kwEl.value) || "").trim();
   const kws = splitSearchKeywords(kw);
-  const items = kws.length
-    ? allItems.filter((it) => searchHit(
-        `${it.name || ""} ${it.category || ""} ${it.unit || ""}`, kws,
+  const items = (kws.length
+    ? kindFiltered.filter((it) => searchHit(
+        `${it.name || ""} ${it.kind || ""} ${it.category || ""} ${it.unit || ""}`, kws,
         prodCatsOf(0, it.name, it.category)))
-    : allItems;
+    : kindFiltered
+  ).slice().sort((a, b) => {
+    if (REP_CONSUME_KIND === "all") {
+      const ia = CONS_KIND_ORDER.indexOf(a.kind), ib = CONS_KIND_ORDER.indexOf(b.kind);
+      const d = (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+      if (d) return d;
+    }
+    return (Number(b.qty) || 0) - (Number(a.qty) || 0) || (Number(b.amount) || 0) - (Number(a.amount) || 0);
+  });
   const listAmt = items.reduce((a, it) => a + (Number(it.amount) || 0), 0);
   const listMoves = items.reduce((a, it) => a + (Number(it.movement_count) || 0), 0);
+  const kindBreak = kinds.map((k) => {
+    const arr = allItems.filter((it) => (it.kind || "其他") === k);
+    const amt = arr.reduce((a, it) => a + (Number(it.amount) || 0), 0);
+    return `${k} ${fmtMoney(amt)}`;
+  }).join(" · ");
 
   if (sb) {
     sb.style.display = "";
     sb.innerHTML =
-      `<span>库存商品 <b>${items.length}</b>${kws.length ? ` / 共 ${allItems.length} 种` : " 种"}</span>` +
+      `<span>消耗项 <b>${items.length}</b>${(kws.length || REP_CONSUME_KIND !== "all") ? ` / 共 ${allItems.length} 项` : " 项"}</span>` +
       `<span>消耗总金额 <b style="color:var(--red)">${fmtMoney(listAmt)}</b></span>` +
       `<span>扣减流水 <b>${fmtNum(listMoves)}</b> 笔</span>` +
-      `<span class="muted" style="margin-left:auto;font-size:12px;">含全部出库单关联结算 + 入仓随货包材扣减（不区分是否已收款）· 按扣减数量从高到低</span>`;
+      (kindBreak ? `<span class="muted" style="font-size:12px;">按类别：${kindBreak}</span>` : "") +
+      `<span class="muted" style="margin-left:auto;font-size:12px;">含全部出库单：关联结算包材 + 快递费 + 人工 + 商品库存扣减 + 入仓随货包材（不区分是否已收款）· 按类别内扣减数量从高到低</span>`;
   }
   if (!items.length) {
-    t.innerHTML = `<tr><td class="empty">没有匹配的库存消耗记录（区间内没有关联结算扣减库存）</td></tr>`;
+    t.innerHTML = `<tr><td class="empty">没有匹配的库存消耗记录（区间内没有消耗扣减）</td></tr>`;
     REP_SPEC_EXPORT = null;
     return;
   }
@@ -1271,11 +1312,15 @@ function renderConsumeView() {
     const avg = Number(it.avg_cost) || 0;
     const unit = it.unit || "";
     const pct = (amt / baseAmt) * 100;
-    exportRows.push([rank, it.name || "", it.category || "", qty, unit, avg, amt]);
+    const kind = it.kind || "其他";
+    const rawCat = (it.category || "").trim();
+    const showRaw = rawCat && rawCat !== kind && !kind.includes(rawCat);
+    const kindHtml = esc(kind) + (showRaw ? `<div class="muted" style="font-size:11px;">${esc(rawCat)}</div>` : "");
+    exportRows.push([rank, it.name || "", kind, showRaw ? rawCat : "", qty, unit, avg, amt]);
     return `<tr>
       <td><span class="rank-num${rankCls}">${rank}</span></td>
       <td><b>${esc(it.name || "")}</b></td>
-      <td>${esc(it.category || "")}</td>
+      <td>${kindHtml}</td>
       <td class="num mono"><b>${fmtNum(qty)}</b> ${esc(unit)}</td>
       <td class="num mono">${avg ? `${fmtMoney(avg)}/${esc(unit)}` : "—"}</td>
       <td class="num mono"><b>${fmtMoney(amt)}</b></td>
@@ -1284,24 +1329,24 @@ function renderConsumeView() {
   }).join("");
   t.innerHTML = `<thead><tr>
     <th style="width:48px;">#</th>
-    <th>库存商品</th>
+    <th>库存商品 / 费用项</th>
     <th>分类</th>
-    <th class="num">扣减数量</th>
+    <th class="num">消耗量</th>
     <th class="num">平均成本</th>
     <th class="num">总金额</th>
     <th style="width:130px;">金额占比</th>
   </tr></thead><tbody>${bodyHtml}</tbody>
   <tfoot><tr>
     <td></td>
-    <td><b>合计</b> <span class="muted">${items.length} 种库存商品</span></td>
+    <td><b>合计</b> <span class="muted">${items.length} 项</span></td>
     <td></td>
     <td></td>
-    <td class="muted" style="font-size:12px;">平均成本 = 总金额 ÷ 扣减数量</td>
+    <td class="muted" style="font-size:12px;">平均成本 = 总金额 ÷ 消耗量</td>
     <td class="num mono"><b>${fmtMoney(totalAmt)}</b></td>
     <td></td>
   </tr></tfoot>`;
   REP_SPEC_EXPORT = {
-    headers: ["排名", "库存商品", "分类", "扣减数量", "单位", "平均成本", "总金额"],
+    headers: ["排名", "库存商品/费用项", "分类", "原始分类", "扣减数量", "单位", "平均成本", "总金额"],
     rows: exportRows,
   };
 }
