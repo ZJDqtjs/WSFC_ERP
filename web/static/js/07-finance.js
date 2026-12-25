@@ -1142,6 +1142,12 @@ let REP_CONS_KEY = "";            // 消耗排行已加载的 区间+分仓 key
 let REP_CONSUME_KIND = "all";     // 库存消耗细分：all / 包材 / 快递费 / 商品库存 / 人工…
 const CONS_KIND_ORDER = ["包材", "快递费", "商品库存", "人工"];
 
+// 消耗类型在报表中与出库方式使用不同名称，搜索时兼容库存出库的叫法。
+function consumeSearchText(it) {
+  const aliases = it.kind === "商品库存" ? "库存出库 自发" : "";
+  return `${it.name || ""} ${it.kind || ""} ${it.category || ""} ${it.unit || ""} ${aliases}`;
+}
+
 function repSpecSetView(v) {
   REP_SPEC_VIEW = v || "rank";
   REP_SPEC_EXPANDED.clear();
@@ -1268,8 +1274,7 @@ function renderConsumeView() {
   const kws = splitSearchKeywords(kw);
   const items = (kws.length
     ? kindFiltered.filter((it) => searchHit(
-        `${it.name || ""} ${it.kind || ""} ${it.category || ""} ${it.unit || ""}`, kws,
-        prodCatsOf(0, it.name, it.category)))
+        consumeSearchText(it), kws, prodCatsOf(it)))
     : kindFiltered
   ).slice().sort((a, b) => {
     if (REP_CONSUME_KIND === "all") {
@@ -1297,7 +1302,7 @@ function renderConsumeView() {
       `<span class="muted" style="margin-left:auto;font-size:12px;">含全部出库单：关联结算包材 + 快递费 + 人工 + 商品库存扣减 + 入仓随货包材（不区分是否已收款）· 按类别内扣减数量从高到低</span>`;
   }
   if (!items.length) {
-    t.innerHTML = `<tr><td class="empty">没有匹配的库存消耗记录（区间内没有消耗扣减）</td></tr>`;
+    t.innerHTML = `<tr><td class="empty">${allItems.length ? "没有匹配的库存消耗记录，请调整上方关键词或消耗分类" : "本期没有库存消耗记录"}</td></tr>`;
     REP_SPEC_EXPORT = null;
     return;
   }
