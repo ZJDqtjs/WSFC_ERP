@@ -1708,7 +1708,15 @@ async function loadFinancialBasis() {
     const delivery = rows.flatMap(w => (w.delivery || []).map(r => ({ ...r, warehouse: w.warehouse.name })));
     const delivered = delivery.filter(r => r.payment === "included");
     const money = (list, field) => fmtMoney(sum(list, field));
-    const saleRows = sales.map(r => `<tr><td>${esc(r.warehouse)}</td><td>${labels[r.business] || esc(r.business)}</td><td>${r.payment === "included" ? "纳入现行报表" : "未付款状态"}</td><td class="num">${fmtMoney(r.sales_net)}</td><td class="num">${fmtMoney(r.sales_gross)}</td><td class="num">${fmtMoney(r.goods_cost)}</td></tr>`).join("");
+    const saleCells = r => `<td class="num">${fmtMoney(r.sales_net)}</td><td class="num">${fmtMoney(r.sales_gross)}</td><td class="num">${fmtMoney(r.goods_cost)}</td>`;
+    const saleRows = Object.entries(labels).map(([business, label]) => {
+      const group = sales.filter(r => r.business === business);
+      const counted = group.filter(r => r.payment === "included");
+      const detail = r => `<tr><td>${esc(r.warehouse)}</td><td>${label}</td><td>${r.payment === "included" ? "纳入现行报表" : "未付款状态"}</td>${saleCells(r)}</tr>`;
+      const subtotal = { sales_net: sum(counted, "sales_net"), sales_gross: sum(counted, "sales_gross"), goods_cost: sum(counted, "goods_cost") };
+      return counted.map(detail).join("") + (counted.length ? `<tr class="basis-subtotal"><td>合计</td><td>${label}</td><td>纳入现行报表</td>${saleCells(subtotal)}</tr>` : "")
+        + group.filter(r => r.payment !== "included").map(detail).join("");
+    }).join("");
     const deliveryRows = delivery.map(r => `<tr><td>${esc(r.warehouse)}</td><td>${r.payment === "included" ? "纳入现行报表" : "未付款状态"}</td><td>${r.linked ? "已关联库存" : "未关联库存"}</td><td class="num">${fmtMoney(r.delivery_net)}</td><td class="num">${fmtMoney(r.goods_cost)}</td><td class="num">${fmtMoney(r.freight)}</td><td class="num">${fmtMoney(r.pack)}</td><td class="num">${fmtMoney(r.fixed)}</td></tr>`).join("");
     const ledger = rows.flatMap(w => (w.inventory || []).map(r => ({ ...r, warehouse: w.warehouse.name })));
     const sources = { stock: "正常出库", delivery: "入仓商品扣减", recovery: "货款回收", brush: "刷单", other: "其他或未纳入报表的出库" };
@@ -1717,26 +1725,31 @@ async function loadFinancialBasis() {
     el.innerHTML = `
       ${(data.failed || []).length ? '<p style="color:var(--red)">部分分仓读取失败，以下金额不完整。</p>' : ""}
       <div class="stat-grid">
-        <div class="stat blue"><div class="label">正常库存出库 · 商品结转成本</div><div class="value">${money(stock, "goods_cost")}</div><div class="sub">销售行成本，排除代发、刷单、回收、入仓；可能含采购批次运卸费</div></div>
+        <div class="stat blue"><div class="label">正常库存出库 · 商品结转成本</div><div class="value">${money(stock, "goods_cost")}</div><div class="sub">当前范围合计见下表。可能含采购批次运卸费</div><button class="btn sm ghost" onclick="showPurchaseComponents()">查看采购货款拆分</button></div>
         <div class="stat blue"><div class="label">正常代发 · 商品成本</div><div class="value">${money(drop, "goods_cost")}</div><div class="sub">代发销售行成本</div></div>
         <div class="stat amber"><div class="label">正常出库 · 销售货款</div><div class="value">${money([...stock, ...drop], "sales_net")}</div><div class="sub">扣点后销售行金额</div></div>
         <div class="stat amber"><div class="label">入仓送货 · 商品成本</div><div class="value">${money(delivered, "goods_cost")}</div><div class="sub">按送货日期，含未关联库存的送货成本</div></div>
       </div>
       <h3>出库销售明细口径</h3><p class="muted">按出库日期。销售货款为扣点后商品行金额，扣点前金额另列。商品成本不含单独结算的包材、人工和快递。现行报表排除未付款状态，部分付款仍纳入。</p>
-      <div class="table-wrap"><table><thead><tr><th>分仓</th><th>业务</th><th>状态</th><th>扣点后货款</th><th>扣点前货款</th><th>商品成本</th></tr></thead><tbody>${saleRows || '<tr><td colspan="6" class="empty">本期无出库销售行</td></tr>'}</tbody></table></div>
+      <div class="table-wrap"><table class="basis-table"><thead><tr><th>分仓</th><th>业务</th><th>状态</th><th class="num">扣点后货款</th><th class="num">扣点前货款</th><th class="num">商品成本</th></tr></thead><tbody>${saleRows || '<tr><td colspan="6" class="empty">本期无出库销售行</td></tr>'}</tbody></table></div>
       <h3>入仓送货</h3><p class="muted">按送货日期。送货金额按入仓记录计算。京东实际成交见广告利润的成交口径。 <button class="btn sm ghost" onclick="goPage('adprofit')">查看广告利润</button></p>
-      <div class="table-wrap"><table><thead><tr><th>分仓</th><th>状态</th><th>库存关联</th><th>送货金额</th><th>商品成本</th><th>运费</th><th>包材</th><th>固定费用</th></tr></thead><tbody>${deliveryRows || '<tr><td colspan="8" class="empty">本期无入仓送货</td></tr>'}</tbody></table></div>
+      <div class="table-wrap"><table class="basis-table"><thead><tr><th>分仓</th><th>状态</th><th>库存关联</th><th class="num">送货金额</th><th class="num">商品成本</th><th class="num">运费</th><th class="num">包材</th><th class="num">固定费用</th></tr></thead><tbody>${deliveryRows || '<tr><td colspan="8" class="empty">本期无入仓送货</td></tr>'}</tbody></table></div>
       <h3>商品库存扣减流水</h3><p class="muted">按流水日期统计，仅包含负数量的商品出库流水。入仓单成本可能没有对应库存流水。</p>
       <p>正常出库销售行成本 <b>${money(stock, "goods_cost")}</b> · 正常出库流水 <b>${fmtMoney(stockLedger)}</b> · 差额 <b>${fmtMoney(sum(stock, "goods_cost") - stockLedger)}</b>
         <button class="btn sm ghost" onclick="loadBasisDifferences('stock')">查看出库差异单</button></p>
       <button class="btn sm ghost" onclick="loadBasisDifferences('delivery')">查看关联入仓差异单</button>
       <div id="repBasisDifferences"></div>
-      <div class="table-wrap"><table><thead><tr><th>分仓</th><th>流水来源</th><th>流水数</th><th>流水金额</th></tr></thead><tbody>${ledgerRows || '<tr><td colspan="4" class="empty">本期无商品扣减流水</td></tr>'}</tbody></table></div>
+      <div class="table-wrap"><table class="basis-table"><thead><tr><th>分仓</th><th>流水来源</th><th class="num">流水数</th><th class="num">流水金额</th></tr></thead><tbody>${ledgerRows || '<tr><td colspan="4" class="empty">本期无商品扣减流水</td></tr>'}</tbody></table></div>
       <p class="muted">销售行成本按分取整，库存流水可保留更多小数。入仓单保存送货成本快照，库存流水按库存成本计算。日期、关联情况也可能造成差额。完整包材、人工和快递排行见“商品 → 库存消耗排行”。</p>`;
-    el.insertAdjacentHTML("beforeend", '<h3>采购货款拆分</h3><p class="muted">按可追溯的 FIFO 批次拆出采购货款与计入成本的运卸手续费。锁价、转仓来源不明、未回补负库存等无法核实的部分保留为未拆分。</p><button class="btn sm ghost" onclick="loadPurchaseComponents()">计算正常库存出库货款构成</button><div id="repPurchaseComponents"></div>');
+    el.insertAdjacentHTML("beforeend", '<section id="repPurchaseSection"><h3>采购货款拆分</h3><p class="muted">按可追溯的 FIFO 批次拆出采购货款与计入成本的运卸手续费。锁价、转仓来源不明、未回补负库存等无法核实的部分保留为未拆分。</p><button class="btn sm ghost" onclick="loadPurchaseComponents()">计算正常库存出库货款构成</button><div id="repPurchaseComponents"></div></section>');
   } catch (e) {
     if (request === REP_BASIS_REQUEST) el.innerHTML = `<p class="empty">口径加载失败：${esc(e.message)}</p>`;
   }
+}
+
+function showPurchaseComponents() {
+  $("repPurchaseSection")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  loadPurchaseComponents();
 }
 
 async function loadPurchaseComponents() {
@@ -1751,9 +1764,12 @@ async function loadPurchaseComponents() {
     const reasonLabel = k => k.startsWith("other_inbound:")
       ? ({ "manual:adjust": "盘点或手工调整入库", "transfer:adjust": "转仓入库", "outbound:in": "销售退货入库" })[k.slice(14)] || `其他入库 ${k.slice(14)}`
       : (reasons[k] || k);
-    const rows = (d.warehouses || []).map(r => `<tr><td>${esc(r.warehouse)}</td><td>${fmtMoney(r.sales_cost)}</td><td>${fmtMoney(r.purchase_goods)}</td><td>${fmtMoney(r.capitalized_fees)}</td><td>${fmtMoney(r.unallocated)}</td><td>${fmtMoney(r.document_adjustment)}</td></tr>
+    const parts = d.warehouses || [];
+    const partCells = r => ["sales_cost", "purchase_goods", "capitalized_fees", "unallocated", "document_adjustment"].map(k => `<td class="num">${fmtMoney(r[k])}</td>`).join("");
+    const total = Object.fromEntries(["sales_cost", "purchase_goods", "capitalized_fees", "unallocated", "document_adjustment"].map(k => [k, parts.reduce((s, r) => s + (Number(r[k]) || 0), 0)]));
+    const rows = parts.map(r => `<tr><td>${esc(r.warehouse)}</td>${partCells(r)}</tr>
       <tr><td colspan="6"><details><summary>查看${esc(r.warehouse)}未拆分原因</summary>${Object.entries(r.unallocated_reasons || {}).map(([k,v]) => `<div>${esc(reasonLabel(k))} · ${fmtNum(v.count)} 笔 · ${fmtMoney(v.amount)}${(v.samples || []).length ? `<details><summary>查看流水示例</summary>${v.samples.map(s => `<div>${esc(s.product_name || s.product_id || "未知商品")} · ${esc(s.date || "")} · 流水 #${esc(s.movement_id)}</div>`).join("")}</details>` : ""}</div>`).join("") || "无未拆分记录"}</details></td></tr>`).join("");
-    el.innerHTML = `${(d.failed || []).length ? '<p>部分分仓计算失败，金额不完整。</p>' : ''}<div class="table-wrap"><table><thead><tr><th>分仓</th><th>销售行成本</th><th>可追溯采购货款</th><th>批次运卸手续费</th><th>未拆分流水</th><th>单据与流水差额</th></tr></thead><tbody>${rows}</tbody></table></div><p class="muted">采购货款 + 批次费用 + 未拆分流水 + 单据差额 ≈ 销售行成本。未拆分金额包含无法验证的批次，差额也可能含退货及取分。</p>`;
+    el.innerHTML = `${(d.failed || []).length ? '<p>部分分仓计算失败，金额不完整。</p>' : ''}<div class="table-wrap"><table class="basis-table"><thead><tr><th>分仓</th><th class="num">销售行成本</th><th class="num">可追溯采购货款</th><th class="num">批次运卸手续费</th><th class="num">未拆分流水</th><th class="num">单据与流水差额</th></tr></thead><tbody>${rows}${parts.length ? `<tr class="basis-subtotal"><td>合计</td>${partCells(total)}</tr>` : ""}</tbody></table></div><p class="muted">采购货款 + 批次费用 + 未拆分流水 + 单据差额 ≈ 销售行成本。未拆分金额包含无法验证的批次，差额也可能含退货及取分。</p>`;
   } catch (e) {
     el.innerHTML = `<p class="empty">批次拆分失败：${esc(e.message)}</p>`;
   }
