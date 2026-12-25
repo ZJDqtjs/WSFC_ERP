@@ -33,9 +33,10 @@
         </div>
         <div class="row mt8" style="gap:8px;">
           <van-field
+            v-if="tab === 'goods'"
             v-model="gkw"
             clearable
-            placeholder="筛选商品 / 规格 / 入仓 / 代发…"
+            placeholder="筛选商品 / 规格…"
             class="m-input grow"
           />
           <button v-if="scope === 'one'" type="button" class="chip-btn active" @click="whShow = true">
@@ -52,7 +53,7 @@
       </div>
 
       <!-- 商品筛选生效时的提示条：给出该商品的销量 / 销售额 / 成本 / 毛利（两种视角通用） -->
-      <div v-if="gkwQ" class="gfilter">
+      <div v-if="gkwQ && tab === 'goods'" class="gfilter">
         <div class="row">
           <van-icon name="filter-o" />
           <span class="grow">已筛选商品「<b>{{ gkwTrim }}</b>」· 匹配 <b>{{ gTotal.n }}</b> 个</span>
@@ -74,13 +75,76 @@
 
       <!-- 分区 tab：全仓总览 / 单仓总览 两种视角都用（数据源由请求的 wh 决定） -->
       <div class="seg">
-        <div class="seg-item" :class="{ active: tab === 'summary' }" @click="selectTab('summary')">利润表</div>
+        <div class="seg-item" :class="{ active: tab === 'basis' }" @click="selectTab('basis')">口径总览</div>
+        <div class="seg-item" :class="{ active: tab === 'summary' }" @click="selectTab('summary')">经营汇总 · 含送货</div>
         <div class="seg-item" :class="{ active: tab === 'cash' }" @click="selectTab('cash')">现金流</div>
         <div class="seg-item" :class="{ active: tab === 'balance' }" @click="selectTab('balance')">余额</div>
         <div class="seg-item" :class="{ active: tab === 'expense' }" @click="selectTab('expense')">支出</div>
         <div class="seg-item" :class="{ active: tab === 'goods' }" @click="selectTab('goods')">商品</div>
         <div class="seg-item" :class="{ active: tab === 'flow' }" @click="selectTab('flow')">流水</div>
       </div>
+
+      <template v-if="tab === 'basis'">
+        <div class="card">
+          <div class="card-title">业务口径核对</div>
+          <div v-if="basisLoading" class="muted">正在核对金额…</div>
+          <div v-else-if="basisError" class="empty">{{ basisError }}</div>
+          <template v-else-if="basis">
+            <div v-if="basis.failed?.length" class="muted">部分分仓读取失败，金额不完整。</div>
+            <div class="stat-grid">
+              <div class="stat accent"><div class="label">正常库存出库 · 商品结转成本</div><div class="value">{{ fmtMoney(basisSum('stock', 'goods_cost')) }}</div></div>
+              <div class="stat"><div class="label">正常代发 · 商品成本</div><div class="value">{{ fmtMoney(basisSum('dropship', 'goods_cost')) }}</div></div>
+              <div class="stat"><div class="label">正常出库 · 扣点后货款</div><div class="value">{{ fmtMoney(basisSum('stock', 'sales_net') + basisSum('dropship', 'sales_net')) }}</div></div>
+            </div>
+            <p class="muted">按出库日期统计，排除未回款、刷单、货款回收和入仓。商品结转成本可能含采购批次运卸费。</p>
+            <div v-for="w in basis.warehouses" :key="w.warehouse.key" class="list-item">
+              <div class="bold">{{ w.warehouse.name }}</div>
+              <div v-for="r in w.sales" :key="r.business + r.payment" class="item-meta">
+                {{ basisLabels[r.business] }} · {{ r.payment === 'included' ? '纳入' : '未回款' }} · 货款 {{ fmtMoney(r.sales_net) }} · 商品成本 {{ fmtMoney(r.goods_cost) }}
+              </div>
+            </div>
+          </template>
+        </div>
+        <div v-if="basis && !basisLoading && !basisError" class="card">
+          <div class="card-title">入仓送货 · 按送货日期</div>
+          <div v-for="w in basis.warehouses" :key="w.warehouse.key">
+            <div v-for="r in w.delivery" :key="String(r.linked) + r.payment" class="list-item">
+              <div>{{ w.warehouse.name }} · {{ r.linked ? '已关联库存' : '未关联库存' }} · {{ r.payment === 'included' ? '纳入' : '未付款' }}</div>
+              <div class="item-meta">送货 {{ fmtMoney(r.delivery_net) }} · 商品成本 {{ fmtMoney(r.goods_cost) }} · 运费 {{ fmtMoney(r.freight) }} · 包材 {{ fmtMoney(r.pack) }} · 固定费用 {{ fmtMoney(r.fixed) }}</div>
+            </div>
+          </div>
+          <p class="muted">京东实际成交见广告利润的成交口径。未关联库存的送货没有商品扣减流水。</p>
+          <div class="card-title">商品库存扣减 · 按流水日期</div>
+          <div v-for="w in basis.warehouses" :key="w.warehouse.key">
+            <div v-for="r in w.inventory" :key="r.source" class="item-meta">{{ w.warehouse.name }} · {{ basisSources[r.source] }} · {{ fmtMoney(r.amount) }}</div>
+          </div>
+          <div class="chip-row mt8">
+            <van-button size="mini" plain @click="loadBasisDiff('stock')">出库差异单</van-button>
+            <van-button size="mini" plain @click="loadBasisDiff('delivery')">关联入仓差异单</van-button>
+          </div>
+          <p v-if="diffMessage" class="muted">{{ diffMessage }}</p>
+          <div v-for="r in basisDiff" :key="r.warehouse + r.code" class="list-item">
+            <div>{{ r.warehouse }} · {{ r.code }} · {{ r.date }}</div>
+            <div class="item-meta">单据 {{ fmtMoney(r.document_cost) }} · 流水 {{ r.movement_cost == null ? '无关联' : fmtMoney(r.movement_cost) }} · 差额 {{ r.difference }}</div>
+          </div>
+          <div class="card-title mt8">采购货款拆分</div>
+          <p class="muted">正常库存出库按 FIFO 批次追溯。无法核实的金额保留为未拆分。</p>
+          <van-button size="small" plain :loading="purchaseLoading" @click="loadPurchaseParts">计算批次构成</van-button>
+          <p v-if="purchaseError" class="muted">{{ purchaseError }}</p>
+          <div v-for="r in purchaseParts" :key="r.warehouse" class="list-item">
+            <div>{{ r.warehouse }} · 销售行成本 {{ fmtMoney(r.sales_cost) }}</div>
+            <div class="item-meta">采购货款 {{ fmtMoney(r.purchase_goods) }} · 批次费用 {{ fmtMoney(r.capitalized_fees) }} · 未拆分 {{ fmtMoney(r.unallocated) }} · 单据差额 {{ fmtMoney(r.document_adjustment) }}</div>
+            <details><summary>未拆分原因</summary>
+              <div v-for="(v, k) in r.unallocated_reasons" :key="k" class="item-meta">
+                {{ purchaseReason(k) }} · {{ v.count }} 笔 · {{ fmtMoney(v.amount) }}
+                <details v-if="v.samples?.length"><summary>流水示例</summary>
+                  <div v-for="s in v.samples" :key="s.movement_id">{{ s.product_name || s.product_id || '未知商品' }} · {{ s.date }} · 流水 #{{ s.movement_id }}</div>
+                </details>
+              </div>
+            </details>
+          </div>
+        </div>
+      </template>
 
       <!-- 汇总 -->
       <template v-if="tab === 'summary'">
@@ -449,8 +513,12 @@
 
       <div v-else class="card">
         <div class="card-title">
-          <span class="grow">商品销售明细</span>
+          <span class="grow">商品业务明细</span>
           <span class="muted">成本为总成本 · 入仓品按入仓成本</span>
+        </div>
+        <div class="chip-row mt8">
+          <button v-for="b in businessOptions" :key="b.value" type="button" class="chip-btn"
+            :class="{ active: goodsBusiness === b.value }" @click="goodsBusiness = b.value">{{ b.label }}</button>
         </div>
         <div v-if="gkwQ" class="row" style="margin-bottom:6px;">
           <span class="grow muted" style="font-size:12px;">
@@ -664,18 +732,25 @@ let inited = false
 const gkw = ref('')
 const gkwTrim = computed(() => gkw.value.trim())
 const gkwQ = computed(() => gkwTrim.value.toLowerCase())
-function clearGkw() { gkw.value = '' }
+function clearGkw() { gkw.value = ''; goodsBusiness.value = 'all' }
 
 const byProductAll = computed(() => rep.value.by_product || [])
 /** 出库方式：入仓（入仓品卖到京东）/ 刷单 / 货款回收 / 代发（别人发货）/ 库存出库 */
 const isWarehouseIn = (p) => !!p.is_warehouse_in
 const wayOf = (p) => (isWarehouseIn(p) ? '入仓' : (p.is_brush ? '刷单' : (p.is_recovery ? '货款回收' : (p.is_dropship ? '代发' : '库存出库'))))
+const goodsBusiness = ref('all')
+const businessOptions = [
+  { value: 'all', label: '全部业务' }, { value: 'stock', label: '库存出库' },
+  { value: 'dropship', label: '代发' }, { value: 'delivery', label: '入仓送货' },
+  { value: 'brush', label: '刷单' }, { value: 'recovery', label: '货款回收' },
+]
 
 /** 商品名称 / 规格 / 出库方式任一包含关键词即命中（输入「入仓」即筛出入仓品） */
 const byProduct = computed(() => {
   const s = gkwQ.value
-  if (!s) return byProductAll.value
-  return byProductAll.value.filter((p) => `${p.name || ''} ${p.spec || ''} ${wayOf(p)}`.toLowerCase().includes(s))
+  const labels = { stock: '库存出库', dropship: '代发', delivery: '入仓', brush: '刷单', recovery: '货款回收' }
+  return byProductAll.value.filter(p => (goodsBusiness.value === 'all' || wayOf(p) === labels[goodsBusiness.value])
+    && (!s || `${p.name || ''} ${p.spec || ''}`.toLowerCase().includes(s)))
 })
 /** 筛选结果的合计：销量 / 销售额 / 总成本 / 毛利 / 毛利率 */
 const gTotal = computed(() => {
@@ -696,7 +771,7 @@ const totalCogsOf = (p) => num(p.total_cogs != null ? p.total_cogs : p.cogs)
 /* 收入口径：货款 + 客户代收的关联结算（包材/人工/快递费）——与 web 报表同口径 */
 const revenueOf = (p) => num(p.amount) + num(p.settle_income)
 const grossProfitOf = (p) => revenueOf(p) - totalCogsOf(p)
-/* 商品成本（纯货款，不含快递/人工/包材） */
+/* 商品结转成本不含单独结算的快递/人工/包材，可能含采购批次运卸费。 */
 const goodsCogsOf = (p) => num(p.goods_cogs != null ? p.goods_cogs : p.cogs)
 /* 货款占比 = 商品成本 ÷ 收入（含代收） */
 function goodsRateText(p) {
@@ -797,7 +872,78 @@ function pickWh(a) { whKey.value = a.key; whShow.value = false; load() }
 function viewWarehouse(key) { whKey.value = key; scope.value = 'one'; load() }
 
 /* ---------- 报表分区 tab（利润表 / 现金流 / 余额 / 支出 / 商品 / 流水）与支出子页签 ---------- */
-const tab = ref('summary')
+const tab = ref('basis')
+const basis = ref(null)
+const basisLoading = ref(false)
+const basisError = ref('')
+const basisLabels = { stock: '库存出库', dropship: '代发', brush: '刷单', recovery: '货款回收' }
+const basisSources = { stock: '正常出库', delivery: '入仓商品扣减', recovery: '货款回收', brush: '刷单', other: '其他或未纳入报表的出库' }
+let basisRequest = 0
+const basisDiff = ref([])
+const purchaseParts = ref([])
+const purchaseReasons = { locked: '锁价或指定批次', revaluation: '成本重估', other_inbound: '非采购入库来源', inbound_mismatch: '采购单与入库流水金额不符', missing_inbound: '缺少可用采购单', negative_stock: '负库存出库', movement_mismatch: '重放金额与流水不符', other: '其他差额' }
+function purchaseReason(k) {
+  if (k.startsWith('other_inbound:')) return ({ 'manual:adjust': '盘点或手工调整入库', 'transfer:adjust': '转仓入库', 'outbound:in': '销售退货入库' })[k.slice(14)] || `其他入库 ${k.slice(14)}`
+  return purchaseReasons[k] || k
+}
+const purchaseLoading = ref(false)
+const purchaseError = ref('')
+let purchaseRequest = 0
+async function loadPurchaseParts() {
+  const request = ++purchaseRequest
+  purchaseLoading.value = true
+  purchaseError.value = ''
+  try {
+    const d = await api(`/api/report/basis/purchase-components?date_from=${df.value}&date_to=${dt.value}${whQs()}`)
+    if (request !== purchaseRequest) return
+    purchaseParts.value = d.warehouses || []
+    if (d.failed?.length) purchaseError.value = '部分分仓读取失败，金额不完整。'
+  } catch (e) {
+    if (request === purchaseRequest) purchaseError.value = e.message || '批次拆分失败'
+  } finally {
+    if (request === purchaseRequest) purchaseLoading.value = false
+  }
+}
+const diffMessage = ref('')
+let diffRequest = 0
+async function loadBasisDiff(source) {
+  const request = ++diffRequest
+  basisDiff.value = []
+  diffMessage.value = '正在核对…'
+  try {
+    const d = await api(`/api/report/basis/differences?date_from=${df.value}&date_to=${dt.value}${whQs()}&source=${source}`)
+    if (request !== diffRequest) return
+    basisDiff.value = d.rows || []
+    diffMessage.value = `显示差额最大的前 50 单${d.failed?.length ? '，部分分仓读取失败' : ''}`
+  } catch (e) {
+    if (request === diffRequest) diffMessage.value = e.message || '加载失败'
+  }
+}
+function basisSum(business, field) {
+  return (basis.value?.warehouses || []).flatMap(w => w.sales || [])
+    .filter(r => r.business === business && r.payment === 'included')
+    .reduce((sum, r) => sum + (Number(r[field]) || 0), 0)
+}
+async function loadBasis() {
+  const request = ++basisRequest
+  ++diffRequest
+  ++purchaseRequest
+  purchaseParts.value = []
+  purchaseLoading.value = false
+  purchaseError.value = ''
+  basisDiff.value = []
+  diffMessage.value = ''
+  basisLoading.value = true
+  basisError.value = ''
+  try {
+    const d = await api(`/api/report/basis?date_from=${df.value}&date_to=${dt.value}${whQs()}`)
+    if (request === basisRequest) basis.value = d
+  } catch (e) {
+    if (request === basisRequest) basisError.value = e.message || '口径加载失败'
+  } finally {
+    if (request === basisRequest) basisLoading.value = false
+  }
+}
 const expTab = ref('cat')   // cat 按类型 / day 按日 / month 按月 / item 逐笔
 
 /* 现金流 / 余额按需加载：不拖慢默认的利润表（月度汇总本来就重） */
@@ -816,7 +962,8 @@ function whQs() {
 
 function selectTab(t) {
   tab.value = t
-  if (t === 'cash') loadCashflow()
+  if (t === 'basis') loadBasis()
+  else if (t === 'cash') loadCashflow()
   else if (t === 'balance') loadBalance()
 }
 
@@ -1052,6 +1199,7 @@ async function loadMoreFinance() {
 
 async function load() {
   await ensureWh()
+  if (tab.value === 'basis') loadBasis()
   if (scope.value === 'all') {
     try {
       const d = await api(`/api/report/all-warehouses?date_from=${df.value}&date_to=${dt.value}${excludeOtherQs()}`)
@@ -1157,7 +1305,7 @@ function applyQuery() {
     else { df.value = ''; dt.value = '' }
   }
   const t = String(q.tab || '')
-  if (['summary', 'cash', 'balance', 'expense', 'goods', 'flow'].includes(t)) tab.value = t
+  if (['basis', 'summary', 'cash', 'balance', 'expense', 'goods', 'flow'].includes(t)) tab.value = t
 }
 
 onMounted(() => { applyQuery(); if (!inited) load() })

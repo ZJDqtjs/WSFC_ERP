@@ -3811,12 +3811,15 @@ function renderAdpDealTable() {
   const after = Number(tot.gross_after) || 0;
 
   const f = ADP_SUMMARY || {};
+  const bridge = ADP_SKU.basis_bridge || {};
+  const audit = bridge.catalog_audit;
+  const orphan = audit?.totals?.no_catalog;
   const fp = f.profit || {};
   const fwi = f.warehouse_in || {};
   const fe = f.erp || {};
-  const fGross = Number(fp.gross_before_ads) || 0;
+  const fGross = Number(bridge.operating_gross ?? fp.gross_before_ads) || 0;
   const fAfter = Number(fp.gross_after_ads) || 0;
-  const whGross = Number(fwi.gross) || 0;
+  const whGross = Number(bridge.delivery_gross ?? fwi.gross) || 0;
   const dealWhGross = Number(tot.warehouse_gross) || 0;
   const expense = Number(fe.expense) || 0;
 
@@ -3831,13 +3834,21 @@ function renderAdpDealTable() {
     line("毛利（广告前）", gross, "销售收入 − 结转成本") +
     line("广告费合计", -ads, "CPS + 京准通（与财务口径同一份缓存）") +
     `<tr><td><strong>广告后毛利</strong></td><td class="num mono"><strong>${fmtMoney(after)}</strong></td><td class="muted">毛利 − 广告费</td></tr>` +
-    section("二、与财务口径对账（差额来源）") +
-    line("财务口径毛利（广告前）", fGross, "含入仓送货台账（入仓送货口径 / 备货结算）") +
+    section("二、与经营汇总对账（差额来源）") +
+    ((bridge.profit_cache_warnings || []).length ? `<tr><td colspan="3" class="muted">${esc(bridge.profit_cache_warnings.join("；"))}</td></tr>` : "") +
+    (bridge.overlap_warehouse_skus ? `<tr><td colspan="3" class="muted">${fmtNum(bridge.overlap_warehouse_skus)} 个入仓 SKU 与 ERP 销售编码重叠，成交明细优先使用 ERP，需核对归属。</td></tr>` : "") +
+    (audit ? `<tr><td colspan="3" class="muted">全仓未建档成交 SKU ${fmtNum(orphan?.count || 0)} 个 · 成交 ${fmtMoney(orphan?.revenue || 0)} · 毛利 ${fmtMoney(orphan?.gross || 0)}，未计入入仓成交。<details><summary>查看待核对 SKU（前 50 项）</summary>${(audit.review_rows || []).map(r => `<div>${esc(r.sku)} · ${esc(r.name)} · ${r.reason === "overlap" ? "编码重叠" : "未建档"} · 成交 ${fmtMoney(r.revenue)} · 毛利 ${fmtMoney(r.gross)}</div>`).join("") || "无待核对项"}</details></td></tr>` : "") +
+    (ADP_SKU.basis_bridge ? line("经营汇总收入 · 含送货", bridge.operating_revenue, "含入仓送货结算") +
+      line("减：入仓送货金额", -bridge.delivery_revenue, "按送货日期") +
+      line("加：入仓品实际成交金额", bridge.actual_warehouse_revenue, "按成交数据") +
+      line("收入其他差额", bridge.revenue_residual, "成交收入与上述替换结果的差额") : "") +
+    line("经营汇总毛利（广告前）", fGross, "含入仓送货台账，按送货日期统计") +
     line("减：入仓送货台账毛利", -whGross, "入仓送货口径（备货台账），不在成交口径（入仓销售口径）") +
     line("加：入仓品京东成交毛利", dealWhGross, "入仓销售口径（京东实际成交部分，jdfenxi 月度利润）") +
-    `<tr><td><strong>成交口径毛利（广告前）</strong></td><td class="num mono"><strong>${fmtMoney(gross)}</strong></td><td class="muted">与第一节一致（0.01 尾差为逐行四舍五入）</td></tr>` +
+    line("其他口径差额", bridge.gross_residual ?? (gross - (fGross - whGross + dealWhGross)), "成交毛利与送货替换桥的差额，需核对 SKU 匹配及数据范围") +
+    `<tr><td><strong>成交口径毛利（广告前）</strong></td><td class="num mono"><strong>${fmtMoney(gross)}</strong></td><td class="muted">成交口径 SKU 合计</td></tr>` +
     line("广告费差异", ads - (Number(fp.ads_total) || 0), "两边读同一份花费缓存，应为 0") +
-    line("广告后毛利差额（财务 − 成交）", fAfter - after, "= 入仓送货台账毛利 − 入仓品京东成交毛利") +
+    line("广告后毛利差额（经营汇总 − 成交）", fAfter - after, "包含送货与实际成交替换差额、其他口径差额及广告费差额") +
     line("财务口径净利润（广告后）另扣期间费用", expense, "净利润 = 毛利 − 期间费用；成交口径只到毛利") +
     `</tbody>`;
 }

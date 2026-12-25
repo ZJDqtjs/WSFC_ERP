@@ -486,6 +486,7 @@ async function _loadReportInner() {
   const all = REP_SCOPE === "all";
   // 全仓总览：wh=all 让后端把各分仓（各自独立账套）的结果合并；单仓总览：可切换查看指定分仓
   const whQs = all ? "&wh=all" : (REP_WH ? `&wh=${encodeURIComponent(REP_WH)}` : "");
+  if ($("rep-panel-basis")?.style.display !== "none") loadFinancialBasis();
   let rep, finance, bal = null;
   // 余额表：全仓（wh=all）由后端逐仓汇总；单仓用所选分仓。失败只影响这张卡，不影响损益。
   const balQs = all ? "&wh=all" : (REP_WH ? `&wh=${encodeURIComponent(REP_WH)}` : "");
@@ -535,7 +536,7 @@ async function _loadReportInner() {
     wiRev ? fmtMoney(wiRev) : "",
   ].filter(Boolean).join(" ");
   $("repStats").innerHTML = `
-    <div class="stat blue" title="销售收入 = 已付款出库单实收（出库销售：库存出库 / 代发 / 货款回收 / 刷单）+ 已付款入仓送货记录金额（入仓送货口径，备货台账）。不含京东实际成交（入仓销售口径，见广告利润）。"><div class="label">${pre}销售收入</div><div class="value">${fmtMoney(rep.revenue)}</div><div class="sub">出库 ${rep.order_count} 单${wiParts ? ` · ${wiParts}` : ""}${all ? ` · ${rep.warehouse_count || 0} 个分仓` : ""}</div></div>
+    <div class="stat blue" title="销售收入 = 已付款出库单实收（出库销售：库存出库 / 代发 / 货款回收 / 刷单）+ 已付款入仓送货记录金额（入仓送货口径，备货台账）。不含京东实际成交（入仓销售口径，见广告利润）。"><div class="label">${pre}经营汇总收入 · 含送货</div><div class="value">${fmtMoney(rep.revenue)}</div><div class="sub">出库 ${rep.order_count} 单${wiParts ? ` · ${wiParts}` : ""}${all ? ` · ${rep.warehouse_count || 0} 个分仓` : ""}</div></div>
     <div class="stat amber" title="结转成本 = 出库商品成本 + 出库关联结算（包材/人工/快递）+ 入仓送货成本（入仓货品成本 + 入仓运费 + 随货包材 + 固定成本）。刷单成本单列，不进本行。"><div class="label">${pre}结转成本</div><div class="value">${fmtMoney(rep.cogs)}</div><div class="sub">含出库关联结算 ${fmtMoney(packTotal)}${wiCogs ? ` · 含入仓送货成本 ${fmtMoney(wiCogs)}` : ""}</div></div>
     ${rep.brush_cost ? `<div class="stat red"><div class="label">${pre}刷单成本</div><div class="value">${fmtMoney(rep.brush_cost)}</div><div class="sub">芳谊放单仓 · 已从毛利扣减</div></div>` : ""}
     <div class="stat green"><div class="label">${pre}毛利</div><div class="value">${fmtMoney(rep.gross_profit)}</div><div class="sub">${rep.revenue ? ((rep.gross_profit / rep.revenue) * 100).toFixed(1) + "%" : "—"}</div></div>
@@ -844,7 +845,7 @@ function renderReportBridge(rep) {
   if (pend.payables_count) pendNote.push(`待付款 ${pend.payables_count} 笔 ${fmtMoney(pend.payables_amount)}`);
   if (pend.receivables_count) pendNote.push(`待收款 ${pend.receivables_count} 笔 ${fmtMoney(pend.receivables_amount)}`);
   t.innerHTML = `<thead><tr><th>项目</th><th class="num">金额</th><th class="num">占收入</th><th>说明</th></tr></thead><tbody>`
-    + rowOf("销售收入", rev, revDesc)
+    + rowOf("经营汇总收入", rev, revDesc)
     + rowOf("结转成本", -(Number(rep.cogs) || 0), costDesc)
     + (Math.abs(brush) > 0.005 ? rowOf("刷单成本", -brush, "芳谊放单仓：刷单成本 + 快递包装固定费覆盖差") : "")
     + rowOf("毛利", Number(rep.gross_profit) || 0, "销售收入 − 结转成本" + (Math.abs(brush) > 0.005 ? " − 刷单成本" : ""), true)
@@ -960,8 +961,15 @@ function renderReportGoods() {
   const kw = ((kwEl && kwEl.value) || "").trim();
   const kws = splitSearchKeywords(kw);
   // 关键词命中：商品名 / 规格 / 出库方式 / 来源（输入「入仓」「刷单」「货款回收」「代发」「手动」「聚水潭」都能筛，支持 #分类）
-  const hit = (kws.length ? all.filter((p) =>
-    searchHit(`${p.name || ""} ${p.spec || ""} ${wayTextOf(p)} ${p.source || ""}`, kws, prodCatsOf(p))) : all)
+  const business = $("repGoodsBusiness")?.value || "all";
+  const businessRows = all.filter(p => business === "all" || ({
+    stock: !p.is_warehouse_in && !p.is_brush && !p.is_recovery && !p.is_dropship,
+    dropship: !p.is_warehouse_in && !p.is_brush && !p.is_recovery && p.is_dropship,
+    delivery: p.is_warehouse_in, brush: !p.is_warehouse_in && p.is_brush,
+    recovery: !p.is_warehouse_in && !p.is_brush && p.is_recovery,
+  })[business]);
+  const hit = (kws.length ? businessRows.filter((p) =>
+    searchHit(`${p.name || ""} ${p.spec || ""} ${p.source || ""}`, kws, prodCatsOf(p))) : businessRows)
     .map((p) => (p._way === undefined ? { ...p, _way: wayTextOf(p) } : p));
   const prodRows = applyTableSort(pt, hit);
   const hint = $("repGoodsHint");
@@ -1106,6 +1114,8 @@ function repExportGoodsCsv() {
 function clearRepGoodsKw() {
   const el = $("repGoodsKw");
   if (el) el.value = "";
+  const business = $("repGoodsBusiness");
+  if (business) business.value = "all";
   renderReportGoods();
 }
 
@@ -1151,10 +1161,7 @@ function consumeSearchText(it) {
 }
 
 function consumeScope() {
-  const words = splitSearchKeywords($("repGoodsKw")?.value || "");
-  const wayWords = ["库存出库", "库存", "自发", "代发"];
-  return words.includes("库存出库") && words.every(w => wayWords.includes(w))
-    ? "normal_outbound" : "all";
+  return $("repConsumeScope")?.value || "all";
 }
 
 function consumeQueryKey() {
@@ -1171,6 +1178,8 @@ function repSpecSetView(v) {
   if (typeSeg) typeSeg.style.display = REP_SPEC_VIEW === "consume" ? "none" : "";
   const kindSeg = $("repConsumeKindSeg");
   if (kindSeg) kindSeg.style.display = REP_SPEC_VIEW === "consume" ? "" : "none";
+  const scopeEl = $("repConsumeScope");
+  if (scopeEl) scopeEl.style.display = REP_SPEC_VIEW === "consume" ? "" : "none";
   const titleEl = $("repSpecTitle");
   if (titleEl) titleEl.textContent = REP_SPEC_VIEW === "consume" ? "库存消耗排行" : "规格出库排行";
   renderSpecView();
@@ -1291,7 +1300,7 @@ function renderConsumeView() {
   const kindFiltered = REP_CONSUME_KIND === "all"
     ? allItems
     : allItems.filter((it) => (it.kind || "其他") === REP_CONSUME_KIND);
-  const kwEl = $("repGoodsKw");
+  const kwEl = $("repSpecKw");
   const kw = ((kwEl && kwEl.value) || "").trim();
   const kws = splitSearchKeywords(kw);
   const items = (kws.length
@@ -1327,7 +1336,7 @@ function renderConsumeView() {
       (salesCost != null ? `<span>本范围销售商品成本 <b>${fmtMoney(salesCost)}</b> · 商品库存流水 ${fmtMoney(stockMovementCost)} · 差额 ${fmtMoney(costDifference)}</span>` : "") +
       ((d.failed || []).length ? `<span style="color:var(--red);">部分仓库读取失败，合计不完整</span>` : "") +
       (kindBreak ? `<span class="muted" style="font-size:12px;">按类别：${kindBreak}</span>` : "") +
-      `<span class="muted" style="margin-left:auto;font-size:12px;">${consumeScope() === "normal_outbound" ? "正常出库消耗，排除入仓、刷单、货款回收及未付款单 · 按库存流水金额统计" : "含全部出库单及入仓消耗（不区分是否已收款）· 按类别内扣减数量从高到低"}</span>`;
+      `<span class="muted" style="margin-left:auto;font-size:12px;">${({ normal_outbound: "正常出库，排除刷单、回收及未回款单", delivery: "入仓相关库存流水", recovery: "货款回收相关库存流水", all: "全部出库及入仓流水" })[consumeScope()] + " · 按库存流水金额统计"}</span>`;
   }
   if (!items.length) {
     t.innerHTML = `<tr><td class="empty">${allItems.length ? "没有匹配的库存消耗记录，请调整上方关键词或消耗分类" : "本期没有库存消耗记录"}</td></tr>`;
@@ -1424,7 +1433,7 @@ function renderSpecView() {
     return;
   }
 
-  const kwEl = $("repGoodsKw");
+  const kwEl = $("repSpecKw");
   const kw = ((kwEl && kwEl.value) || "").trim();
   const kws = splitSearchKeywords(kw);
 
@@ -1679,11 +1688,100 @@ function renderSpecView() {
 }
 
 /* 报表分区 tab：利润表 / 现金流量表 / 余额表 / 支出 / 商品 / 流水（日期条件常驻，作用于所有分区） */
-const REP_PANELS = ["rep-panel-summary", "rep-panel-cash", "rep-panel-bal", "rep-panel-expense", "rep-panel-goods", "rep-panel-flow"];
+let REP_BASIS_REQUEST = 0;
+async function loadFinancialBasis() {
+  const el = $("repBasisContent");
+  if (!el) return;
+  const request = ++REP_BASIS_REQUEST;
+  const { from, to, whQs } = specQueryParts();
+  el.innerHTML = '<p class="muted">正在核对业务金额…</p>';
+  try {
+    const data = await api(`/api/report/basis?date_from=${from}&date_to=${to}${whQs}`);
+    if (request !== REP_BASIS_REQUEST) return;
+    const rows = data.warehouses || [];
+    const labels = { stock: "正常库存出库", dropship: "正常代发", brush: "刷单", recovery: "货款回收" };
+    const sales = rows.flatMap(w => (w.sales || []).map(r => ({ ...r, warehouse: w.warehouse.name })));
+    const included = sales.filter(r => r.payment === "included");
+    const sum = (list, field) => list.reduce((a, r) => a + (Number(r[field]) || 0), 0);
+    const stock = included.filter(r => r.business === "stock");
+    const drop = included.filter(r => r.business === "dropship");
+    const delivery = rows.flatMap(w => (w.delivery || []).map(r => ({ ...r, warehouse: w.warehouse.name })));
+    const delivered = delivery.filter(r => r.payment === "included");
+    const money = (list, field) => fmtMoney(sum(list, field));
+    const saleRows = sales.map(r => `<tr><td>${esc(r.warehouse)}</td><td>${labels[r.business] || esc(r.business)}</td><td>${r.payment === "included" ? "纳入现行报表" : "未付款状态"}</td><td class="num">${fmtMoney(r.sales_net)}</td><td class="num">${fmtMoney(r.sales_gross)}</td><td class="num">${fmtMoney(r.goods_cost)}</td></tr>`).join("");
+    const deliveryRows = delivery.map(r => `<tr><td>${esc(r.warehouse)}</td><td>${r.payment === "included" ? "纳入现行报表" : "未付款状态"}</td><td>${r.linked ? "已关联库存" : "未关联库存"}</td><td class="num">${fmtMoney(r.delivery_net)}</td><td class="num">${fmtMoney(r.goods_cost)}</td><td class="num">${fmtMoney(r.freight)}</td><td class="num">${fmtMoney(r.pack)}</td><td class="num">${fmtMoney(r.fixed)}</td></tr>`).join("");
+    const ledger = rows.flatMap(w => (w.inventory || []).map(r => ({ ...r, warehouse: w.warehouse.name })));
+    const sources = { stock: "正常出库", delivery: "入仓商品扣减", recovery: "货款回收", brush: "刷单", other: "其他或未纳入报表的出库" };
+    const ledgerRows = ledger.map(r => `<tr><td>${esc(r.warehouse)}</td><td>${sources[r.source] || esc(r.source)}</td><td>${fmtNum(r.count)}</td><td class="num">${fmtMoney(r.amount)}</td></tr>`).join("");
+    const stockLedger = sum(ledger.filter(r => r.source === "stock"), "amount");
+    el.innerHTML = `
+      ${(data.failed || []).length ? '<p style="color:var(--red)">部分分仓读取失败，以下金额不完整。</p>' : ""}
+      <div class="stat-grid">
+        <div class="stat blue"><div class="label">正常库存出库 · 商品结转成本</div><div class="value">${money(stock, "goods_cost")}</div><div class="sub">销售行成本，排除代发、刷单、回收、入仓；可能含采购批次运卸费</div></div>
+        <div class="stat blue"><div class="label">正常代发 · 商品成本</div><div class="value">${money(drop, "goods_cost")}</div><div class="sub">代发销售行成本</div></div>
+        <div class="stat amber"><div class="label">正常出库 · 销售货款</div><div class="value">${money([...stock, ...drop], "sales_net")}</div><div class="sub">扣点后销售行金额</div></div>
+        <div class="stat amber"><div class="label">入仓送货 · 商品成本</div><div class="value">${money(delivered, "goods_cost")}</div><div class="sub">按送货日期，含未关联库存的送货成本</div></div>
+      </div>
+      <h3>出库销售明细口径</h3><p class="muted">按出库日期。销售货款为扣点后商品行金额，扣点前金额另列。商品成本不含单独结算的包材、人工和快递。现行报表排除未付款状态，部分付款仍纳入。</p>
+      <div class="table-wrap"><table><thead><tr><th>分仓</th><th>业务</th><th>状态</th><th>扣点后货款</th><th>扣点前货款</th><th>商品成本</th></tr></thead><tbody>${saleRows || '<tr><td colspan="6" class="empty">本期无出库销售行</td></tr>'}</tbody></table></div>
+      <h3>入仓送货</h3><p class="muted">按送货日期。送货金额按入仓记录计算。京东实际成交见广告利润的成交口径。 <button class="btn sm ghost" onclick="goPage('adprofit')">查看广告利润</button></p>
+      <div class="table-wrap"><table><thead><tr><th>分仓</th><th>状态</th><th>库存关联</th><th>送货金额</th><th>商品成本</th><th>运费</th><th>包材</th><th>固定费用</th></tr></thead><tbody>${deliveryRows || '<tr><td colspan="8" class="empty">本期无入仓送货</td></tr>'}</tbody></table></div>
+      <h3>商品库存扣减流水</h3><p class="muted">按流水日期统计，仅包含负数量的商品出库流水。入仓单成本可能没有对应库存流水。</p>
+      <p>正常出库销售行成本 <b>${money(stock, "goods_cost")}</b> · 正常出库流水 <b>${fmtMoney(stockLedger)}</b> · 差额 <b>${fmtMoney(sum(stock, "goods_cost") - stockLedger)}</b>
+        <button class="btn sm ghost" onclick="loadBasisDifferences('stock')">查看出库差异单</button></p>
+      <button class="btn sm ghost" onclick="loadBasisDifferences('delivery')">查看关联入仓差异单</button>
+      <div id="repBasisDifferences"></div>
+      <div class="table-wrap"><table><thead><tr><th>分仓</th><th>流水来源</th><th>流水数</th><th>流水金额</th></tr></thead><tbody>${ledgerRows || '<tr><td colspan="4" class="empty">本期无商品扣减流水</td></tr>'}</tbody></table></div>
+      <p class="muted">销售行成本按分取整，库存流水可保留更多小数。入仓单保存送货成本快照，库存流水按库存成本计算。日期、关联情况也可能造成差额。完整包材、人工和快递排行见“商品 → 库存消耗排行”。</p>`;
+    el.insertAdjacentHTML("beforeend", '<h3>采购货款拆分</h3><p class="muted">按可追溯的 FIFO 批次拆出采购货款与计入成本的运卸手续费。锁价、转仓来源不明、未回补负库存等无法核实的部分保留为未拆分。</p><button class="btn sm ghost" onclick="loadPurchaseComponents()">计算正常库存出库货款构成</button><div id="repPurchaseComponents"></div>');
+  } catch (e) {
+    if (request === REP_BASIS_REQUEST) el.innerHTML = `<p class="empty">口径加载失败：${esc(e.message)}</p>`;
+  }
+}
+
+async function loadPurchaseComponents() {
+  const el = $("repPurchaseComponents");
+  if (!el) return;
+  const { from, to, whQs } = specQueryParts();
+  el.innerHTML = '<p class="muted">正在追溯批次，请稍候…</p>';
+  try {
+    const d = await api(`/api/report/basis/purchase-components?date_from=${from}&date_to=${to}${whQs}`);
+    if (!el.isConnected) return;
+    const reasons = { locked: "锁价或指定批次", revaluation: "成本重估", other_inbound: "非采购入库来源", inbound_mismatch: "采购单与入库流水金额不符", missing_inbound: "缺少可用采购单", negative_stock: "负库存出库", movement_mismatch: "重放金额与流水不符", other: "其他差额" };
+    const reasonLabel = k => k.startsWith("other_inbound:")
+      ? ({ "manual:adjust": "盘点或手工调整入库", "transfer:adjust": "转仓入库", "outbound:in": "销售退货入库" })[k.slice(14)] || `其他入库 ${k.slice(14)}`
+      : (reasons[k] || k);
+    const rows = (d.warehouses || []).map(r => `<tr><td>${esc(r.warehouse)}</td><td>${fmtMoney(r.sales_cost)}</td><td>${fmtMoney(r.purchase_goods)}</td><td>${fmtMoney(r.capitalized_fees)}</td><td>${fmtMoney(r.unallocated)}</td><td>${fmtMoney(r.document_adjustment)}</td></tr>
+      <tr><td colspan="6"><details><summary>查看${esc(r.warehouse)}未拆分原因</summary>${Object.entries(r.unallocated_reasons || {}).map(([k,v]) => `<div>${esc(reasonLabel(k))} · ${fmtNum(v.count)} 笔 · ${fmtMoney(v.amount)}${(v.samples || []).length ? `<details><summary>查看流水示例</summary>${v.samples.map(s => `<div>${esc(s.product_name || s.product_id || "未知商品")} · ${esc(s.date || "")} · 流水 #${esc(s.movement_id)}</div>`).join("")}</details>` : ""}</div>`).join("") || "无未拆分记录"}</details></td></tr>`).join("");
+    el.innerHTML = `${(d.failed || []).length ? '<p>部分分仓计算失败，金额不完整。</p>' : ''}<div class="table-wrap"><table><thead><tr><th>分仓</th><th>销售行成本</th><th>可追溯采购货款</th><th>批次运卸手续费</th><th>未拆分流水</th><th>单据与流水差额</th></tr></thead><tbody>${rows}</tbody></table></div><p class="muted">采购货款 + 批次费用 + 未拆分流水 + 单据差额 ≈ 销售行成本。未拆分金额包含无法验证的批次，差额也可能含退货及取分。</p>`;
+  } catch (e) {
+    el.innerHTML = `<p class="empty">批次拆分失败：${esc(e.message)}</p>`;
+  }
+}
+
+async function loadBasisDifferences(source) {
+  const el = $("repBasisDifferences");
+  if (!el) return;
+  const { from, to, whQs } = specQueryParts();
+  el.innerHTML = '<p class="muted">正在核对单据…</p>';
+  try {
+    const data = await api(`/api/report/basis/differences?date_from=${from}&date_to=${to}${whQs}&source=${source}`);
+    if (!el.isConnected) return;
+    el.innerHTML = `<p class="muted">按单据日期匹配全部关联出库流水，显示绝对差额最大的前 50 单。${(data.failed || []).length ? "部分分仓读取失败。" : ""}</p>
+      <div class="table-wrap"><table><thead><tr><th>分仓</th><th>单号</th><th>日期</th><th>单据成本</th><th>流水金额</th><th>差额</th></tr></thead><tbody>${
+        (data.rows || []).map(r => `<tr><td>${esc(r.warehouse)}</td><td>${esc(r.code)}</td><td>${esc(r.date)}</td><td>${fmtMoney(r.document_cost)}</td><td>${r.movement_cost == null ? "无关联流水" : fmtMoney(r.movement_cost)}</td><td>${Number(r.difference).toFixed(4)}</td></tr>`).join("") || '<tr><td colspan="6" class="empty">没有达到 ¥0.005 的单据差额</td></tr>'
+      }</tbody></table></div>`;
+  } catch (e) {
+    el.innerHTML = `<p class="empty">差异单加载失败：${esc(e.message)}</p>`;
+  }
+}
+
+const REP_PANELS = ["rep-panel-basis", "rep-panel-summary", "rep-panel-cash", "rep-panel-bal", "rep-panel-expense", "rep-panel-goods", "rep-panel-flow"];
 function repTab(btn) {
   btn.closest(".seg").querySelectorAll(".seg-item").forEach((x) => x.classList.toggle("active", x === btn));
   const p = btn.dataset.panel;
   REP_PANELS.forEach((id) => { const el = $(id); if (el) el.style.display = id === p ? "" : "none"; });
+  if (p === "rep-panel-basis") loadFinancialBasis();
   if (p === "rep-panel-cash") loadCashflow();   // 现金流按需加载，不拖慢默认的汇总页
 }
 /* 支出下钻（二级页面）：点「按日/按月」表里的日期或金额，展开该时段该来源的逐笔构成。

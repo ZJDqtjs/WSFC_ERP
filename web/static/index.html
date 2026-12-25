@@ -1247,7 +1247,8 @@
           <div class="card filter-card">
             <div class="toolbar" style="margin-bottom:10px;">
               <div class="seg" id="repSeg" style="margin-bottom:0;">
-                <button class="seg-item active" data-panel="rep-panel-summary" onclick="repTab(this)">利润表</button>
+                <button class="seg-item active" data-panel="rep-panel-basis" onclick="repTab(this)">口径总览</button>
+                <button class="seg-item" data-panel="rep-panel-summary" onclick="repTab(this)">经营汇总 · 含送货</button>
                 <button class="seg-item" data-panel="rep-panel-cash" onclick="repTab(this)">现金流量表</button>
                 <button class="seg-item" data-panel="rep-panel-bal" onclick="repTab(this)">余额表</button>
                 <button class="seg-item" data-panel="rep-panel-expense" onclick="repTab(this)">支出</button>
@@ -1281,8 +1282,13 @@
           </div>
 
           <div id="rep-one">
+            <div id="rep-panel-basis" class="card">
+              <div class="card-head"><h3>业务口径核对</h3></div>
+              <p class="muted">按业务来源分别统计。商品成本取单据商品行成本，销售货款取销售行金额。入仓送货按送货日期统计，京东实际成交见广告利润。</p>
+              <div id="repBasisContent" aria-live="polite"></div>
+            </div>
             <!-- 利润表 -->
-            <div id="rep-panel-summary">
+            <div id="rep-panel-summary" style="display:none;">
               <div class="stat-grid" id="repStats"></div>
               <div class="alert info" id="repCaliberNote">
                 <b>口径说明：</b>「销售收入」＝ 已付款出库单实收（出库销售：库存出库 / 代发 / 货款回收 / 刷单）＋ 已付款入仓记录金额。
@@ -1417,10 +1423,14 @@
             <div id="rep-panel-goods" style="display:none;">
               <div class="card">
                 <div class="card-head">
-                  <h3>商品销售明细</h3>
+                  <h3>商品业务明细</h3>
                   <span class="muted" id="repGoodsHint"></span>
                   <div class="grow"></div>
-                  <input id="repGoodsKw" placeholder="筛选商品 / 规格 / 货款回收 / 刷单…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:240px;" />
+                  <select id="repGoodsBusiness" onchange="renderReportGoods()" title="按单据业务类型筛选商品明细">
+                    <option value="all">全部业务</option><option value="stock">库存出库</option><option value="dropship">代发</option>
+                    <option value="delivery">入仓送货</option><option value="brush">刷单</option><option value="recovery">货款回收</option>
+                  </select>
+                  <input id="repGoodsKw" placeholder="搜索本表商品 / 规格 / 来源…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:240px;" />
                   <button class="btn sm ghost" onclick="clearRepGoodsKw()">清除</button>
                   <button class="btn sm ghost" onclick="repExportGoodsCsv()" title="导出当前筛选与排序后的表格（CSV，Excel 可直接打开）">导出 CSV</button>
                 </div>
@@ -1442,6 +1452,11 @@
                   <div class="seg" id="repConsumeKindSeg" style="display:none;margin-bottom:0;"></div>
                   <div class="grow"></div>
                   <span class="muted" id="repSpecHint" style="display:none;"></span>
+                  <select id="repConsumeScope" style="display:none;" onchange="loadInventoryConsumption(false)" title="库存流水来源">
+                    <option value="all">全部流水来源</option><option value="normal_outbound">正常出库</option>
+                    <option value="delivery">入仓送货</option><option value="recovery">货款回收</option>
+                  </select>
+                  <input id="repSpecKw" placeholder="筛选本表商品…" title="仅筛选下方排行" oninput="renderSpecView()" style="width:150px;" />
                   <button class="btn sm ghost" onclick="goPage('outbound')">出库记录 →</button>
                   <button class="btn sm ghost" onclick="repExportSpecCsv()" title="导出当前视图（当前页签 + 筛选后的表格，CSV，Excel 可直接打开）">导出 CSV</button>
                 </div>
@@ -1483,9 +1498,9 @@
           <div class="card filter-card">
             <div class="toolbar" style="margin-bottom:10px;">
               <div class="seg" id="adpViewSeg" style="margin-bottom:0;">
-                <button class="seg-item active" data-view="overview" onclick="adpView(this)">财务口径</button>
-                <button class="seg-item" data-view="whin" onclick="adpView(this)">入仓台账</button>
-                <button class="seg-item" data-view="sku" onclick="adpView(this)">成交口径 · SKU</button>
+                <button class="seg-item active" data-view="overview" onclick="adpView(this)">经营汇总 · 含送货</button>
+                <button class="seg-item" data-view="whin" onclick="adpView(this)">入仓送货台账</button>
+                <button class="seg-item" data-view="sku" onclick="adpView(this)">实际成交 · SKU</button>
               </div>
               <div class="grow"></div>
               <label class="rep-switch" title="与财务报表口径一致，排除其他收支">

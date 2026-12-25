@@ -146,7 +146,15 @@
             <span class="grow" :class="{ bold: b.bold }">{{ b.name }}</span>
             <span class="mono" :class="{ bold: b.bold }">{{ fmtMoney(b.value) }}</span>
           </div>
-          <div class="card-title" style="margin-top:12px;">与财务口径对账（差额来源）</div>
+          <div class="card-title" style="margin-top:12px;">与经营汇总对账（差额来源）</div>
+          <p v-for="warning in (sku?.basis_bridge?.profit_cache_warnings || [])" :key="warning" class="muted">{{ warning }}</p>
+          <p v-if="sku?.basis_bridge?.overlap_warehouse_skus" class="muted">部分入仓 SKU 与 ERP 编码重叠，成交明细优先使用 ERP，需核对归属。</p>
+          <div v-if="sku?.basis_bridge?.catalog_audit" class="muted">
+            <p>全仓未建档成交 SKU {{ sku.basis_bridge.catalog_audit.totals.no_catalog.count }} 个，毛利 {{ fmtMoney(sku.basis_bridge.catalog_audit.totals.no_catalog.gross) }}，未计入入仓成交。</p>
+            <details><summary>查看待核对 SKU（前 50 项）</summary>
+              <div v-for="r in sku.basis_bridge.catalog_audit.review_rows" :key="r.sku" class="list-item">{{ r.sku }} · {{ r.name }} · {{ r.reason === 'overlap' ? '编码重叠' : '未建档' }} · {{ fmtMoney(r.gross) }}</div>
+            </details>
+          </div>
           <div v-for="b in reconRows" :key="b.name" class="bridge-row">
             <span class="grow">{{ b.name }}</span>
             <span class="mono">{{ fmtMoney(b.value) }}</span>
@@ -424,10 +432,18 @@ const reconRows = computed(() => {
   const p = profit.value
   const w = whIn.value
   const t = skuTotals.value
+  const b = sku.value?.basis_bridge
   return [
-    { name: '财务口径毛利（广告前）', value: num(p.gross_before_ads) },
+    ...(b ? [
+      { name: '经营汇总收入（含送货）', value: num(b.operating_revenue) },
+      { name: '减：入仓送货金额', value: -num(b.delivery_revenue) },
+      { name: '加：入仓品实际成交金额', value: num(b.actual_warehouse_revenue) },
+      { name: '收入其他差额', value: num(b.revenue_residual) },
+    ] : []),
+    { name: '经营汇总毛利（广告前）', value: num(b?.operating_gross ?? p.gross_before_ads) },
     { name: '减：入仓台账毛利', value: -num(w.gross) },
     { name: '加：入仓品京东成交毛利', value: num(t.warehouse_gross) },
+    { name: '毛利其他差额', value: num(b?.gross_residual ?? (num(t.gross_before) - (num(p.gross_before_ads) - num(w.gross) + num(t.warehouse_gross)))) },
     { name: '广告费差异', value: num(t.ads_total) - num(p.ads_total) },
     { name: '广告后毛利差额（财务 − 成交）', value: num(p.gross_after_ads) - num(t.gross_after) },
     { name: '财务口径净利润另扣期间费用', value: num(erp.value.expense) },

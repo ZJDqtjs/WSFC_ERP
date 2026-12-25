@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, aliased, selectinload
 
 from ..auth import get_current_user
 from ..brush import BRUSH_WAREHOUSES, brush_adjust, brush_adjust_sql, brush_fee_of
+from ..report_cost_components import replay_cost_components
 from ..database import (
     current_warehouse_name,
     get_db,
@@ -2777,7 +2778,7 @@ def inventory_consumption(
     - 商品库存：move_type='out' 的负向消耗（出库销售扣减的库存商品 + 入仓发货）；
     与 sales-by-spec 一致，统计区间内全部单据，不区分是否已收款。
     """
-    if scope not in ("all", "normal_outbound"):
+    if scope not in ("all", "normal_outbound", "delivery", "recovery"):
         raise HTTPException(status_code=400, detail="未知统计范围")
     if wh == ALL_WH:
         return _inventory_consumption_all(date_from, date_to, scope)
@@ -2785,6 +2786,203 @@ def inventory_consumption(
 
 
 _CONSUME_KIND_ORDER = {"包材": 0, "快递费": 1, "商品库存": 2, "人工": 3}
+
+
+def _financial_basis_of(db: Session, date_from: str, date_to: str, key: str) -> dict:
+    """按单据来源分别汇总。销售金额、商品成本、库存流水各自保留原始口径。"""
+    brush = or_(brush_adjust_sql(Outbound) != 0,
+                *[func.coalesce(Outbound.remark, "").like(f"%{w}%") for w in BRUSH_WAREHOUSES])
+    recovery = func.coalesce(Outbound.remark, "").like("货款回收%")
+    business = case((brush, "brush"), (recovery, "recovery"),
+                    (func.coalesce(OutboundLine.is_dropship, 0) == 1, "dropship"), else_="stock")
+    payment = case((func.coalesce(Outbound.pay_status, PAID) == "unpaid", "unpaid"), else_="included")
+    q = select(business, payment, func.count(OutboundLine.id),
+               func.coalesce(func.sum(OutboundLine.amount), 0),
+               func.coalesce(func.sum(func.coalesce(OutboundLine.gross_sales, OutboundLine.amount)), 0),
+               func.coalesce(func.sum(OutboundLine.cogs), 0))\
+        .select_from(OutboundLine).join(Outbound, Outbound.id == OutboundLine.outbound_id)\
+        .where(OutboundLine.line_type == "sale")
+    for dt, model in ((Outbound.date, Outbound),):
+        if date_from:
+            q = q.where(dt >= date_from)
+        if date_to:
+            q = q.where(dt <= date_to)
+    sales = [{"business": b, "payment": p, "lines": int(n), "sales_net": round(float(a), 2),
+              "sales_gross": round(float(g), 2), "goods_cost": round(float(c), 2)}
+             for b, p, n, a, g, c in db.execute(q.group_by(business, payment))]
+    linked = WarehouseIn.stock_product_id.is_not(None)
+    wi = select(func.count(), func.coalesce(func.sum(WarehouseIn.amount), 0),
+                func.coalesce(func.sum(WarehouseIn.cogs), 0),
+                func.coalesce(func.sum(WarehouseIn.freight_total), 0),
+                func.coalesce(func.sum(WarehouseIn.pack_cost), 0),
+                func.coalesce(func.sum(WarehouseIn.fixed_total), 0))\
+        .group_by(func.coalesce(WarehouseIn.pay_status, PAID) == "unpaid", linked)
+    wi = wi.add_columns(func.coalesce(WarehouseIn.pay_status, PAID) == "unpaid", linked)
+    if date_from:
+        wi = wi.where(WarehouseIn.date >= date_from)
+    if date_to:
+        wi = wi.where(WarehouseIn.date <= date_to)
+    inbound = [{"payment": "unpaid" if unpaid else "included", "linked": bool(is_linked), "lines": int(n),
+                "delivery_net": round(float(a), 2), "goods_cost": round(float(c), 2),
+                "freight": round(float(f), 2), "pack": round(float(p), 2), "fixed": round(float(t), 2)}
+               for n, a, c, f, p, t, unpaid, is_linked in db.execute(wi)]
+    # 库存流水按流水日期统计，保留未匹配单据与不同来源，供核对成本快照。
+    normal = and_(Outbound.id.is_not(None), func.coalesce(Outbound.pay_status, PAID) != "unpaid", ~brush, ~recovery)
+    source = case((StockMovement.ref_type == "warehouse_in_goods", "delivery"),
+                  (StockMovement.ref_type == "outbound", case((normal, "stock"),
+                   (brush, "brush"), (recovery, "recovery"), else_="other")), else_="other")
+    moves = select(source, func.count(), func.coalesce(func.sum(StockMovement.amount), 0))\
+        .select_from(StockMovement).outerjoin(Outbound, and_(StockMovement.ref_type == "outbound",
+                                                        Outbound.id == StockMovement.ref_id))\
+        .where(StockMovement.move_type == "out", StockMovement.quantity_base < 0,
+               StockMovement.ref_type.in_(("outbound", "warehouse_in_goods")))
+    if date_from:
+        moves = moves.where(StockMovement.date >= date_from)
+    if date_to:
+        moves = moves.where(StockMovement.date <= date_to)
+    inventory = [{"source": s, "count": int(n), "amount": round(float(a), 2)}
+                 for s, n, a in db.execute(moves.group_by(source))]
+    return {"warehouse": {"key": key, "name": current_warehouse_name(key)}, "sales": sales,
+            "delivery": inbound, "inventory": inventory}
+
+
+@router.get("/report/basis")
+def financial_basis(date_from: str = "", date_to: str = "", wh: str = "",
+                    db: Session = Depends(get_db_wh), user: User = Depends(get_current_user)):
+    """经营口径核对。入仓送货与京东成交分别统计，成交见广告利润。"""
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
+    if wh == ALL_WH:
+        rows, failed = _each_warehouse(lambda session, key, name: _financial_basis_of(session, date_from, date_to, key))
+    else:
+        rows, failed = [_financial_basis_of(db, date_from, date_to, resolve_key(wh))], []
+    return {"date_from": date_from, "date_to": date_to, "warehouses": rows, "failed": failed}
+
+
+def _basis_differences_of(db: Session, date_from: str, date_to: str, key: str, source: str) -> list:
+    """按单据关联流水，使用原始金额比较。按单据日期筛选，保留未关联流水的单据。"""
+    ref = "outbound" if source == "stock" else "warehouse_in_goods"
+    movement = select(StockMovement.ref_id.label("id"), func.sum(StockMovement.amount).label("amount"))\
+        .where(StockMovement.ref_type == ref, StockMovement.move_type == "out", StockMovement.quantity_base < 0)\
+        .group_by(StockMovement.ref_id).subquery()
+    if source == "stock":
+        brush = or_(brush_adjust_sql(Outbound) != 0,
+                    *[func.coalesce(Outbound.remark, "").like(f"%{w}%") for w in BRUSH_WAREHOUSES])
+        cost = select(OutboundLine.outbound_id.label("id"), func.sum(OutboundLine.cogs).label("amount"))\
+            .where(OutboundLine.line_type == "sale", func.coalesce(OutboundLine.is_dropship, 0) == 0)\
+            .group_by(OutboundLine.outbound_id).subquery()
+        q = select(Outbound.code, Outbound.date, cost.c.amount, movement.c.amount)\
+            .select_from(Outbound).join(cost, cost.c.id == Outbound.id)\
+            .outerjoin(movement, movement.c.id == Outbound.id)\
+            .where(func.coalesce(Outbound.pay_status, PAID) != "unpaid", ~brush,
+                   ~func.coalesce(Outbound.remark, "").like("货款回收%"))
+        dt, cost_col = Outbound.date, cost.c.amount
+    else:
+        q = select(WarehouseIn.code, WarehouseIn.date, WarehouseIn.cogs, movement.c.amount)\
+            .select_from(WarehouseIn).outerjoin(movement, movement.c.id == WarehouseIn.id)\
+            .where(func.coalesce(WarehouseIn.pay_status, PAID) != "unpaid", WarehouseIn.stock_product_id.is_not(None))
+        dt, cost_col = WarehouseIn.date, WarehouseIn.cogs
+    diff = func.coalesce(cost_col, 0) - func.coalesce(movement.c.amount, 0)
+    q = q.where(func.abs(diff) >= 0.005)
+    if date_from:
+        q = q.where(dt >= date_from)
+    if date_to:
+        q = q.where(dt <= date_to)
+    return [{"warehouse": current_warehouse_name(key), "code": code, "date": date,
+             "document_cost": round(float(c or 0), 2), "movement_cost": None if m is None else round(float(m), 2),
+             "difference": round(float(c or 0) - float(m or 0), 4)}
+            for code, date, c, m in db.execute(q.order_by(func.abs(diff).desc()).limit(50))]
+
+
+@router.get("/report/basis/differences")
+def financial_basis_differences(date_from: str = "", date_to: str = "", wh: str = "", source: str = "stock",
+                                db: Session = Depends(get_db_wh), user: User = Depends(get_current_user)):
+    if source not in ("stock", "delivery"):
+        raise HTTPException(status_code=400, detail="未知业务来源")
+    if wh == ALL_WH:
+        parts, failed = _each_warehouse(lambda session, key, name: _basis_differences_of(session, date_from, date_to, key, source))
+        rows = sorted((r for part in parts for r in part), key=lambda r: abs(r["difference"]), reverse=True)[:50]
+    else:
+        rows, failed = _basis_differences_of(db, date_from, date_to, resolve_key(wh), source), []
+    return {"rows": rows, "failed": failed, "limit": 50}
+
+
+def _purchase_components_of(db: Session, date_from: str, date_to: str, key: str) -> dict:
+    """只读追溯正常库存出库。无法与实际流水金额吻合的部分保留为未拆分。"""
+    brush = or_(brush_adjust_sql(Outbound) != 0,
+                *[func.coalesce(Outbound.remark, "").like(f"%{w}%") for w in BRUSH_WAREHOUSES])
+    conditions = [func.coalesce(Outbound.pay_status, PAID) != "unpaid", ~brush,
+                  ~func.coalesce(Outbound.remark, "").like("货款回收%")]
+    if date_from:
+        conditions.append(Outbound.date >= date_from)
+    if date_to:
+        conditions.append(Outbound.date <= date_to)
+    cost = float(db.scalar(select(func.coalesce(func.sum(OutboundLine.cogs), 0))
+        .select_from(OutboundLine).join(Outbound, Outbound.id == OutboundLine.outbound_id)
+        .where(*conditions, OutboundLine.line_type == "sale", func.coalesce(OutboundLine.is_dropship, 0) == 0)) or 0)
+    targets = db.execute(select(StockMovement.id, StockMovement.product_id, StockMovement.amount)
+        .select_from(StockMovement).join(Outbound, Outbound.id == StockMovement.ref_id)
+        .where(*conditions, StockMovement.ref_type == "outbound", StockMovement.move_type == "out",
+               StockMovement.quantity_base < 0)).all()
+    target_ids = {r.id for r in targets}
+    product_ids = sorted({r.product_id for r in targets})
+    movement_cost = sum(float(r.amount or 0) for r in targets)
+    goods = fees = 0.0
+    diagnostics = {}
+    product_names = {}
+    for start in range(0, len(product_ids), 100):
+        ids = product_ids[start:start + 100]
+        fee_rows = db.execute(select(Inbound.fee_for_id, func.sum(
+            func.coalesce(Inbound.freight, 0) + func.coalesce(Inbound.handling, 0) + func.coalesce(Inbound.fee, 0)))
+            .where(Inbound.fee_for_id.in_(select(Inbound.id).where(Inbound.product_id.in_(ids))),
+                   Inbound.fee_in_cost.is_(True), Inbound.is_return.is_(False)).group_by(Inbound.fee_for_id))
+        linked = {rid: float(v or 0) for rid, v in fee_rows}
+        components = {}
+        for rid, base, freight, handling, fee in db.execute(select(
+                Inbound.id, Inbound.total_amount, Inbound.freight, Inbound.handling, Inbound.fee)
+                .where(Inbound.product_id.in_(ids), Inbound.quantity_base > 0, Inbound.is_return.is_(False))):
+            components[rid] = (float(base or 0), float(freight or 0) + float(handling or 0) + float(fee or 0) + linked.get(rid, 0))
+        # 与库存重放一致，按商品、业务日期、流水 ID 排序。订单商品的 work 不参与 FIFO。
+        products = db.execute(select(Product.id, Product.product_type, Product.name).where(Product.id.in_(ids))).all()
+        types = {p.id: p.product_type for p in products}
+        product_names.update({p.id: p.name for p in products})
+        moves = db.execute(select(StockMovement.id, StockMovement.product_id, StockMovement.move_type,
+                                  StockMovement.quantity_base, StockMovement.amount, StockMovement.ref_type,
+                                  StockMovement.ref_id, StockMovement.cost_locked, StockMovement.remark, StockMovement.date)
+            .where(StockMovement.product_id.in_(ids))
+            .order_by(StockMovement.product_id, StockMovement.date, StockMovement.id))
+        from itertools import groupby
+        for pid, group in groupby(moves, key=lambda r: r.product_id):
+            history = (m for m in group if not (types.get(pid) == "order" and m.move_type == "work"))
+            result = replay_cost_components(history, components, target_ids, diagnostics)
+            for g, f, _ in result.values():
+                goods += g
+                fees += f
+    unknown = movement_cost - goods - fees
+    for entry in diagnostics.values():
+        for sample in entry["samples"]:
+            sample["product_name"] = product_names.get(sample["product_id"])
+    diag = {k: {"count": v["count"], "amount": round(v["amount"], 2), "samples": v["samples"]}
+            for k, v in diagnostics.items()}
+    remainder = round(unknown - sum(v["amount"] for v in diagnostics.values()), 2)
+    if abs(remainder) >= 0.005:
+        diag["other"] = {"count": 0, "amount": remainder}
+    return {"warehouse": current_warehouse_name(key), "sales_cost": round(cost, 2),
+            "movement_cost": round(movement_cost, 2), "purchase_goods": round(goods, 2),
+            "capitalized_fees": round(fees, 2), "unallocated": round(unknown, 2),
+            "document_adjustment": round(cost - movement_cost, 2), "unallocated_reasons": diag}
+
+
+@router.get("/report/basis/purchase-components")
+def financial_purchase_components(date_from: str = "", date_to: str = "", wh: str = "",
+                                  db: Session = Depends(get_db_wh), user: User = Depends(get_current_user)):
+    if not date_from or not date_to or date_from > date_to:
+        raise HTTPException(status_code=400, detail="请先选择有效的起止日期")
+    if wh == ALL_WH:
+        rows, failed = _each_warehouse(lambda session, key, name: _purchase_components_of(session, date_from, date_to, key))
+    else:
+        rows, failed = [_purchase_components_of(db, date_from, date_to, resolve_key(wh))], []
+    return {"warehouses": rows, "failed": failed}
 
 
 def _consume_kind_of(move_type: str, category: str) -> str:
@@ -2837,6 +3035,14 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
         sales_cost = round(float(db.scalar(select(func.coalesce(func.sum(OutboundLine.cogs), 0))
             .select_from(OutboundLine).join(Outbound, Outbound.id == OutboundLine.outbound_id)
             .where(*sale_conds)) or 0), 2)
+    elif scope == "delivery":
+        conds.append(StockMovement.ref_type.in_(("warehouse_in", "warehouse_in_goods")))
+    elif scope == "recovery":
+        recovery_order = select(Outbound.id).where(
+            Outbound.id == StockMovement.ref_id,
+            func.coalesce(Outbound.remark, "").like("货款回收%"),
+        ).correlate(StockMovement).exists()
+        conds.extend([StockMovement.ref_type == "outbound", recovery_order])
     if date_from:
         conds.append(StockMovement.date >= date_from)
     if date_to:
