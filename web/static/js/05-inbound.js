@@ -385,7 +385,14 @@ function inboundPriceWarnings(items) {
     const last = +(lastBase * f).toFixed(6);
     if (Math.abs(cur - last) <= 1e-4) return;  // 只差浮点误差，视为同价
     const pct = last ? (cur - last) / last * 100 : 0;
-    out.push(`${p.name}：最近入库 ¥${fmtNum(last)}/${u}（${p.last_in_date || "日期未知"}）`
+    const ratio = last > 0 ? cur / last : 1;
+    // 涨跌超过 3 倍极可能是手动改单位后忘记折算数量/单价（如 37公斤→37个 或 1000张→1000包）
+    const unitSuspect = ratio >= 3
+      ? `【⚠ 疑似单位未换算：约为原价 ${ratio.toFixed(1)} 倍】`
+      : (ratio > 0 && ratio <= 1 / 3
+        ? `【⚠ 疑似单位未换算：仅为原价的 1/${(1 / ratio).toFixed(1)}】`
+        : "");
+    out.push(`${unitSuspect}${p.name}：最近入库 ¥${fmtNum(last)}/${u}（${p.last_in_date || "日期未知"}）`
       + ` → 本次 ¥${fmtNum(cur)}/${u}（${pct >= 0 ? "涨" : "降"} ${Math.abs(pct).toFixed(1)}%）`);
   });
   return out;
@@ -399,114 +406,110 @@ function priceConfirmText(warnings, prefix) {
 }
 
 async function submitInbound() {
-  const blocks = inboundBlocks();
-  if (!blocks.length) { toast("请先点「＋ 添加一行」"); return; }
-  const items = [], bad = [], picked = [];
-  blocks.forEach((b, i) => {
-    const no = i + 1;
-    const pid = +(b.dataset.pid || 0);
-    const qty = parseFloat((b.querySelector(".in-qty") || {}).value);
-    const price = parseFloat((b.querySelector(".in-price") || {}).value);
-    const adjust = parseFloat((b.querySelector(".in-adjust") || {}).value) || 0;
-    const freight = parseFloat((b.querySelector(".in-freight") || {}).value) || 0;
-    const handling = parseFloat((b.querySelector(".in-handling") || {}).value) || 0;
-    const fee = parseFloat((b.querySelector(".in-fee") || {}).value) || 0;
-    const date = ((b.querySelector(".in-date") || {}).value || "").trim();
-    const unit = ((b.querySelector(".in-unit") || {}).value || "").trim();
-    const feeSum = round2(freight + handling + fee);
-    // 没选商品的行直接跳过（当没填）；选了商品就得填全，否则报出来
-    if (!pid) { if (qty > 0 || feeSum > 0) bad.push(`第 ${no} 行没选商品`); return; }
-    if (!unit) { bad.push(`第 ${no} 行没选单位`); return; }
-    const q = isNaN(qty) ? 0 : qty;
-    if (q < 0) { bad.push(`第 ${no} 行数量不能为负数`); return; }
-    // 数量 0 = 只记运费/装卸费等费用（不入库存），此时要填费用并选择并入哪张入库单
-    if (q <= 0 && feeSum <= 0) { bad.push(`第 ${no} 行数量为 0 时请填运费/装卸费/手续费`); return; }
-    if (q > 0 && isNaN(price)) { bad.push(`第 ${no} 行没填单价`); return; }
-    const feeTarget = +((b.querySelector(".in-fee-link") || {}).value || 0) || 0;
-    if (!date) { bad.push(`第 ${no} 行没选日期`); return; }
-    if (freight < 0 || handling < 0 || fee < 0) { bad.push(`第 ${no} 行运费/装卸费/手续费不能为负`); return; }
-    const idx = b.dataset.idx || no;
-    // 部分付款：已付金额必须大于 0 且小于应付合计（等于 0 / 填满都该选「待付款」/「已付款」）
-    const payStatus = payOf("inPay_" + idx);
-    const due = payDueOf(b);
-    let paidAmount = 0;
-    if (payStatus === "partial") {
-      paidAmount = round2(parseFloat((b.querySelector(".pp-paid") || {}).value) || 0);
-      if (!(paidAmount > 0)) { bad.push(`第 ${no} 行选了「部分付款」，请填已付金额（应付 ¥${due.toFixed(2)}）`); return; }
-      if (paidAmount >= due - 0.005) { bad.push(`第 ${no} 行已付金额已够 ¥${due.toFixed(2)}，付款状态请选「已付款」`); return; }
-    }
-    items.push({
-      product_id: pid, unit, quantity: q, unit_price: isNaN(price) ? 0 : price,
-      supplier: ((b.querySelector(".in-supplier") || {}).value || "").trim(),
-      operator: ((b.querySelector(".in-operator") || {}).value || "").trim() || operatorName(),
-      date, remark: remarkValue("inRemark_" + idx),
-      pay_status: payStatus, paid_amount: paidAmount,
-      adjust_amount: adjust, freight, handling, fee,
-      fee_for_id: q <= 0 ? feeTarget : null,
-    });
-    picked.push({ block: b, idx, pay_name: "inPay_" + idx });
-  });
-  if (bad.length) { toast(bad[0] + (bad.length > 1 ? ` 等 ${bad.length} 处要改` : "")); return; }
-  if (!items.length) { toast("请先选商品并填数量（只记运费时数量填 0 并填运费）"); return; }
-
-  // 有数量、且本次也填了费用：查同商品「待摊运费」。
-  // 金额相同 → 弹窗让用户选「跳过待摊那笔」或「两笔都算」；金额不同 → 后端自动两笔相加。
-  const conflicts = [];
-  await Promise.all(items.map(async (it) => {
-    const ownFee = round2((it.freight || 0) + (it.handling || 0) + (it.fee || 0));
-    if (!(it.quantity > 0) || ownFee <= 0) return;
-    try {
-      const d = await api(`/api/inbounds/pending-fees?product_id=${it.product_id}`
-        + `&date=${encodeURIComponent(it.date || "")}&own_fee=${ownFee}`);
-      if (d && d.same) conflicts.push({ it, d });
-    } catch (e) { /* 查不到就按后端默认（相同→跳过）处理 */ }
-  }));
-  if (conflicts.length) {
-    const lines = conflicts.map(({ it, d }) => {
-      const p = PRODUCTS.find((x) => x.id === it.product_id);
-      return `· ${p ? p.name : "商品" + it.product_id}：待摊 ¥${fmtMoney(d.total)}（${(d.codes || []).join("、")}），本次也填了 ¥${fmtMoney(d.own_fee)}`;
-    }).join("\n");
-    const skip = await uiConfirm(
-      `以下商品有相同金额的待摊运费：\n${lines}\n\n`
-      + `点「确定」= 跳过待摊那笔（只算本次这一笔）\n点「取消」= 两笔都计入成本`
-    );
-    conflicts.forEach(({ it }) => { it.pending_fee_mode = skip ? "skip" : "add"; });
-  }
-
-  const goods = items.reduce((a, it) => a + it.quantity * it.unit_price, 0);
-  const fee = items.reduce((a, it) => a + it.freight + it.handling + it.fee, 0);
-  const adj = items.reduce((a, it) => a + it.adjust_amount, 0);
-  const priceWarn = inboundPriceWarnings(items);
-  if (priceWarn.length && !(await uiConfirm(priceConfirmText(priceWarn, `共 ${items.length} 行待入库`)))) return;
-  const alertBox = $("inAlert");
-  if (alertBox) { alertBox.style.display = "none"; alertBox.innerHTML = ""; }
-  try {
-    const r = await api("/api/inbounds/batch", "POST", { items });
-    const tips = [];
-    if (r.created) tips.push(`已入库 ${r.created} 张单（货款 ¥${goods.toFixed(2)}${fee ? ` + 运费/装卸/手续费 ¥${fee.toFixed(2)}` : ""}${adj ? ` ${adj > 0 ? "+" : "-"} 调整 ¥${Math.abs(adj).toFixed(2)}` : ""}）`);
-    const pf = r.pending_fees || [];
-    const pfSkip = pf.filter((x) => x.mode === "skip").length;
-    const pfAdd = pf.filter((x) => x.mode === "add");
-    if (pfSkip) tips.push(`已跳过 ${pfSkip} 笔重复的待摊运费`);
-    if (pfAdd.length) tips.push(`已自动并入待摊运费 ${fmtMoney(pfAdd.reduce((a, x) => a + (Number(x.pending_total) || 0), 0))}`);
-    if (r.failed_count) tips.push(`${r.failed_count} 行失败`);
-    if (items.some((it) => it.pay_status === "unpaid")) tips.push("待付款已进「待付款账单」");
-    if (items.some((it) => it.pay_status === "partial")) tips.push("部分付款的未付余额已进「待付款账单」");
-    toast(tips.join("，") || "已提交");
-    if (r.failed_count) {
-      const box = $("inAlert");
-      if (box) {
-        box.className = "alert err";
-        box.style.display = "block";
-        box.innerHTML = "以下行没入库成功（已保留，改完可再提交）：<br>"
-          + r.failed.map((f) => `第 ${f.row} 行：${esc(f.reason)}`).join("<br>");
+  return ActionGuard.run("submitInbound", async () => {
+    const blocks = inboundBlocks();
+    if (!blocks.length) { toast("请先点「＋ 添加一行」"); return; }
+    const items = [], bad = [], picked = [];
+    blocks.forEach((b, i) => {
+      const no = i + 1;
+      const pid = +(b.dataset.pid || 0);
+      const qty = parseFloat((b.querySelector(".in-qty") || {}).value);
+      const price = parseFloat((b.querySelector(".in-price") || {}).value);
+      const adjust = parseFloat((b.querySelector(".in-adjust") || {}).value) || 0;
+      const freight = parseFloat((b.querySelector(".in-freight") || {}).value) || 0;
+      const handling = parseFloat((b.querySelector(".in-handling") || {}).value) || 0;
+      const fee = parseFloat((b.querySelector(".in-fee") || {}).value) || 0;
+      const date = ((b.querySelector(".in-date") || {}).value || "").trim();
+      const unit = ((b.querySelector(".in-unit") || {}).value || "").trim();
+      const feeSum = round2(freight + handling + fee);
+      if (!pid) { if (qty > 0 || feeSum > 0) bad.push(`第 ${no} 行没选商品`); return; }
+      if (!unit) { bad.push(`第 ${no} 行没选单位`); return; }
+      const q = isNaN(qty) ? 0 : qty;
+      if (q < 0) { bad.push(`第 ${no} 行数量不能为负数`); return; }
+      if (q <= 0 && feeSum <= 0) { bad.push(`第 ${no} 行数量为 0 时请填运费/装卸费/手续费`); return; }
+      if (q > 0 && isNaN(price)) { bad.push(`第 ${no} 行没填单价`); return; }
+      const feeTarget = +((b.querySelector(".in-fee-link") || {}).value || 0) || 0;
+      if (!date) { bad.push(`第 ${no} 行没选日期`); return; }
+      if (freight < 0 || handling < 0 || fee < 0) { bad.push(`第 ${no} 行运费/装卸费/手续费不能为负`); return; }
+      const idx = b.dataset.idx || no;
+      const payStatus = payOf("inPay_" + idx);
+      const due = payDueOf(b);
+      let paidAmount = 0;
+      if (payStatus === "partial") {
+        paidAmount = round2(parseFloat((b.querySelector(".pp-paid") || {}).value) || 0);
+        if (!(paidAmount > 0)) { bad.push(`第 ${no} 行选了「部分付款」，请填已付金额（应付 ¥${due.toFixed(2)}）`); return; }
+        if (paidAmount >= due - 0.005) { bad.push(`第 ${no} 行已付金额已够 ¥${due.toFixed(2)}，付款状态请选「已付款」`); return; }
       }
+      const syncToLedger = $("inSyncLedger") ? !!$("inSyncLedger").checked : true;
+      items.push({
+        product_id: pid, unit, quantity: q, unit_price: isNaN(price) ? 0 : price,
+        supplier: ((b.querySelector(".in-supplier") || {}).value || "").trim(),
+        operator: ((b.querySelector(".in-operator") || {}).value || "").trim() || operatorName(),
+        date, remark: remarkValue("inRemark_" + idx),
+        pay_status: payStatus, paid_amount: paidAmount,
+        adjust_amount: adjust, freight, handling, fee,
+        fee_for_id: q <= 0 ? feeTarget : null,
+        sync_to_ledger: syncToLedger,
+      });
+      picked.push({ block: b, idx, pay_name: "inPay_" + idx });
+    });
+    if (bad.length) { toast(bad[0] + (bad.length > 1 ? ` 等 ${bad.length} 处要改` : "")); return; }
+    if (!items.length) { toast("请先选商品并填数量（只记运费时数量填 0 并填运费）"); return; }
+
+    const conflicts = [];
+    await Promise.all(items.map(async (it) => {
+      const ownFee = round2((it.freight || 0) + (it.handling || 0) + (it.fee || 0));
+      if (!(it.quantity > 0) || ownFee <= 0) return;
+      try {
+        const d = await api(`/api/inbounds/pending-fees?product_id=${it.product_id}`
+          + `&date=${encodeURIComponent(it.date || "")}&own_fee=${ownFee}`);
+        if (d && d.same) conflicts.push({ it, d });
+      } catch (e) {}
+    }));
+    if (conflicts.length) {
+      const lines = conflicts.map(({ it, d }) => {
+        const p = PRODUCTS.find((x) => x.id === it.product_id);
+        return `· ${p ? p.name : "商品" + it.product_id}：待摊 ¥${fmtMoney(d.total)}（${(d.codes || []).join("、")}），本次也填了 ¥${fmtMoney(d.own_fee)}`;
+      }).join("\n");
+      const skip = await uiConfirm(
+        `以下商品有相同金额的待摊运费：\n${lines}\n\n`
+        + `点「确定」= 跳过待摊那笔（只算本次这一笔）\n点「取消」= 两笔都计入成本`
+      );
+      conflicts.forEach(({ it }) => { it.pending_fee_mode = skip ? "skip" : "add"; });
     }
-    if (r.created) {
-      // 提交成功的行清空（失败的行原样保留好改），商品 / 单位 / 供应商 / 日期 不动
-      const badRows = new Set((r.failed || []).map((f) => f.row));
-      picked.forEach((p, i) => {
-        if (badRows.has(i + 1)) return;   // 只按成功/失败的行号清
+
+    const goods = items.reduce((a, it) => a + it.quantity * it.unit_price, 0);
+    const fee = items.reduce((a, it) => a + it.freight + it.handling + it.fee, 0);
+    const adj = items.reduce((a, it) => a + it.adjust_amount, 0);
+    const priceWarn = inboundPriceWarnings(items);
+    if (priceWarn.length && !(await uiConfirm(priceConfirmText(priceWarn, `共 ${items.length} 行待入库`)))) return;
+    const alertBox = $("inAlert");
+    if (alertBox) { alertBox.style.display = "none"; alertBox.innerHTML = ""; }
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `批量入库（${items.length} 行）`,
+        summary: `货款 ¥${goods.toFixed(2)}${fee ? ` + 运卸 ¥${fee.toFixed(2)}` : ""}${adj ? ` + 调整 ¥${adj.toFixed(2)}` : ""}`,
+        method: "POST",
+        path: "/api/inbounds/batch",
+        body: { items },
+        dedupe_key: TaskQueue.contentDedupeKey("inbound_batch", items),
+        allow_recent_done_dedupe_sec: 5,
+        onDone: (t) => {
+          const res = t.result || {};
+          if (res.failed_count) {
+            const box = $("inAlert");
+            if (box) {
+              box.className = "alert err";
+              box.style.display = "block";
+              box.innerHTML = "以下行没入库成功：<br>" + (res.failed || []).map((f) => `第 ${f.row} 行：${esc(f.reason)}`).join("<br>");
+            }
+          }
+          IN_FEE_TARGET_CACHE = {};
+          api("/api/products").then((ps) => { PRODUCTS = ps; }).catch(() => {});
+        },
+      });
+      // 立即清空已入队行并关闭抽屉，用户无需原地等待
+      picked.forEach((p) => {
         const b = p.block;
         ["in-qty", "in-price", "in-amount", "in-adjust", "in-freight", "in-handling", "in-fee"].forEach((cls) => {
           const el = b.querySelector("." + cls);
@@ -514,26 +517,23 @@ async function submitInbound() {
         });
         const link = b.querySelector(".in-fee-link");
         if (link) { link.value = ""; link.closest(".in-fee-link-field").style.display = "none"; }
-        IN_FEE_TARGET_CACHE = {};   // 刚建了新单，下次可并入的批次列表要重新取
+        IN_FEE_TARGET_CACHE = {};
         clearRemarkField("inRemark_" + p.idx);
-        setPay(p.pay_name, "paid");   // 回到默认「已付款」
-        const part = b.querySelector(".pay-part");   // 部分付款那组输入也收起来、清空
+        setPay(p.pay_name, "paid");
+        const part = b.querySelector(".pay-part");
         if (part) {
           part.style.display = "none";
           part.querySelectorAll("input").forEach((x) => { x.value = ""; });
         }
         calcInboundBlock(b);
       });
-      // 清完的空行（没商品、没数量）收掉，只留一行空的
       const empties = inboundBlocks().filter((b) => !+(b.dataset.pid || 0));
       if (empties.length > 1) empties.slice(1).forEach((b) => b.remove());
       syncInboundBlocks();
-      if (!r.failed_count && typeof closeDrawer === "function") closeDrawer("inboundDrawer");
-      loadInbounds(); loadStock();
-      // 刷新商品缓存：下次选这个商品时会带上「这次录入的价」（最近价实时跟着变）
-      api("/api/products").then((ps) => { PRODUCTS = ps; }).catch(() => {});
-    }
-  } catch (e) { toast("入库失败：" + e.message); }
+      if (typeof closeDrawer === "function") closeDrawer("inboundDrawer");
+      toast(r.message || "已加入入库队列，后台处理完成后自动刷新", 3800);
+    } catch (e) { toast("入库失败：" + e.message); }
+  }, { btn: document.querySelector('#inboundDrawer button[onclick="submitInbound()"]'), loadingText: "入队中…" });
 }
 /** 入库记录汇总数字：页顶汇总条与表格页脚共用（数量按单位分组，金额按应付口径） */
 function inboundSum(rows) {
@@ -648,8 +648,79 @@ async function loadInbounds() {
 }
 async function deleteInbound(id) {
   if (!(await uiConfirm("确认删除该入库单？将回退库存与成本。"))) return;
-  try { await api("/api/inbounds/" + id, "DELETE"); toast("已删除"); loadInbounds(); loadStock(); }
-  catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`delInbound:${id}`, async () => {
+    try { await api("/api/inbounds/" + id, "DELETE"); toast("已删除"); loadInbounds(); loadStock(); }
+    catch (e) { toast("删除失败：" + e.message); }
+  });
+}
+
+/* ============ 退货金额联动：总额 / 数量 / 单价 三者互算 ============
+   总额 = 数量 × 单价
+   - 手改总额：保留当前单价，换算数量（填总额自动算多少公斤）
+   - 总额锁定后：改数量 → 反算单价；改单价 → 反算数量
+   - 再次手改总额：保留「最后一次手改项」，反算「上一次手改项」
+   - 总额清空：解除锁定，恢复成 数量×单价 自动得出 */
+const RT_LINK_IDS = {
+  inRt: { total: "inRtTotal", qty: "inRtQty", price: "inRtPrice", recalc: "inRtCalc" },
+  cpr: { total: "cprTotal", qty: "cprQty", price: "cprRefundPrice", recalc: "cprCalc" },
+};
+const RT_LINK = {};
+
+function rtLinkBegin(key) { RT_LINK[key] = { locked: false, last: null, prev: null, qtyTouched: false }; }
+function rtEl(key, field) { const ids = RT_LINK_IDS[key]; return ids ? $(ids[field]) : null; }
+function rtNum(key, field) { const el = rtEl(key, field); const v = el ? parseFloat(el.value) : NaN; return Number.isFinite(v) ? v : 0; }
+function rtRefresh(key) { const ids = RT_LINK_IDS[key]; const fn = ids && window[ids.recalc]; if (typeof fn === "function") fn(); }
+
+/* 未锁定总额时用 数量×单价 回填；正在输入总额时不覆盖用户的输入 */
+function rtSyncTotal(key) {
+  const st = RT_LINK[key];
+  if (st && st.locked) return;
+  const tEl = rtEl(key, "total");
+  if (!tEl || document.activeElement === tEl) return;
+  const q = Math.max(rtNum(key, "qty"), 0), p = Math.max(rtNum(key, "price"), 0);
+  // 总额默认为空：只有用户填过数量（或总额已有值）时才自动回填，避免弹窗一打开就填上
+  if (!tEl.value && !(st && st.qtyTouched)) return;
+  tEl.value = q > 0 && p > 0 ? +round2(q * p) : "";
+}
+
+/* 用户手改数量 / 单价：记下改动顺序后刷新 */
+function rtLinkEdit(key, field) {
+  const st = RT_LINK[key];
+  if (!st) return;
+  st.prev = st.last;
+  st.last = field === "qty" ? "qty" : "price";
+  if (field === "qty") st.qtyTouched = true;
+  rtRefresh(key);
+}
+
+/* 用户手改总额 */
+function rtLinkTotalInput(key) {
+  const st = RT_LINK[key];
+  if (!st) return;
+  st.locked = Math.max(rtNum(key, "total"), 0) > 0;
+  rtRefresh(key);
+}
+
+/* 程序改价（换商品 / 换单位 / 套用批次价）后，按「改的是单价」继续联动 */
+function rtLinkPriceProgrammatic(key) {
+  const st = RT_LINK[key];
+  if (!st) return;
+  st.prev = st.last;
+  st.last = "price";
+  rtRefresh(key);
+}
+
+/* 总额失焦：若数量被「还能退」上限截断，把总额回落到实际可退金额 */
+function rtTotalBlur(key) {
+  const st = RT_LINK[key];
+  if (!st || !st.locked) return;
+  const tEl = rtEl(key, "total");
+  const q = Math.max(rtNum(key, "qty"), 0), p = Math.max(rtNum(key, "price"), 0);
+  if (tEl && q > 0 && p > 0) {
+    const real = +round2(q * p);
+    if (Math.abs(real - Math.max(rtNum(key, "total"), 0)) > 0.005) tEl.value = real;
+  }
+  rtRefresh(key);
 }
 
 /* ---------- 采购退货（退给供应商）：生成负数入库单，库存按 FIFO 出库 ---------- */
@@ -661,6 +732,8 @@ async function returnInbound(id) {
   catch (e) { toast("读取可退信息失败：" + e.message); return; }
   if (!(info.remaining > 0)) { toast("这张入库单已经退完了"); return; }
   IN_RT = info;
+  rtLinkBegin("inRt");
+  const isUnpaidOrig = (info.pay_status || "paid") === "unpaid";
   const old = (info.returns || []).length
     ? `<div class="muted" style="font-size:12px;margin-bottom:8px;">已生成退货单：${info.returns.map((x) => `${esc(x.code)}（${esc(x.date)}，${fmtNum(Math.abs(x.quantity))}${esc(info.unit)}，${fmtMoney(x.total_amount)}）`).join("、")}</div>`
     : "";
@@ -673,35 +746,66 @@ async function returnInbound(id) {
     ${old}
     <div class="form-grid">
       <div class="field"><label>退货数量（${esc(info.unit)}）*</label>
-        <input id="inRtQty" type="number" min="0" step="any" value="${info.remaining}" oninput="inRtCalc()" />
+        <input id="inRtQty" type="number" min="0" step="any" value="${info.remaining}" oninput="rtLinkEdit('inRt','qty')" />
         <div class="field-hint">还能退 ${fmtNum(info.remaining)}${esc(info.unit)}（原入库 ${fmtNum(info.quantity)}，已退 ${fmtNum(info.returned)}）</div></div>
       <div class="field"><label>退货单价（元/${esc(info.unit)}）</label>
-        <input id="inRtPrice" type="number" min="0" step="any" value="${info.unit_price}" oninput="inRtCalc()" />
+        <input id="inRtPrice" type="number" min="0" step="any" value="${info.unit_price}" oninput="rtLinkEdit('inRt','price')" />
         <div class="field-hint">默认原进价；次货按约定折价退时改这里</div></div>
+      <div class="field"><label>退货总金额（元）</label>
+        <input id="inRtTotal" type="number" min="0" step="0.01" value="" placeholder="填数量后自动算出" oninput="rtLinkTotalInput('inRt')" onblur="rtTotalBlur('inRt')" />
+        <div class="field-hint">默认空；填数量后按 数量 × 单价 自动填入，也可手改总额反算数量 / 单价</div></div>
       <div class="field"><label>退货日期 *</label><input id="inRtDate" type="date" value="${today()}" /></div>
       <div class="field"><label>备注 / 原因</label><input id="inRtRemark" placeholder="如：次货 / 破损 / 规格不符" /></div>
     </div>
     <p class="hint" id="inRtHint"></p>
     <div class="modal-foot">
+      <label class="lg-sync-chk" title="${isUnpaidOrig ? "原入库单未付款，退货直接冲减待付款账单，默认不重复记退款；若此前已单独记过货款支出可手动勾选" : "勾选后将本次供应商退款同步记入「管理账中心」（残次/退货退款）"}">
+        <input id="inRtSyncLedger" type="checkbox" ${isUnpaidOrig ? "" : "checked"} />
+        <span>${isUnpaidOrig ? "供应商退款同步记入管理账（原单未付，默认不勾）" : "供应商退款同步记入管理账"}</span>
+      </label>
+      <div class="grow"></div>
       <button class="btn secondary" onclick="closeModal()">取消</button>
       <button class="btn green" onclick="submitInboundReturn(${id})">✓ 确认退货</button>
     </div>`);
   inRtCalc();
 }
 
-/** 退货数量 / 单价变化 → 实时算退款金额与和原进价的差额 */
+/** 退货总额 / 数量 / 单价联动，实时算退款金额与和原进价的差额 */
 function inRtCalc() {
   if (!IN_RT) return;
-  const qEl = $("inRtQty"), pEl = $("inRtPrice");
-  let q = parseFloat(qEl.value) || 0;
-  if (q < 0) q = 0;
+  const qEl = $("inRtQty"), pEl = $("inRtPrice"), tEl = $("inRtTotal");
+  if (!qEl || !pEl) return;
+  let q = Math.max(parseFloat(qEl.value) || 0, 0);
+  let price = Math.max(parseFloat(pEl.value) || 0, 0);
   if (q > IN_RT.remaining + 1e-9) { q = IN_RT.remaining; qEl.value = String(q); }
-  const price = Math.max(parseFloat(pEl.value) || 0, 0);
+
+  const st = RT_LINK.inRt;
+  const total = Math.max(parseFloat(tEl && tEl.value) || 0, 0);
+  if (st && st.locked && total > 0) {
+    if (st.last === "qty") {
+      // 最后一次改的是数量 → 单价顶上去，总额不变
+      if (q > 0) { price = +(total / q).toFixed(4); pEl.value = price; }
+    } else if (price > 0) {
+      // 最后一次改的是单价（或首次填总额）→ 反算数量，超出可退量时按上限算
+      q = +(total / price).toFixed(4);
+      if (q > IN_RT.remaining) {
+        q = IN_RT.remaining;
+        // 正在输入总额时不打断用户，失焦后再把总额回落到实际可退金额
+        if (tEl && document.activeElement !== tEl) tEl.value = +round2(q * price);
+      }
+      qEl.value = q;
+    }
+  } else {
+    rtSyncTotal("inRt");
+  }
+
   const refund = round2(q * price);
   const base = round2(q * (IN_RT.unit_price || 0));
   const diff = round2(refund - base);
+  const over = !!(st && st.locked && total > refund + 0.005);
   const hint = $("inRtHint");
   if (hint) hint.innerHTML = `退款 <b style="color:var(--green)">${fmtMoney(refund)}</b>（= ${fmtNum(q)}${esc(IN_RT.unit)} × ${fmtMoney(price)}）`
+    + (over ? `，<b style="color:var(--red)">总额超出可退上限</b>，最多按 ${fmtNum(IN_RT.remaining)}${esc(IN_RT.unit)} 计` : "")
     + (Math.abs(diff) > 0.005 ? `，比按原进价退少收 <b style="color:var(--red)">${fmtMoney(Math.abs(diff))}</b>（次货折价）` : "")
     + `。库存按 FIFO 出库，报表「采购 / 支出」自动按净额。`;
 }
@@ -713,16 +817,36 @@ async function submitInboundReturn(id) {
   if (!(qty > 0)) { toast("请填写退货数量"); return; }
   if (!Number.isFinite(price) || price < 0) { toast("退货单价不能为负数"); return; }
   if (!date) { toast("请选择退货日期"); return; }
-  try {
-    const r = await api(`/api/inbounds/${id}/return`, "POST", {
-      quantity: qty, unit_price: price, date, remark: ($("inRtRemark").value || "").trim(),
-    });
-    IN_RT = null;
-    closeModal();
-    toast(`已退货，生成 ${r.code}：退款 ${fmtMoney(-r.total_amount)}（库存已按 FIFO 出库）`, 4200);
-    loadInbounds(); loadStock();
-    if (typeof loadReport === "function") loadReport();
-  } catch (e) { toast("退货失败：" + e.message); }
+  // 单价偏离原进价过大时二次确认，拦住按总额联动算出的离谱价格
+  const basePrice = Number(IN_RT && IN_RT.unit_price) || 0;
+  if (basePrice > 0) {
+    const ratio = price / basePrice;
+    if (ratio < 0.3 || ratio > 3) {
+      const pct = Math.round(ratio * 100);
+      if (!confirm(`退货单价 ${fmtMoney(price)}/${IN_RT.unit} 是原进价 ${fmtMoney(basePrice)}/${IN_RT.unit} 的 ${pct}%，确认按这个价格退货？`)) return;
+    }
+  }
+  return ActionGuard.run(`inReturn:${id}`, async () => {
+    try {
+      const syncToLedger = $("inRtSyncLedger") ? $("inRtSyncLedger").checked : true;
+      const body = {
+        quantity: qty, unit_price: price, date, remark: ($("inRtRemark").value || "").trim(),
+        sync_to_ledger: syncToLedger,
+      };
+      const r = await TaskQueue.enqueueApiCall({
+        title: `入库单退货 #${id}`,
+        summary: `退货 ${qty} ${IN_RT.unit} · ¥${(qty * price).toFixed(2)}`,
+        method: "POST",
+        path: `/api/inbounds/${id}/return`,
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey(`in_return:${id}`, body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      IN_RT = null;
+      closeModal();
+      toast(r.message || "退货任务已加入队列", 3800);
+    } catch (e) { toast("退货失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 /* 手动修改入库单：可改 数量 / 单价 / 供应商 / 入库日期 / 付款状态 / 运费 / 装卸费 / 手续费；
    数量、单价改动会先核算影响范围（这批货是否已被出库/包装消耗用到）：
@@ -1040,28 +1164,30 @@ async function saveInboundEdit(id) {
     if (!(paidAmount > 0)) { toast(`部分付款请填已付金额（应付 ¥${due.toFixed(2)}）`); return; }
     if (paidAmount >= due - 0.005) { toast(`已付金额已够 ¥${due.toFixed(2)}，付款状态请选「已付款」`); return; }
   }
-  try {
-    const payload = {
-      supplier: $("edInSupplier").value, date, pay_status: payStatus, paid_amount: paidAmount,
-      freight, handling, fee, compensation,
-      fee_for_id: qty <= 0 ? feeLink : 0,
-    };
-    if (qtyChanged) { payload.quantity = qty; payload.unit_price = price; }
-    await api(`/api/inbounds/${id}`, "PUT", payload);
-    closeModal();
-    toast(`已保存，操作员记为 ${operatorName()}`
-      + (qtyChanged ? "；数量/单价已更新" : "")
-      + (impact && impact.affected_count ? `；已重算 ${impact.affected_count} 张出库单成本` : "")
-      + (freight + handling + fee > 0
-        ? (qty > 0
-          ? `；运费/装卸/手续费 ${fmtMoney(freight + handling + fee)} 已计入成本`
-          : `；运费/装卸/手续费 ${fmtMoney(freight + handling + fee)} 已记入「其他收支」`)
-        : "")
-      + (compensation > 0 ? `；供应商补偿 ${fmtMoney(compensation)} 已计入财务报表` : ""));
-    loadInbounds();
-    loadStock();   // 成本变了，库存列表的均价/货值跟着刷新
-    api("/api/products").then((ps) => { PRODUCTS = ps; }).catch(() => {});   // 参考成本/均价缓存同步
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run(`editInbound:${id}`, async () => {
+    try {
+      const payload = {
+        supplier: $("edInSupplier").value, date, pay_status: payStatus, paid_amount: paidAmount,
+        freight, handling, fee, compensation,
+        fee_for_id: qty <= 0 ? feeLink : 0,
+      };
+      if (qtyChanged) { payload.quantity = qty; payload.unit_price = price; }
+      await api(`/api/inbounds/${id}`, "PUT", payload);
+      closeModal();
+      toast(`已保存，操作员记为 ${operatorName()}`
+        + (qtyChanged ? "；数量/单价已更新" : "")
+        + (impact && impact.affected_count ? `；已重算 ${impact.affected_count} 张出库单成本` : "")
+        + (freight + handling + fee > 0
+          ? (qty > 0
+            ? `；运费/装卸/手续费 ${fmtMoney(freight + handling + fee)} 已计入成本`
+            : `；运费/装卸/手续费 ${fmtMoney(freight + handling + fee)} 已记入「其他收支」`)
+          : "")
+        + (compensation > 0 ? `；供应商补偿 ${fmtMoney(compensation)} 已计入财务报表` : ""));
+      loadInbounds();
+      loadStock();
+      api("/api/products").then((ps) => { PRODUCTS = ps; }).catch(() => {});
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 
 /* ==================== 跨批次采购退货（退次货给供应商，不受单张入库单限制） ==================== */
@@ -1078,6 +1204,7 @@ async function openCrossPurchaseReturn() {
 
   CPR_COST_MODE = "auto";
   CPR_BATCH_DATA = null;
+  rtLinkBegin("cpr");
   $("modalBox").classList.add("wide");
 
   openModal(`
@@ -1099,14 +1226,17 @@ async function openCrossPurchaseReturn() {
           </select>
         </div>
         <div class="field"><label>退货日期 *</label><input id="cprDate" type="date" value="${today()}" /></div>
-        <div class="field"><label>单位 *</label><select id="cprUnit" onchange="cprUnitChanged()"></select></div>
-        <div class="field"><label>退货数量 *</label><input id="cprQty" type="number" step="any" min="0.01" placeholder="如 100" oninput="cprCalc()" /></div>
+        <div class="field"><label>退货数量 *</label><input id="cprQty" type="number" step="any" min="0.01" placeholder="如 100" oninput="rtLinkEdit('cpr','qty')" /></div>
         <div class="field">
           <label>供应商退款单价（元/单位）*</label>
-          <input id="cprRefundPrice" type="number" step="any" min="0" placeholder="按原价或折价退" oninput="cprCalc()" />
+          <input id="cprRefundPrice" type="number" step="any" min="0" placeholder="按原价或折价退" oninput="rtLinkEdit('cpr','price')" />
         </div>
+        <div class="field"><label>退货总金额（元）</label>
+          <input id="cprTotal" type="number" step="0.01" min="0" placeholder="填数量后自动算出" oninput="rtLinkTotalInput('cpr')" />
+          <div class="field-hint">默认空；填数量后按 数量 × 单价 自动填入，也可手改总额反算数量 / 单价</div></div>
+        <div class="field"><label>单位 *</label><select id="cprUnit" onchange="cprUnitChanged()"></select></div>
         <div class="field"><label>供应商（选填）</label><input id="cprSupplier" placeholder="勾选入库批次可自动带出" /></div>
-        <div class="field pm-span-2"><label>备注（选填）</label><input id="cprRemark" placeholder="如：挑出次货退回供应商" /></div>
+        <div class="field"><label>备注（选填）</label><input id="cprRemark" placeholder="如：挑出次货退回供应商" /></div>
       </div>
     </div>
 
@@ -1131,6 +1261,11 @@ async function openCrossPurchaseReturn() {
     <div class="stat-grid" id="cprKpi" style="margin-bottom:12px;"></div>
     <div id="cprMsg"></div>
     <div class="modal-foot">
+      <label class="lg-sync-chk" title="勾选后将本次供应商退款同步记入「管理账中心」（残次/退货退款）">
+        <input id="cprSyncLedger" type="checkbox" checked />
+        <span>供应商退款同步记入管理账</span>
+      </label>
+      <div class="grow"></div>
       <button class="btn secondary" onclick="closeModal()">取消</button>
       <button class="btn" id="cprSubmitBtn" onclick="submitCrossPurchaseReturn()">确认采购退货</button>
     </div>`);
@@ -1150,38 +1285,54 @@ function cprConvertDuPrice(pricePerDu) {
   return pricePerDu * (fCur / fDu);
 }
 
+function cprFillRefundPrice(avgDu) {
+  const el = $("cprRefundPrice");
+  if (!el) return;
+  const defP = cprConvertDuPrice(avgDu || 0);
+  el.value = defP > 0 ? +defP.toFixed(4) : "";
+}
+
 async function cprProdChanged() {
   const p = PRODUCTS.find((x) => x.id === +(($("cprProd") || {}).value || 0));
   const unit = p ? (p.default_unit || p.base_unit || "公斤") : "公斤";
   $("cprUnit").innerHTML = (p ? unitOptions(p, unit) : "") || `<option value="${esc(unit)}">${esc(unit)}</option>`;
   if ($("cprCustomCost")) $("cprCustomCost").value = "";
+  // 切商品必须清掉上一件商品的退款单价，否则会沿用别家的价格（如「10号纸箱 0.33 元/个」留在天麻上）
+  if ($("cprRefundPrice")) $("cprRefundPrice").value = "";
+  CPR_BATCH_DATA = null;
   if (!p) return;
+  const pid = p.id;
   try {
-    const d = await api(`/api/inbounds/batches?product_id=${p.id}`);
+    const d = await api(`/api/inbounds/batches?product_id=${pid}`);
+    if (+(($("cprProd") || {}).value || 0) !== pid) return; // 请求返回前又切了商品，丢弃旧响应
     CPR_BATCH_DATA = d;
     if ($("cprStockChip")) {
       $("cprStockChip").innerHTML = `当前库存 <b>${fmtNum(d.stock_du)} ${esc(d.default_unit)}</b> · 当前均价 <b>${fmtMoney(d.avg_cost_du)}/${esc(d.default_unit)}</b>`;
     }
-    const defP = cprConvertDuPrice(d.avg_cost_du || 0);
-    if ($("cprRefundPrice") && !$("cprRefundPrice").value && defP > 0) {
-      $("cprRefundPrice").value = +defP.toFixed(4);
-    }
+    cprFillRefundPrice(d.avg_cost_du || 0);
     if (CPR_COST_MODE === "batches") cprRenderBatches();
-    if (CPR_COST_MODE === "custom" && $("cprCustomCost") && !$("cprCustomCost").value && defP > 0) {
-      $("cprCustomCost").value = +defP.toFixed(4);
+    if (CPR_COST_MODE === "custom" && $("cprCustomCost")) {
+      const defP = cprConvertDuPrice(d.avg_cost_du || 0);
+      $("cprCustomCost").value = defP > 0 ? +defP.toFixed(4) : "";
     }
-    cprCalc();
+    rtLinkPriceProgrammatic("cpr");
   } catch (e) {
     CPR_BATCH_DATA = null;
   }
 }
 
 function cprUnitChanged() {
-  if (CPR_BATCH_DATA && CPR_BATCH_DATA.avg_cost_du > 0) {
-    const defP = cprConvertDuPrice(CPR_BATCH_DATA.avg_cost_du);
-    if ($("cprCustomCost")) $("cprCustomCost").value = +defP.toFixed(4);
+  if (CPR_BATCH_DATA) {
+    if (CPR_BATCH_DATA.avg_cost_du > 0) {
+      const defP = cprConvertDuPrice(CPR_BATCH_DATA.avg_cost_du);
+      if ($("cprCustomCost")) $("cprCustomCost").value = +defP.toFixed(4);
+    }
+    // 单位变了要按新单位重算退款单价，避免 元/公斤 的价格被当成 元/斤
+    cprFillRefundPrice(CPR_BATCH_DATA.avg_cost_du || 0);
+    rtLinkPriceProgrammatic("cpr");
+  } else {
+    cprCalc();
   }
-  cprCalc();
 }
 
 function cprSetCostMode(cm) {
@@ -1256,8 +1407,26 @@ function cprCalc() {
   const kpi = $("cprKpi");
   if (!kpi) return;
   const unit = ($("cprUnit") && $("cprUnit").value) || "";
-  const qty = Math.max(0, parseFloat($("cprQty")?.value) || 0);
-  const refundPrice = Math.max(0, parseFloat($("cprRefundPrice")?.value) || 0);
+  const qEl = $("cprQty"), pEl = $("cprRefundPrice"), tEl = $("cprTotal");
+  let qty = Math.max(0, parseFloat(qEl?.value) || 0);
+  let refundPrice = Math.max(0, parseFloat(pEl?.value) || 0);
+
+  // 总额 / 数量 / 单价 联动
+  const st = RT_LINK.cpr;
+  const total = Math.max(parseFloat(tEl?.value) || 0, 0);
+  if (st && st.locked && total > 0) {
+    if (st.last === "qty") {
+      // 最后一次改的是数量 → 单价反算，总额不变
+      if (qty > 0) { refundPrice = +(total / qty).toFixed(4); if (pEl) pEl.value = refundPrice; }
+    } else if (refundPrice > 0) {
+      // 最后一次改的是单价（或首次填总额）→ 数量反算
+      qty = +(total / refundPrice).toFixed(4);
+      if (qEl) qEl.value = qty;
+    }
+  } else {
+    rtSyncTotal("cpr");
+  }
+
   const refundAmt = +(qty * refundPrice).toFixed(2);
 
   let costAmt = null, costSub = "";
@@ -1271,7 +1440,7 @@ function cprCalc() {
     if (picked.count > 0 && picked.unitPrice != null) {
       costAmt = +(qty * picked.unitPrice).toFixed(2);
       costSub = `已选 ${picked.count} 批 · 加权 ${fmtMoney(picked.unitPrice)}/${unit}`;
-      if (h) h.innerHTML = `已选 ${picked.count} 批，加权进价 ${fmtMoney(picked.unitPrice)}/${unit} <button type="button" class="btn sm ghost" style="margin-left:6px;" onclick="$('cprRefundPrice').value=${picked.unitPrice};cprCalc();">填入退款单价</button>`;
+      if (h) h.innerHTML = `已选 ${picked.count} 批，加权进价 ${fmtMoney(picked.unitPrice)}/${unit} <button type="button" class="btn sm ghost" style="margin-left:6px;" onclick="cprUsePickedPrice('${picked.unitPrice}')">填入退款单价</button>`;
     } else {
       costSub = "请勾选入库批次";
       if (h) h.textContent = "请勾选至少 1 张入库单";
@@ -1290,6 +1459,13 @@ function cprCalc() {
     <div class="stat ${diff == null ? "" : (diff >= 0 ? "green" : "red")}"><div class="label">退货差额 / 折损</div><div class="value">${diff != null ? (diff >= 0 ? "+" : "-") + fmtMoney(Math.abs(diff)) : "—"}</div><div class="sub">退款 − 原购入成本</div></div>`;
 }
 
+/** 勾选批次后点「填入退款单价」：按改单价处理，总额锁定时同步反算数量 */
+function cprUsePickedPrice(p) {
+  const el = $("cprRefundPrice");
+  if (el) el.value = p;
+  rtLinkPriceProgrammatic("cpr");
+}
+
 async function submitCrossPurchaseReturn() {
   const pid = +(($("cprProd") || {}).value || 0);
   const unit = ($("cprUnit") && $("cprUnit").value) || "";
@@ -1304,6 +1480,16 @@ async function submitCrossPurchaseReturn() {
   if (qty <= 0) { toast("退货数量必须大于 0"); return; }
   if (isNaN(refundPrice) || refundPrice < 0) { toast("请填写供应商退款单价"); return; }
 
+  // 退款单价偏离参考均价过大时二次确认，拦住沿用旧价 / 手误 / 总额联动算出的离谱价格
+  const avgRef = CPR_BATCH_DATA ? cprConvertDuPrice(CPR_BATCH_DATA.avg_cost_du || 0) : 0;
+  if (avgRef > 0) {
+    const ratio = refundPrice / avgRef;
+    if (ratio < 0.3 || ratio > 3) {
+      const pct = Math.round(ratio * 100);
+      if (!confirm(`退款单价 ${fmtMoney(refundPrice)}/${unit} 是参考均价 ${fmtMoney(avgRef)}/${unit} 的 ${pct}%，确认按这个价格退货？`)) return;
+    }
+  }
+
   let costUnitPrice = null, extra = "";
   if (CPR_COST_MODE === "custom") {
     const cu = parseFloat($("cprCustomCost")?.value);
@@ -1317,23 +1503,30 @@ async function submitCrossPurchaseReturn() {
     extra = `[跨批退货 ${picked.codes.slice(0, 3).join("/")}${picked.codes.length > 3 ? "等" : ""} 均价 ¥${picked.unitPrice}/${unit}]`;
   }
 
-  const btn = $("cprSubmitBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
-  try {
-    const r = await api("/api/inbounds/purchase-return", "POST", {
-      product_id: pid, unit, quantity: qty, unit_price: refundPrice,
-      date, supplier, remark: [extra, remark].filter(Boolean).join(" "),
-      cost_mode: CPR_COST_MODE, cost_unit_price: costUnitPrice,
-    });
-    closeModal();
-    const lossTip = r.loss_amount > 0 ? `，折损 ${fmtMoney(r.loss_amount)}` : "";
-    toast(`采购退货成功 ${r.order.code}：退款 ${fmtMoney(r.refund_amount)}，结转成本 ${fmtMoney(r.cost_amount)}${lossTip}`, 4200);
-    loadInbounds(); loadStock();
-  } catch (e) {
-    if ($("cprMsg")) $("cprMsg").innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
-    toast("采购退货失败：" + e.message);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "确认采购退货"; }
-  }
+  return ActionGuard.run("crossPurchaseReturn", async () => {
+    try {
+      const syncToLedger = $("cprSyncLedger") ? $("cprSyncLedger").checked : true;
+      const body = {
+        product_id: pid, unit, quantity: qty, unit_price: refundPrice,
+        date, supplier, remark: [extra, remark].filter(Boolean).join(" "),
+        cost_mode: CPR_COST_MODE, cost_unit_price: costUnitPrice,
+        sync_to_ledger: syncToLedger,
+      };
+      const r = await TaskQueue.enqueueApiCall({
+        title: `跨批次采购退货`,
+        summary: `${qty} ${unit} · 退款 ¥${(qty * refundPrice).toFixed(2)}`,
+        method: "POST",
+        path: "/api/inbounds/purchase-return",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey("cross_pr", body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      closeModal();
+      toast(r.message || "采购退货已加入队列", 3800);
+    } catch (e) {
+      if ($("cprMsg")) $("cprMsg").innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
+      toast("采购退货失败：" + e.message);
+    }
+  }, { btn: $("cprSubmitBtn"), loadingText: "入队中…" });
 }
 

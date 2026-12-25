@@ -58,6 +58,9 @@ def migrate(engine: Engine, maker: sessionmaker, key: str = "") -> None:
         # 货款回收：出库按「本次入库批次」结转（指定批次），FIFO 重放时优先消耗最新批次
         if smcols and "cost_locked" not in smcols:
             conn.execute(text("ALTER TABLE stock_movements ADD COLUMN cost_locked BOOLEAN DEFAULT 0"))
+        # 盘点原因分类：real_loss / book_correction / fresh_daily / ""（历史未分类）
+        if smcols and "adjust_reason" not in smcols:
+            conn.execute(text("ALTER TABLE stock_movements ADD COLUMN adjust_reason VARCHAR(24) DEFAULT ''"))
         conn.commit()
 
     # 用户表：SSH 指纹认证所需字段
@@ -562,8 +565,44 @@ _EXTRA_COLUMNS = {
                  # 订单商品自带的按单人工打包费（元/单，默认单位「单」）
                  ("labor_cost", "FLOAT DEFAULT 0")),
     # 库存流水：出库行 id（一单多货时一行出库明细对应多条流水）；
-    # cost_locked：指定批次成本（货款回收按本次入库批次结转，FIFO 重放时优先消耗最新批次）
-    "stock_movements": (("line_id", "INTEGER"), ("cost_locked", "BOOLEAN DEFAULT 0")),
+    # cost_locked：指定批次成本（货款回收按本次入库批次结转，FIFO 重放时优先消耗最新批次）；
+    # adjust_reason：盘点原因分类（real_loss / book_correction / fresh_daily / "" 历史未分类）
+    "stock_movements": (
+        ("line_id", "INTEGER"),
+        ("cost_locked", "BOOLEAN DEFAULT 0"),
+        ("adjust_reason", "VARCHAR(24) DEFAULT ''"),
+    ),
+    # 微信群待办：支持入库 / 财务台账 / 混合待办 + 多轮评审自动入库留痕与驳回重判
+    "wechat_todos": (
+        ("todo_kind", "VARCHAR(16) DEFAULT 'inbound'"),
+        ("confirmed_ledger_ids", "VARCHAR(255) DEFAULT ''"),
+        ("auto_approved", "BOOLEAN DEFAULT 0"),
+        ("review_json", "TEXT DEFAULT ''"),
+        ("rejected_by", "VARCHAR(32) DEFAULT ''"),
+        ("rejected_at", "DATETIME"),
+        ("reject_reason", "VARCHAR(500) DEFAULT ''"),
+    ),
+    # 京东物流月结账单：支持同月多主体/多科目并存（结算单号幂等 + 采购单号/费用类型/寄件人）
+    "express_bill_batches": (
+        ("bill_no", "VARCHAR(64) DEFAULT ''"),
+        ("bill_type", "VARCHAR(24) DEFAULT 'delivery'"),
+        ("subject_name", "VARCHAR(128) DEFAULT ''"),
+        ("customer_name", "VARCHAR(128) DEFAULT ''"),
+    ),
+    "express_bill_items": (
+        ("purchase_no", "VARCHAR(64) DEFAULT ''"),
+        ("fee_type", "VARCHAR(64) DEFAULT ''"),
+        ("sender", "VARCHAR(64) DEFAULT ''"),
+    ),
+    # 中央轻量管理账：业务单据同步幂等键（入库/代发/货款回收/待付款结清）
+    "ledger_entries": (
+        ("sync_key", "VARCHAR(128) DEFAULT ''"),
+        ("ref_product_id", "INTEGER"),
+        ("quantity", "FLOAT DEFAULT 0"),
+        ("unit", "VARCHAR(32) DEFAULT ''"),
+        ("unit_price", "FLOAT DEFAULT 0"),
+        ("sync_product_cost", "BOOLEAN DEFAULT 0"),
+    ),
 }
 
 
@@ -598,6 +637,19 @@ _EXTRA_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_stock_movements_date_prod ON stock_movements(date, product_id, id)",
     # 财务流水按日期筛选 + id 倒序分页
     "CREATE INDEX IF NOT EXISTS idx_finance_records_date_id ON finance_records(date, id)",
+    # 中央轻量管理账：按性质/分仓/日期/核销月查询
+    "CREATE INDEX IF NOT EXISTS idx_ledger_entries_nature_date ON ledger_entries(nature, date)",
+    "CREATE INDEX IF NOT EXISTS idx_ledger_entries_wh_month ON ledger_entries(warehouse_key, settle_month)",
+    "CREATE INDEX IF NOT EXISTS idx_ledger_entries_legacy ON ledger_entries(legacy_wh_key, legacy_oe_id)",
+    "CREATE INDEX IF NOT EXISTS idx_ledger_entries_sync_key ON ledger_entries(sync_key)",
+    # 快递回冲明细：按月/批次/SKU/分仓聚合
+    "CREATE INDEX IF NOT EXISTS idx_express_bill_items_month_sku ON express_bill_items(settle_month, sku_code)",
+    "CREATE INDEX IF NOT EXISTS idx_express_bill_items_month_wh ON express_bill_items(settle_month, warehouse_key)",
+    # 本地广告日表：按日期/账号/渠道/SKU 聚合与幂等更新
+    "CREATE INDEX IF NOT EXISTS idx_ad_daily_spends_date_acc_ch ON ad_daily_spends(date, account_key, channel, sku_code)",
+    "CREATE INDEX IF NOT EXISTS idx_ad_wallet_snap_acc_date ON ad_wallet_snapshots(account_key, date)",
+    # 月度盘点损益结转
+    "CREATE INDEX IF NOT EXISTS idx_stock_loss_closures_month_wh ON stock_loss_closures(month, warehouse_key)",
 )
 
 
@@ -646,6 +698,7 @@ def init_warehouse(key: str, copy_users_from: str | None = None, seed_catalog: b
     _migrate_warehouse_bag_weight(maker, key)
     _link_fee_only_inbounds_once(maker, key)
     _migrate_order_labor_once(maker, key)
+    _clean_count_conversions_once(maker, key)
 
 
 # 历史「数量 0 只记运费」入库单 → 并入同商品最近一张有数量入库单一事，只跑一次。
@@ -834,6 +887,76 @@ def _migrate_order_labor_once(maker: sessionmaker, key: str) -> None:
             pass
     except Exception as e:  # 迁移失败不影响启动，下次启动重试
         print("[迁移] 关联结算人工规则迁移失败:", e)
+        db.rollback()
+    finally:
+        db.close()
+
+
+_COUNT_CONV_CLEAN_VERSION = "v1"
+
+
+def clean_count_conversions(db: Session) -> int:
+    """清理存量计数类商品 conversions 中多余的 1:1 脏单位（如 包/张/箱/卷 全被写成 1）。
+
+    保留：base_unit、default_unit、所有系数 != 1 的真实换算项、以及该商品历史入库/出库单实际用过的单位。
+    避免 AI 识别到不同计数单位（如 1000 张 vs 包）时误判为可 1:1 换算并直接混入库。
+    """
+    used_units: dict[int, set[str]] = {}
+    for pid, u in db.execute(select(Inbound.product_id, Inbound.unit).distinct()).all():
+        if pid and u:
+            used_units.setdefault(pid, set()).add(u)
+    for pid, u in db.execute(select(OutboundLine.product_id, OutboundLine.unit).distinct()).all():
+        if pid and u:
+            used_units.setdefault(pid, set()).add(u)
+
+    cleaned = 0
+    for p in db.execute(select(Product).where(Product.product_type == "stock")).scalars():
+        if (p.base_unit or "") in ("克", "g") or (p.category or "") in ("人工", "快递"):
+            continue
+        conv = dict(p.conversions or {})
+        if len(conv) <= 1:
+            continue
+        keep = {u for u in (p.base_unit, p.default_unit) if u}
+        keep |= used_units.get(p.id, set())
+        new_conv = {}
+        for u, f in conv.items():
+            try:
+                nf = float(f)
+            except (TypeError, ValueError):
+                continue
+            if nf <= 0:
+                continue
+            if u in keep or abs(nf - 1.0) > 1e-6:
+                new_conv[u] = nf
+        if not new_conv and p.base_unit:
+            new_conv[p.base_unit] = 1.0
+        if new_conv != conv:
+            p.conversions = new_conv
+            cleaned += 1
+    db.flush()
+    return cleaned
+
+
+def _clean_count_conversions_once(maker: sessionmaker, key: str) -> None:
+    """按分仓执行一次：清理计数商品多余的 1:1 单位换算项（幂等）。"""
+    marker = DATA_DIR / f".clean_count_conv_{_COUNT_CONV_CLEAN_VERSION}_{key or 'default'}"
+    if marker.exists():
+        return
+    db = maker()
+    try:
+        has_products = db.execute(select(Product.id).limit(1)).first() is not None
+        if not has_products:
+            return
+        n = clean_count_conversions(db)
+        db.commit()
+        if n:
+            print(f"[迁移][{key or 'default'}] 已清理 {n} 个计数商品多余的 1:1 单位换算项")
+        try:
+            marker.write_text("done\n", encoding="utf-8")
+        except OSError:
+            pass
+    except Exception as e:
+        print("[迁移] 清理计数商品换算表失败:", e)
         db.rollback()
     finally:
         db.close()

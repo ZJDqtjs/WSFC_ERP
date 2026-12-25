@@ -15,12 +15,21 @@ from ..services import _fifo_replay, fmt_qty, product_category_map, recompute_pr
 router = APIRouter(prefix="/api", tags=["inventory"])
 
 
+ADJUST_REASON_LABELS = {
+    "real_loss": "真实损耗/报废",
+    "book_correction": "账务纠错/漏入库",
+    "fresh_daily": "鲜货日清盘点",
+    "": "历史未分类",
+}
+
+
 class AdjustIn(BaseModel):
     product_id: int
     quantity: str = ""  # 相对调整量：形如 +100 / -100（留空=不调整），按展示单位计
     unit: str = ""      # 调整单位（默认取商品展示/默认单位）
     avg_cost_adj: str = ""  # 平均成本相对调整：形如 +2 / -1（留空=不调整），按展示单位单价计（如 元/斤），在现有均价基础上升降
     unit_cost_adj: str = ""  # 成本单价(参考成本)相对调整：形如 +2 / -1（留空=不调整），按展示单位单价计，在现有成本单价基础上升降
+    adjust_reason: str = ""  # 盘点原因分类：real_loss / book_correction / fresh_daily（空时按盘盈=book_correction、盘亏=real_loss 兜底）
     remark: str = ""
     operator: str = ""
     date: str
@@ -43,8 +52,15 @@ def _parse_rel(s: str, what: str) -> float:
 # 等于 96% 的流水静默看不到（越早的日期越缺，且没有任何提示），所以改成显式分页。
 MV_DEFAULT_PAGE = 100
 MV_MAX_PAGE = 1000
-# 单次最多从库里取多少条来处理（极端区间兜底，防止把内存吃光）；触顶会在响应里标 truncated
-MV_FETCH_CAP = 200_000
+# 单次最多从库里取多少条来处理（极端区间兜底，防止把内存吃光）；触顶会在响应里标 truncated。
+# 从 20 万降到 6 万：wh01 已有 42 万条流水，移动端「库存流水」页不传日期时整表扫 20 万条
+# 会吃掉几百 MB 内存并把 1.6G 小机器拖进 swap（2026-12-20 整站 504/499 的直接元凶）。
+MV_FETCH_CAP = 60_000
+# 日期保护：
+# 不传日期默认只看最近 MV_DEFAULT_DAYS 天；区间超过 MV_MAX_DAYS 天时自动收紧到最近这么多天。
+# 默认 7 天而不是 30 天：wh01 近 30 天有 18 万条流水，7 天约 4 万条，正好落在 MV_FETCH_CAP 内。
+MV_DEFAULT_DAYS = 7
+MV_MAX_DAYS = 62
 MV_SORT_KEYS = ("date", "product_name", "move_type", "quantity_base", "amount", "operator")
 
 
@@ -154,19 +170,29 @@ def list_movements(
     if sort not in MV_SORT_KEYS:
         sort = "date"
 
-    # 遍历使用 m.product，selectinload 预载避免每行一条懒加载查询
+    # 日期兜底：空日期 = 最近 MV_DEFAULT_DAYS 天；区间过大收紧到最近 MV_MAX_DAYS 天
+    try:
+        end = date.fromisoformat(date_to) if date_to else date.today()
+        start = date.fromisoformat(date_from) if date_from else end - timedelta(days=MV_DEFAULT_DAYS - 1)
+    except ValueError:
+        raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+    if start > end:
+        start = end
+    if (end - start).days + 1 > MV_MAX_DAYS:
+        start = end - timedelta(days=MV_MAX_DAYS - 1)
+
+    # 遍历使用 m.product，selectinload 预载避免每行一条懒加载查询。
+    # 排序按「日期倒序、同一天 id 倒序」→ 正好顺着 ix_stock_movements_date 索引倒扫，
+    # 触到 MV_FETCH_CAP 时留下的也是最新的流水（先按 id 倒序会退化成整表 SCAN，单日也要 3 秒）。
     q = (
         select(StockMovement)
         .options(selectinload(StockMovement.product))
-        .order_by(StockMovement.id.desc())
+        .where(StockMovement.date >= start.isoformat(), StockMovement.date <= end.isoformat())
+        .order_by(StockMovement.date.desc(), StockMovement.id.desc())
         .limit(MV_FETCH_CAP)
     )
     if product_id:
         q = q.where(StockMovement.product_id == product_id)
-    if date_from:
-        q = q.where(StockMovement.date >= date_from)
-    if date_to:
-        q = q.where(StockMovement.date <= date_to)
 
     rows = []
     for m in db.execute(q).scalars():
@@ -225,13 +251,16 @@ def list_movements(
         "sort": sort,
         "dir": "asc" if dir == "asc" else "desc",
         "truncated": truncated,
+        # 实际生效的日期区间（没传日期 / 区间过大时会自动收紧），前端用来提示用户
+        "date_from": start.isoformat(),
+        "date_to": end.isoformat(),
         "rows": page,
     }
 
 
 # 柱状图口径：只统计真实库存进出。
-# work = 人工/快递工作量（quantity_base 是「单」数，不是库存），avg / ucost = 成本流水（数量恒为 0）。
-CHART_EXCLUDE_TYPES = ("work", "avg", "ucost")
+# work = 人工/快递工作量（quantity_base 是「单」数，不是库存），avg / cost_set / ucost = 成本流水（数量恒为 0）。
+CHART_EXCLUDE_TYPES = ("work", "avg", "cost_set", "ucost")
 
 # 基础单位 → 展示单位（含换算系数）：算到同一个展示单位的组合并成一组。
 # 重量类统一按「公斤」显示（与商品列表、明细表的口径一致），
@@ -250,7 +279,7 @@ UNIT_DISPLAY: dict[str, tuple[str, float]] = {
 # 不是库存数量。人工工作量已由 move_type 排除，这里再挡掉其它残留：
 # 例如 wh01 的「墨西哥葫芦8个」（订单商品）把自己写进了随货包材，每次出库都记一笔 -1 单。
 CHART_EXCLUDE_UNITS = ("单",)
-CHART_DEFAULT_DAYS = 30
+CHART_DEFAULT_DAYS = 7   # 与 /movements 的 MV_DEFAULT_DAYS 对齐：不传日期时列表与图表同一区间
 CHART_MAX_DAYS = 62
 
 
@@ -464,6 +493,9 @@ def adjust_stock(data: AdjustIn, db: Session = Depends(get_db), user: User = Dep
             if avg_str:                   # 与均价重估流水同步：先重估再盘盈
                 A_eff += avg_delta_base
             amount = round(max(A_eff, 0.0) * delta_base, 2)
+        adj_reason = (data.adjust_reason or "").strip()
+        if adj_reason not in ("real_loss", "book_correction", "fresh_daily"):
+            adj_reason = "book_correction" if delta_base > 0 else "real_loss"
         movements.append(
             StockMovement(
                 product_id=p.id,
@@ -471,6 +503,7 @@ def adjust_stock(data: AdjustIn, db: Session = Depends(get_db), user: User = Dep
                 quantity_base=delta_base,
                 amount=amount,
                 ref_type="manual",
+                adjust_reason=adj_reason,
                 date=data.date,
                 operator=op,
                 remark=f"盘点调整：{reason}".strip() if reason else "",
@@ -609,6 +642,7 @@ def list_adjustments(
         uc_delta = (uc_move.amount * f) if uc_move else 0.0
         first = g["rows"][0]
         remark = (qty_move.remark if qty_move else uc_move.remark if uc_move else cost_move.remark) or ""
+        adj_reason = (getattr(qty_move, "adjust_reason", "") or "") if qty_move else ""
         result.append(
             {
                 "id": gid,
@@ -618,6 +652,8 @@ def list_adjustments(
                 "quantity": round(qty_disp, 4),
                 "avg_cost_delta": round(cost_delta, 4),
                 "unit_cost_delta": round(uc_delta, 4),
+                "adjust_reason": adj_reason,
+                "adjust_reason_label": ADJUST_REASON_LABELS.get(adj_reason, adj_reason or "历史未分类"),
                 "date": first.date,
                 "operator": first.operator,
                 "remark": remark,

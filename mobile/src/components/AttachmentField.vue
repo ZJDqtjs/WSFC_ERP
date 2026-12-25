@@ -105,7 +105,9 @@ function remove(url) {
 
 function open(f) {
   if (f.isImage) {
-    showImagePreview({ images: files.value.filter((x) => x.isImage).map((x) => x.src) })
+    const imgs = files.value.filter((x) => x.isImage)
+    const idx = Math.max(0, imgs.findIndex((x) => x.url === f.url))
+    showImagePreview({ images: imgs.map((x) => x.src), startPosition: idx })
   } else {
     const a = document.createElement('a')
     a.href = f.src
@@ -118,12 +120,12 @@ function open(f) {
 
 <style scoped>
 .attach-bar { display: flex; align-items: center; gap: 8px; padding: 8px 16px 0; }
-.attach-tip { color: #969799; font-size: 12px; }
+.attach-tip { color: var(--m-muted); font-size: 12px; }
 .attach-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 16px 10px; }
 .attach-chip {
   display: inline-flex; align-items: center; gap: 6px; max-width: 60vw;
-  padding: 3px 8px; border: 1px solid #e5e6eb; border-radius: 6px;
-  background: #f0f8ff; font-size: 12px; color: #646566;
+  padding: 3px 8px; border: 1px solid var(--m-border); border-radius: 6px;
+  background: var(--m-primary-light); font-size: 12px; color: var(--m-text-sec);
 }
 .attach-chip .ellipsis { max-width: 46vw; }
 </style>

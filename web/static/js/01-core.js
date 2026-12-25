@@ -320,40 +320,203 @@ function routePath(path) {
   return path;
 }
 
-async function api(path, method = "GET", body) {
-  const opt = { method, headers: { "Content-Type": "application/json" } };
-  if (body !== undefined) opt.body = JSON.stringify(body);
-  const res = await fetch(routePath(path), opt);
-  if (res.status === 401) { showLogin(); throw new Error("请先登录"); }
-  if (!res.ok) {
-    let msg = "请求失败", detail = null;
-    try {
-      const j = await res.json();
-      detail = j.detail;
-      // detail 可能是字符串，也可能是结构化对象（如编码冲突 {message, code_conflict}）
-      msg = typeof j.detail === "string" ? j.detail : (j.detail && j.detail.message) || msg;
-    } catch (e) {}
-    const err = new Error(msg);
-    err.status = res.status;
-    err.detail = detail;   // 调用方需要时自行判断（如 409 编码冲突弹「替换」）
-    throw err;
+/* ---------- 全局防重复点击与请求幂等防护（ActionGuard） ---------- */
+const _MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const _INFLIGHT_MUTATIONS = new Map();
+const _IDEM_SKIP_RE = /(\/preview|\/outbound-preview|\/stocktake-preview|\/check|\/jst-warehouses|\/ai-suggest|\/parse|\/draft|\/export)(\?|$)|dry_run=1/i;
+
+function _genIdemKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
   }
-  return res.json();
+  return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10) + "-" + Math.random().toString(36).slice(2, 8);
 }
 
-async function apiUpload(path, file, fields) {
+const ActionGuard = (() => {
+  const _locks = new Set();
+  const _timers = new Map();
+  let _activeIdemKey = "";
+  let _lastDupToastAt = 0;
+
+  function genKey() {
+    return _genIdemKey();
+  }
+
+  function resolveBtn(btnOrId) {
+    if (btnOrId) {
+      if (typeof btnOrId === "string") return $(btnOrId);
+      if (btnOrId.nodeType === 1) return btnOrId;
+    }
+    try {
+      const ev = window.event;
+      if (!ev) return null;
+      const cur = ev.currentTarget;
+      if (cur && cur.nodeType === 1 && cur.tagName === "BUTTON") return cur;
+      const tgt = ev.target;
+      if (tgt && typeof tgt.closest === "function") {
+        return tgt.closest("button");
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function _warnDup(msg) {
+    const now = Date.now();
+    if (now - _lastDupToastAt > 900) {
+      _lastDupToastAt = now;
+      toast(msg || "正在提交中，请勿重复点击");
+    }
+  }
+
+  function isLocked(lockKey) {
+    return _locks.has(lockKey);
+  }
+
+  function consumeKey() {
+    const k = _activeIdemKey || "";
+    _activeIdemKey = "";
+    return k;
+  }
+
+  async function run(lockKey, fn, opts = {}) {
+    const key = String(lockKey || "action:default");
+    if (_locks.has(key)) {
+      _warnDup(opts.dupMsg || "正在提交中，请勿重复点击");
+      return undefined;
+    }
+    _locks.add(key);
+    const btn = resolveBtn(opts.btn);
+    let origDisabled = false;
+    let origHtml = "";
+    let touchedBtn = false;
+    if (btn) {
+      origDisabled = !!btn.disabled;
+      origHtml = btn.innerHTML;
+      touchedBtn = true;
+      btn.disabled = true;
+      btn.classList.add("is-busy");
+      btn.setAttribute("aria-busy", "true");
+      if (opts.loadingText) btn.textContent = opts.loadingText;
+    }
+    const idemKey = opts.idemKey || genKey();
+    const prevKey = _activeIdemKey;
+    _activeIdemKey = idemKey;
+    try {
+      return await fn({ idemKey, btn });
+    } finally {
+      _activeIdemKey = prevKey;
+      if (touchedBtn && btn && btn.isConnected) {
+        btn.classList.remove("is-busy");
+        btn.removeAttribute("aria-busy");
+        if (opts.loadingText) btn.innerHTML = origHtml;
+        btn.disabled = origDisabled;
+      }
+      const cooldown = opts.cooldownMs != null ? Number(opts.cooldownMs) : 350;
+      if (cooldown > 0) {
+        const oldT = _timers.get(key);
+        if (oldT) clearTimeout(oldT);
+        _timers.set(key, setTimeout(() => {
+          _locks.delete(key);
+          _timers.delete(key);
+        }, cooldown));
+      } else {
+        _locks.delete(key);
+      }
+    }
+  }
+
+  return { genKey, resolveBtn, isLocked, consumeKey, run, warnDup: _warnDup };
+})();
+window.ActionGuard = ActionGuard;
+
+function _shouldGuardMutation(path, method, opts) {
+  const m = String(method || "GET").toUpperCase();
+  if (!_MUTATION_METHODS.has(m)) return false;
+  if (opts && opts.skipIdempotency) return false;
+  if (_IDEM_SKIP_RE.test(String(path || ""))) return false;
+  return true;
+}
+
+async function api(path, method = "GET", body, opts = {}) {
+  const m = String(method || "GET").toUpperCase();
+  const headers = { "Content-Type": "application/json" };
+  const bodyStr = body !== undefined ? JSON.stringify(body) : undefined;
+  const opt = { method: m, headers };
+  if (bodyStr !== undefined) opt.body = bodyStr;
+
+  const guard = _shouldGuardMutation(path, m, opts);
+  let flightKey = "";
+  if (guard) {
+    const idemKey = opts.idempotencyKey || ActionGuard.consumeKey() || _genIdemKey();
+    headers["X-Idempotency-Key"] = idemKey;
+    if (!opts.allowDuplicate) {
+      flightKey = `${m}|${path}|${bodyStr || ""}`;
+      if (_INFLIGHT_MUTATIONS.has(flightKey)) {
+        ActionGuard.warnDup("相同请求正在处理中，请勿重复点击");
+        const dupErr = new Error("相同请求正在处理中，请勿重复点击");
+        dupErr.duplicateBlocked = true;
+        throw dupErr;
+      }
+      _INFLIGHT_MUTATIONS.set(flightKey, idemKey);
+    }
+  }
+
+  try {
+    const res = await fetch(routePath(path), opt);
+    if (res.status === 401) { showLogin(); throw new Error("请先登录"); }
+    if (!res.ok) {
+      let msg = "请求失败", detail = null;
+      try {
+        const j = await res.json();
+        detail = j.detail;
+        // detail 可能是字符串，也可能是结构化对象（如编码冲突 {message, code_conflict}）
+        msg = typeof j.detail === "string" ? j.detail : (j.detail && j.detail.message) || msg;
+      } catch (e) {}
+      const err = new Error(msg);
+      err.status = res.status;
+      err.detail = detail;   // 调用方需要时自行判断（如 409 编码冲突弹「替换」）
+      throw err;
+    }
+    return res.json();
+  } finally {
+    if (flightKey) _INFLIGHT_MUTATIONS.delete(flightKey);
+  }
+}
+
+async function apiUpload(path, file, fields, opts = {}) {
   const fd = new FormData();
   fd.append("file", file);
   // 附加表单字段（如聚水潭/刷单预览的「商品名 → 分仓」选择 wh_choices）
   Object.entries(fields || {}).forEach(([k, v]) => { if (v !== undefined && v !== null) fd.append(k, v); });
-  const res = await fetch(routePath(path), { method: "POST", body: fd });
-  if (res.status === 401) { showLogin(); throw new Error("请先登录"); }
-  if (!res.ok) {
-    let msg = "请求失败";
-    try { const j = await res.json(); msg = j.detail || msg; } catch (e) {}
-    throw new Error(msg);
+  const headers = {};
+  const guard = _shouldGuardMutation(path, "POST", opts);
+  let flightKey = "";
+  if (guard) {
+    const idemKey = opts.idempotencyKey || ActionGuard.consumeKey() || _genIdemKey();
+    headers["X-Idempotency-Key"] = idemKey;
+    if (!opts.allowDuplicate && file) {
+      flightKey = `UPLOAD|${path}|${file.name || ""}|${file.size || 0}|${JSON.stringify(fields || {})}`;
+      if (_INFLIGHT_MUTATIONS.has(flightKey)) {
+        ActionGuard.warnDup("相同文件正在上传处理中，请勿重复点击");
+        const dupErr = new Error("相同文件正在上传处理中，请勿重复点击");
+        dupErr.duplicateBlocked = true;
+        throw dupErr;
+      }
+      _INFLIGHT_MUTATIONS.set(flightKey, idemKey);
+    }
   }
-  return res.json();
+  try {
+    const res = await fetch(routePath(path), { method: "POST", body: fd, headers });
+    if (res.status === 401) { showLogin(); throw new Error("请先登录"); }
+    if (!res.ok) {
+      let msg = "请求失败";
+      try { const j = await res.json(); msg = j.detail || msg; } catch (e) {}
+      throw new Error(msg);
+    }
+    return res.json();
+  } finally {
+    if (flightKey) _INFLIGHT_MUTATIONS.delete(flightKey);
+  }
 }
 
 let toastTimer = null;
@@ -379,7 +542,7 @@ function unitFactor(p, unit) { return (p.conversions || {})[unit] || 1; }
 function fmtStock(p) {
   const du = defaultUnit(p);
   const f = unitFactor(p, du);
-  if (du && f && f !== 1) return `${fmtNum(p.stock / f)} ${du}`;
+  if (du) return `${fmtNum(p.stock / (f || 1))} ${du}`;
   return `${fmtNum(p.stock)} ${p.base_unit}`;
 }
 function fmtCost(p) {
@@ -509,7 +672,7 @@ function daysAgo(n) {
 const PAGE_TITLES = {
   home: "工作台", stock: "库存管理",   inbound: "入库", outbound: "出库 / 销售",
   "warehouse-in": "入仓", "wingroup": "入仓批次明细", eva: "待办中心",
-  products: "商品", report: "财务报表", adprofit: "广告利润", otherexp: "其他收支", payables: "待付款账单", dsrecon: "代发单据核对",
+  products: "商品", ledger: "管理账中心", report: "财务报表", adprofit: "广告利润", otherexp: "其他收支", payables: "待付款账单", dsrecon: "代发单据核对",
   import: "批量导入", jushuitan: "聚水潭关联",
   backup: "备份与恢复",
 };
@@ -525,6 +688,10 @@ function getProductTabFilter() {
 }
 function goProducts() { prodForceCat = ""; prodForceType = ""; goPage("products"); }
 function goPage(name) {
+  if (name === "otherexp") {
+    if (typeof LG_TAB !== "undefined") LG_TAB = "otherexp";
+    return goPage("ledger");
+  }
   if (typeof closeAllDrawers === "function") closeAllDrawers();
   if (typeof syncTopbarTitle === "function") syncTopbarTitle(name);
   // 高亮当前导航项
@@ -548,6 +715,7 @@ function goPage(name) {
     "fresh-in": loadFreshInbound,   // 鲜货入库（二级页，从出库/销售页进入，也可用 #/fresh-in 深链）
     deduction: loadDeductionPage, express: loadExpressPage, settings: loadSettingsPage,
     otherexp: loadOtherExpensePage, payables: loadPayablesPage, dsrecon: loadDsReconPage,
+    ledger: loadLedgerCenterPage,
     eva: loadEva,   // 待办中心：全部 / AI 识别 / 聚水潭 / 京东 POP 的唯一入口，也可用 #/eva 深链
     adprofit: loadAdProfit,   // 广告利润（财务报表口径 + 挂载服务 CPS/京准通花费）
   };
@@ -675,70 +843,252 @@ function applyHashRoute() {
 }
 window.addEventListener("hashchange", applyHashRoute);
 /* =============== 快递费规则（多快递公司） =============== */
-let EXPRESS_CFG = null;        // {default_carrier, carriers:[{id,name,mode,first_kg_fee,per_extra_kg,rate_per_kg,round_up,note}]}
+let EXPRESS_CFG = null;        // {default_carrier, carriers:[{id,name,mode,first_kg,first_kg_fee,extra_step_kg,per_extra_kg,tiers,rate_per_kg,round_up,note}]}
 let EXPRESS_EDIT_ID = null;    // 正在编辑的快递公司 id（null=新增中）
 
+function expressNormTiers(raw) {
+  if (!Array.isArray(raw)) return [];
+  const map = new Map();
+  raw.forEach((t) => {
+    const mk = Math.round((parseFloat(t?.max_kg) || 0) * 10000) / 10000;
+    const fee = Math.round((parseFloat(t?.fee) || 0) * 10000) / 10000;
+    if (mk > 0 && isFinite(fee) && fee >= 0) map.set(mk, fee);
+  });
+  return [...map.entries()].sort((a, b) => a[0] - b[0]).map(([max_kg, fee]) => ({ max_kg, fee }));
+}
+function expressModeLabel(mode) {
+  if (mode === "flat") return "每 kg 单价";
+  if (mode === "steps") return "分段阶梯";
+  return "首重 + 续重";
+}
 function expressCarrierSummary(c) {
-  return c.mode === "flat"
-    ? `每 kg ¥${fmtNum(c.rate_per_kg)}`
-    : `1kg 内 ¥${fmtNum(c.first_kg_fee)} + 每超 1kg ¥${fmtNum(c.per_extra_kg)}${c.round_up ? "（续重向上取整）" : ""}`;
+  const mode = c.mode || "tiered";
+  if (mode === "flat") return `每 kg ¥${fmtNum(c.rate_per_kg)}`;
+  const step = Number(c.extra_step_kg) > 0 ? Number(c.extra_step_kg) : 1;
+  const extra = Number(c.per_extra_kg) || 0;
+  if (mode === "steps") {
+    const tiers = expressNormTiers(c.tiers);
+    if (tiers.length) {
+      const segs = tiers.map((t) => `≤${fmtNum(t.max_kg)}kg ¥${fmtNum(t.fee)}`).join(" / ");
+      const lastKg = tiers[tiers.length - 1].max_kg;
+      const tail = extra > 0
+        ? `；超 ${fmtNum(lastKg)}kg 每超 ${fmtNum(step)}kg ¥${fmtNum(extra)}${c.round_up ? "（向上取整）" : ""}`
+        : "";
+      return segs + tail;
+    }
+  }
+  const fk = Number(c.first_kg) > 0 ? Number(c.first_kg) : 1;
+  return `${fmtNum(fk)}kg 内 ¥${fmtNum(c.first_kg_fee)} + 每超 ${fmtNum(step)}kg ¥${fmtNum(extra)}${c.round_up ? "（续重向上取整）" : ""}`;
 }
 function renderExpressCarrierTable() {
   const t = $("exprCarrierTable");
   if (!t) return;
   const doc = EXPRESS_CFG || { default_carrier: "", carriers: [] };
-  const rows = (doc.carriers || []).map((c) => `<tr${c.id === EXPRESS_EDIT_ID ? ' style="background:var(--primary-light,#eff6ff);"' : ""}>
-      <td><b>${esc(c.name)}</b>${c.id === doc.default_carrier ? ' <span class="badge" style="background:var(--primary,#2563eb);color:#fff;">默认</span>' : ""}
-        ${c.note ? `<div class="muted" style="font-size:12px;">${esc(c.note)}</div>` : ""}</td>
+  const rows = (doc.carriers || []).map((c) => {
+    const isActive = c.id === EXPRESS_EDIT_ID;
+    const isDef = c.id === doc.default_carrier;
+    return `<tr class="expr-row${isActive ? " active" : ""}" onclick="expressEditCarrier('${esc(c.id)}')" title="点击切换查看/编辑「${esc(c.name)}」">
+      <td>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <b>${esc(c.name)}</b>
+          ${isDef ? '<span class="badge" style="background:var(--primary,#2563eb);color:#fff;">默认</span>' : ""}
+          ${isActive ? '<span class="badge in" style="font-size:11px;">编辑中</span>' : ""}
+        </div>
+        ${c.note ? `<div class="muted" style="font-size:12px;margin-top:2px;">${esc(c.note)}</div>` : ""}
+      </td>
       <td>${esc(expressCarrierSummary(c))}</td>
-      <td>${c.mode === "flat" ? "每 kg 单价" : "首重 + 续重"}</td>
-      <td class="line-actions">
-        <button class="btn sm secondary" onclick="expressEditCarrier('${esc(c.id)}')">编辑</button>
-        ${c.id === doc.default_carrier ? "" : `<button class="btn sm secondary" onclick="expressSetDefault('${esc(c.id)}')">设为默认</button>`}
-        <button class="btn sm danger" onclick="expressDeleteCarrier('${esc(c.id)}')">删除</button>
-      </td></tr>`).join("");
-  t.innerHTML = `<thead><tr><th style="width:30%;">快递公司</th><th>计费规则</th><th>计费方式</th><th>操作</th></tr></thead>
-    <tbody>${rows || `<tr><td colspan="4" class="empty">暂无快递规则，点「新增快递公司」添加（如 京东快递 / 中通 / 顺丰）</td></tr>`}</tbody>`;
+      <td style="white-space:nowrap;">${expressModeLabel(c.mode)}</td>
+      <td class="line-actions" onclick="event.stopPropagation()">
+        ${isDef ? "" : `<button class="btn sm secondary" onclick="event.stopPropagation();expressSetDefault('${esc(c.id)}')">设为默认</button>`}
+        <button class="btn sm danger" onclick="event.stopPropagation();expressDeleteCarrier('${esc(c.id)}')">删除</button>
+      </td></tr>`;
+  }).join("");
+  t.innerHTML = `<thead><tr><th style="width:28%;">快递公司</th><th>计费规则</th><th style="width:92px;">计费方式</th><th style="width:132px;">操作</th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="4" class="empty">暂无快递规则，点「新增」添加（如 京东快递 / 中通 / 顺丰）</td></tr>`}</tbody>`;
+}
+function expressTierRowHtml(maxKg = "", fee = "") {
+  return `<div class="expr-tier-row">
+    <span class="muted">重量 ≤</span>
+    <input class="exp-tier-kg" type="number" step="any" min="0.01" value="${maxKg === "" ? "" : maxKg}" placeholder="如 0.5" oninput="previewExpress()" />
+    <span class="muted">kg</span>
+    <span class="muted" style="margin:0 4px;">→</span>
+    <input class="exp-tier-fee" type="number" step="0.01" min="0" value="${fee === "" ? "" : fee}" placeholder="运费(元)" oninput="previewExpress()" />
+    <span class="muted">元</span>
+    <button class="btn sm danger" type="button" onclick="this.closest('.expr-tier-row').remove();previewExpress();">删</button>
+  </div>`;
+}
+function renderExpressTierRows(tiers) {
+  const box = $("expTierRows");
+  if (!box) return;
+  const list = Array.isArray(tiers) && tiers.length ? tiers : [];
+  box.innerHTML = list.map((t) => expressTierRowHtml(t.max_kg, t.fee)).join("");
+}
+function expressAddTierRow(maxKg, fee) {
+  const box = $("expTierRows");
+  if (!box) return;
+  let nextKg = maxKg;
+  if (nextKg === undefined) {
+    const existing = collectExpressTiers(true).map((t) => t.max_kg).filter((v) => v > 0);
+    const last = existing.length ? Math.max(...existing) : 0;
+    nextKg = last === 0 ? 0.5 : (last < 1 ? 1 : last + 1);
+  }
+  box.insertAdjacentHTML("beforeend", expressTierRowHtml(nextKg, fee === undefined ? "" : fee));
+  previewExpress();
+}
+function expressApplyTierPreset() {
+  renderExpressTierRows([
+    { max_kg: 0.5, fee: 2.5 },
+    { max_kg: 1, fee: 3 },
+    { max_kg: 2, fee: 4 },
+    { max_kg: 3, fee: 5 },
+  ]);
+  if ($("expStepKg") && !(parseFloat($("expStepKg").value) > 0)) $("expStepKg").value = 1;
+  previewExpress();
+}
+function collectExpressTiers(keepRaw = false) {
+  const box = $("expTierRows");
+  if (!box) return [];
+  const raw = [];
+  box.querySelectorAll(".expr-tier-row").forEach((row) => {
+    const kgStr = (row.querySelector(".exp-tier-kg")?.value || "").trim();
+    const feeStr = (row.querySelector(".exp-tier-fee")?.value || "").trim();
+    if (!kgStr && !feeStr) return;
+    raw.push({ max_kg: parseFloat(kgStr), fee: parseFloat(feeStr) });
+  });
+  return keepRaw ? raw : expressNormTiers(raw);
+}
+function syncExpressModeUI() {
+  const mode = $("expMode")?.value || "tiered";
+  if ($("expTieredBox")) $("expTieredBox").style.display = mode === "tiered" ? "" : "none";
+  if ($("expStepsBox")) $("expStepsBox").style.display = mode === "steps" ? "" : "none";
+  if ($("expExtraBox")) $("expExtraBox").style.display = (mode === "tiered" || mode === "steps") ? "" : "none";
+  if ($("expFlatBox")) $("expFlatBox").style.display = mode === "flat" ? "" : "none";
+  if ($("expExtraBoxTitle")) {
+    $("expExtraBoxTitle").textContent = mode === "steps" ? "超过最高段后续重规则" : "续重规则";
+  }
+}
+function expressModeChanged() {
+  const mode = $("expMode")?.value || "tiered";
+  if (mode === "steps" && $("expTierRows") && !$("expTierRows").children.length) {
+    const fk = parseFloat($("expFirstKg")?.value) || 1;
+    const ff = parseFloat($("expFirst")?.value) || 3.6;
+    const step = parseFloat($("expStepKg")?.value) || 1;
+    const ex = parseFloat($("expExtra")?.value) || 1;
+    const init = fk < 1
+      ? [{ max_kg: fk, fee: ff }, { max_kg: 1, fee: +(ff + ex).toFixed(2) }, { max_kg: 3, fee: +(ff + ex * 3).toFixed(2) }]
+      : [{ max_kg: fk, fee: ff }, { max_kg: +(fk + step).toFixed(2), fee: +(ff + ex).toFixed(2) }];
+    renderExpressTierRows(init);
+  }
+  syncExpressModeUI();
+  previewExpress();
 }
 function fillExpressForm(c) {
   EXPRESS_EDIT_ID = c ? c.id : null;
+  const mode = c && ["tiered", "steps", "flat"].includes(c.mode) ? c.mode : "tiered";
   $("expName").value = c ? c.name : "";
-  $("expMode").value = c && c.mode === "flat" ? "flat" : "tiered";
+  $("expMode").value = mode;
+  if ($("expFirstKg")) $("expFirstKg").value = c && Number(c.first_kg) > 0 ? c.first_kg : 1;
   $("expFirst").value = c ? c.first_kg_fee : 3.6;
+  if ($("expStepKg")) $("expStepKg").value = c && Number(c.extra_step_kg) > 0 ? c.extra_step_kg : 1;
   $("expExtra").value = c ? c.per_extra_kg : 1;
   $("expRate").value = c ? c.rate_per_kg : 3.6;
   $("expRoundUp").checked = c ? !!c.round_up : true;
   $("expNote").value = c ? (c.note || "") : "";
-  if ($("expCarrierTitle")) $("expCarrierTitle").textContent = c ? `编辑计费规则 · ${c.name}` : "编辑计费规则（新快递公司）";
+  renderExpressTierRows(c && Array.isArray(c.tiers) ? c.tiers : []);
+  if ($("expCarrierTitle")) {
+    const isDef = !!(c && EXPRESS_CFG && c.id === EXPRESS_CFG.default_carrier);
+    $("expCarrierTitle").innerHTML = c
+      ? `编辑计费规则 · ${esc(c.name)}${isDef ? ' <span class="badge" style="background:var(--primary,#2563eb);color:#fff;margin-left:4px;">默认</span>' : ""}`
+      : "新增快递公司 · 编辑计费规则";
+  }
+  const isDef = !!(c && EXPRESS_CFG && c.id === EXPRESS_CFG.default_carrier);
+  if ($("expSetDefBtn")) $("expSetDefBtn").style.display = (!c || isDef) ? "none" : "";
+  if ($("expDelBtn")) $("expDelBtn").style.display = c ? "" : "none";
+  syncExpressModeUI();
   renderExpressCarrierTable();
   previewExpress();
 }
 function currentExprCfg() {
+  const fk = parseFloat($("expFirstKg")?.value);
+  const step = parseFloat($("expStepKg")?.value);
   return {
     id: EXPRESS_EDIT_ID || "",
     name: ($("expName").value || "").trim(),
     note: ($("expNote").value || "").trim(),
-    mode: $("expMode").value,
+    mode: $("expMode").value || "tiered",
+    first_kg: isFinite(fk) && fk > 0 ? fk : 1,
     first_kg_fee: parseFloat($("expFirst").value) || 0,
+    extra_step_kg: isFinite(step) && step > 0 ? step : 1,
     per_extra_kg: parseFloat($("expExtra").value) || 0,
+    tiers: collectExpressTiers(false),
     rate_per_kg: parseFloat($("expRate").value) || 0,
     round_up: $("expRoundUp").checked,
   };
 }
 function exprFee(cfg, w) {
-  if (cfg.mode === "flat") return Math.round(w * cfg.rate_per_kg * 100) / 100;
-  let over = Math.max(0, w - 1);
-  if (cfg.round_up && over > 0) over = Math.ceil(over);
-  return Math.round((cfg.first_kg_fee + over * cfg.per_extra_kg) * 100) / 100;
+  const weight = Math.max(0, Number(w) || 0);
+  const mode = cfg.mode || "tiered";
+  if (mode === "flat") return Math.round(weight * (Number(cfg.rate_per_kg) || 0) * 100) / 100;
+  const step = Number(cfg.extra_step_kg) > 0 ? Number(cfg.extra_step_kg) : 1;
+  const extra = Number(cfg.per_extra_kg) || 0;
+  const roundUp = cfg.round_up !== false;
+  if (mode === "steps") {
+    const tiers = expressNormTiers(cfg.tiers);
+    if (tiers.length) {
+      for (const t of tiers) {
+        if (weight <= t.max_kg + 1e-9) return Math.round(t.fee * 100) / 100;
+      }
+      const last = tiers[tiers.length - 1];
+      const over = Math.max(0, weight - last.max_kg);
+      if (over <= 1e-9) return Math.round(last.fee * 100) / 100;
+      const units = roundUp ? Math.ceil(Math.round((over / step) * 1e9) / 1e9) : (over / step);
+      return Math.round((last.fee + units * extra) * 100) / 100;
+    }
+  }
+  const fk = Number(cfg.first_kg) > 0 ? Number(cfg.first_kg) : 1;
+  const firstFee = Number(cfg.first_kg_fee) || 0;
+  const over = Math.max(0, weight - fk);
+  if (over <= 1e-9) return Math.round(firstFee * 100) / 100;
+  const units = roundUp ? Math.ceil(Math.round((over / step) * 1e9) / 1e9) : (over / step);
+  return Math.round((firstFee + units * extra) * 100) / 100;
 }
 function previewExpress() {
+  const cfg = currentExprCfg();
+  // 动态刷新标签文案，直观显示当前设置的首重与续重公斤数
+  const fkTxt = fmtNum(cfg.first_kg);
+  const stepTxt = fmtNum(cfg.extra_step_kg);
+  if ($("expFirstFeeLabel")) $("expFirstFeeLabel").textContent = `${fkTxt}kg 以内（元）`;
+  if ($("expExtraFeeLabel")) $("expExtraFeeLabel").textContent = `每超 ${stepTxt}kg 加收（元）`;
+  if ($("expRoundStepLbl")) $("expRoundStepLbl").textContent = stepTxt;
+
+  // 自定义试算（输入商品净重 → 自动 +0.1kg 箱重 → 算出毛重与运费）
+  const calcOut = $("expCalcOut");
+  if (calcOut && $("expCalcKg")) {
+    const raw = ($("expCalcKg").value || "").trim();
+    const net = parseFloat(raw);
+    if (raw !== "" && isFinite(net) && net >= 0) {
+      const gross = Math.round((net + 0.1) * 1000) / 1000;
+      calcOut.innerHTML = `→ 毛重 <b>${fmtNum(gross)}kg</b>：<b>${fmtMoney(exprFee(cfg, gross))}</b>`;
+    } else {
+      calcOut.textContent = "";
+    }
+  }
+
   const el = $("expPreview");
   if (!el) return;
-  const cfg = currentExprCfg();
-  const weights = [1, 2, 3, 5, 10];
+  const wSet = new Set([0.5, 1, 1.5, 2, 3, 5, 10]);
+  if (cfg.mode === "tiered" && cfg.first_kg > 0) {
+    wSet.add(cfg.first_kg);
+    wSet.add(Math.round((cfg.first_kg + cfg.extra_step_kg) * 1000) / 1000);
+  } else if (cfg.mode === "steps" && cfg.tiers.length) {
+    cfg.tiers.forEach((t) => wSet.add(t.max_kg));
+    const last = cfg.tiers[cfg.tiers.length - 1].max_kg;
+    wSet.add(Math.round((last + cfg.extra_step_kg) * 1000) / 1000);
+  }
+  const weights = [...wSet].filter((v) => v > 0).sort((a, b) => a - b).slice(0, 8);
   const head = cfg.name ? `<div class="muted" style="width:100%;font-size:12px;">按「${esc(cfg.name)}」的规则：${esc(expressCarrierSummary(cfg))}</div>` : "";
   el.innerHTML = head + weights.map((w) =>
-    `<div class="expr-item"><span class="expr-w">毛重 ${w}kg</span><span class="expr-fee">${fmtMoney(exprFee(cfg, w))}</span></div>`
+    `<div class="expr-item"><span class="expr-w">毛重 ${fmtNum(w)}kg</span><span class="expr-fee">${fmtMoney(exprFee(cfg, w))}</span></div>`
   ).join("");
 }
 /** 已保存的快递公司列表（已存在的那家带上编辑区未保存的改动） */
@@ -771,24 +1121,41 @@ async function loadExpressPage() {
       || EXPRESS_CFG.carriers[0] || null;
     fillExpressForm(cur);
     const defName = (EXPRESS_CFG.carriers.find((c) => c.id === EXPRESS_CFG.default_carrier) || {}).name || "—";
-    $("expRateInfo").textContent = `已加载 ${EXPRESS_CFG.carriers.length} 家快递公司，默认：${defName}`;
+    $("expRateInfo").textContent = `共 ${EXPRESS_CFG.carriers.length} 家，默认：${defName}`;
   } catch (e) { toast("加载规则失败：" + e.message); }
 }
 async function saveExpressRule() {
   const cfg = currentExprCfg();
   if (!cfg.name) { toast("请填写快递公司名称"); return; }
-  const bad = cfg.mode === "tiered" ? [cfg.first_kg_fee, cfg.per_extra_kg] : [cfg.rate_per_kg];
-  if (bad.some((v) => isNaN(v) || v < 0)) { toast("请填写正确的费用（≥0）"); return; }
+  if (cfg.mode === "tiered") {
+    const rawFk = parseFloat($("expFirstKg")?.value);
+    const rawStep = parseFloat($("expStepKg")?.value);
+    if (!(rawFk > 0) || !(rawStep > 0)) { toast("首重重量和续重步长必须大于 0"); return; }
+    if ([cfg.first_kg_fee, cfg.per_extra_kg].some((v) => isNaN(v) || v < 0)) { toast("请填写正确的费用（≥0）"); return; }
+  } else if (cfg.mode === "steps") {
+    const rawTiers = collectExpressTiers(true);
+    if (!rawTiers.length) { toast("分段阶梯模式至少需要添加一个重量段"); return; }
+    if (rawTiers.some((t) => !(t.max_kg > 0) || isNaN(t.fee) || t.fee < 0)) {
+      toast("请检查每个重量段：重量需大于 0，运费需 ≥ 0"); return;
+    }
+    const rawStep = parseFloat($("expStepKg")?.value);
+    if (!(rawStep > 0)) { toast("续重步长必须大于 0"); return; }
+    if (isNaN(cfg.per_extra_kg) || cfg.per_extra_kg < 0) { toast("续重加收费用需 ≥ 0"); return; }
+  } else if (isNaN(cfg.rate_per_kg) || cfg.rate_per_kg < 0) {
+    toast("请填写正确的每 kg 单价（≥0）"); return;
+  }
   const { doc, id } = expressDraftDoc();
-  try {
-    const saved = await api("/api/express/rule", "PUT", doc);
-    EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
-    EXPRESS_CARRIER_LIST = EXPRESS_CFG.carriers;
-    EXPRESS_CARRIER_DEFAULT = EXPRESS_CFG.default_carrier;
-    fillExpressForm(EXPRESS_CFG.carriers.find((c) => c.id === id) || EXPRESS_CFG.carriers[0] || null);
-    $("expRateInfo").textContent = "已保存，实时生效";
-    toast("快递费规则已保存");
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("saveExpressRule", async () => {
+    try {
+      const saved = await api("/api/express/rule", "PUT", doc);
+      EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
+      EXPRESS_CARRIER_LIST = EXPRESS_CFG.carriers;
+      EXPRESS_CARRIER_DEFAULT = EXPRESS_CFG.default_carrier;
+      fillExpressForm(EXPRESS_CFG.carriers.find((c) => c.id === id) || EXPRESS_CFG.carriers[0] || null);
+      $("expRateInfo").textContent = "已保存，实时生效";
+      toast("快递费规则已保存");
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 function expressAddCarrier() {
   const names = (EXPRESS_CFG?.carriers || []).map((c) => c.name);
@@ -796,9 +1163,10 @@ function expressAddCarrier() {
   $("expName").value = "";
   $("expName").placeholder = `如 ${["京东快递", "中通", "顺丰", "圆通"].find((n) => !names.includes(n)) || "快递公司"}`;
   $("expName").focus();
-  toast("填好名称与计费规则后点「保存计费规则」");
+  toast("填好名称与计费规则后点「保存规则」");
 }
 function expressEditCarrier(id) {
+  if (id === EXPRESS_EDIT_ID) return;
   const c = (EXPRESS_CFG?.carriers || []).find((x) => x.id === id);
   if (c) fillExpressForm(c);
 }
@@ -807,14 +1175,19 @@ async function expressSetDefault(id) {
   if (!target) { toast("请先保存这家新快递公司，再设为默认"); return; }
   const doc = expressSavedDoc();
   doc.default_carrier = target;
-  try {
-    const saved = await api("/api/express/rule", "PUT", doc);
-    EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
-    renderExpressCarrierTable();
-    $("expRateInfo").textContent = `已设默认快递：${(EXPRESS_CFG.carriers.find((c) => c.id === saved.default_carrier) || {}).name || ""}`;
-    toast("已设为默认快递（出库默认按它计费）");
-    loadExpressCarrierList();
-  } catch (e) { toast("设置失败：" + e.message); }
+  return ActionGuard.run(`expressDef:${target}`, async () => {
+    try {
+      const saved = await api("/api/express/rule", "PUT", doc);
+      EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
+      const cur = EXPRESS_CFG.carriers.find((c) => c.id === EXPRESS_EDIT_ID)
+        || EXPRESS_CFG.carriers.find((c) => c.id === saved.default_carrier)
+        || EXPRESS_CFG.carriers[0] || null;
+      fillExpressForm(cur);
+      $("expRateInfo").textContent = `已设默认快递：${(EXPRESS_CFG.carriers.find((c) => c.id === saved.default_carrier) || {}).name || ""}`;
+      toast("已设为默认快递（出库默认按它计费）");
+      loadExpressCarrierList();
+    } catch (e) { toast("设置失败：" + e.message); }
+  });
 }
 async function expressDeleteCarrier(id) {
   const target = id || EXPRESS_EDIT_ID;
@@ -823,15 +1196,16 @@ async function expressDeleteCarrier(id) {
   if (!c) { toast("先选中一家快递公司"); return; }
   if (list.length <= 1) { toast("至少要保留一家快递公司"); return; }
   if (!(await uiConfirm(`确认删除「${c.name}」的计费规则？已出库单的成本不受影响。`))) return;
-  // 删除时不要带上编辑区里没保存的改动：直接按已保存的列表提交
   const doc = { default_carrier: EXPRESS_CFG.default_carrier, carriers: list.filter((x) => x.id !== target) };
-  try {
-    const saved = await api("/api/express/rule", "PUT", doc);
-    EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
-    fillExpressForm(EXPRESS_CFG.carriers.find((x) => x.id === saved.default_carrier) || EXPRESS_CFG.carriers[0] || null);
-    toast("已删除该快递公司");
-    loadExpressCarrierList();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`expressDel:${target}`, async () => {
+    try {
+      const saved = await api("/api/express/rule", "PUT", doc);
+      EXPRESS_CFG = { default_carrier: saved.default_carrier, carriers: saved.carriers || [] };
+      fillExpressForm(EXPRESS_CFG.carriers.find((x) => x.id === saved.default_carrier) || EXPRESS_CFG.carriers[0] || null);
+      toast("已删除该快递公司");
+      loadExpressCarrierList();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 /* 出库单：缓存快递公司规则（「关联结算」里的快递费行用它选公司/重算） */
 async function loadExpressCarrierList() {
@@ -864,12 +1238,14 @@ async function loadDeductionPage() {
 async function whDeducSave() {
   const pct = parseFloat($("whDeducPercent").value);
   if (isNaN(pct) || pct < 0 || pct >= 100) { toast("入仓品扣点需在 0 ~ 100 之间"); return; }
-  try {
-    await api("/api/deductions", "POST", { category: "入仓品", percent: pct, remark: "入仓品采购价（收入）扣点" });
-    toast("入仓品扣点已保存（实时生效）");
-    WIN_DEDUCT = pct;
-    loadDeductionPage();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("whDeducSave", async () => {
+    try {
+      await api("/api/deductions", "POST", { category: "入仓品", percent: pct, remark: "入仓品采购价（收入）扣点" });
+      toast("入仓品扣点已保存（实时生效）");
+      WIN_DEDUCT = pct;
+      loadDeductionPage();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 function deducCategories() {
   return [...new Set((PRODUCTS || []).map((p) => p.category).filter(Boolean))].sort();
@@ -942,17 +1318,21 @@ async function deducSave(id) {
   const percent = parseFloat($("deducPercent").value);
   if (!category) { toast("请填写商品类别"); return; }
   if (isNaN(percent) || percent < 0 || percent >= 100) { toast("扣点百分比需在 0 ~ 100 之间"); return; }
-  try {
-    await api("/api/deductions", "POST", { category, percent, remark: $("deducRemark").value || "" });
-    toast("已保存扣点规则"); closeModal(); loadDeductionPage();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run(`deducSave:${id || 0}`, async () => {
+    try {
+      await api("/api/deductions", "POST", { category, percent, remark: $("deducRemark").value || "" });
+      toast("已保存扣点规则"); closeModal(); loadDeductionPage();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 async function deducDelete(id, category) {
   if (!(await uiConfirm(`确认删除「${category}」的扣点规则？删除后该类别入库将不再折算。`))) return;
-  try {
-    await api("/api/deductions/" + id, "DELETE");
-    toast("已删除"); loadDeductionPage();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`deducDel:${id}`, async () => {
+    try {
+      await api("/api/deductions/" + id, "DELETE");
+      toast("已删除"); loadDeductionPage();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 /* ---------- 店铺扣点：新增/编辑/删除（写入 deduction_config.json，实时生效） ---------- */
 function shopDeducShopList() {
@@ -1024,17 +1404,21 @@ async function shopDeducSave() {
     if (!Object.keys(cats).length) { toast("请至少填写一个分类扣点"); return; }
     payload.categories = cats;
   }
-  try {
-    await api("/api/deductions/shops", "POST", payload);
-    toast("店铺扣点已保存（实时生效）"); closeModal(); loadDeductionPage();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("shopDeducSave", async () => {
+    try {
+      await api("/api/deductions/shops", "POST", payload);
+      toast("店铺扣点已保存（实时生效）"); closeModal(); loadDeductionPage();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 async function shopDeducDelete(shop) {
   if (!(await uiConfirm(`确认删除店铺「${shop}」的扣点规则？删除后该店订单不再折算。`))) return;
-  try {
-    await api("/api/deductions/shops/" + encodeURIComponent(shop), "DELETE");
-    toast("已删除"); loadDeductionPage();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`shopDeducDel:${shop}`, async () => {
+    try {
+      await api("/api/deductions/shops/" + encodeURIComponent(shop), "DELETE");
+      toast("已删除"); loadDeductionPage();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => {
   if (b.dataset.action === "warehouses") { openWarehouseModal(); return; }
@@ -1073,23 +1457,26 @@ async function loadWarehouses() {
 }
 async function switchWarehouse(key, name) {
   const label = `「${name || key}」`;
-  // 分仓只作用于当前登录会话：不登出、不影响其他在线用户，因此切换后直接刷新即可
   if (!(await uiConfirm(`切换到${label}？仅你的登录会切到该分仓，其他在线用户不受影响，也无需重新登录。`))) return;
-  try {
-    const r = await api("/api/warehouses/switch", "POST", { key });
-    toast(`已切换到 ${(r && r.warehouse && r.warehouse.name) || label}`);
-    setTimeout(() => location.reload(), 400);  // 重新加载各页面数据
-  } catch (e) { whErr(e.message); }
+  return ActionGuard.run(`switchWh:${key}`, async () => {
+    try {
+      const r = await api("/api/warehouses/switch", "POST", { key });
+      toast(`已切换到 ${(r && r.warehouse && r.warehouse.name) || label}`);
+      setTimeout(() => location.reload(), 400);
+    } catch (e) { whErr(e.message); }
+  });
 }
 async function createWarehouse() {
   const name = ($("whName").value || "").trim();
   if (!name) { whErr("请输入分仓名称"); return; }
   if (!(await uiConfirm(`新建「${name}」并把你的登录切过去？无需重新登录，也不影响其他在线用户。`))) return;
-  try {
-    await api("/api/warehouses", "POST", { name });
-    toast(`已创建并切换到 ${name}`);
-    setTimeout(() => location.reload(), 400);
-  } catch (e) { whErr(e.message); }
+  return ActionGuard.run("createWh", async () => {
+    try {
+      await api("/api/warehouses", "POST", { name });
+      toast(`已创建并切换到 ${name}`);
+      setTimeout(() => location.reload(), 400);
+    } catch (e) { whErr(e.message); }
+  });
 }
 function whErr(msg) { const el = $("whErr"); if (!el) return; el.textContent = msg; el.style.display = "block"; }
 

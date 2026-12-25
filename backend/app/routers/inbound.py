@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..auth import get_current_user
-from ..database import get_db
+from ..database import get_current_key, get_db
 from ..models import FinanceRecord, Inbound, OtherExpense, Product, StockMovement, User
 from ..services import (
     create_cross_purchase_return,
@@ -63,6 +63,7 @@ class InboundIn(BaseModel):
     pending_fee_mode: str = ""
     # 供应商补偿（选填，≥0）：供应商退的钱/赔偿，自动记「其他收支 → 供应商补偿」负数行冲减期间费用
     compensation: float = 0.0
+    sync_to_ledger: bool = True  # 默认将已付/部分付款入库单同步记入中央管理账（货款/包材实付）
 
 
 class InboundUpdate(BaseModel):
@@ -250,6 +251,12 @@ def list_pending_fees(product_id: int, date: str = "", own_fee: float = 0,
     }
 
 
+def _inbound_sync_dict(r: Inbound) -> dict:
+    d = _to_dict(r)
+    d["product_category"] = (r.product.category if r.product else "") or ""
+    return d
+
+
 @router.post("/batch")
 def create_inbounds_batch(data: InboundBatchIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """一次录入多个商品：每行生成一张入库单（共用供应商 / 日期 / 付款状态 / 备注）。
@@ -258,6 +265,7 @@ def create_inbounds_batch(data: InboundBatchIn, db: Session = Depends(get_db), u
     """
     created, failed, ids = 0, [], []
     pending_fees: list[dict] = []
+    sync_payloads: list[dict] = []
     for i, it in enumerate(data.items or []):
         no = i + 1
         p = db.get(Product, it.product_id)
@@ -266,18 +274,28 @@ def create_inbounds_batch(data: InboundBatchIn, db: Session = Depends(get_db), u
             continue
         try:
             with db.begin_nested():   # 单行失败只回滚这一行
-                rec = create_inbound(db, {**it.model_dump(), "operator": user.name}, operator=user.name)
+                rec = create_inbound(db, {**it.model_dump(exclude={"sync_to_ledger"}), "operator": user.name}, operator=user.name)
                 db.flush()
                 ids.append(rec.id)
                 info = getattr(rec, "_pending_fee_info", None)
                 if info:
                     pending_fees.append({"id": rec.id, "code": rec.code, **info})
+                if it.sync_to_ledger:
+                    sync_payloads.append(_inbound_sync_dict(rec))
             created += 1
         except ValueError as e:
             failed.append({"row": no, "reason": str(e)})
     db.commit()
+    ledger_synced = 0
+    if sync_payloads:
+        from ..ledger_sync import sync_inbound_to_ledger
+
+        wh_key = get_current_key()
+        for sp in sync_payloads:
+            if sync_inbound_to_ledger(wh_key, sp, operator=user.name):
+                ledger_synced += 1
     return {"ok": True, "created": created, "failed": failed, "failed_count": len(failed),
-            "ids": ids, "pending_fees": pending_fees}
+            "ids": ids, "pending_fees": pending_fees, "ledger_synced": ledger_synced}
 
 
 @router.post("")
@@ -289,18 +307,24 @@ def create_inbound_api(data: InboundIn, db: Session = Depends(get_db), user: Use
         rec = create_inbound(
             db,
             # 操作员固定为当前登录账号：忽略前端传入的 operator，避免被改成别人
-            {**data.model_dump(), "operator": user.name},
+            {**data.model_dump(exclude={"sync_to_ledger"}), "operator": user.name},
             operator=user.name,
         )
     except ValueError as e:
         raise HTTPException(400, str(e))
     db.commit()
     db.refresh(rec)
+    ledger_synced = False
+    if data.sync_to_ledger:
+        from ..ledger_sync import sync_inbound_to_ledger
+
+        ledger_synced = bool(sync_inbound_to_ledger(get_current_key(), _inbound_sync_dict(rec), operator=user.name))
     fee_code = ""
     if rec.fee_for_id:
         target = db.get(Inbound, rec.fee_for_id)
         fee_code = target.code if target else ""
     out = _to_dict(rec, fee_for_code=fee_code)
+    out["ledger_synced"] = ledger_synced
     info = getattr(rec, "_pending_fee_info", None)
     if info:
         out["pending_fee"] = info
@@ -319,6 +343,7 @@ class CrossPurchaseReturnIn(BaseModel):
     remark: str = ""
     cost_mode: str = "auto"           # auto=FIFO | custom=手填原购入价 | batches=勾选批次加权原进价
     cost_unit_price: float | None = None
+    sync_to_ledger: bool = True       # 默认将供应商退款同步记入中央管理账（残次/退货退款）
 
 
 @router.get("/batches")
@@ -429,12 +454,31 @@ def create_cross_purchase_return_api(
     db.commit()
     db.refresh(rec)
     refund = round(abs(float(rec.total_amount or 0.0)), 2)
+    ledger_synced = False
+    if data.sync_to_ledger and refund > 0:
+        from ..ledger_sync import sync_purchase_return_to_ledger
+
+        prod = db.get(Product, rec.product_id) if rec.product_id else None
+        ledger_synced = bool(
+            sync_purchase_return_to_ledger(
+                get_current_key(),
+                inbound_id=rec.id,
+                code=rec.code,
+                refund_amount=refund,
+                date=rec.date,
+                product_name=prod.name if prod else "",
+                supplier=rec.supplier or "",
+                remark=rec.remark or "",
+                operator=user.name,
+            )
+        )
     return {
         "ok": True,
         "order": _to_dict(rec),
         "refund_amount": refund,
         "cost_amount": cost_amt,
         "loss_amount": round(cost_amt - refund, 2),
+        "ledger_synced": ledger_synced,
     }
 
 
@@ -466,6 +510,7 @@ def inbound_returnable(rid: int, db: Session = Depends(get_db), user: User = Dep
         "quantity": float(rec.quantity or 0.0),
         "unit_price": float(rec.unit_price or 0.0),
         "supplier": rec.supplier or "",
+        "pay_status": rec.pay_status or "paid",
         "stock": float(product.stock or 0.0) if product else 0.0,
         "base_unit": product.base_unit if product else "",
         "returned": returned,
@@ -479,6 +524,7 @@ class InboundReturnIn(BaseModel):
     unit_price: float | None = None   # 不填 = 按原进价退
     date: str = ""
     remark: str = ""
+    sync_to_ledger: bool | None = None  # None=原单已付/部分付款时自动同步，未付款时不重复记退款；显式 True/False 按用户勾选执行
 
 
 @router.post("/{rid}/return")
@@ -491,6 +537,7 @@ def create_inbound_return(rid: int, data: InboundReturnIn, db: Session = Depends
     date = (data.date or "").strip() or _today()
     if not DATE_RE.match(date):
         raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+    orig_pay_status = str(rec.pay_status or "paid").strip()
     price = data.unit_price if data.unit_price is not None else float(rec.unit_price or 0.0)
     try:
         ret = create_purchase_return(db, rid, data.quantity, price, date,
@@ -499,12 +546,34 @@ def create_inbound_return(rid: int, data: InboundReturnIn, db: Session = Depends
         raise HTTPException(400, str(e))
     db.commit()
     db.refresh(ret)
+    prod = db.get(Product, ret.product_id) if ret.product_id else None
+    prod_name = prod.name if prod else ""
+    refund = round(abs(float(ret.total_amount or 0.0)), 2)
+    should_sync = (orig_pay_status != "unpaid") if data.sync_to_ledger is None else bool(data.sync_to_ledger)
+    ledger_synced = False
+    if should_sync and refund > 0:
+        from ..ledger_sync import sync_purchase_return_to_ledger
+
+        ledger_synced = bool(
+            sync_purchase_return_to_ledger(
+                get_current_key(),
+                inbound_id=ret.id,
+                code=ret.code,
+                refund_amount=refund,
+                date=ret.date,
+                product_name=prod_name,
+                supplier=ret.supplier or "",
+                remark=ret.remark or "",
+                operator=user.name,
+            )
+        )
     return {
         "id": ret.id, "code": ret.code, "date": ret.date,
-        "product_name": (db.get(Product, ret.product_id).name if ret.product_id else ""),
+        "product_name": prod_name,
         "quantity": ret.quantity, "unit": ret.unit,
         "unit_price": ret.unit_price, "total_amount": ret.total_amount,
         "return_of_id": ret.return_of_id,
+        "ledger_synced": ledger_synced,
     }
 
 
@@ -698,6 +767,9 @@ def update_inbound(rid: int, data: InboundUpdate, db: Session = Depends(get_db),
     sync_compensation_expense(db, rec)   # 供应商补偿：负数其他收支（冲减期间费用），清零则删
     db.commit()
     db.refresh(rec)
+    from ..ledger_sync import sync_inbound_to_ledger
+
+    sync_inbound_to_ledger(get_current_key(), _inbound_sync_dict(rec), operator=user.name, only_if_exists=True)
     fee_code = ""
     if rec.fee_for_id:
         target = db.get(Inbound, rec.fee_for_id)
@@ -755,6 +827,10 @@ def delete_inbound(rid: int, db: Session = Depends(get_db), user: User = Depends
     elif had_movement:
         recompute_product(db, pid)
     db.commit()
+    from ..ledger_sync import delete_synced_ledger_entries
+
+    wh_key = get_current_key()
+    delete_synced_ledger_entries([f"inbound:{wh_key}:{rid}", f"inbound_return:{wh_key}:{rid}"])
     return {"ok": True}
 
 
@@ -776,4 +852,11 @@ def batch_delete_inbounds(data: BatchIds, db: Session = Depends(get_db), user: U
         db.rollback()
         raise HTTPException(400, str(e))
     db.commit()
+    from ..ledger_sync import delete_synced_ledger_entries
+
+    wh_key = get_current_key()
+    delete_synced_ledger_entries(
+        [f"inbound:{wh_key}:{int(i)}" for i in data.ids]
+        + [f"inbound_return:{wh_key}:{int(i)}" for i in data.ids]
+    )
     return {"ok": True, "deleted": deleted, "missing": missing}

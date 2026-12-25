@@ -249,12 +249,25 @@ def _import_products(db, items, default_type: str) -> dict:
         if "multi_code" in it:
             p.multi_code = bool(it.get("multi_code"))
         if "codes" in it:
-            p.codes = [
-                {"code": str((c or {}).get("code") or "").strip(),
-                 "shop": str((c or {}).get("shop") or "").strip()}
-                for c in (it.get("codes") or [])
-                if isinstance(c, dict) and str(c.get("code") or "").strip()
-            ]
+            restored_codes = []
+            for c in (it.get("codes") or []):
+                if not isinstance(c, dict):
+                    continue
+                code_s = str(c.get("code") or "").strip()
+                if not code_s:
+                    continue
+                entry = {"code": code_s, "shop": str(c.get("shop") or "").strip()}
+                lbl = str(c.get("label") or "").strip()
+                if lbl:
+                    entry["label"] = lbl
+                try:
+                    pv = float(c.get("price") or 0)
+                except (TypeError, ValueError):
+                    pv = 0.0
+                if pv > 0:
+                    entry["price"] = round(pv, 4)
+                restored_codes.append(entry)
+            p.codes = restored_codes
         p.category = str(it.get("category", "")).strip()
         p.product_type = it.get("product_type", default_type)
         base = str(it.get("base_unit", "") or p.base_unit or "克").strip()

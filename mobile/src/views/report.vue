@@ -3,6 +3,18 @@
     <van-nav-bar title="财务报表" left-arrow fixed placeholder @click-left="goBack" />
     <div style="padding:12px;">
       <!-- 紧凑筛选卡：日期 + 快捷胶囊 + 范围 + 口径 -->
+      <div v-if="decoupledNet" class="card" style="cursor:pointer;" @click="$router.push('/ledger?tab=profit')">
+        <div class="row">
+          <div class="grow">
+            <div class="muted" style="font-size:11.5px;">管理账本月净利（财务实付解耦口径）</div>
+            <div class="bold mono" style="font-size:18px;margin-top:2px;" :class="num(decoupledNet.net_profit) >= 0 ? 'down' : 'up'">
+              {{ fmtMoney(decoupledNet.net_profit) }}
+            </div>
+          </div>
+          <van-button size="mini" plain type="primary">看 8 步利润桥 →</van-button>
+        </div>
+      </div>
+
       <div class="card">
         <div class="row wrap" style="gap:6px;">
           <van-field v-model="df" type="date" placeholder="起" class="m-date" />
@@ -13,6 +25,7 @@
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'yesterday' }" @click="quick('yesterday')">昨天</button>
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'today' }" @click="quick('today')">今天</button>
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'month' }" @click="quick('month')">本月</button>
+          <button type="button" class="chip-btn" :class="{ active: quickKey === 'lastmonth' }" @click="quick('lastmonth')">上月</button>
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'all' }" @click="quick('all')">全部</button>
           <span class="grow"></span>
           <button type="button" class="chip-btn" :class="{ active: scope === 'all' }" @click="setScope('all')">全仓</button>
@@ -107,13 +120,33 @@
       <!-- 单仓总览：以下为原有内容（汇总 / 支出 / 商品 / 流水） -->
       <template v-else>
       <div class="stat-grid" style="margin-bottom:12px;">
-        <div class="stat accent"><div class="label">销售收入</div><div class="value">{{ fmtMoney(rep.revenue) }}</div><div class="sub">{{ rep.order_count || 0 }} 单</div></div>
-        <div class="stat warn"><div class="label">结转成本</div><div class="value">{{ fmtMoney(rep.cogs) }}</div><div class="sub">含关联结算 {{ fmtMoney(rep.pack_cost_total) }}</div></div>
+        <div class="stat accent">
+          <div class="label">销售收入</div>
+          <div class="value">{{ fmtMoney(rep.revenue) }}</div>
+          <div class="sub">{{ rep.order_count || 0 }} 单<template v-if="rep.warehouse_in_count"> · 入仓 {{ rep.warehouse_in_count }}</template></div>
+        </div>
+        <div class="stat warn">
+          <div class="label">结转成本</div>
+          <div class="value">{{ fmtMoney(rep.cogs) }}</div>
+          <div class="sub">含关联结算 {{ fmtMoney(rep.pack_cost_total) }}<template v-if="rep.warehouse_in_cogs"> · 入仓 {{ fmtMoney(rep.warehouse_in_cogs) }}</template></div>
+        </div>
         <div class="stat success"><div class="label">毛利</div><div class="value">{{ fmtMoney(rep.gross_profit) }}</div><div class="sub">{{ rep.revenue ? ((rep.gross_profit / rep.revenue) * 100).toFixed(1) + '%' : '—' }}</div></div>
-        <div class="stat danger"><div class="label">期间费用</div><div class="value">{{ fmtMoney(rep.expense) }}</div><div class="sub">其他收支 {{ fmtMoney(rep.other_expense) }} · 手工 {{ fmtMoney(rep.manual_expense) }}</div></div>
+        <div v-if="num(rep.brush_cost)" class="stat danger">
+          <div class="label">刷单成本</div>
+          <div class="value">{{ fmtMoney(rep.brush_cost) }}</div>
+          <div class="sub">本金 {{ fmtMoney(rep.brush_input_cost) }} · 费 {{ fmtMoney(rep.brush_fee_cost) }}</div>
+        </div>
+        <div class="stat danger">
+          <div class="label">期间费用</div>
+          <div class="value">{{ fmtMoney(rep.expense) }}</div>
+          <div class="sub">其他 {{ fmtMoney(rep.other_expense) }} · 手工 {{ fmtMoney(rep.manual_expense) }}<template v-if="num(rep.ad_prepay_expense)"> · 含广告充值 {{ fmtMoney(rep.ad_prepay_expense) }}</template></div>
+        </div>
         <div class="stat" :class="rep.net_profit >= 0 ? 'success' : 'danger'"><div class="label">净利润</div><div class="value">{{ fmtMoney(rep.net_profit) }}</div></div>
         <div class="stat"><div class="label">本期进货</div><div class="value">{{ fmtMoney(rep.purchase) }}</div></div>
         <div class="stat danger"><div class="label">本期总支出</div><div class="value">{{ fmtMoney(rep.total_expense) }}</div><div class="sub">含采购 {{ fmtMoney(rep.purchase) }}</div></div>
+      </div>
+      <div v-if="rep.brush_excluded" class="alert warn" style="margin-bottom:10px;">
+        当前口径已排除刷单（{{ rep.brush_excluded }}）
       </div>
       <div class="stat-grid cols2" style="margin-bottom:12px;">
         <div class="stat accent"><div class="label">当前库存总值</div><div class="value">{{ fmtMoney(rep.stock_value) }}</div></div>
@@ -271,7 +304,7 @@
           <span class="bold up">{{ fmtMoney(rep.total_expense) }}</span>
         </div>
         <div class="muted" style="margin-bottom:8px;">
-          采购 {{ fmtMoney(rep.purchase) }} + 其他收支 {{ fmtMoney(rep.other_expense) }} + 手工记账 {{ fmtMoney(rep.manual_expense) }}；
+          采购 {{ fmtMoney(rep.purchase) }} + 其他收支 {{ fmtMoney(rep.other_expense) }} + 手工记账 {{ fmtMoney(rep.manual_expense) }}<template v-if="num(rep.brush_expense)"> + 刷单成本 {{ fmtMoney(rep.brush_expense) }}</template>；
           其中期间费用 {{ fmtMoney(rep.expense) }} 从毛利中扣减（采购已计入结转成本，不重复扣）
         </div>
         <div v-if="staleApi" class="alert warn" style="margin-bottom:8px;">
@@ -374,14 +407,47 @@
         </div>
         <div class="row" style="margin-top:8px;">
           <span class="grow"></span>
-          <van-button size="mini" plain type="primary" @click="$router.push('/otherexp')">去登记其他收支</van-button>
+          <van-button size="mini" plain type="primary" @click="$router.push('/ledger?tab=ai')">去管理账中心记账 →</van-button>
         </div>
       </div>
       </template>
 
       <!-- 商品 -->
       <template v-else-if="tab === 'goods'">
-      <div class="card">
+      <div class="seg" style="margin-bottom:8px;">
+        <button type="button" class="seg-item" :class="{ active: goodsView === 'product' }" @click="goodsView = 'product'">按商品汇总</button>
+        <button type="button" class="seg-item" :class="{ active: goodsView === 'spec' }" @click="goodsView = 'spec'; loadSpecs()">规格出库排行</button>
+      </div>
+
+      <div v-if="goodsView === 'spec'" class="card">
+        <div class="card-title">
+          <span class="grow">规格出库排行</span>
+          <div class="chip-row">
+            <button type="button" class="chip-btn" :class="{ active: specMode === 'rank' }" @click="specMode = 'rank'">排行</button>
+            <button type="button" class="chip-btn" :class="{ active: specMode === 'day' }" @click="specMode = 'day'">按日</button>
+          </div>
+        </div>
+        <div class="chip-row" style="margin-bottom:8px;">
+          <button type="button" class="chip-btn" :class="{ active: specFilter === 'all' }" @click="specFilter = 'all'">全部</button>
+          <button type="button" class="chip-btn" :class="{ active: specFilter === 'self' }" @click="specFilter = 'self'">自营</button>
+          <button type="button" class="chip-btn" :class="{ active: specFilter === 'dropship' }" @click="specFilter = 'dropship'">代发</button>
+        </div>
+        <div v-if="specLoading" class="empty">加载规格排行中…</div>
+        <div v-else-if="!specShown.length" class="empty">本期无规格出库数据</div>
+        <div v-for="(s, si) in specShown.slice(0, 120)" :key="si" class="list-item">
+          <div class="row">
+            <span class="grow item-title ellipsis">{{ s.product_name || s.name }}<template v-if="s.spec"> · {{ s.spec }}</template></span>
+            <van-tag v-if="s.is_dropship" type="warning" plain size="mini">代发</van-tag>
+            <span class="bold mono">{{ fmtNum(s.qty || s.quantity) }} {{ s.unit || '单' }}</span>
+          </div>
+          <div class="item-meta">
+            <template v-if="s.date">{{ s.date }} · </template>
+            金额 {{ fmtMoney(s.amount || s.revenue) }} · 成本 {{ fmtMoney(s.cogs) }}
+          </div>
+        </div>
+      </div>
+
+      <div v-else class="card">
         <div class="card-title">
           <span class="grow">商品销售明细</span>
           <span class="muted">成本为总成本 · 入仓品按入仓成本</span>
@@ -437,14 +503,24 @@
       <template v-else>
       <div class="card">
         <div class="card-title">
-          <span class="grow">财务流水</span>
+          <span class="grow">财务流水（共 {{ finTotal }} 条）</span>
           <van-button size="mini" plain type="primary" icon="plus" @click="openFinance">手动记账</van-button>
+        </div>
+        <div class="chip-row" style="margin-bottom:8px;">
+          <button type="button" class="chip-btn" :class="{ active: finKind === 'all' }" @click="finKind = 'all'">全部</button>
+          <button type="button" class="chip-btn" :class="{ active: finKind === 'income' }" @click="finKind = 'income'">仅收入</button>
+          <button type="button" class="chip-btn" :class="{ active: finKind === 'expense' }" @click="finKind = 'expense'">仅支出</button>
+          <button type="button" class="chip-btn" :class="{ active: finKind === 'manual' }" @click="finKind = 'manual'">手工记账</button>
+        </div>
+        <div class="muted" style="font-size:12px;margin-bottom:6px;">
+          当前已载入 {{ finance.length }} 条 · 收入 <b class="down">{{ fmtMoney(finSum.inc) }}</b> · 支出 <b class="up">{{ fmtMoney(finSum.exp) }}</b> · 净额 <b>{{ fmtMoney(finSum.inc - finSum.exp) }}</b>
         </div>
         <van-field v-model="fkw" placeholder="筛选分类 / 商品 / 备注 / 操作员" style="background:var(--m-bg-soft);border-radius:6px;" />
         <div v-if="!financeFiltered.length" class="empty">本期无财务流水</div>
-        <div v-for="f in financePage" :key="f.id" class="list-item">
+        <div v-for="f in financeFiltered" :key="f.id" class="list-item">
           <div class="row">
             <van-tag :type="f.type === 'income' ? 'success' : 'danger'" plain>{{ f.type === 'income' ? '收入' : '支出' }}</van-tag>
+            <van-tag v-if="f.pay_status === 'unpaid'" type="warning" plain style="margin-left:4px;">待付</van-tag>
             <span class="grow item-title" style="margin-left:6px;">{{ f.category }}</span>
             <span :class="f.type === 'income' ? 'down' : 'up'">{{ f.type === 'income' ? '+' : '-' }}{{ fmtMoney(f.amount) }}</span>
           </div>
@@ -457,13 +533,13 @@
             <van-button size="mini" plain type="danger" @click="delFinance(f)">删除</van-button>
           </div>
         </div>
-        <div v-if="financeFiltered.length > finLimit" style="display:flex;align-items:center;justify-content:center;gap:8px;padding:12px 0;">
-          <van-button size="small" plain type="primary" @click="finMore">再显示 {{ Math.min(FIN_PAGE, financeFiltered.length - finLimit) }} 条</van-button>
-          <span style="color:#969799;font-size:12px;">共 {{ financeFiltered.length }} 条</span>
-          <van-button size="small" plain @click="finAllRows">显示全部</van-button>
+        <div v-if="finance.length < finTotal" style="display:flex;align-items:center;justify-content:center;gap:8px;padding:12px 0;">
+          <van-button size="small" plain type="primary" :loading="finLoading" @click="loadMoreFinance">
+            加载更多（{{ finance.length }} / {{ finTotal }}）
+          </van-button>
         </div>
-        <div v-else-if="financeFiltered.length" style="text-align:center;color:#969799;font-size:12px;padding:10px 0;">
-          共 {{ financeFiltered.length }} 条（已全部显示）
+        <div v-else-if="finance.length" style="text-align:center;color:var(--m-muted);font-size:12px;padding:10px 0;">
+          共 {{ finTotal }} 条（已全部载入）
         </div>
       </div>
       </template>
@@ -488,6 +564,14 @@
           <van-field v-model="fin.category" label="分类" placeholder="如 人工费 / 房租 / 其他支出" />
           <van-field v-model="fin.amount" type="number" label="金额" placeholder="0.00" />
           <van-field v-model="fin.date" label="日期" type="date" />
+          <van-field label="付款状态">
+            <template #input>
+              <van-radio-group v-model="fin.pay_status" direction="horizontal">
+                <van-radio name="paid">已付/已收</van-radio>
+                <van-radio name="unpaid">待付/待收</van-radio>
+              </van-radio-group>
+            </template>
+          </van-field>
           <OperatorField v-model="fin.operator" />
           <van-field v-model="fin.remark" label="备注" placeholder="可留空" />
         </van-cell-group>
@@ -537,7 +621,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { showToast, showConfirmDialog } from 'vant'
 import api from '../api'
 import OperatorField from '../components/OperatorField.vue'
-import { fmtMoney, fmtNum, num, todayStr, yesterdayStr } from '../utils/format'
+import { fmtMoney, fmtNum, num, todayStr, yesterdayStr, lastMonthRangeStr, curMonthStr } from '../utils/format'
 import { userName, ensureUserName } from '../utils/user'
 import { getExcludeOther, setExcludeOther, excludeOtherQs } from '../utils/reportPref'
 
@@ -563,8 +647,17 @@ const df = ref(yesterdayStr())
 const dt = ref(yesterdayStr())
 const quickKey = ref('yesterday')
 const rep = ref({})
+const decoupledNet = ref(null)
 const finance = ref([])
+const finTotal = ref(0)
+const finLoading = ref(false)
+const finKind = ref('all')
 const fkw = ref('')
+const goodsView = ref('product')
+const specMode = ref('rank')
+const specFilter = ref('all')
+const specData = ref(null)
+const specLoading = ref(false)
 let inited = false
 
 /* ---------- 商品名称筛选（与时间区间叠加；输入即生效，不必点「查询」） ---------- */
@@ -574,9 +667,9 @@ const gkwQ = computed(() => gkwTrim.value.toLowerCase())
 function clearGkw() { gkw.value = '' }
 
 const byProductAll = computed(() => rep.value.by_product || [])
-/** 出库方式：入仓（入仓品卖到京东）/ 代发（别人发货）/ 库存出库 */
+/** 出库方式：入仓（入仓品卖到京东）/ 刷单 / 货款回收 / 代发（别人发货）/ 库存出库 */
 const isWarehouseIn = (p) => !!p.is_warehouse_in
-const wayOf = (p) => (isWarehouseIn(p) ? '入仓' : (p.is_dropship ? '代发' : '库存出库'))
+const wayOf = (p) => (isWarehouseIn(p) ? '入仓' : (p.is_brush ? '刷单' : (p.is_recovery ? '货款回收' : (p.is_dropship ? '代发' : '库存出库'))))
 
 /** 商品名称 / 规格 / 出库方式任一包含关键词即命中（输入「入仓」即筛出入仓品） */
 const byProduct = computed(() => {
@@ -600,10 +693,9 @@ const pctOf = (v) => (rep.value.cogs ? (v / rep.value.cogs) * 100 : 0)
 // 商品总成本：后端 by_product.total_cogs（商品成本 + 打包人工/耗材 + 快递费），
 // 旧版后端不返回该字段，回退到 cogs（此时等于商品本身成本），避免整列显示成 ¥0.00
 const totalCogsOf = (p) => num(p.total_cogs != null ? p.total_cogs : p.cogs)
-const grossProfitOf = (p) => num(p.amount) - totalCogsOf(p)
-
 /* 收入口径：货款 + 客户代收的关联结算（包材/人工/快递费）——与 web 报表同口径 */
 const revenueOf = (p) => num(p.amount) + num(p.settle_income)
+const grossProfitOf = (p) => revenueOf(p) - totalCogsOf(p)
 /* 商品成本（纯货款，不含快递/人工/包材） */
 const goodsCogsOf = (p) => num(p.goods_cogs != null ? p.goods_cogs : p.cogs)
 /* 货款占比 = 商品成本 ÷ 收入（含代收） */
@@ -855,6 +947,7 @@ const expItemsTruncated = computed(() => (rep.value.expense_items || []).length 
 const DRILL_TABS_ALL = [
   { v: '', label: '全部' },
   { v: '采购', label: '采购' },
+  { v: '刷单成本', label: '刷单' },
   { v: '其他收支', label: '其他' },
   { v: '手工记账', label: '手工' },
 ]
@@ -909,30 +1002,56 @@ function expMomText(i) {
   return d == null ? '—' : `${d >= 0 ? '+' : ''}${d.toFixed(1)}%`
 }
 
+const specShown = computed(() => {
+  if (!specData.value) return []
+  const src = specMode.value === 'day' ? (specData.value.rows || []) : (specData.value.specs || [])
+  return src.filter((s) => {
+    if (specFilter.value === 'self' && s.is_dropship) return false
+    if (specFilter.value === 'dropship' && !s.is_dropship) return false
+    return true
+  })
+})
+async function loadSpecs() {
+  specLoading.value = true
+  try {
+    const whqs = scope.value === 'all' ? '&wh=all' : (whKey.value ? `&wh=${encodeURIComponent(whKey.value)}` : '')
+    specData.value = await api(`/api/report/sales-by-spec?date_from=${df.value}&date_to=${dt.value}${whqs}`)
+  } catch (e) { showToast('加载规格排行失败：' + e.message) }
+  specLoading.value = false
+}
+
 const financeFiltered = computed(() => {
   const s = (fkw.value || '').trim().toLowerCase()
   const g = gkwQ.value
   return finance.value.filter((f) => {
-    // 顶部「商品名称」筛选：只看该商品的流水（流水行有 product_name 才参与匹配）
+    if (finKind.value === 'income' && f.type !== 'income') return false
+    if (finKind.value === 'expense' && f.type !== 'expense') return false
+    if (finKind.value === 'manual' && f.ref_type !== 'manual') return false
     if (g && !String(f.product_name || '').toLowerCase().includes(g)) return false
     if (!s) return true
     return [f.category, f.product_name, f.remark, f.operator, f.type].join(' ').toLowerCase().includes(s)
   })
 })
+const finSum = computed(() => financeFiltered.value.reduce((a, f) => ({
+  inc: a.inc + (f.type === 'income' ? num(f.amount) : 0),
+  exp: a.exp + (f.type === 'expense' ? num(f.amount) : 0),
+}), { inc: 0, exp: 0 }))
 
-/* 流水行数和出库单一样多（每张出库单自动产一条「销售收入」流水，全仓本月 4 万多条），
-   一次性 v-for 出来手机会直接卡死：分批渲染，默认先给 300 条。
-   与桌面端 app.js 的 renderFinanceTable 同一套做法。 */
-const FIN_PAGE = 300
-const finLimit = ref(FIN_PAGE)
-const financePage = computed(() => financeFiltered.value.slice(0, finLimit.value))
-function finMore() { finLimit.value += FIN_PAGE }
-function finAllRows() { finLimit.value = financeFiltered.value.length }
-watch([fkw, gkwQ], () => { finLimit.value = FIN_PAGE })
+const FIN_PAGE = 100
+async function loadMoreFinance() {
+  finLoading.value = true
+  try {
+    const whqs = scope.value === 'all' ? '&wh=all' : (whKey.value ? `&wh=${encodeURIComponent(whKey.value)}` : '')
+    const r = await api(`/api/finance?date_from=${df.value}&date_to=${dt.value}${whqs}&limit=${FIN_PAGE}&offset=${finance.value.length}`)
+    const rows = Array.isArray(r) ? r : (r.rows || [])
+    finance.value = finance.value.concat(rows)
+    if (!Array.isArray(r) && r.total != null) finTotal.value = r.total
+  } catch (e) { showToast(e.message) }
+  finLoading.value = false
+}
 
 async function load() {
   await ensureWh()
-  // 全仓总览：各分仓收入 / 支出 / 利润明细（合计卡由下面 wh=all 的 rep 提供）
   if (scope.value === 'all') {
     try {
       const d = await api(`/api/report/all-warehouses?date_from=${df.value}&date_to=${dt.value}${excludeOtherQs()}`)
@@ -946,23 +1065,29 @@ async function load() {
       inited = true
     } catch (e) { showToast(e.message || '加载失败') }
   }
-  // 四个分区（汇总 / 支出 / 商品 / 流水）两种视角共用：全仓 = wh=all（后端合并各分仓独立账套）
   try {
     const whqs = scope.value === 'all'
       ? '&wh=all'
       : (whKey.value ? `&wh=${encodeURIComponent(whKey.value)}` : '')
-    const [r1, r2] = await Promise.all([
+    const [r1, r2, ps] = await Promise.all([
       api(`/api/report/summary?date_from=${df.value}&date_to=${dt.value}${whqs}${excludeOtherQs()}`),
-      api(`/api/finance?date_from=${df.value}&date_to=${dt.value}${whqs}`),
+      api(`/api/finance?date_from=${df.value}&date_to=${dt.value}${whqs}&limit=${FIN_PAGE}&offset=0`),
+      api(`/api/report/profit-statement?month=${curMonthStr()}&wh=all&mode=decoupled`).catch(() => null),
     ])
     rep.value = r1
-    finance.value = r2
-    finLimit.value = FIN_PAGE   // 换了区间/口径：窗口收回第一批
+    if (Array.isArray(r2)) {
+      finance.value = r2
+      finTotal.value = r2.length
+    } else {
+      finance.value = r2.rows || []
+      finTotal.value = r2.total != null ? r2.total : finance.value.length
+    }
+    if (ps && ps.finance) decoupledNet.value = ps.finance
     inited = true
   } catch (e) { showToast(e.message || '加载失败') }
-  // 正停在现金流 / 余额分区：重查后按新区间顺带刷新
   if (tab.value === 'cash') loadCashflow(true)
   else if (tab.value === 'balance') loadBalance(true)
+  else if (tab.value === 'goods' && goodsView.value === 'spec') loadSpecs()
 }
 
 function quick(kind) {
@@ -970,6 +1095,7 @@ function quick(kind) {
   if (kind === 'yesterday') { df.value = yesterdayStr(); dt.value = yesterdayStr() }
   else if (kind === 'today') { df.value = todayStr(); dt.value = todayStr() }
   else if (kind === 'month') { df.value = todayStr().slice(0, 8) + '01'; dt.value = todayStr() }
+  else if (kind === 'lastmonth') { const [a, b] = lastMonthRangeStr(); df.value = a; dt.value = b }
   else { df.value = ''; dt.value = '' }
   load()
 }
@@ -977,14 +1103,15 @@ function quick(kind) {
 /* ---------- 手动记账 ---------- */
 const finShow = ref(false)
 const finSaving = ref(false)
-const fin = reactive({ type: 'expense', category: '其他支出', amount: '', date: todayStr(), operator: '', remark: '' })
+const fin = reactive({ type: 'expense', category: '其他支出', amount: '', date: todayStr(), pay_status: 'paid', operator: '', remark: '' })
 
 async function openFinance() {
   fin.type = 'expense'
   fin.category = '其他支出'
   fin.amount = ''
-  fin.date = todayStr()   // 记账日期默认今天（区间默认是昨天，不能跟着区间走）
-  fin.operator = await ensureUserName()   // 操作员固定为当前登录账号
+  fin.date = todayStr()
+  fin.pay_status = 'paid'
+  fin.operator = await ensureUserName()
   fin.remark = ''
   finShow.value = true
 }
@@ -998,6 +1125,7 @@ async function submitFinance() {
       category: fin.category.trim() || (fin.type === 'income' ? '销售收入' : '其他支出'),
       amount: num(fin.amount),
       date: fin.date,
+      pay_status: fin.pay_status,
       operator: fin.operator || userName.value,
       remark: fin.remark,
     })

@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from pydantic import BaseModel
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
+from .. import ai_consensus as consensus_mod
 from .. import login_guard as guard
 from ..auth import get_current_user
 from ..config import load_rules
@@ -139,7 +141,8 @@ WECHAT_SYSTEM_PROMPT = """你是「企业台账系统」的微信群包材/采�
    - 只要聊天文字或图片中出现以下任一明确信号，就设 `should_create_todo: true`：
      * 明确的送货/发货/安排送货/到货/收货指令或确认（例：「6号送500，7号送1500送到奥斯迪」「邮政六号8板，高镇果箱5板，水果五号3板」「今天帮我们送100个冰过来」）；
      * 送货单、销货单、出货单、收货单、对账单、采购发票、装箱/到货明细表等票据图片或文字明细；
-     * 明确记录包材/货品采购入库、附加运费/装卸费。
+     * 明确记录包材/货品采购入库、附加运费/装卸费 → 输出 `todo_kind: "inbound"`；
+     * **财务随手记 / 日常收支 / 转账凭证 / 货款・代发・包材实付 / 房租押金 / 工资 / 月结快递 / 广告充值 / 残次品卖出收款**（例：「给菜农付了2万货款」「结清上周代发款1.8万」「付纸箱厂包材款5000」「付了2个月仓库房租6000」「卖了次品土豆收1000」「给京准通充2万广告费」「发了蔬菜仓11月打包工资8000」「转了水电费500」及转账/收据截图）→ 属于款项实付/收款而非仓库送货单时，输出 `todo_kind: "ledger"` 并在 `ledger_items` 中逐笔列出（货款/代发/包材实付填 `nature: "goods_purchase"`）！
    - 若整段对话**仅仅**是以下内容，则设 `should_create_todo: false`：
      * 纸箱/包装设计图稿核对、改字、改净重、改电话、问能不能生产（无具体送货数量/票据）；
      * 纯询价/问有没有货/问今天要多少但未确认具体送货数量；
@@ -180,12 +183,13 @@ WECHAT_SYSTEM_PROMPT = """你是「企业台账系统」的微信群包材/采�
 输出要求：完成工具查询后，只输出一个紧凑 JSON 对象，不要 markdown 代码块，不要前后多余文字：
 {
   "should_create_todo": true,
+  "todo_kind": "inbound" | "ledger",
   "reason": "简要说明为何建待办或为何忽略",
-  "title": "简洁标题，如：送货单 · 邮政6号箱8板等3项",
-  "warehouse_key": "wh01",
-  "warehouse_reason": "邮政6号箱、水果5号箱均在昆明蔬菜仓建档",
+  "title": "简洁标题，如：送货单 · 邮政6号箱8板等3项 或 财务随手记 · 仓库房租6000",
+  "warehouse_key": "wh01 或 hq",
+  "warehouse_reason": "分仓或归属总部依据",
   "valid_images": [0],
-  "image_notes": {"0": "送货单照片"},
+  "image_notes": {"0": "送货单/转账凭证照片"},
   "inbound": {
     "type": "inbound",
     "date": "2026-12-12",
@@ -200,7 +204,24 @@ WECHAT_SYSTEM_PROMPT = """你是「企业台账系统」的微信群包材/采�
     "lines": [
       {"category": "包材", "product": "邮政6号箱", "quantity": 8, "unit": "板", "unit_price": 0}
     ]
-  }
+  },
+  "ledger_items": [
+    {
+      "date": "2026-12-12",
+      "direction": "expense" | "income",
+      "nature": "goods_purchase" | "period_expense" | "amortize" | "asset_transfer" | "labor_settle" | "express_settle" | "defect_recovery",
+      "category": "房租",
+      "amount": 6000.0,
+      "fee": 0,
+      "warehouse_key": "wh01",
+      "amort_start_month": "2026-11",
+      "amort_end_month": "2026-12",
+      "settle_month": "",
+      "pay_status": "paid",
+      "ref_product_name": "",
+      "remark": ""
+    }
+  ]
 }"""
 
 
@@ -357,7 +378,12 @@ def _run_wechat_ai_tool(name: str, args_json: str, warehouses: list[dict], budge
                 ).scalars().all()
                 if prods:
                     out[f"{wk}({wh_map[wk]})"] = [
-                        {"id": p.id, "name": p.name, "unit": p.default_unit or p.base_unit}
+                        {
+                            "id": p.id,
+                            "name": p.name,
+                            "unit": p.default_unit or p.base_unit,
+                            **({"conversions": p.conversions} if len(p.conversions or {}) > 1 else {}),
+                        }
                         for p in prods[:80]
                     ]
             finally:
@@ -440,6 +466,8 @@ def _call_wechat_ai(
     warehouses: list[dict],
     prev_result: dict | None = None,
     user_hint: str = "",
+    temperature: float = 0.1,
+    extra_instruction: str = "",
 ) -> dict:
     """带工具调用（Agent）+ AI 记忆的多模态微信群识别：先查仓库商品档案，再输出精准分仓与入库草稿。
 
@@ -490,6 +518,7 @@ def _call_wechat_ai(
         + "\n".join(chat_lines)
         + mem_block
         + followup_block
+        + (f"\n\n【附加核验要求】\n{extra_instruction}" if (extra_instruction or "").strip() else "")
     )
 
     user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
@@ -512,7 +541,7 @@ def _call_wechat_ai(
         resp = client.chat.completions.create(
             model=cfg["model"],
             messages=conv_msgs,
-            temperature=0.1,
+            temperature=temperature,
             max_tokens=2600,
             tools=WECHAT_AI_TOOLS,
             tool_choice="auto",
@@ -546,7 +575,7 @@ def _call_wechat_ai(
         resp = client.chat.completions.create(
             model=cfg["model"],
             messages=conv_msgs,
-            temperature=0.1,
+            temperature=temperature,
             max_tokens=2600,
         )
         raw_txt = (resp.choices[0].message.content or "").strip()
@@ -616,13 +645,42 @@ def _process_batch(batch_id: int) -> None:
                 "reason": str(img_notes.get(str(i)) or ("有效票据/凭证" if i in valid_indices else "非票据图片")),
             })
 
-        # 用目标分仓商品档案规范化草稿
-        inbound_raw = ai_out.get("inbound") if isinstance(ai_out.get("inbound"), dict) else {}
-        if not inbound_raw.get("date"):
-            # 取本批次最后一条消息日期或今天
-            last_t = next((str(m.get("time") or "")[:10] for m in reversed(messages) if len(str(m.get("time") or "")) >= 10), "")
-            inbound_raw["date"] = last_t if re.fullmatch(r"\d{4}-\d{2}-\d{2}", last_t) else date.today().isoformat()
-        draft = _build_draft_for_warehouse(wh_key, inbound_raw, all_text)
+        # 判断待办类型：财务随手记（ledger） vs 采购/包材入库（inbound）
+        raw_ledger_items = ai_out.get("ledger_items") if isinstance(ai_out.get("ledger_items"), list) else []
+        todo_kind = str(ai_out.get("todo_kind") or "").strip().lower()
+        if todo_kind == "ledger" or (raw_ledger_items and not (ai_out.get("inbound") or {}).get("lines")):
+            todo_kind = "ledger"
+        else:
+            todo_kind = "inbound"
+
+        last_t = next((str(m.get("time") or "")[:10] for m in reversed(messages) if len(str(m.get("time") or "")) >= 10), "")
+        fallback_day = last_t if re.fullmatch(r"\d{4}-\d{2}-\d{2}", last_t) else date.today().isoformat()
+
+        if todo_kind == "ledger":
+            from ..ledger_ai import normalize_and_guard_ledger_items
+
+            guarded = normalize_and_guard_ledger_items(
+                raw_ledger_items,
+                source_text=all_text,
+                default_date=fallback_day,
+                default_wh_key=wh_key if wh_key in wh_map else "hq",
+                central_db=db,
+            )
+            draft = {
+                "type": "ledger",
+                "date": fallback_day,
+                "items": guarded["items"],
+                "total_amount": guarded["total_amount"],
+                "warnings": guarded["warnings"],
+            }
+            if guarded["items"] and guarded["items"][0].get("warehouse_key") == "hq":
+                wh_key = "hq"
+        else:
+            # 用目标分仓商品档案规范化入库草稿
+            inbound_raw = ai_out.get("inbound") if isinstance(ai_out.get("inbound"), dict) else {}
+            if not inbound_raw.get("date"):
+                inbound_raw["date"] = fallback_day
+            draft = _build_draft_for_warehouse(wh_key, inbound_raw, all_text)
 
         # 生成摘要与标题
         summary_lines = []
@@ -658,7 +716,7 @@ def _process_batch(batch_id: int) -> None:
         ).scalar_one_or_none()
 
         merge_target = None
-        if not existing_todo and new_date:
+        if todo_kind == "inbound" and not existing_todo and new_date:
             cands = db.execute(
                 select(WechatTodo)
                 .where(WechatTodo.group_id == batch.group_id, WechatTodo.status == "pending")
@@ -743,6 +801,7 @@ def _process_batch(batch_id: int) -> None:
             cand.updated_at = datetime.now()
             todo = cand
         elif existing_todo:
+            existing_todo.todo_kind = todo_kind
             existing_todo.warehouse_key = wh_key
             existing_todo.warehouse_reason = wh_reason or f"自动归属 {wh_name}"
             existing_todo.title = title[:250]
@@ -758,6 +817,7 @@ def _process_batch(batch_id: int) -> None:
                 group_id=batch.group_id,
                 group_name=batch.group_name,
                 status="pending",
+                todo_kind=todo_kind,
                 warehouse_key=wh_key,
                 warehouse_reason=wh_reason or f"自动归属 {wh_name}",
                 title=title[:250],
@@ -769,10 +829,134 @@ def _process_batch(batch_id: int) -> None:
                 updated_at=datetime.now(),
             )
             db.add(todo)
-        batch.status = "todo_created"
-        batch.ai_reason = reason[:500]
+
+        # ---- 多轮交叉识别 + 专家团会审 → 无异议直接自动入库（仅限入库待办，且排除已合并/曾驳回单） ----
+        auto_cfg = consensus_mod.get_auto_review_config()
+        was_rejected = bool(getattr(todo, "rejected_at", None))
+        if (
+            todo_kind == "inbound"
+            and auto_cfg.get("enabled")
+            and auto_cfg.get("wechat_enabled")
+            and not merge_target
+            and not was_rejected
+        ):
+            extra_n = max(1, int(auto_cfg.get("passes") or 2) - 1)
+            llm_model = str((ai_mod._llm_config() or {}).get("model") or "")
+            pass_items: list[dict[str, Any]] = [
+                {"pass": 1, "warehouse_key": wh_key, "draft": draft, "model": llm_model},
+            ]
+
+            def _run_extra_pass(pass_no: int) -> dict[str, Any]:
+                out_i = _call_wechat_ai(
+                    batch.group_name,
+                    messages,
+                    saved_images,
+                    warehouses,
+                    temperature=0.25 if pass_no == 2 else 0.35,
+                    extra_instruction="这是独立复核轮次：请从头对照原图与聊天记录核实每一项商品、数量、单位、单价、日期、付款状态与归属分仓，切勿漏项或照搬臆测。",
+                )
+                if not out_i.get("should_create_todo"):
+                    return {"pass": pass_no, "warehouse_key": "", "draft": {"type": "ignored", "lines": []}, "model": llm_model}
+                wk_i = str(out_i.get("warehouse_key") or "").strip()
+                if wk_i not in wh_map:
+                    wk_i, _ = _fallback_warehouse_by_text(all_text + " " + batch.group_name)
+                in_i = out_i.get("inbound") if isinstance(out_i.get("inbound"), dict) else {}
+                if not in_i.get("date"):
+                    in_i["date"] = fallback_day
+                dr_i = _build_draft_for_warehouse(wk_i, in_i, all_text)
+                return {"pass": pass_no, "warehouse_key": wk_i, "draft": dr_i, "model": llm_model}
+
+            try:
+                if extra_n == 1:
+                    pass_items.append(_run_extra_pass(2))
+                else:
+                    with ThreadPoolExecutor(max_workers=extra_n) as pool:
+                        futs = [pool.submit(_run_extra_pass, k) for k in range(2, 2 + extra_n)]
+                        for f in futs:
+                            pass_items.append(f.result())
+            except Exception as pexc:  # noqa: BLE001
+                log.warning("[wechat_ingest] batch=%d extra pass failed: %s", batch.id, pexc)
+
+            wdb = get_sessionmaker(wh_key)()
+            try:
+                cmp_res = consensus_mod.compare_inbound_passes(pass_items, wdb, auto_cfg)
+            finally:
+                wdb.close()
+
+            panel_res = None
+            auto_ids: list[int] = []
+            auto_codes: list[str] = []
+            verdict = "need_review"
+            verdict_summary = "；".join(cmp_res.get("disagreements") or [])[:240] or "多轮识别未达成一致，转人工审核"
+
+            if cmp_res.get("consensus"):
+                img_paths: list[Path] = []
+                for a in attachments:
+                    if a.get("url"):
+                        p = ai_mod.UPLOAD_DIR / Path(a["url"]).name
+                        if p.is_file():
+                            img_paths.append(p)
+                panel_res = consensus_mod.run_expert_panel(
+                    source_label=f"微信群「{batch.group_name}」",
+                    source_text=summary or all_text,
+                    image_paths=img_paths,
+                    warehouse_key=wh_key,
+                    warehouse_name=wh_name,
+                    draft=draft,
+                    price_context=cmp_res.get("price_context") or [],
+                )
+                if panel_res.get("unanimous"):
+                    valid_urls = [a["url"] for a in attachments if a.get("valid") and a.get("url")]
+                    try:
+                        exec_res = consensus_mod.execute_auto_inbound(
+                            wh_key,
+                            draft,
+                            remark_prefix=f"微信群「{batch.group_name}」AI专家团自动入库",
+                            attachment_urls=valid_urls,
+                            operator="AI专家团",
+                            sync_to_ledger=bool(auto_cfg.get("sync_to_ledger", True)),
+                        )
+                        auto_ids = exec_res["inbound_ids"]
+                        auto_codes = exec_res["inbound_codes"]
+                        verdict = "auto_approved"
+                        verdict_summary = f"{len(pass_items)} 轮独立识别一致，3 位专家全票无异议，已自动入库（{'、'.join(auto_codes)}）"
+                        todo.status = "auto_confirmed"
+                        todo.auto_approved = True
+                        todo.confirmed_inbound_ids = ",".join(str(x) for x in auto_ids)
+                        todo.confirmed_by = "AI专家团"
+                        todo.confirmed_at = datetime.now()
+                    except Exception as aexc:  # noqa: BLE001
+                        log.exception("[wechat_ingest] batch=%d auto inbound failed: %s", batch.id, aexc)
+                        verdict = "need_review"
+                        verdict_summary = f"自动入库写入异常，已安全转人工审核：{aexc}"[:240]
+                else:
+                    verdict_summary = str(panel_res.get("summary") or "专家团提出异议，转人工审核")
+
+            prev_hist: list[dict] = []
+            if todo.review_json:
+                try:
+                    prev_hist = list((json.loads(todo.review_json) or {}).get("reject_history") or [])
+                except Exception:
+                    prev_hist = []
+            review_payload = consensus_mod.build_review_record_payload(
+                cmp_res=cmp_res,
+                panel_res=panel_res,
+                verdict=verdict,
+                verdict_summary=verdict_summary,
+                auto_inbound_ids=auto_ids,
+                auto_inbound_codes=auto_codes,
+                prev_reject_history=prev_hist,
+            )
+            todo.review_json = json.dumps(review_payload, ensure_ascii=False)
+            todo.updated_at = datetime.now()
+
+        batch.status = "auto_confirmed" if todo.status == "auto_confirmed" else "todo_created"
+        batch.ai_reason = (f"【AI专家团自动入库】{reason}" if todo.status == "auto_confirmed" else reason)[:500]
         db.commit()
-        log.info("[wechat_ingest] batch=%d -> created todo=%d wh=%s lines=%d", batch.id, todo.id, wh_key, len(draft.get("lines") or []))
+        log.info(
+            "[wechat_ingest] batch=%d -> todo=%d status=%s wh=%s lines=%d",
+            batch.id, todo.id, todo.status, wh_key, len(draft.get("lines") or []),
+        )
     except Exception as exc:  # noqa: BLE001
         log.exception("[wechat_ingest] batch=%d failed: %s", batch_id, exc)
         try:
@@ -896,6 +1080,10 @@ def _todo_to_dict(t: WechatTodo, wh_map: dict[str, dict]) -> dict:
         attachments = json.loads(t.attachments_json or "[]")
     except Exception:
         attachments = []
+    try:
+        review = json.loads(getattr(t, "review_json", "") or "{}") if getattr(t, "review_json", "") else None
+    except Exception:
+        review = None
     wh = wh_map.get(t.warehouse_key) or {}
     return {
         "id": t.id,
@@ -903,8 +1091,9 @@ def _todo_to_dict(t: WechatTodo, wh_map: dict[str, dict]) -> dict:
         "group_id": t.group_id,
         "group_name": t.group_name,
         "status": t.status,
+        "todo_kind": getattr(t, "todo_kind", "inbound") or "inbound",
         "warehouse_key": t.warehouse_key,
-        "warehouse_name": wh.get("name") or t.warehouse_key,
+        "warehouse_name": "公司总部" if t.warehouse_key == "hq" else (wh.get("name") or t.warehouse_key),
         "warehouse_reason": t.warehouse_reason,
         "title": t.title,
         "summary": t.summary,
@@ -912,8 +1101,14 @@ def _todo_to_dict(t: WechatTodo, wh_map: dict[str, dict]) -> dict:
         "draft": draft,
         "attachments": attachments,
         "confirmed_inbound_ids": [int(x) for x in (t.confirmed_inbound_ids or "").split(",") if x.strip().isdigit()],
+        "confirmed_ledger_ids": [int(x) for x in (getattr(t, "confirmed_ledger_ids", "") or "").split(",") if x.strip().isdigit()],
         "confirmed_by": t.confirmed_by,
         "confirmed_at": t.confirmed_at.isoformat(timespec="seconds") if t.confirmed_at else "",
+        "auto_approved": bool(getattr(t, "auto_approved", False)),
+        "review": review,
+        "rejected_by": getattr(t, "rejected_by", "") or "",
+        "rejected_at": t.rejected_at.isoformat(timespec="seconds") if getattr(t, "rejected_at", None) else "",
+        "reject_reason": getattr(t, "reject_reason", "") or "",
         "created_at": t.created_at.isoformat(timespec="seconds") if t.created_at else "",
     }
 
@@ -937,6 +1132,9 @@ def list_todos(
 
         pending_count = int(
             db.execute(select(func.count(WechatTodo.id)).where(WechatTodo.status == "pending")).scalar() or 0
+        )
+        auto_confirmed_count = int(
+            db.execute(select(func.count(WechatTodo.id)).where(WechatTodo.status == "auto_confirmed")).scalar() or 0
         )
         # 只查轻量列，不拉 messages_json，大幅提升接口响应速度
         batches = db.execute(
@@ -980,6 +1178,8 @@ def list_todos(
 
         return {
             "pending_count": pending_count,
+            "auto_confirmed_count": auto_confirmed_count,
+            "auto_review_config": consensus_mod.get_auto_review_config(),
             "todos": [_todo_to_dict(t, wh_map) for t in rows],
             "warehouses": [{"key": w["key"], "name": w["name"]} for w in whs],
             "products_by_wh": products_by_wh,
@@ -1105,6 +1305,7 @@ class ConfirmTodoIn(BaseModel):
     remark: str = ""
     selected_attachments: list[str] = []
     lines: list[ConfirmLineIn] = []
+    sync_to_ledger: bool = True  # 默认将已付/部分付款入库单同步记入中央管理账
 
 
 @router.post("/todos/{todo_id}/confirm")
@@ -1125,7 +1326,7 @@ def confirm_todo(
         todo = cdb.get(WechatTodo, todo_id)
         if not todo:
             raise HTTPException(404, "待办不存在")
-        if todo.status == "confirmed":
+        if todo.status in ("confirmed", "auto_confirmed"):
             raise HTTPException(400, "该待办已确认入库，无需重复提交")
 
         # 拼接备注 + 有效票据附件 URL（遵循 ERP 统一格式：纯文本\n/uploads/xxx.jpg）
@@ -1145,8 +1346,11 @@ def confirm_todo(
         tdb = get_sessionmaker(body.warehouse_key)()
         created_ids: list[int] = []
         created_products: list[str] = []
+        sync_payloads: list[dict] = []
         try:
             op_name = user.name or user.username or "管理员"
+            from ..services import pay_due
+
             for idx, ln in enumerate(body.lines):
                 if ln.quantity <= 0:
                     raise HTTPException(400, f"第 {idx + 1} 行数量必须大于 0")
@@ -1196,6 +1400,23 @@ def confirm_todo(
                 }
                 rec = create_inbound(tdb, payload, operator=op_name)
                 created_ids.append(rec.id)
+                if body.sync_to_ledger:
+                    prod_obj = tdb.get(Product, rec.product_id)
+                    due = pay_due(
+                        rec.total_amount, getattr(rec, "adjust_amount", 0.0),
+                        getattr(rec, "freight", 0.0), getattr(rec, "handling", 0.0), getattr(rec, "fee", 0.0),
+                    )
+                    sync_payloads.append({
+                        "id": rec.id, "code": rec.code,
+                        "product_name": prod_obj.name if prod_obj else (ln.product_name or ""),
+                        "product_category": prod_obj.category if prod_obj else (ln.category or ""),
+                        "quantity_base": rec.quantity_base,
+                        "due_amount": due,
+                        "paid_amount": float(getattr(rec, "paid_amount", 0.0) or 0.0),
+                        "pay_status": getattr(rec, "pay_status", "paid") or "paid",
+                        "supplier": rec.supplier or "", "operator": op_name,
+                        "date": rec.date, "remark": rec.remark or "", "is_return": False,
+                    })
             tdb.commit()
         except HTTPException:
             tdb.rollback()
@@ -1214,13 +1435,98 @@ def confirm_todo(
         todo.updated_at = datetime.now()
         cdb.commit()
 
+        ledger_synced = 0
+        if sync_payloads:
+            from ..ledger_sync import sync_inbound_to_ledger
+            for sp in sync_payloads:
+                if sync_inbound_to_ledger(body.warehouse_key, sp, operator=user.name or user.username or ""):
+                    ledger_synced += 1
+
         return {
             "ok": True,
             "warehouse_key": body.warehouse_key,
             "warehouse_name": wh_map[body.warehouse_key]["name"],
             "created_inbound_ids": created_ids,
             "created_products": created_products,
+            "ledger_synced": ledger_synced,
         }
+    finally:
+        cdb.close()
+
+
+@router.post("/todos/{todo_id}/confirm-ledger")
+def confirm_ledger_todo(
+    todo_id: int,
+    body: dict,
+    user: User = Depends(get_current_user),
+):
+    """确认微信群「财务随手记」待办：把草稿明细批量写入中央轻量管理账（ledger_entries）。"""
+    from .ledger import AiLedgerConfirmIn, AiLedgerConfirmItem, create_ledger_entry_row
+    from ..models import AdDailySpend
+
+    cdb = _central_session()
+    try:
+        todo = cdb.get(WechatTodo, todo_id)
+        if not todo:
+            raise HTTPException(404, "待办不存在")
+        if todo.status == "confirmed":
+            raise HTTPException(400, "该待办已经确认入账，请勿重复操作")
+
+        raw_items = body.get("items") if isinstance(body, dict) else None
+        if not raw_items:
+            draft = json.loads(todo.draft_json or "{}")
+            raw_items = draft.get("items") or []
+        if not raw_items:
+            raise HTTPException(400, "待办中没有可入账的财务明细")
+
+        atts = json.loads(todo.attachments_json or "[]")
+        valid_urls = [a["url"] for a in atts if isinstance(a, dict) and a.get("valid") and a.get("url")]
+
+        created_ids: list[int] = []
+        created_dicts: list[dict] = []
+        from .ledger import _to_dict as _ledger_to_dict
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            item = AiLedgerConfirmItem(
+                **{
+                    **raw,
+                    "attachments": raw.get("attachments") or valid_urls,
+                    "source": "wechat",
+                }
+            )
+            from .ledger import LedgerEntryIn
+            payload = LedgerEntryIn(**item.model_dump(exclude={"is_ad_spend"}))
+            row = create_ledger_entry_row(cdb, payload, user.name)
+            if item.is_ad_spend and row.direction == "expense" and row.nature == "period_expense":
+                row.nature = "asset_transfer"
+                row.remark = ((row.remark or "") + " [已转入广告花费日表，不重复计期间费用]").strip()
+                cdb.add(AdDailySpend(
+                    date=row.date, account_key="offline", account_label="线下/其他推广",
+                    platform="offline", channel="offline", warehouse_key=row.warehouse_key,
+                    sku_code="", sku_name=row.ref_product_name or "", spend=row.amount,
+                    source="ai", remark=f"{row.category} {row.remark}".strip()[:255], operator=user.name,
+                ))
+            created_ids.append(row.id)
+            created_dicts.append(_ledger_to_dict(row))
+
+        rule = str((body or {}).get("remember_rule") or "").strip()
+        if rule:
+            try:
+                ai_mod._remember_note(cdb, rule, "manual")
+            except Exception:
+                pass
+
+        todo.status = "confirmed"
+        todo.confirmed_ledger_ids = ",".join(str(i) for i in created_ids)
+        todo.confirmed_by = user.name
+        todo.confirmed_at = datetime.now()
+        todo.updated_at = datetime.now()
+        cdb.commit()
+        from ..ledger_sync import mirror_ledger_to_other_expense
+        for cd in created_dicts:
+            mirror_ledger_to_other_expense(cd)
+        return {"ok": True, "created_ledger_ids": created_ids}
     finally:
         cdb.close()
 
@@ -1247,8 +1553,8 @@ def reopen_todo(todo_id: int, user: User = Depends(get_current_user)):
         todo = db.get(WechatTodo, todo_id)
         if not todo:
             raise HTTPException(404, "待办不存在")
-        if todo.status == "confirmed":
-            raise HTTPException(400, "已入库的待办不能重新打开")
+        if todo.status in ("confirmed", "auto_confirmed"):
+            raise HTTPException(400, "已入库的待办不能重新打开，请使用「驳回重判」撤回入库单")
         todo.status = "pending"
         todo.updated_at = datetime.now()
         db.commit()
@@ -1267,8 +1573,8 @@ def _correct_todo_sync(todo_id: int, hint: str) -> dict:
         todo = db.get(WechatTodo, todo_id)
         if not todo:
             raise HTTPException(404, "待办不存在")
-        if todo.status == "confirmed":
-            raise HTTPException(400, "已入库的待办不能再纠错")
+        if todo.status in ("confirmed", "auto_confirmed"):
+            raise HTTPException(400, "已入库的待办不能直接纠错，请先点击「驳回重判」撤回入库单")
 
         warehouses = get_warehouses()
         wh_map = {w["key"]: w for w in warehouses}
@@ -1378,6 +1684,118 @@ async def correct_todo(
     if not hint:
         raise HTTPException(400, "请先输入补充说明或纠错内容")
     return await asyncio.to_thread(_correct_todo_sync, todo_id, hint)
+
+
+class RejectTodoIn(BaseModel):
+    reason: str = ""
+    re_recognize: bool = True
+
+
+def _reject_todo_sync(todo_id: int, reason: str, re_recognize: bool, op_name: str) -> dict:
+    db = _central_session()
+    try:
+        todo = db.get(WechatTodo, todo_id)
+        if not todo:
+            raise HTTPException(404, "待办不存在")
+        if todo.status not in ("auto_confirmed", "confirmed"):
+            raise HTTPException(400, "只有已自动入库或已确认入库的记录可以驳回重判")
+        if (getattr(todo, "todo_kind", "inbound") or "inbound") != "inbound":
+            raise HTTPException(400, "当前仅支持入库类待办驳回撤回")
+
+        wh_map = _warehouse_map()
+        wh_key = todo.warehouse_key
+        inbound_ids = [int(x) for x in (todo.confirmed_inbound_ids or "").split(",") if x.strip().isdigit()]
+
+        # 1) 安全撤回目标分仓已生成的入库单、库存流水、财务流水与管理账同步行
+        rb = {"deleted": 0, "missing": 0, "inbound_ids": inbound_ids}
+        if inbound_ids:
+            try:
+                rb = consensus_mod.rollback_inbounds(wh_key, inbound_ids)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+
+        # 2) 更新评审留痕：保留全部多轮识别与专家团记录，并追加驳回记录
+        try:
+            rev = json.loads(todo.review_json or "{}") if todo.review_json else {}
+        except Exception:
+            rev = {}
+        if not isinstance(rev, dict):
+            rev = {}
+        hist = list(rev.get("reject_history") or [])
+        now = datetime.now()
+        hist.append({
+            "at": now.isoformat(timespec="seconds"),
+            "by": op_name,
+            "reason": reason or "人工驳回重判",
+            "rolled_back_inbound_ids": inbound_ids,
+            "deleted_count": rb["deleted"],
+            "warehouse_key": wh_key,
+        })
+        rev["reject_history"] = hist
+        rev["verdict"] = "rejected"
+        rev["verdict_summary"] = f"已由 {op_name} 驳回重判（撤回 {rb['deleted']} 条入库单）" + (f"：{reason}" if reason else "")
+
+        todo.status = "pending"
+        todo.auto_approved = False
+        todo.confirmed_inbound_ids = ""
+        todo.confirmed_by = ""
+        todo.confirmed_at = None
+        todo.rejected_by = op_name
+        todo.rejected_at = now
+        todo.reject_reason = (reason or "人工驳回重判")[:500]
+        todo.review_json = json.dumps(rev, ensure_ascii=False)
+        todo.ai_reason = (f"【已驳回重判】{reason or '已撤回自动入库单，请重新审核'}" + (f"；原说明：{todo.ai_reason}" if todo.ai_reason else ""))[:500]
+        todo.updated_at = now
+        db.commit()
+
+        # 若驳回原因本身是一条别名/换算规则，顺手写入目标分仓 AI 记忆
+        mem_info = None
+        if reason and wh_key in wh_map:
+            wdb = get_sessionmaker(wh_key)()
+            try:
+                mem_info = ai_mod._remember_note(wdb, reason, "hint")
+            except Exception:
+                mem_info = None
+            finally:
+                wdb.close()
+
+        todo_dict = _todo_to_dict(todo, wh_map)
+    finally:
+        db.close()
+
+    # 3) 可选：按用户驳回意见立即重新识别（不会再次自动入库，停在待处理供人工终审）
+    re_error = ""
+    if re_recognize:
+        try:
+            prompt_hint = reason or "人工驳回了上一次自动入库结果，请仔细重新对照原图和聊天记录，核查分仓、商品、数量、单位、单价与付款状态。"
+            corr = _correct_todo_sync(todo_id, prompt_hint)
+            todo_dict = corr.get("todo") or todo_dict
+            if corr.get("memory"):
+                mem_info = corr["memory"]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[wechat_ingest] reject re_recognize failed for todo=%d: %s", todo_id, exc)
+            re_error = str(getattr(exc, "detail", None) or exc)
+
+    return {
+        "ok": True,
+        "rolled_back": rb,
+        "todo": todo_dict,
+        "memory": mem_info,
+        "re_recognize_error": re_error,
+    }
+
+
+@router.post("/todos/{todo_id}/reject")
+async def reject_todo(
+    todo_id: int,
+    body: RejectTodoIn,
+    user: User = Depends(get_current_user),
+):
+    """驳回重判：撤回 AI 自动入库单，保留评审与驳回留痕，退回待处理并可选立即重新识别。"""
+    op_name = user.name or user.username or "管理员"
+    return await asyncio.to_thread(
+        _reject_todo_sync, todo_id, (body.reason or "").strip(), bool(body.re_recognize), op_name
+    )
 
 
 @router.post("/batches/{batch_id}/retry")

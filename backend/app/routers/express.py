@@ -18,14 +18,20 @@ router = APIRouter(prefix="/api", tags=["express"])
 class ExpressRuleIn(BaseModel):
     """旧版单条规则（移动端 / Flutter 仍在用）：更新「默认快递」的规则。"""
 
-    mode: str = "tiered"          # tiered=首重+续重；flat=每kg单价
-    first_kg_fee: float = 3.6      # 1kg 以内
-    per_extra_kg: float = 1.0      # 每超 1kg 加收
+    mode: str = "tiered"          # tiered=首重+续重；steps=分段阶梯+续重；flat=每kg单价
+    first_kg: float = 1.0          # 首重重量（kg）
+    first_kg_fee: float = 3.6      # 首重以内费用（元）
+    extra_step_kg: float = 1.0     # 续重步长（kg）
+    per_extra_kg: float = 1.0      # 每超步长加收（元）
+    tiers: list[dict] = []         # 分段阶梯 [{max_kg, fee}]
     rate_per_kg: float = 3.6       # flat 模式：每 1kg 单价
     round_up: bool = True
 
 
-EXPRESS_RULE_KEYS = ("mode", "first_kg_fee", "per_extra_kg", "rate_per_kg", "round_up")
+EXPRESS_RULE_KEYS = (
+    "mode", "first_kg", "first_kg_fee", "extra_step_kg", "per_extra_kg",
+    "tiers", "rate_per_kg", "round_up",
+)
 
 
 def _flatten(doc: dict) -> dict:
@@ -38,9 +44,19 @@ def _validate_carrier(c: dict):
     name = str(c.get("name") or "").strip()
     if not name:
         raise HTTPException(400, "快递公司名称不能为空")
-    if (c.get("mode") or "tiered") not in ("tiered", "flat"):
-        raise HTTPException(400, f"「{name}」的计费方式需为 tiered 或 flat")
-    for k, label in (("first_kg_fee", "1kg 以内"), ("per_extra_kg", "每超 1kg 加收"),
+    mode = (c.get("mode") or "tiered").strip()
+    if mode not in ("tiered", "steps", "flat"):
+        raise HTTPException(400, f"「{name}」的计费方式需为 tiered、steps 或 flat")
+    for k, label in (("first_kg", "首重重量"), ("extra_step_kg", "续重步长")):
+        if c.get(k) is None or c.get(k) == "":
+            continue
+        try:
+            v = float(c.get(k))
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"「{name}」的{label}需为数字")
+        if v <= 0 or v > 10000:
+            raise HTTPException(400, f"「{name}」的{label}需在 0 ~ 10000 kg 之间（且大于 0）")
+    for k, label in (("first_kg_fee", "首重费用"), ("per_extra_kg", "续重加收"),
                      ("rate_per_kg", "每 1kg 单价")):
         if c.get(k) is None or c.get(k) == "":
             continue      # 不填 = 用默认值
@@ -50,6 +66,26 @@ def _validate_carrier(c: dict):
             raise HTTPException(400, f"「{name}」的{label}需为数字")
         if v < 0 or v > 10000:
             raise HTTPException(400, f"「{name}」的{label}需在 0 ~ 10000 之间")
+    if mode == "steps":
+        raw_tiers = c.get("tiers")
+        if not isinstance(raw_tiers, list) or not raw_tiers:
+            raise HTTPException(400, f"「{name}」选择了分段阶梯模式，至少需要配置一个重量段")
+        valid = 0
+        for idx, t in enumerate(raw_tiers, 1):
+            if not isinstance(t, dict):
+                raise HTTPException(400, f"「{name}」第 {idx} 段格式不正确")
+            try:
+                mk = float(t.get("max_kg"))
+                fee = float(t.get("fee"))
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"「{name}」第 {idx} 段的重量与费用需为数字")
+            if mk <= 0 or mk > 10000:
+                raise HTTPException(400, f"「{name}」第 {idx} 段重量上限需大于 0 且不超过 10000 kg")
+            if fee < 0 or fee > 10000:
+                raise HTTPException(400, f"「{name}」第 {idx} 段费用需在 0 ~ 10000 元之间")
+            valid += 1
+        if not valid:
+            raise HTTPException(400, f"「{name}」至少需要配置一个有效的重量段")
 
 
 @router.get("/express/rule")

@@ -524,17 +524,19 @@ async function _loadReportInner() {
   }
   const packTotal = rep.pack_cost_total || 0;
   const pre = all ? "全仓" : "";   // 全仓总览给统计卡加前缀，避免和单仓混淆
-  // 入仓（入仓品卖到京东）：收入/成本已并入上面的口径，这里把拆分显示出来便于核对
+  // 入仓（入仓送货口径 / 备货台账）：收入/成本已并入上面的口径，这里把拆分显示出来便于核对。
+  // 注意：本页的「入仓」全部指「入仓送货」——货送到京东仓时按采购价×袋数×(1−扣点%)确认，
+  // 不是京东实际成交（入仓销售口径，见「广告利润 → 成交口径 / SKU 明细」）。
   const wiRev = rep.warehouse_in_revenue || 0;
   const wiCogs = rep.warehouse_in_cogs || 0;
   const wiCnt = rep.warehouse_in_count || 0;
   const wiParts = [
-    wiCnt ? `入仓 ${wiCnt} 条` : "",
+    wiCnt ? `入仓送货 ${wiCnt} 条` : "",
     wiRev ? fmtMoney(wiRev) : "",
   ].filter(Boolean).join(" ");
   $("repStats").innerHTML = `
-    <div class="stat blue"><div class="label">${pre}销售收入</div><div class="value">${fmtMoney(rep.revenue)}</div><div class="sub">${rep.order_count} 单${wiParts ? ` · ${wiParts}` : ""}${all ? ` · ${rep.warehouse_count || 0} 个分仓` : ""}</div></div>
-    <div class="stat amber"><div class="label">${pre}结转成本</div><div class="value">${fmtMoney(rep.cogs)}</div><div class="sub">含关联结算 ${fmtMoney(packTotal)}${wiCogs ? ` · 含入仓 ${fmtMoney(wiCogs)}` : ""}</div></div>
+    <div class="stat blue" title="销售收入 = 已付款出库单实收（出库销售：库存出库 / 代发 / 货款回收 / 刷单）+ 已付款入仓送货记录金额（入仓送货口径，备货台账）。不含京东实际成交（入仓销售口径，见广告利润）。"><div class="label">${pre}销售收入</div><div class="value">${fmtMoney(rep.revenue)}</div><div class="sub">出库 ${rep.order_count} 单${wiParts ? ` · ${wiParts}` : ""}${all ? ` · ${rep.warehouse_count || 0} 个分仓` : ""}</div></div>
+    <div class="stat amber" title="结转成本 = 出库商品成本 + 出库关联结算（包材/人工/快递）+ 入仓送货成本（入仓货品成本 + 入仓运费 + 随货包材 + 固定成本）。刷单成本单列，不进本行。"><div class="label">${pre}结转成本</div><div class="value">${fmtMoney(rep.cogs)}</div><div class="sub">含出库关联结算 ${fmtMoney(packTotal)}${wiCogs ? ` · 含入仓送货成本 ${fmtMoney(wiCogs)}` : ""}</div></div>
     ${rep.brush_cost ? `<div class="stat red"><div class="label">${pre}刷单成本</div><div class="value">${fmtMoney(rep.brush_cost)}</div><div class="sub">芳谊放单仓 · 已从毛利扣减</div></div>` : ""}
     <div class="stat green"><div class="label">${pre}毛利</div><div class="value">${fmtMoney(rep.gross_profit)}</div><div class="sub">${rep.revenue ? ((rep.gross_profit / rep.revenue) * 100).toFixed(1) + "%" : "—"}</div></div>
     <div class="stat red"><div class="label">${pre}期间费用</div><div class="value">${fmtMoney(rep.expense)}</div><div class="sub">其他收支 ${fmtMoney(rep.other_expense)} · 手工记账 ${fmtMoney(rep.manual_expense)}${adPrepayNote(rep)}</div></div>
@@ -741,30 +743,38 @@ function renderCostBreakdown(rep) {
   const cogs = rep.cogs || 0;
   const packs = rep.pack_costs || {};
   const packTotal = rep.pack_cost_total || 0;
-  const goods = rep.goods_cogs != null ? rep.goods_cogs : cogs - packTotal;
+  const goodsCogs = Number(rep.goods_cogs != null ? rep.goods_cogs : cogs - packTotal) || 0;
+  // 入仓送货成本（备货台账）：backend 的 goods_cogs 已含「入仓货品成本」，以前把它和「入仓成本」
+  // 并列会让货品成本被算两遍；这里按 出库商品 / 入仓货品 / 出库关联 / 入仓运杂包材固定 拆开，
+  // 各项相加正好等于「结转成本」。
+  const wiGoods = Number(rep.warehouse_in_goods_cogs) || 0;
+  const wiFreight = Number(rep.warehouse_in_freight) || 0;
+  const wiPack = Number(rep.warehouse_in_pack) || 0;
+  const wiCogsTotal = Number(rep.warehouse_in_cogs) || 0;
+  const wiFixed = Math.max(0, Number((wiCogsTotal - wiGoods - wiFreight - wiPack).toFixed(2)));
+  const outGoods = Math.max(0, Number((goodsCogs - wiGoods).toFixed(2)));
   // 芳谊放单仓刷单结算：不在 cogs 里（cogs 仍是商品/包材/快递的结转成本），单独一项展示并计入合计口径
   const brush = rep.brush_cost || 0;
   const total = cogs + brush;
+  const wiCost = wiCogsTotal;   // 入仓送货成本合计（已含在 cogs 里）
   const hint = $("repCostHint");
-  if (hint) hint.textContent = total ? `合计 ${fmtMoney(total)}${brush ? `（含刷单 ${fmtMoney(brush)}）` : ""}` : "";
+  if (hint) hint.textContent = total ? `合计 ${fmtMoney(total)}${wiCost ? ` · 含入仓送货 ${fmtMoney(wiCost)}` : ""}${brush ? `（含刷单 ${fmtMoney(brush)}）` : ""}` : "";
 
   if (!total) {
     box.innerHTML = `<div class="empty">本期无销售成本</div>`;
     return;
   }
   const pctOf = (v) => (total ? (v / total) * 100 : 0);
-  const COLORS = { "包材耗材": "#ff976a", "人工打包费": "#7232dd", "快递运费": "#07c160", "其他关联结算": "#969799", "刷单成本": "#ee0a24", "入仓运费": "#00b8d9", "入仓包材": "#ffc400" };
-  // 入仓（入仓品卖到京东）的运费/随货包材：同样已计入结转成本，单独列出让成本构成相加等于成本合计
-  const wiFreight = rep.warehouse_in_freight || 0;
-  const wiPack = rep.warehouse_in_pack || 0;
-  const wiCost = wiFreight + wiPack;
+  const COLORS = { "出库商品成本": "#1989fa", "入仓货品成本": "#ffb900", "包材耗材": "#ff976a", "人工打包费": "#7232dd", "快递运费": "#07c160", "其他关联结算": "#969799", "刷单成本": "#ee0a24", "入仓运费": "#00b8d9", "入仓包材": "#ffc400", "入仓固定成本": "#e879f9" };
   const rows = [
-    { name: "商品成本", value: goods, color: "#1989fa", tag: "" },
+    { name: "出库商品成本", value: outGoods, color: COLORS["出库商品成本"], tag: "" },
+    ...(wiGoods ? [{ name: "入仓货品成本", value: wiGoods, color: COLORS["入仓货品成本"], tag: "入仓送货" }] : []),
     ...Object.entries(packs)
       .sort((a, b) => b[1] - a[1])
       .map(([k, v]) => ({ name: k, value: v, color: COLORS[k] || "#969799", tag: "自动结算" })),
-    ...(wiFreight ? [{ name: "入仓运费", value: wiFreight, color: COLORS["入仓运费"], tag: "入仓" }] : []),
-    ...(wiPack ? [{ name: "入仓包材", value: wiPack, color: COLORS["入仓包材"], tag: "入仓" }] : []),
+    ...(wiFreight ? [{ name: "入仓运费", value: wiFreight, color: COLORS["入仓运费"], tag: "入仓送货" }] : []),
+    ...(wiPack ? [{ name: "入仓包材", value: wiPack, color: COLORS["入仓包材"], tag: "入仓送货" }] : []),
+    ...(wiFixed ? [{ name: "入仓固定成本", value: wiFixed, color: COLORS["入仓固定成本"], tag: "入仓送货" }] : []),
     ...(brush ? [{ name: "刷单成本", value: brush, color: COLORS["刷单成本"], tag: "放单仓" }] : []),
   ];
   box.innerHTML = `
@@ -781,14 +791,16 @@ function renderCostBreakdown(rep) {
         <td class="num mono">${pctOf(r.value).toFixed(1)}%</td>
         <td class="muted">${r.name === "刷单成本"
           ? "芳谊放单仓：导入确认时按单填写的刷单成本（+ 快递包装固定费覆盖差），已从毛利扣减"
-          : r.tag === "入仓" ? "入仓（入仓品卖到京东）：每袋运费 / 随货包材，已计入入仓成本"
-          : r.tag ? "出库时按包装清单自动结算，已计入结转成本" : "销售商品本身的先进先出成本"}</td>
+          : r.tag === "入仓送货" ? (r.name === "入仓货品成本"
+            ? "入仓送货口径（备货台账）：入仓品的货品成本，随送仓记录确认"
+            : "入仓送货口径（备货台账）：每袋运费 / 随货包材 / 固定成本，已计入入仓送货成本")
+          : r.tag ? "出库时按包装清单自动结算，已计入结转成本" : "出库销售商品的先进先出成本"}</td>
       </tr>`).join("")}</tbody>
       <tfoot><tr>
         <td><b>成本合计</b></td>
         <td class="num mono"><b>${fmtMoney(total)}</b></td>
         <td class="num mono">100%</td>
-        <td class="muted">关联结算 ${fmtMoney(packTotal)}${wiCost ? ` · 入仓 ${fmtMoney(wiCost)}` : ""}${brush ? ` · 刷单 ${fmtMoney(brush)}` : ""}</td>
+        <td class="muted">出库商品 ${fmtMoney(outGoods)} · 出库关联结算 ${fmtMoney(packTotal)}${wiCost ? ` · 入仓送货成本 ${fmtMoney(wiCost)}` : ""}${brush ? ` · 刷单成本 ${fmtMoney(brush)}` : ""}</td>
       </tr></tfoot>
     </table></div>
     ${packTotal || wiCost ? "" : `<div class="alert warn" style="margin-top:10px;">本期没有包材 / 人工 / 快递等关联结算成本。若商品已配置包装清单，请确认出库时是否生成了关联结算行。</div>`}`;
@@ -809,13 +821,21 @@ function renderReportBridge(rep) {
   const settle = Number(rep.settle_income) || 0;
   const wiRev = Number(rep.warehouse_in_revenue) || 0;
   const wiCogs = Number(rep.warehouse_in_cogs) || 0;
+  const wiGoods = Number(rep.warehouse_in_goods_cogs) || 0;
+  const packTotal = Number(rep.pack_cost_total) || 0;
+  const goodsCogs = Number(rep.goods_cogs) || 0;
+  const outGoods = Math.max(0, Number((goodsCogs - wiGoods).toFixed(2)));
+  const wiOther = Math.max(0, Number((wiCogs - wiGoods).toFixed(2)));
   const brush = Number(rep.brush_cost) || 0;
-  const revDesc = `商品销售 ${fmtMoney(rev - settle - wiRev)}`
+  const revDesc = `出库销售 ${fmtMoney(rev - settle - wiRev)}`
     + (settle ? ` · 客户代收关联结算 ${fmtMoney(settle)}` : "")
-    + (wiRev ? ` · 入仓 ${fmtMoney(wiRev)}` : "");
-  const costDesc = `商品成本 ${fmtMoney(rep.goods_cogs)}`
-    + (Number(rep.pack_cost_total) ? ` · 关联结算 ${fmtMoney(rep.pack_cost_total)}` : "")
-    + (wiCogs ? ` · 入仓成本 ${fmtMoney(wiCogs)}` : "");
+    + (wiRev ? ` · 入仓送货 ${fmtMoney(wiRev)}（备货台账，按送仓日期确认，不是京东实际成交）` : "");
+  // 入仓送货成本 = 入仓货品成本 + 入仓运费/随货包材/固定成本；
+  // 其中入仓货品成本已包含在后端返回的 goods_cogs 里，这里从 goods_cogs 中拆出，
+  // 避免「商品成本」与「入仓成本」并列时把入仓货品成本算两遍。
+  const costDesc = `出库商品成本 ${fmtMoney(outGoods)}`
+    + (packTotal ? ` · 出库关联结算 ${fmtMoney(packTotal)}` : "")
+    + (wiCogs ? ` · 入仓送货成本 ${fmtMoney(wiCogs)}（货品 ${fmtMoney(wiGoods)} + 运费/包材/固定 ${fmtMoney(wiOther)}）` : "");
   const otherDesc = rep.exclude_other_expense
     ? `已排除其他收支 ${fmtMoney(rep.excluded_other_expense)}`
     : `其他收支 ${fmtMoney(rep.other_expense)}`;
@@ -850,14 +870,14 @@ function renderRevenueBreakdown(rep) {
   const CH = [
     { name: "库存出库", color: "#0067c0" },
     { name: "代发", color: "#107c10" },
-    { name: "入仓", color: "#ffb900" },
+    { name: "入仓送货", color: "#ffb900", title: "入仓送货口径（备货台账，按送仓日期与袋数 × 采购价扣点确认），不是京东实际成交；入仓销售口径（京东实际成交）见「广告利润 → 成交口径」" },
     { name: "货款回收", color: "#7c3aed" },
     { name: "刷单", color: "#e11d48" },
   ];
-  const chOf = (p) => (p.is_warehouse_in ? "入仓" : (p.is_brush ? "刷单" : (p.is_recovery ? "货款回收" : (p.is_dropship ? "代发" : "库存出库"))));
-  const chSum = { "库存出库": 0, "代发": 0, "入仓": 0, "货款回收": 0, "刷单": 0 };
+  const chOf = (p) => (p.is_warehouse_in ? "入仓送货" : (p.is_brush ? "刷单" : (p.is_recovery ? "货款回收" : (p.is_dropship ? "代发" : "库存出库"))));
+  const chSum = { "库存出库": 0, "代发": 0, "入仓送货": 0, "货款回收": 0, "刷单": 0 };
   for (const p of rows) chSum[chOf(p)] += revOf(p);
-  const activeCH = CH.filter((c) => chSum[c.name] > 0 || ["库存出库", "代发", "入仓"].includes(c.name));
+  const activeCH = CH.filter((c) => chSum[c.name] > 0 || ["库存出库", "代发", "入仓送货"].includes(c.name));
   // 商品 TOP10：同名多规格合并（报表按「商品+规格」分行，这里看商品整体）
   const byName = new Map();
   for (const p of rows) {
@@ -879,7 +899,7 @@ function renderRevenueBreakdown(rep) {
     </div>
     <div class="table-wrap"><table>
       <thead><tr><th>渠道</th><th class="num">收入</th><th class="num">占收入</th><th style="width:22%;">占比</th></tr></thead>
-      <tbody>${activeCH.map((c) => `<tr>
+      <tbody>${activeCH.map((c) => `<tr${c.title ? ` title="${esc(c.title)}"` : ""}>
         <td><span class="cost-dot" style="background:${c.color};"></span>${c.name}</td>
         <td class="num mono">${fmtMoney(chSum[c.name] || 0)}</td>
         <td class="num mono">${pct(chSum[c.name] || 0)}</td>
@@ -912,20 +932,21 @@ function renderRevenueBreakdown(rep) {
    输入即过滤、点表头排序都只重渲染这张表，不再请求后端；筛选词在重新查询后保留。 */
 let REP_PROD_ROWS = null;   // 最近一次报表的商品明细原始行（未筛选、未排序）
 let REP_BRUSH_EXCLUDED = null;   // 商品明细里被排除的刷单单汇总 {orders,qty,amount,cogs,brush_cost}
+let REP_GOODS_EXPORT = null;     // 商品销售明细当前视图（筛选+排序后）导出的 {headers, rows}
 
-/* 出库方式：入仓（入仓品卖到京东）/ 刷单（刷单出库与放单仓）/ 货款回收（出库页货款回收）/ 代发 / 库存出库。
+/* 出库方式：入仓送货（入仓送货口径 / 备货台账）/ 刷单（刷单出库与放单仓）/ 货款回收 / 代发 / 库存出库。
    来源（后端 by_product.source）：手动出库 / 聚水潭出库 / 导入出库 / 入仓
    —— 手动建单没有导入分组；聚水潭导入的备注里带「聚水潭导入」。
-   搜索栏输入「入仓」「刷单」「货款回收」「代发」「库存」「手动」「聚水潭」都能筛出对应行。 */
+   搜索栏输入「入仓」「送货」「刷单」「货款回收」「代发」「库存」「手动」「聚水潭」都能筛出对应行。 */
 const isWarehouseIn = (p) => !!p.is_warehouse_in;
 const wayTextOf = (p) => (
-  isWarehouseIn(p) ? "入仓"
+  isWarehouseIn(p) ? "入仓送货"
     : p.is_brush ? "刷单"
       : p.is_recovery ? "货款回收"
         : (p.is_dropship ? "代发" : "库存出库")
 );
 const wayBadgeOf = (p) => (
-  isWarehouseIn(p) ? '<span class="badge pack">入仓</span>'
+  isWarehouseIn(p) ? '<span class="badge pack" title="入仓送货口径（备货台账，按送仓记录确认），不是京东实际成交；入仓销售口径见「广告利润 → 成交口径」">入仓送货</span>'
     : p.is_brush ? '<span class="badge brush">刷单</span>'
       : p.is_recovery ? '<span class="badge recovery">货款回收</span>'
         : (p.is_dropship ? '<span class="badge income">代发</span>' : '<span class="badge adjust">库存出库</span>')
@@ -978,7 +999,8 @@ function renderReportGoods() {
     pt.innerHTML = `<tr><td class="empty" colspan="10">${all.length ? `没有匹配「${esc(kw)}」的商品，换个关键词试试` : "本期无销售"}</td></tr>`;
     pt._rows = [];
     pt._render = renderReportGoods;
-    if (REP_SPEC_DATA) renderSpecView();
+    REP_GOODS_EXPORT = null;
+    if (REP_SPEC_DATA || REP_CONS_DATA) renderSpecView();
     return;
   }
   const sum = prodRows.reduce((a, p) => {
@@ -998,6 +1020,7 @@ function renderReportGoods() {
   const sumColor = sumGp >= 0 ? "var(--green)" : "var(--red)";
   const sumRevenue = sum.amount + sum.settle;
   const sumGoodsRate = sumRevenue ? (sum.goods / sumRevenue) * 100 : null;
+  const exportRows = [];
   pt.innerHTML = `<thead><tr>
     <th data-key="name">商品${sortArrow("repProductTable", "name")}</th>
     <th data-key="_way">出库方式${sortArrow("repProductTable", "_way")}</th>
@@ -1030,6 +1053,14 @@ function renderReportGoods() {
       // 不显示规格时两行看起来就是重复，必须显式标出来
       const specText = (p.spec || "").trim()
         ? `<div class="muted" style="font-size:12px;">规格 ${esc(p.spec)}</div>` : "";
+      exportRows.push([
+        p.name || "", p.spec || "", wayTextOf(p), p.source || "",
+        Number(p.qty) || 0, p.unit || "", Number(p.weight_kg) || 0,
+        Number(rowRevenue.toFixed(2)), Number(settle.toFixed(2)),
+        Number(total.toFixed(2)), Number(goods.toFixed(2)), Number((Number(p.freight_fee) || 0).toFixed(2)),
+        splitText, goodsRate == null ? "" : Number(goodsRate.toFixed(2)),
+        Number(gp.toFixed(2)), gpRateOf(p) === "—" ? "" : gpRateOf(p).replace("%", ""),
+      ]);
       return `<tr>
       <td>${esc(p.name)}${specText}${split}</td>
       <td>${wayCell}</td>
@@ -1057,7 +1088,19 @@ function renderReportGoods() {
     </tr></tfoot>`;
   pt._rows = prodRows;
   pt._render = renderReportGoods;   // 点表头排序 / 再输入关键词都只重渲染这张表
-  if (REP_SPEC_DATA) renderSpecView();
+  REP_GOODS_EXPORT = {
+    headers: ["商品名称", "规格", "出库方式", "来源", "销量", "单位", "重量(kg)", "收入",
+      "其中代收关联结算", "总成本", "商品成本", "本商品运卸费", "成本构成", "货款占比(%)", "毛利", "毛利率(%)"],
+    rows: exportRows,
+  };
+  if (REP_SPEC_DATA || REP_CONS_DATA) renderSpecView();
+}
+/** 导出当前商品销售明细视图（当前关键词筛选 + 表头排序）为 CSV */
+function repExportGoodsCsv() {
+  const ex = REP_GOODS_EXPORT;
+  if (!ex || !ex.rows || !ex.rows.length) return toast("当前没有可导出的商品明细（请先查询或调整筛选）");
+  downloadCsvFile(`商品销售明细_${reportRangeTag()}.csv`, ex.headers, ex.rows);
+  toast(`已导出 ${ex.rows.length} 行 CSV`);
 }
 /** 清空商品名称筛选 */
 function clearRepGoodsKw() {
@@ -1066,17 +1109,48 @@ function clearRepGoodsKw() {
   renderReportGoods();
 }
 
+/** 下载 CSV（带 UTF-8 BOM，Excel 可直接双击打开不乱码）；headers/rows 均为二维数组或表头数组 */
+function downloadCsvFile(filename, headers, rows, title) {
+  const q = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
+  const lines = [];
+  if (title) lines.push(q(title));
+  lines.push(headers.map(q).join(","));
+  rows.forEach((r) => lines.push(r.map(q).join(",")));
+  const blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename.endsWith(".csv") ? filename : `${filename}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
+}
+
+/** 报表导出的文件名时间后缀（取当前查询区间） */
+function reportRangeTag() {
+  const f = ($("repDateFrom") && $("repDateFrom").value) || "";
+  const t = ($("repDateTo") && $("repDateTo").value) || "";
+  return (f || t) ? [f || "最早", t || "最新"].join("_") : "全部";
+}
+
 let REP_SPEC_DATA = null;
-let REP_SPEC_VIEW = "rank";       // "rank" 规格排行 | "day" 按日汇总
+let REP_SPEC_VIEW = "rank";       // "rank" 规格排行 | "day" 按日汇总 | "consume" 库存消耗排行
 let REP_SPEC_TYPE = "all";        // "all" 全部 | "self" 自发 | "dropship" 代发
 let REP_SPEC_EXPANDED = new Set();
+let REP_SPEC_EXPORT = null;       // 当前视图导出的 { headers, rows }
+let REP_CONS_DATA = null;         // 库存消耗排行数据（/report/inventory-consumption）
+let REP_CONS_KEY = "";            // 消耗排行已加载的 区间+分仓 key
 
 function repSpecSetView(v) {
   REP_SPEC_VIEW = v || "rank";
   REP_SPEC_EXPANDED.clear();
   document.querySelectorAll("#repSpecViewSeg .seg-item").forEach((b) =>
     b.classList.toggle("active", b.dataset.view === REP_SPEC_VIEW));
+  const typeSeg = $("repSpecTypeSeg");
+  if (typeSeg) typeSeg.style.display = REP_SPEC_VIEW === "consume" ? "none" : "";
+  const titleEl = $("repSpecTitle");
+  if (titleEl) titleEl.textContent = REP_SPEC_VIEW === "consume" ? "库存消耗排行" : "规格出库排行";
   renderSpecView();
+  if (REP_SPEC_VIEW === "consume") loadInventoryConsumption(false);
 }
 
 function repSpecSetType(t) {
@@ -1106,16 +1180,153 @@ async function renderSalesBySpec(from, to, whQs) {
     REP_SPEC_DATA = null;
     const sb = $("repSpecSumBar");
     if (sb) sb.style.display = "none";
-    t.innerHTML = `<tr><td class="empty">加载失败：${esc(e.message)}</td></tr>`;
+    if (REP_SPEC_VIEW !== "consume") t.innerHTML = `<tr><td class="empty">加载失败：${esc(e.message)}</td></tr>`;
   }
+  if (REP_SPEC_VIEW === "consume") await loadInventoryConsumption(true);
+}
+
+/** 当前报表查询区间的 日期+分仓 串（与 loadReport 请求参数同口径） */
+function specQueryParts() {
+  const from = ($("repDateFrom") && $("repDateFrom").value) || "";
+  const to = ($("repDateTo") && $("repDateTo").value) || "";
+  const whQs = REP_SCOPE === "all" ? "&wh=all" : (REP_WH ? `&wh=${encodeURIComponent(REP_WH)}` : "");
+  return { from, to, whQs };
+}
+
+/** 库存消耗排行：按需加载「关联结算」扣减的库存商品（出库关联结算 + 入仓随货包材） */
+async function loadInventoryConsumption(force) {
+  const { from, to, whQs } = specQueryParts();
+  const key = `${from}|${to}|${whQs}`;
+  if (!force && REP_CONS_DATA && REP_CONS_KEY === key) {
+    if (REP_SPEC_VIEW === "consume") renderSpecView();
+    return;
+  }
+  const t = $("repSpecTable");
+  if (t && REP_SPEC_VIEW === "consume" && !REP_CONS_DATA) {
+    t.innerHTML = `<tr><td class="empty">正在汇总库存消耗排行…</td></tr>`;
+  }
+  try {
+    const d = await api(`/api/report/inventory-consumption?date_from=${from || ""}&date_to=${to || ""}${whQs}`);
+    REP_CONS_DATA = d || { items: [], totals: {} };
+    REP_CONS_KEY = key;
+  } catch (e) {
+    REP_CONS_DATA = null;
+    REP_CONS_KEY = "";
+    if (REP_SPEC_VIEW === "consume") {
+      const sb = $("repSpecSumBar");
+      if (sb) sb.style.display = "none";
+      if (t) t.innerHTML = `<tr><td class="empty">库存消耗排行加载失败：${esc(e.message)}</td></tr>`;
+    }
+    return;
+  }
+  if (REP_SPEC_VIEW === "consume") renderSpecView();
+}
+
+/** 库存消耗排行视图：列出关联结算所关联的库存商品，按被扣减数量排行（附平均成本、总金额） */
+function renderConsumeView() {
+  const t = $("repSpecTable");
+  const sb = $("repSpecSumBar");
+  if (!t) return;
+  const d = REP_CONS_DATA;
+  if (!d) {
+    if (sb) sb.style.display = "none";
+    t.innerHTML = `<tr><td class="empty">正在汇总库存消耗排行…</td></tr>`;
+    REP_SPEC_EXPORT = null;
+    return;
+  }
+  const allItems = d.items || [];
+  const tot = d.totals || {};
+  const kwEl = $("repGoodsKw");
+  const kw = ((kwEl && kwEl.value) || "").trim();
+  const kws = splitSearchKeywords(kw);
+  const items = kws.length
+    ? allItems.filter((it) => searchHit(
+        `${it.name || ""} ${it.category || ""} ${it.unit || ""}`, kws,
+        prodCatsOf(0, it.name, it.category)))
+    : allItems;
+  const listAmt = items.reduce((a, it) => a + (Number(it.amount) || 0), 0);
+  const listMoves = items.reduce((a, it) => a + (Number(it.movement_count) || 0), 0);
+
+  if (sb) {
+    sb.style.display = "";
+    sb.innerHTML =
+      `<span>库存商品 <b>${items.length}</b>${kws.length ? ` / 共 ${allItems.length} 种` : " 种"}</span>` +
+      `<span>消耗总金额 <b style="color:var(--red)">${fmtMoney(listAmt)}</b></span>` +
+      `<span>扣减流水 <b>${fmtNum(listMoves)}</b> 笔</span>` +
+      `<span class="muted" style="margin-left:auto;font-size:12px;">含全部出库单关联结算 + 入仓随货包材扣减（不区分是否已收款）· 按扣减数量从高到低</span>`;
+  }
+  if (!items.length) {
+    t.innerHTML = `<tr><td class="empty">没有匹配的库存消耗记录（区间内没有关联结算扣减库存）</td></tr>`;
+    REP_SPEC_EXPORT = null;
+    return;
+  }
+  const totalAmt = listAmt;
+  const baseAmt = totalAmt || 1;
+  const exportRows = [];
+  const bodyHtml = items.map((it, idx) => {
+    const rank = idx + 1;
+    const rankCls = rank <= 3 ? ` rank-${rank}` : "";
+    const qty = Number(it.qty) || 0;
+    const amt = Number(it.amount) || 0;
+    const avg = Number(it.avg_cost) || 0;
+    const unit = it.unit || "";
+    const pct = (amt / baseAmt) * 100;
+    exportRows.push([rank, it.name || "", it.category || "", qty, unit, avg, amt]);
+    return `<tr>
+      <td><span class="rank-num${rankCls}">${rank}</span></td>
+      <td><b>${esc(it.name || "")}</b></td>
+      <td>${esc(it.category || "")}</td>
+      <td class="num mono"><b>${fmtNum(qty)}</b> ${esc(unit)}</td>
+      <td class="num mono">${avg ? `${fmtMoney(avg)}/${esc(unit)}` : "—"}</td>
+      <td class="num mono"><b>${fmtMoney(amt)}</b></td>
+      <td class="mono"><span class="grp-pct-bar"><i style="width:${Math.max(2, pct).toFixed(1)}%;background:var(--amber)"></i></span>${pct.toFixed(1)}%</td>
+    </tr>`;
+  }).join("");
+  t.innerHTML = `<thead><tr>
+    <th style="width:48px;">#</th>
+    <th>库存商品</th>
+    <th>分类</th>
+    <th class="num">扣减数量</th>
+    <th class="num">平均成本</th>
+    <th class="num">总金额</th>
+    <th style="width:130px;">金额占比</th>
+  </tr></thead><tbody>${bodyHtml}</tbody>
+  <tfoot><tr>
+    <td></td>
+    <td><b>合计</b> <span class="muted">${items.length} 种库存商品</span></td>
+    <td></td>
+    <td></td>
+    <td class="muted" style="font-size:12px;">平均成本 = 总金额 ÷ 扣减数量</td>
+    <td class="num mono"><b>${fmtMoney(totalAmt)}</b></td>
+    <td></td>
+  </tr></tfoot>`;
+  REP_SPEC_EXPORT = {
+    headers: ["排名", "库存商品", "分类", "扣减数量", "单位", "平均成本", "总金额"],
+    rows: exportRows,
+  };
+}
+
+/** 导出当前规格出库视图（规格排行 / 按日汇总 / 库存消耗排行，含当前筛选）为 CSV */
+function repExportSpecCsv() {
+  const ex = REP_SPEC_EXPORT;
+  if (!ex || !ex.rows || !ex.rows.length) return toast("当前没有可导出的数据（请先查询或调整筛选）");
+  const viewName = REP_SPEC_VIEW === "consume" ? "库存消耗排行" : (REP_SPEC_VIEW === "day" ? "规格出库按日汇总" : "规格出库排行");
+  downloadCsvFile(`${viewName}_${reportRangeTag()}.csv`, ex.headers, ex.rows);
+  toast(`已导出 ${ex.rows.length} 行 CSV`);
 }
 
 function renderSpecView() {
   const t = $("repSpecTable");
   const sb = $("repSpecSumBar");
   if (!t) return;
+  if (REP_SPEC_VIEW === "consume") { renderConsumeView(); return; }
   const d = REP_SPEC_DATA;
-  if (!d) return;
+  if (!d) {
+    if (sb) sb.style.display = "none";
+    t.innerHTML = `<tr><td class="empty">正在加载规格出库数据…</td></tr>`;
+    REP_SPEC_EXPORT = null;
+    return;
+  }
   const allSpecs = d.specs || [];
   const rows = d.rows || [];
   const tot = d.totals || {};
@@ -1123,6 +1334,7 @@ function renderSpecView() {
   if (!rows.length || !allSpecs.length) {
     if (sb) sb.style.display = "none";
     t.innerHTML = `<tr><td class="empty">本期无出库</td></tr>`;
+    REP_SPEC_EXPORT = null;
     return;
   }
 
@@ -1173,6 +1385,7 @@ function renderSpecView() {
     const cols = multiDay ? 8 : 6;
     if (!specs.length) {
       t.innerHTML = `<tr><td colspan="${cols}" class="empty">没有匹配的规格，试试调整筛选条件</td></tr>`;
+      REP_SPEC_EXPORT = null;
       return;
     }
     const baseOrders = filtOrders || 1;
@@ -1182,6 +1395,7 @@ function renderSpecView() {
     const sumDropQty = specs.reduce((a, s) => a + (Number(s.dropship_qty) || 0), 0);
 
     let bodyHtml = "";
+    const exportRows = [];
     specs.forEach((s, idx) => {
       const rank = idx + 1;
       const rankCls = rank <= 3 ? ` rank-${rank}` : "";
@@ -1190,6 +1404,10 @@ function renderSpecView() {
       const dropQty = Number(s.dropship_qty) || 0;
       const selfQty = Math.max(0, qty - dropQty);
       const pct = (orders / baseOrders) * 100;
+      exportRows.push([
+        rank, s.name || "", orders, qty, s.unit || "", Number(pct.toFixed(1)), selfQty, dropQty,
+        ...(multiDay ? [Number((orders / daysCount).toFixed(1))] : []),
+      ]);
       const wayHtml = dropQty > 0
         ? (selfQty > 0
           ? `<span class="badge adjust">自发 ${fmtNum(selfQty)}</span> <span class="badge income">代发 ${fmtNum(dropQty)}</span>`
@@ -1265,6 +1483,11 @@ function renderSpecView() {
       <td class="muted" style="font-size:12px;">自发 ${fmtNum(Math.max(0, sumQty - sumDropQty))} · 代发 ${fmtNum(sumDropQty)}</td>
       ${multiDay ? `<td class="num mono"><b>${(filtOrders / daysCount).toFixed(1)} 单/天</b></td><td></td>` : ""}
     </tr></tfoot>`;
+    REP_SPEC_EXPORT = {
+      headers: ["排名", "规格名称", "单数", "数量", "单位", "单数占比(%)", "自发数量", "代发数量",
+        ...(multiDay ? ["日均单数"] : [])],
+      rows: exportRows,
+    };
     return;
   }
 
@@ -1272,6 +1495,7 @@ function renderSpecView() {
   const rowsDesc = [...rows].sort((a, b) => (a.date < b.date ? 1 : -1));
   let bodyHtml = "";
   let sumOrd = 0, sumQty = 0, sumAmt = 0, sumDropQ = 0, sumDropC = 0;
+  const exportRows = [];
 
   rowsDesc.forEach((r) => {
     const cells = r.cells || {};
@@ -1295,6 +1519,12 @@ function renderSpecView() {
     const topChips = daySpecs.slice(0, 3).map((x) =>
       `<span class="spec-chip">${esc(x.name)} <b>${fmtNum(x.orders)}单</b></span>`
     ).join("") + (daySpecs.length > 3 ? `<span class="muted" style="font-size:11.5px;">+${daySpecs.length - 3}种</span>` : "");
+    exportRows.push([
+      r.date || "", dOrders, dQty, dSelfQ, dDropQ,
+      isFiltered ? "" : Number(dAmt.toFixed(2)),
+      (!isFiltered && dDropC) ? Number(dDropC.toFixed(2)) : "",
+      daySpecs.slice(0, 3).map((x) => `${x.name} ${x.orders}单`).join("、"),
+    ]);
 
     const expKey = "d:" + r.date;
     const isExp = REP_SPEC_EXPANDED.has(expKey);
@@ -1332,6 +1562,7 @@ function renderSpecView() {
 
   if (!bodyHtml) {
     t.innerHTML = `<tr><td colspan="8" class="empty">没有匹配的按日出库记录</td></tr>`;
+    REP_SPEC_EXPORT = null;
     return;
   }
 
@@ -1355,6 +1586,10 @@ function renderSpecView() {
     <td class="num mono" style="color:var(--red)"><b>${(!isFiltered && sumDropC) ? fmtMoney(sumDropC) : "—"}</b></td>
     <td colspan="2"></td>
   </tr></tfoot>`;
+  REP_SPEC_EXPORT = {
+    headers: ["日期", "当日单数", "当日数量", "自发数量", "代发数量", "当日金额", "代发成本", "当日热门规格(Top3)"],
+    rows: exportRows,
+  };
 }
 
 /* 报表分区 tab：利润表 / 现金流量表 / 余额表 / 支出 / 商品 / 流水（日期条件常驻，作用于所有分区） */
@@ -1753,21 +1988,35 @@ function openFinanceModal() {
     </div>`);
 }
 async function submitFinance() {
-  try {
-    const payStatus = payOf("finPay");
-    await api("/api/finance", "POST", {
-      type: $("fType").value, category: $("fCategory").value,
-      amount: +$("fAmount").value, date: $("fDate").value,
-      operator: $("fOperator").value, remark: $("fRemark").value,
-      pay_status: payStatus,
-    });
-    closeModal(); toast(payStatus === "unpaid" ? "已记入待付款账单" : "记账成功"); loadReport();
-  } catch (e) { toast("失败：" + e.message); }
+  return ActionGuard.run("submitFinance", async () => {
+    try {
+      const payStatus = payOf("finPay");
+      const body = {
+        type: $("fType").value, category: $("fCategory").value,
+        amount: +$("fAmount").value, date: $("fDate").value,
+        operator: $("fOperator").value, remark: $("fRemark").value,
+        pay_status: payStatus,
+      };
+      const r = await TaskQueue.enqueueApiCall({
+        title: `手动记账：${body.category || body.type}`,
+        summary: `${fmtMoney(body.amount)} · ${body.date}`,
+        method: "POST",
+        path: "/api/finance",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey("finance", body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      closeModal();
+      toast(r.message || (payStatus === "unpaid" ? "已加入队列记入待付款账单" : "已加入队列记账"), 3600);
+    } catch (e) { toast("失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 async function deleteFinance(id) {
   if (!(await uiConfirm("确认删除该手动财务记录？"))) return;
-  try { await api("/api/finance/" + id, "DELETE"); toast("已删除"); loadReport(); }
-  catch (e) { toast("失败：" + e.message); }
+  return ActionGuard.run(`delFin:${id}`, async () => {
+    try { await api("/api/finance/" + id, "DELETE"); toast("已删除"); loadReport(); }
+    catch (e) { toast("失败：" + e.message); }
+  });
 }
 
 /* =============== 其他收支（仓库零散支出/收入：网线费 / 安装费 / 供应商补偿 …） ===============
@@ -1847,13 +2096,14 @@ function lastMonthRange() {
 }
 
 async function loadOtherExpensePage() {
+  if (typeof lgUpdateOtherExpWhBadge === "function") lgUpdateOtherExpWhBadge();
   if (!oeInited) {
     oeInited = true;
-    if (!$("oeDate").value) $("oeDate").value = today();
+    if ($("oeDate") && !$("oeDate").value) $("oeDate").value = today();
     // 默认跟随财务报表查过的区间，两边对得上账；没存过默认「最近 7 天，截止昨天」
     const saved = savedReportRange();
-    if (!$("oeDateFrom").value) $("oeDateFrom").value = saved ? saved[0] : daysAgo(7);
-    if (!$("oeDateTo").value) $("oeDateTo").value = saved ? saved[1] : yesterday();
+    if ($("oeDateFrom") && !$("oeDateFrom").value) $("oeDateFrom").value = saved ? saved[0] : daysAgo(7);
+    if ($("oeDateTo") && !$("oeDateTo").value) $("oeDateTo").value = saved ? saved[1] : yesterday();
   }
   if ($("oeOperator")) $("oeOperator").value = operatorName();
   const from = $("oeDateFrom").value, to = $("oeDateTo").value;
@@ -1991,8 +2241,9 @@ function renderOeTables(s) {
 /** 类型下拉建议 = 后端预设 + 已用过的自定义类型 */
 function oeFillCategories(s) {
   const presets = (s && s.presets) || [];
-  $("oeCategoryList").innerHTML = presets.map((c) => `<option value="${esc(c)}"></option>`).join("");
+  if ($("oeCategoryList")) $("oeCategoryList").innerHTML = presets.map((c) => `<option value="${esc(c)}"></option>`).join("");
   const used = [...new Set(OE_ROWS.map((r) => r.category))].sort();
+  if (!$("oeFilterCat")) return;
   const cur = $("oeFilterCat").value;
   $("oeFilterCat").innerHTML = `<option value="">全部类型</option>` +
     used.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
@@ -2018,8 +2269,10 @@ function renderOtherExpenseList() {
         const amt = neg ? -Number(r.amount) : Number(r.amount);
         const fee = Math.abs(Number(r.fee) || 0);   // 其中转账手续费（已含在 amt 里）
         const badge = neg ? "income" : "expense";
-        // 来源标签：入库运卸费 / 历史仅开支 / 供应商补偿 / 金额调整
-        const src = r.ref_type === "inbound_fee"
+        // 来源标签：管理账实时同步 / 入库运卸费 / 历史仅开支 / 供应商补偿 / 金额调整
+        const src = r.ref_type === "ledger_sync"
+          ? { cls: " lg-b-hq", text: "管理账同步", tip: "由「管理账中心」新增并实时同步到此视图，修改或删除请前往「公司台账明细」" }
+          : r.ref_type === "inbound_fee"
           ? { cls: " pack", text: "入库单·已入成本", tip: "入库单带出的运费/装卸费/手续费：已计入该批次成本（随销量在毛利中扣减），这里留档备查，报表期间费用不再重复扣" }
           : r.ref_type === "inbound_fee_pending"
             ? { cls: "", text: "入库单·待摊", tip: "还没指定批次，等该商品下次有数量入库时自动并入；不计入其他支出" }
@@ -2038,12 +2291,13 @@ function renderOtherExpenseList() {
         <td class="num mono" style="color:${neg ? "var(--green)" : "var(--red)"}">${neg ? "+" : ""}${fmtMoney(amt)}${fee ? `<div class="muted" style="font-size:11px;font-weight:400;">含手续费 ${fmtMoney(fee)}</div>` : ""}</td>
         <td>${esc(r.operator) || "—"}</td>
         <td class="muted" style="max-width:260px;">${renderRemarkHtml(r.remark)}</td>
-        <td>${r.ref_type
-          ? `<span class="muted" style="font-size:12px;">随单据自动维护</span>`
-          : `<button class="btn sm secondary" onclick="oeEdit(${r.id})">改</button>
-             <button class="btn sm danger" onclick="oeDelete(${r.id})">删</button>`}</td></tr>`;
+        <td>${r.ref_type === "ledger_sync"
+          ? `<button class="btn sm ghost" onclick="lgSwitchTab('entries')">去台账看 →</button>`
+          : (r.ref_type
+            ? `<span class="muted" style="font-size:12px;">随单据自动维护</span>`
+            : `<span class="muted" style="font-size:12px;">只读留档</span>`)}</td></tr>`;
       }).join("")
-      : `<tr><td colspan="6" class="empty">${income ? "该区间暂无其他收入（入库单的「供应商补偿」会自动出现在这里）" : "该区间暂无支出，先在上方登记一笔"}</td></tr>`) + `</tbody>`;
+      : `<tr><td colspan="6" class="empty">${income ? "该区间暂无其他收入（管理账新增收入与入库供应商补偿会自动显示在这里）" : "该区间暂无支出（管理账中心新增的记录会自动同步显示在这里）"}</td></tr>`) + `</tbody>`;
   const sum = rows.reduce((a, r) => a + Math.abs(Number(r.amount) || 0), 0);
   $("oeListSum").textContent = `共 ${rows.length} 笔 · ${income ? "收入" : "支出"}合计 ${fmtMoney(sum)}`;
 }
@@ -2184,29 +2438,40 @@ async function oeSubmit() {
   const total = Math.round((amount + fee) * 100) / 100;
   const body = { category, amount: total, fee, date, remark: remarkValue("oeRemark"), pay_status: payStatus, kind: OE_SCOPE };
   const editing = !!OE_EDIT_ID;
-  try {
-    if (editing) await api("/api/other-expenses/" + OE_EDIT_ID, "PUT", body);
-    else await api("/api/other-expenses", "POST", body);
-    // 若该日期不在当前统计区间内，自动把区间扩到能看见它（避免"保存了却看不到"）
-    if ($("oeDateFrom").value && date < $("oeDateFrom").value) $("oeDateFrom").value = date;
-    if ($("oeDateTo").value && date > $("oeDateTo").value) $("oeDateTo").value = date;
-    const tail = (!income && payStatus === "unpaid") ? "（待付款，已进待付款账单）" : "";
-    toast((editing ? "已保存修改" : `已登记${income ? "收入" : "开支"} ${category} ${fmtMoney(total)}${fee ? `（含手续费 ${fmtMoney(fee)}）` : ""}`) + tail);
-    oeResetForm();
-    if (typeof closeDrawer === "function") closeDrawer("oeDrawer");
-    await loadOtherExpensePage();
-  } catch (e) { oeAlertMsg("保存失败：" + e.message); }
+  return ActionGuard.run(`oeSubmit:${OE_EDIT_ID || 0}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `${editing ? "修改" : "登记"}${income ? "其他收入" : "其他支出"}：${category}`,
+        summary: `${fmtMoney(total)} · ${date}`,
+        method: editing ? "PUT" : "POST",
+        path: editing ? `/api/other-expenses/${OE_EDIT_ID}` : "/api/other-expenses",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey(`oe:${editing ? OE_EDIT_ID : "new"}`, body),
+        allow_recent_done_dedupe_sec: 5,
+        onDone: () => {
+          if ($("oeDateFrom").value && date < $("oeDateFrom").value) $("oeDateFrom").value = date;
+          if ($("oeDateTo").value && date > $("oeDateTo").value) $("oeDateTo").value = date;
+          loadOtherExpensePage();
+        },
+      });
+      oeResetForm();
+      if (typeof closeDrawer === "function") closeDrawer("oeDrawer");
+      toast(r.message || "已加入队列处理，可先关闭窗口", 3600);
+    } catch (e) { oeAlertMsg("保存失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 
 async function oeDelete(id) {
   const r = OE_ROWS.find((x) => x.id === id);
   if (!(await uiConfirm(r ? `确认删除 ${r.date}「${r.category}」${fmtMoney(r.amount)}？` : "确认删除该开支记录？"))) return;
-  try {
-    await api("/api/other-expenses/" + id, "DELETE");
-    if (OE_EDIT_ID === id) oeResetForm();
-    toast("已删除");
-    await loadOtherExpensePage();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`oeDel:${id}`, async () => {
+    try {
+      await api("/api/other-expenses/" + id, "DELETE");
+      if (OE_EDIT_ID === id) oeResetForm();
+      toast("已删除");
+      await loadOtherExpensePage();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 
 /* =============== 待付款账单（各处勾了「待付款」的单据汇总） =============== */
@@ -2397,13 +2662,19 @@ function openPayModal({ title, label, note, onOk }) {
       <div class="field">
         <label>转账手续费（选填）</label>
         <input id="payFee" type="number" min="0" step="any" placeholder="0.00" oninput="payFeeCalc()" />
-        <div class="field-hint">部分转款会产生手续费：填了会自动记一笔「其他收支 → 手续费」（已付款），计入财务报表期间费用</div>
+        <div class="field-hint">部分转款会产生手续费：填了会自动记入转账手续费（同步进管理账期间费用）</div>
       </div>
       <div class="field">
-        <label>手续费入账日期</label>
+        <label>付款 / 手续费入账日期</label>
         <input id="payFeeDate" type="date" value="${today()}" onchange="payFeeCalc()" />
-        <div class="field-hint">一般就是付款当天；不填手续费可以不管它</div>
+        <div class="field-hint">一般就是实际打款当天</div>
       </div>
+    </div>
+    <div style="margin:10px 0 6px;">
+      <label class="lg-sync-chk">
+        <input id="paySyncLedger" type="checkbox" checked onchange="payFeeCalc()" />
+        <span>同步记入管理账（实付货款/代发款与手续费自动计入解耦财务净利，撤销支付时同步回退）</span>
+      </label>
     </div>
     <p class="hint" id="payFeeTip"></p>
     <div class="modal-foot">
@@ -2415,15 +2686,23 @@ function openPayModal({ title, label, note, onOk }) {
   if (el) el.focus();
 }
 
-/** 手续费输入实时提示（记到哪、多少钱） */
+/** 手续费与同步管理账实时提示 */
 function payFeeCalc() {
   const tip = $("payFeeTip");
   if (!tip) return;
   const fee = parseFloat(($("payFee") || {}).value) || 0;
   const day = ($("payFeeDate") || {}).value || today();
-  tip.innerHTML = fee > 0
-    ? `将自动记一笔其他收支：<b>手续费 ${fmtMoney(fee)}</b>（${esc(day)}，已付款）`
-    : "不收手续费就留空，不影响记账。";
+  const sync = !($("paySyncLedger") && !$("paySyncLedger").checked);
+  const feeTxt = fee > 0 ? `手续费 <b>${fmtMoney(fee)}</b>（${esc(day)}）` : "";
+  if (sync) {
+    tip.innerHTML = fee > 0
+      ? `将同步记入管理账：本次实付金额 + ${feeTxt}。`
+      : `将同步记入管理账（入账日期 ${esc(day)}），无需再去 AI 随手记重复录入。`;
+  } else {
+    tip.innerHTML = fee > 0
+      ? `未勾选同步管理账，仅记旧版其他收支：${feeTxt}。`
+      : "未勾选同步管理账：仅修改本页付款状态，不影响管理账财务净利。";
+  }
 }
 
 async function payModalSubmit() {
@@ -2432,42 +2711,51 @@ async function payModalSubmit() {
   const fee = parseFloat(($("payFee") || {}).value) || 0;
   if (fee < 0) { toast("手续费不能为负数"); return; }
   const day = ($("payFeeDate") || {}).value || today();
+  const syncLedger = $("paySyncLedger") ? !!$("paySyncLedger").checked : true;
   PAY_MODAL_OK = null;
   closeModal();
-  await ok(fee, day);
+  await ok(fee, day, syncLedger);
 }
 
-/** 标记已支付/撤销：支付时弹窗可填手续费；支付后按原日期纳入财务报表，撤销则移出 */
+/** 标记已支付/撤销：支付时弹窗可填手续费；默认同步记入中央管理账，撤销时同步回退 */
 async function payBill(kind, id, paid) {
   const r = PAY_ROWS.find((x) => x.kind === kind && x.id === id);
   const plain = r ? `${r.source}「${r.title}」${fmtMoney(r.amount)}` : "";
   const label = r ? `<b>${esc(r.source)}</b>「${esc(r.title)}」<b class="mono">${fmtMoney(r.amount)}</b>` : "";
   const isDs = kind === "dropship" || kind === "dropship_item";
   if (!paid) {
-    if (!(await uiConfirm(`确认撤销？\n${plain}\n${isDs ? "（只撤销付款核对标记）" : "撤销后它会移出财务报表，回到待付款账单。"}`))) return;
-    return submitPayDoc({ kind, id, paid: false, fee: 0 });
+    if (!(await uiConfirm(`确认撤销？\n${plain}\n撤销后将同步从管理账撤回该笔已同步记录并回到待付款账单。`))) return;
+    return submitPayDoc({ kind, id, paid: false, fee: 0, sync_to_ledger: true });
   }
   openPayModal({
     title: "确认已支付",
     label,
     note: isDs
-      ? "代发成本只做付款核对、不影响报表的收入成本；手续费照常记入「其他收支」。"
-      : "确认后这笔将按原日期计入财务报表。",
-    onOk: (fee, day) => submitPayDoc({ kind, id, paid: true, fee, date: day }),
+      ? "默认同步记入管理账「货款/包材/代发实付（代发结款）」，让解耦财务净利直接生效。"
+      : "确认后将更新本单付款状态，并默认同步记入管理账中心。",
+    onOk: (fee, day, syncLedger) => submitPayDoc({ kind, id, paid: true, fee, date: day, sync_to_ledger: syncLedger }),
   });
 }
 
-async function submitPayDoc({ kind, id, paid, fee, date }) {
-  const isDs = kind === "dropship" || kind === "dropship_item";
-  try {
-    const r = await api("/api/payables/pay", "POST", { kind, id, paid, fee, date });
-    const tail = r && r.fee ? `；手续费 ${fmtMoney(r.fee)} 已记「其他收支」` : "";
-    toast((paid
-      ? (isDs ? "已标记代发成本已支付" : "已标记已支付，已按原日期计入财务报表")
-      : (isDs ? "已撤销付款标记" : "已撤销，已移出财务报表")) + tail);
-    await loadPayablesPage();
-    if (DS_LOADED) loadDropshipBills();   // 代发页签同源，跟着刷新
-  } catch (e) { toast("操作失败：" + e.message); }
+async function submitPayDoc({ kind, id, paid, fee, date, sync_to_ledger = true }) {
+  return ActionGuard.run(`payDoc:${kind}:${id}:${paid ? 1 : 0}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `${paid ? "确认支付" : "撤销付款"}：${kind} #${id}`,
+        summary: fee ? `含手续费 ${fmtMoney(fee)}` : (date || today()),
+        method: "POST",
+        path: "/api/payables/pay",
+        body: { kind, id, paid, fee, date, sync_to_ledger },
+        dedupe_key: `pay_doc:${kind}:${id}:${paid ? 1 : 0}`,
+        allow_recent_done_dedupe_sec: 5,
+        onDone: () => {
+          loadPayablesPage();
+          if (DS_LOADED) loadDropshipBills();
+        },
+      });
+      toast(r.message || "已加入付款队列处理", 3600);
+    } catch (e) { toast("操作失败：" + e.message); }
+  });
 }
 
 /* ---------- 列表的批量勾选（待付款账单 / 鲜货入库共用） ---------- */
@@ -2506,38 +2794,46 @@ async function payBatch(paid) {
     return a + (r ? r.amount : 0);
   }, 0);
   if (!paid) {
-    if (!(await uiConfirm(`批量撤销：${picked.length} 笔，合计 ${fmtMoney(amount)}？\n撤销后会从财务报表移出（代发只撤销付款标记）。`))) return;
-    return submitPayBatch(picked, false, 0, "");
+    if (!(await uiConfirm(`批量撤销：${picked.length} 笔，合计 ${fmtMoney(amount)}？\n撤销后将同步从管理账撤回已同步记录。`))) return;
+    return submitPayBatch(picked, false, 0, "", true);
   }
   openPayModal({
     title: "批量标记已支付",
     label: `<b>${picked.length}</b> 笔账单，合计 <b class="mono">${fmtMoney(amount)}</b>`,
-    note: "确认后这些将按原日期计入财务报表（代发只做付款核对、不进报表）。整批只记一笔手续费。",
-    onOk: (fee, day) => submitPayBatch(picked, true, fee, day),
+    note: "默认同步记入管理账中心；整批只记一笔手续费。",
+    onOk: (fee, day, syncLedger) => submitPayBatch(picked, true, fee, day, syncLedger),
   });
 }
 
-async function submitPayBatch(picked, paid, fee, date) {
+async function submitPayBatch(picked, paid, fee, date, syncLedger = true) {
   const byKind = new Map();
   picked.forEach((p) => {
     if (!byKind.has(p.kind)) byKind.set(p.kind, []);
     byKind.get(p.kind).push(p.id);
   });
-  let updated = 0, missing = 0, feeTotal = 0, feeLeft = fee;
-  try {
-    for (const [kind, ids] of byKind) {
-      // 手续费只随第一组提交一次（后端每收到一次就记一笔其他收支，避免按来源重复记）
-      const r = await api("/api/payables/pay-batch", "POST", { kind, ids, paid, fee: feeLeft, date });
-      feeLeft = 0;
-      updated += r.updated || 0;
-      missing += r.missing || 0;
-      feeTotal += r.fee || 0;
-    }
-    toast(`已处理 ${updated} 笔${missing ? `，${missing} 笔已不存在` : ""}`
-      + (feeTotal ? `；手续费 ${fmtMoney(feeTotal)} 已记「其他收支」` : ""));
-    await loadPayablesPage();
-    if (DS_LOADED) loadDropshipBills();
-  } catch (e) { toast("批量操作失败：" + e.message); }
+  return ActionGuard.run(`payBatch:${paid ? 1 : 0}`, async () => {
+    let feeLeft = fee, enqN = 0;
+    try {
+      for (const [kind, ids] of byKind) {
+        await TaskQueue.enqueueApiCall({
+          title: `${paid ? "批量支付" : "批量撤销"} ${kind}（${ids.length} 笔）`,
+          summary: feeLeft ? `含手续费 ${fmtMoney(feeLeft)}` : (date || today()),
+          method: "POST",
+          path: "/api/payables/pay-batch",
+          body: { kind, ids, paid, fee: feeLeft, date, sync_to_ledger: syncLedger },
+          dedupe_key: TaskQueue.contentDedupeKey(`pay_batch:${kind}:${paid ? 1 : 0}`, ids),
+          allow_recent_done_dedupe_sec: 5,
+          onDone: () => {
+            loadPayablesPage();
+            if (DS_LOADED) loadDropshipBills();
+          },
+        });
+        feeLeft = 0;
+        enqN++;
+      }
+      toast(`已加入队列处理 ${enqN} 组批量付款任务，完成后自动刷新`, 3800);
+    } catch (e) { toast("批量操作失败：" + e.message); }
+  });
 }
 
 /* ---------- 待付款账单：代发页签 ----------
@@ -2616,7 +2912,7 @@ function dsFilterGroups() {
   let groups = DS_GROUPS;
   if (kws.length) {
     groups = groups.filter((g) =>
-      searchHit([g.product_name, g.spec, g.unit, g.operator].join(" "), kws, prodCatsOf(g.product_id, g.product_name, g.category)));
+      searchHit([g.customer, g.product_name, g.spec, g.unit, g.operator].join(" "), kws, prodCatsOf(g.product_id, g.product_name, g.category)));
   }
   if (from || to) {
     groups = groups.filter((g) => {
@@ -2667,6 +2963,7 @@ function renderDropshipBills() {
     return `<tr${paid ? ' style="opacity:.55;"' : ""}>
       <td><input type="checkbox" class="ds-pick" value="${idx}" /></td>
       <td class="num mono">${esc(g.date || g.date_from || g.date_to || "")}</td>
+      <td><span class="badge adjust">${esc(g.customer || "—")}</span></td>
       <td><b>${esc(g.product_name || "代发商品")}</b>${specTxt}
         <div class="muted" style="font-size:11px;color:var(--danger);">代发成本 ${fmtMoney(g.amount)}</div></td>
       <td class="num mono">${fmtMoney(g.unit_price)}</td>
@@ -2681,6 +2978,7 @@ function renderDropshipBills() {
   t.innerHTML = `<thead><tr>
       <th style="width:34px;"><input type="checkbox" onchange="dsToggleAll(this)" /></th>
       <th class="num" style="width:110px;">日期</th>
+      <th style="width:120px;">店铺</th>
       <th>商品 / 规格</th>
       <th class="num" style="width:100px;">单价</th>
       <th class="num" style="width:110px;">单量</th>
@@ -2688,7 +2986,7 @@ function renderDropshipBills() {
       <th style="width:96px;"></th>
     </tr></thead><tbody>` +
     (rows.length ? rows.join("")
-      : `<tr><td colspan="7" class="empty">${active
+      : `<tr><td colspan="8" class="empty">${active
         ? "没有符合筛选条件的代发应付（可点「清空筛选」看全部）"
         : (DS_VIEW === "all" ? "还没有代发应付账单" : "没有待结清的代发应付")}</td></tr>`) +
     `</tbody>` +
@@ -2696,7 +2994,7 @@ function renderDropshipBills() {
       ? `<tfoot><tr>
           <td></td>
           <td><b>${active ? "筛选合计" : "列出合计"}</b></td>
-          <td class="muted" colspan="3">${groups.length} 行 · ${days} 天 · 待结清 ${pend.length} 行 · 单量合计 ${qtyText}</td>
+          <td class="muted" colspan="4">${groups.length} 行 · ${days} 天 · 待结清 ${pend.length} 行 · 单量合计 ${qtyText}</td>
           <td class="num mono"><b>应付 ${fmtMoney(sum)}</b></td>
           <td></td>
         </tr></tfoot>`
@@ -2869,14 +3167,18 @@ async function rcOpenJob(id) {
 }
 
 async function rcRerun(id) {
-  try { await api(`/api/reconcile/dropship/jobs/${id}/rerun`, "POST"); toast("已重新提交，按最新系统数据核对"); RC_DATA = null; await rcRefreshList(); }
-  catch (e) { toast(e.message); }
+  return ActionGuard.run(`rcRerun:${id}`, async () => {
+    try { await api(`/api/reconcile/dropship/jobs/${id}/rerun`, "POST"); toast("已重新提交，按最新系统数据核对"); RC_DATA = null; await rcRefreshList(); }
+    catch (e) { toast(e.message); }
+  });
 }
 async function rcDelete(id) {
   if (!(await uiConfirm("确认删除这条核对记录？"))) return;
-  try { await api(`/api/reconcile/dropship/jobs/${id}`, "DELETE"); } catch (e) { toast(e.message); return; }
-  if (RC_SEL === id) { RC_SEL = 0; RC_DATA = null; }
-  await rcRefreshList(true);
+  return ActionGuard.run(`rcDel:${id}`, async () => {
+    try { await api(`/api/reconcile/dropship/jobs/${id}`, "DELETE"); } catch (e) { toast(e.message); return; }
+    if (RC_SEL === id) { RC_SEL = 0; RC_DATA = null; }
+    await rcRefreshList(true);
+  });
 }
 function rcOpenFile(id) { window.open(routePath(`/api/reconcile/dropship/jobs/${id}/file`), "_blank"); }
 
@@ -3007,16 +3309,26 @@ function dsPickedBillIds() {
     .flatMap((g) => g.bill_ids || []);
 }
 
-/** 代发成本付款提交（账单行可能跨多张出库单）：手续费 >0 时后端自动记一笔「其他收支 → 手续费」 */
-async function submitDropshipPay(ids, paid, fee, date, okText) {
-  try {
-    const r = await api("/api/payables/pay-batch", "POST",
-      { kind: "dropship_item", ids, paid, fee, date });
-    const tail = r && r.fee ? `；手续费 ${fmtMoney(r.fee)} 已记「其他收支」` : "";
-    toast((paid ? (okText || "已标记代发成本已支付") : "已撤销") + tail);
-    await loadDropshipBills();
-    await loadPayablesPage();
-  } catch (e) { toast("操作失败：" + e.message); }
+/** 代发成本付款提交（账单行可能跨多张出库单）：默认同步记入中央管理账（代发结款 + 手续费） */
+async function submitDropshipPay(ids, paid, fee, date, syncLedger = true, okText = "") {
+  return ActionGuard.run(`dsPay:${paid ? 1 : 0}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `${paid ? "代发成本支付" : "撤销代发付款"}（${(ids || []).length} 笔）`,
+        summary: fee ? `含手续费 ${fmtMoney(fee)}` : (date || today()),
+        method: "POST",
+        path: "/api/payables/pay-batch",
+        body: { kind: "dropship_item", ids, paid, fee, date, sync_to_ledger: syncLedger },
+        dedupe_key: TaskQueue.contentDedupeKey(`ds_pay:${paid ? 1 : 0}`, ids),
+        allow_recent_done_dedupe_sec: 5,
+        onDone: () => {
+          loadDropshipBills();
+          loadPayablesPage();
+        },
+      });
+      toast(r.message || "已加入代发付款队列处理", 3800);
+    } catch (e) { toast("操作失败：" + e.message); }
+  });
 }
 
 /** 标记某款商品规格（可能跨多张出库单）的代发成本已付/撤销：已支付弹窗可填转账手续费 */
@@ -3026,14 +3338,14 @@ async function dsMarkPaid(idx, paid) {
   const detail = `${g.order_count} 张出库单 · 单量 ${fmtNum(g.quantity)}${g.unit || ""}`;
   const plain = `${g.product_name}${g.spec ? " · " + g.spec : ""}（${detail}，代发成本 ${fmtMoney(g.amount)}）`;
   if (!paid) {
-    if (!(await uiConfirm(`确认撤销已付标记？\n${plain}\n（只影响代发付款核对，不影响财务报表）`))) return;
-    return submitDropshipPay(g.bill_ids || [], false, 0, "");
+    if (!(await uiConfirm(`确认撤销已付标记？\n${plain}\n撤销后将同步从管理账撤回对应代发结款。`))) return;
+    return submitDropshipPay(g.bill_ids || [], false, 0, "", true);
   }
   openPayModal({
     title: "代发成本已支付",
     label: `<b>${esc(g.product_name)}</b>${g.spec ? " · " + esc(g.spec) : ""}（${esc(detail)}，代发成本 <b class="mono">${fmtMoney(g.amount)}</b>）`,
-    note: "只影响代发付款核对，不影响报表的收入成本；手续费照常记入「其他收支」。",
-    onOk: (fee, day) => submitDropshipPay(g.bill_ids || [], true, fee, day),
+    note: "默认同步记入管理账「货款/包材/代发实付（代发结款）」，让财务利润表直接生效。",
+    onOk: (fee, day, syncLedger) => submitDropshipPay(g.bill_ids || [], true, fee, day, syncLedger),
   });
 }
 
@@ -3046,14 +3358,14 @@ async function dsBatchPay(paid) {
   const amount = picked.reduce((a, g) => a + (g.amount || 0), 0);
   const orders = picked.reduce((a, g) => a + (g.order_count || 0), 0);
   if (!paid) {
-    if (!(await uiConfirm(`批量撤销：${picked.length} 款商品规格 / ${orders} 张出库单，代发成本合计 ${fmtMoney(amount)}？\n（只撤销付款核对标记，不影响财务报表）`))) return;
-    return submitDropshipPay(ids, false, 0, "");
+    if (!(await uiConfirm(`批量撤销：${picked.length} 款商品规格 / ${orders} 张出库单，代发成本合计 ${fmtMoney(amount)}？\n撤销后将同步从管理账撤回该批代发结款。`))) return;
+    return submitDropshipPay(ids, false, 0, "", true);
   }
   openPayModal({
     title: "批量标记代发成本已支付",
     label: `<b>${picked.length}</b> 款商品规格 / <b>${orders}</b> 张出库单，代发成本合计 <b class="mono">${fmtMoney(amount)}</b>`,
-    note: "只影响代发付款核对，不影响报表的收入成本；整批只记一笔手续费。",
-    onOk: (fee, day) => submitDropshipPay(ids, true, fee, day),
+    note: "整批将合并记为 1 笔「代发结款」同步入管理账中心；整批只记一笔手续费。",
+    onOk: (fee, day, syncLedger) => submitDropshipPay(ids, true, fee, day, syncLedger),
   });
 }
 

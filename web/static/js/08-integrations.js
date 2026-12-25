@@ -89,6 +89,59 @@ function bindJstWhAutosave() {
   });
 }
 
+/* 补导入：聚水潭分仓多选（不选 = 全部已勾选分仓，避免误只补一个仓） */
+function renderJstBackfillTargets(saved) {
+  const sel = $("jstBackfillTargets");
+  if (!sel) return;
+  (saved || []).forEach((t) => { if (t && t.co_id && !JST_WH_OPTS.has(String(t.co_id))) JST_WH_OPTS.set(String(t.co_id), t.name || String(t.co_id)); });
+  const keep = new Set([...sel.selectedOptions].map((o) => o.value));
+  sel.innerHTML = [...JST_WH_OPTS.entries()].map(
+    ([co, name]) => `<option value="${esc(co)}"${keep.has(co) ? " selected" : ""}>${esc(name)}（${esc(co)}）</option>`
+  ).join("") || `<option value="" disabled>先点「拉取聚水潭分仓列表」</option>`;
+}
+
+function jstDTLocal(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/* 快捷填区间：days=1 → 昨天 00:00 ~ 今天 00:00；days=3 → 最近 3 个整天 */
+function jstBackfillQuick(days) {
+  const end = new Date();
+  end.setHours(0, 0, 0, 0);
+  const start = new Date(end);
+  start.setDate(start.getDate() - (Number(days) || 1));
+  if ($("jstBackfillFrom")) $("jstBackfillFrom").value = jstDTLocal(start);
+  if ($("jstBackfillTo")) $("jstBackfillTo").value = jstDTLocal(end);
+}
+
+async function runJstBackfill(dry) {
+  const from = $("jstBackfillFrom")?.value || "";
+  const to = $("jstBackfillTo")?.value || "";
+  if (!from || !to) { toast("请先填开始时间和结束时间"); return; }
+  if (from >= to) { toast("开始时间必须早于结束时间"); return; }
+  const sel = $("jstBackfillTargets");
+  const targets = [...(sel?.selectedOptions || [])].map((x) => x.value).filter(Boolean);
+  const range = `${from.replace("T", " ")} ~ ${to.replace("T", " ")}`;
+  const scope = targets.length ? `仅 ${targets.length} 个聚水潭分仓` : "全部已勾选分仓";
+  if (!(await uiConfirm(`${dry ? "只导出试跑" : "补导入"}：${range}，${scope}。\n已导入的单号会自动跳过，不会重复建单。继续？`))) return;
+  return ActionGuard.run(`jstBackfill:${dry ? "dry" : "go"}`, async () => {
+    try {
+      const r = await api("/api/jst-auto/run", "POST", {
+        start: from.replace("T", " "),
+        end: to.replace("T", " "),
+        targets: targets.length ? targets : null,
+        do_import: !dry,
+      });
+      toast(r.message || "已加入同步队列");
+      if (window.TaskQueue) TaskQueue.poll(true);
+      renderJstStatus({ running: true, warehouse: r.warehouse, step: r.queued ? `排队第 ${r.queue_position} 位` : "已启动",
+        trigger: dry ? "补导试跑" : "补导入", started_at: new Date().toLocaleString() }, {});
+      startJstPoll();
+    } catch (e) { toast("启动失败：" + e.message); }
+  }, { loadingText: "入队中…" });
+}
+
 function renderJstNextRuns(wh) {
   const jit = Number((wh || {}).jitter_minutes || 0);
   jstSetText("jstNextRuns", (JST_AUTO.next_runs || []).length
@@ -190,6 +243,8 @@ function fillJstAuto(d) {
   if ($("jstNotifyUsers")) $("jstNotifyUsers").value = (g.notify_users || []).join(",");
   JST_PENDING_N = JST_AUTO.pending_count || 0;   // 状态区据此显示「去处理」按钮
   renderJstTargets(wh.targets || []);
+  renderJstBackfillTargets(wh.targets || []);
+  if (!($("jstBackfillFrom")?.value || "")) jstBackfillQuick(1);   // 默认填「昨天 00:00 ~ 今天 00:00」
   jstWindowChanged();
   renderJstNextRuns(wh);
   bindJstWhAutosave();
@@ -240,10 +295,12 @@ async function saveJstAuto(opts) {
       operator: ($("jstOperator")?.value || "").trim(),
     },
   };
-  try {
-    fillJstAuto(await api("/api/jst-auto/settings", "POST", payload));
-    toast(o.clearCookie ? "已清空 Cookie" : "已保存自动出库设置");
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("saveJstAuto", async () => {
+    try {
+      fillJstAuto(await api("/api/jst-auto/settings", "POST", payload));
+      toast(o.clearCookie ? "已清空 Cookie" : "已保存自动出库设置");
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 
 async function checkJstLogin() {
@@ -262,6 +319,7 @@ async function loadJstWarehouseOptions() {
     const cur = [...($("jstTargets")?.selectedOptions || [])].map((x) => ({ co_id: x.value, name: x.dataset.name || x.textContent }));
     (r.warehouses || []).forEach((w) => JST_WH_OPTS.set(String(w.co_id), w.name));
     renderJstTargets(cur);
+    renderJstBackfillTargets(cur);
     jstSetText("jstCheckResult", `✅ 拉到 ${(r.warehouses || []).length} 个聚水潭分仓；勾选后点「保存设置」`);
   } catch (e) { jstSetText("jstCheckResult", "❌ " + e.message); }
 }
@@ -269,12 +327,15 @@ async function loadJstWarehouseOptions() {
 async function runJstAuto(dry) {
   if (dry && !(await uiConfirm("只导出试跑：会真的去聚水潭导出文件，但不会在本分仓建出库单。继续？"))) return;
   if (!dry && !(await uiConfirm("立即执行：按当前设置导出并直接在本分仓建出库单。继续？"))) return;
-  try {
-    const r = await api("/api/jst-auto/run", "POST", { do_import: !dry });
-    toast(r.message || "已开始执行");
-    renderJstStatus({ running: true, warehouse: r.warehouse, step: "已启动", trigger: dry ? "手动试跑" : "手动", started_at: new Date().toLocaleString() }, {});
-    startJstPoll();
-  } catch (e) { toast("启动失败：" + e.message); }
+  return ActionGuard.run(`runJstAuto:${dry ? "dry" : "go"}`, async () => {
+    try {
+      const r = await api("/api/jst-auto/run", "POST", { do_import: !dry });
+      toast(r.message || "已加入同步队列");
+      if (window.TaskQueue) TaskQueue.poll(true);
+      renderJstStatus({ running: true, warehouse: r.warehouse, step: r.queued ? `排队第 ${r.queue_position} 位` : "已启动", trigger: dry ? "手动试跑" : "手动", started_at: new Date().toLocaleString() }, {});
+      startJstPoll();
+    } catch (e) { toast("启动失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 
 async function refreshJstStatus() {
@@ -505,10 +566,12 @@ function bindPopAutosave() {
 }
 
 async function savePopAuto() {
-  try {
-    fillPopAuto(await api("/api/pop-auto/settings", "POST", popWhPayload()));
-    toast("已保存京麦设置");
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("savePopAuto", async () => {
+    try {
+      fillPopAuto(await api("/api/pop-auto/settings", "POST", popWhPayload()));
+      toast("已保存京麦设置");
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 
 async function checkPopSource() {
@@ -547,12 +610,15 @@ async function runPopAuto(dry) {
     end: $("popRunTo")?.value || "",
     dry_run: !!dry,
   };
-  try {
-    const r = await api("/api/pop-auto/run", "POST", body);
-    toast(r.message || "已开始执行");
-    renderPopStatus({ running: true, step: "已启动", trigger: dry ? "试算" : "手动" });
-    startPopPoll();
-  } catch (e) { toast("启动失败：" + e.message); }
+  return ActionGuard.run(`runPopAuto:${dry ? "dry" : "go"}`, async () => {
+    try {
+      const r = await api("/api/pop-auto/run", "POST", body);
+      toast(r.message || "已加入同步队列");
+      if (window.TaskQueue) TaskQueue.poll(true);
+      renderPopStatus({ running: true, step: r.queued ? `排队第 ${r.queue_position} 位` : "已启动", trigger: dry ? "试算" : "手动" });
+      startPopPoll();
+    } catch (e) { toast("启动失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 
 function startPopPoll() {
@@ -692,17 +758,21 @@ async function resolvePopPending(id, i) {
     product_id: Number(s.value || 0),
   })).filter((m) => m.external_code && m.product_id);
   if (!mappings.length) { toast("请先给至少一个 SKU 选择系统商品"); return; }
-  try {
-    const r = await api("/api/pop-auto/pending/resolve", "POST", { mappings, close_id: id || "" });
-    toast("已保存 " + r.saved + " 条关联，下次定时导入会自动补建出库单");
-    refreshPopPending();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run(`resolvePop:${id || i}`, async () => {
+    try {
+      const r = await api("/api/pop-auto/pending/resolve", "POST", { mappings, close_id: id || "" });
+      toast("已保存 " + r.saved + " 条关联，下次定时导入会自动补建出库单");
+      refreshPopPending();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 
 async function closePopPending(id) {
   if (!(await uiConfirm("忽略这条待办？不再提醒（已导入的数据不受影响）"))) return;
-  try { await api("/api/pop-auto/pending/close", "POST", { id, status: "ignored" }); toast("已忽略"); refreshPopPending(); }
-  catch (e) { toast("操作失败：" + e.message); }
+  return ActionGuard.run(`closePop:${id}`, async () => {
+    try { await api("/api/pop-auto/pending/close", "POST", { id, status: "ignored" }); toast("已忽略"); refreshPopPending(); }
+    catch (e) { toast("操作失败：" + e.message); }
+  });
 }
 
 /* =============== 待办处理（挂在「设置 → 自动出库设置」页里，不单开侧边栏） ===============
@@ -875,48 +945,47 @@ async function evaResolve(tid) {
     payload.cookie = ($("evaCookie-" + tid)?.value || "").trim();
     if (!payload.verify_code && !payload.cookie) { toast("请填验证码，或粘贴浏览器 Cookie"); return; }
   }
-  try {
-    const r = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/resolve`, "POST", payload);
-    toast(r.message || "已提交，正在重跑");
-    startJstPoll();
-    setTimeout(() => { renderJstPending(); checkJstPending(false); }, 2500);
-  } catch (e) { toast("提交失败：" + e.message); }
+  return ActionGuard.run(`evaResolve:${tid}`, async () => {
+    try {
+      const r = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/resolve`, "POST", payload);
+      toast(r.message || "已加入队列，正在重跑", 4200);
+      if (window.TaskQueue) TaskQueue.poll(true);
+      startJstPoll();
+      setTimeout(() => { renderJstPending(); checkJstPending(false); }, 1200);
+    } catch (e) { toast("提交失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 
-/* 重新完全匹配：商品资料维护好后一键按「100% 同名」自动关联并重新出库（不做相似度猜测）
- * 后端只认名称/编码完全一致（忽略空格与大小写），命中的自动关联并立即重新导入，
- * 其余仍留在待办里等人工选择；对已经在待办里的老任务同样有效（按名字匹配，不依赖任务创建时间）。 */
+/* 重新完全匹配：商品资料维护好后一键按「100% 同名」自动关联并加入队列重新出库（不做相似度猜测） */
 async function evaRematch(tid) {
   if (!(await uiConfirm("按「名称 / 编码 100% 完全相同」重新匹配这条待办？\n\n"
     + "· 只自动关联与系统商品完全同名的项（忽略空格/大小写）\n"
     + "· 不做任何相似度猜测，避免像「新鲜百合 50%」那种误配\n"
-    + "· 命中的立即自动重新导入出库，其余仍留在待办里人工选择"))) return;
-  try {
-    const r = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/rematch`, "POST", { dry_run: false });
-    const ms = (r.matched || []).map((x) => `· ${x.external_code} → ${x.product_name}`).join("\n");
-    const ls = (r.left || []).map((x) => `· ${x.external_code}`).join("\n");
-    toast(r.message || "已提交");
-    if (ms) {
-      alert(`100% 同名自动关联 ${r.matched.length} 种：\n${ms}`
-        + (ls ? `\n\n仍未匹配（请手工选择）：\n${ls}` : "")
-        + (r.started ? "\n\n已开始重新导入出库，可点「刷新」看进度。" : ""));
-    }
-    if (r.started) {
-      startJstPoll();
-      setTimeout(() => { renderJstPending(); checkJstPending(false); }, 2500);
-    } else {
-      renderJstPending(); checkJstPending(false);
-    }
-  } catch (e) { toast("重新匹配失败：" + e.message); }
+    + "· 命中的立即加入同步队列依次重新出库，可连续点击处理下一条待办"))) return;
+  return ActionGuard.run(`evaRematch:${tid}`, async () => {
+    try {
+      const r = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/rematch`, "POST", { dry_run: false });
+      toast(r.message || "已加入同步队列", 4800);
+      if (window.TaskQueue) TaskQueue.poll(true);
+      if (r.started) {
+        startJstPoll();
+        setTimeout(() => { renderJstPending(); checkJstPending(false); }, 1200);
+      } else {
+        renderJstPending(); checkJstPending(false);
+      }
+    } catch (e) { toast("重新匹配失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 
 async function evaDismiss(tid) {
   if (!(await uiConfirm("忽略这条待办？不再提醒（已导入的数据不受影响）"))) return;
-  try {
-    await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/dismiss`, "POST");
-    toast("已忽略");
-    renderJstPending(); checkJstPending(false);
-  } catch (e) { toast("操作失败：" + e.message); }
+  return ActionGuard.run(`evaDismiss:${tid}`, async () => {
+    try {
+      await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/dismiss`, "POST");
+      toast("已忽略");
+      renderJstPending(); checkJstPending(false);
+    } catch (e) { toast("操作失败：" + e.message); }
+  });
 }
 
 /* =============== 推其他仓出库 ===============
@@ -963,64 +1032,58 @@ async function evaPushOtherRun(tid, dryRun) {
   const target = sel ? sel.value : "";
   if (!target) { toast("请选择要推送到的分仓"); return; }
   const out = $("pushWhOut");
-  const maps = evaPushCollectMaps();   // 试算时选的「目标仓关联」一起提交（也用于重算后回填）
+  const maps = evaPushCollectMaps();
   const btns = [$("pushWhTrial"), $("pushWhGo")].filter(Boolean);
-  btns.forEach((b) => { b.disabled = true; });
-  if (out) out.innerHTML = `<div class="muted">${dryRun ? "正在试算" : "正在预检"}…（单多时可能要几十秒，别关窗口）</div>`;
-  try {
-    // 推送前先预检：①目标仓缺关联就先让用户补选（不建单）；②本仓已建过的单要二次确认，避免两仓重复计成本/收入
-    if (!dryRun) {
-      const pre = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
-        { target_key: target, dry_run: true, mappings: maps });
-      if ((pre.unmapped || []).length) {
-        if (out) {
-          out.innerHTML = evaPushResultHtml(pre) + evaPushMapHtml(pre);
-          evaPushApplyMaps(maps);
-          try { bindSearchable(out); } catch (e) {}
-        }
-        toast(`目标仓还缺 ${pre.unmapped.length} 种商品关联：先在下面选好对应商品，再点「确认推送」`);
-        return;
-      }
-      if ((pre.already_in_source || []).length) {
-        const codes = (pre.already_in_source || []).slice(0, 8).join("、");
-        const ok = window.confirm(
-          `注意：这 ${pre.already_in_source.length} 张单在本仓已经建过（当时只结算了已关联的商品）：\n${codes}\n\n`
-          + `推到目标仓会把整张单（含本仓已结算的行）再记一次成本和收入。\n`
-          + `正确做法：先在本仓补关联把整单补齐，或先删掉本仓那张单再推。\n\n确定仍要推送吗？`);
-        if (!ok) {
-          if (out) out.innerHTML = evaPushResultHtml(pre) + `<div class="alert err">已取消推送（本仓已建过这些单，推送会重复计成本）</div>`;
+  return ActionGuard.run(`evaPush:${tid}:${dryRun ? "dry" : "go"}`, async () => {
+    btns.forEach((b) => { b.disabled = true; });
+    if (out) out.innerHTML = `<div class="muted">${dryRun ? "正在试算" : "正在预检并加入队列"}…</div>`;
+    try {
+      if (!dryRun) {
+        const pre = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
+          { target_key: target, dry_run: true, mappings: maps });
+        if ((pre.unmapped || []).length) {
+          if (out) {
+            out.innerHTML = evaPushResultHtml(pre) + evaPushMapHtml(pre);
+            evaPushApplyMaps(maps);
+            try { bindSearchable(out); } catch (e) {}
+          }
+          toast(`目标仓还缺 ${pre.unmapped.length} 种商品关联：先在下面选好对应商品，再点「确认推送」`);
           return;
         }
-      }
-    }
-    const r = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
-      { target_key: target, dry_run: !!dryRun, mappings: maps });
-    if (out) {
-      out.innerHTML = evaPushResultHtml(r) + (dryRun ? evaPushMapHtml(r) : "");
-      if (dryRun) evaPushApplyMaps(maps);            // 重新试算后把刚才选好的关联填回去
-      try { bindSearchable(out); } catch (e) {}   // 补关联的下拉框也要能用搜索
-    }
-    // 推送后仍有单没建成：自动试算一次，把「补选关联」的选择框直接给出来（不用自己去点试算）
-    if (!dryRun && (r.unmapped || []).length) {
-      if (out) out.innerHTML = evaPushResultHtml(r) + `<div class="muted" style="margin-top:8px;">还有 ${r.unmapped.length} 种商品在目标仓没有关联，相关单没建成（待办已保留）。正在准备补选选项…</div>`;
-      try {
-        const r2 = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
-          { target_key: target, dry_run: true, mappings: maps });
-        if (out) {
-          out.innerHTML = evaPushResultHtml(r) + evaPushMapHtml(r2);
-          evaPushApplyMaps(maps);
-          try { bindSearchable(out); } catch (e) {}
+        if ((pre.already_in_source || []).length) {
+          const codes = (pre.already_in_source || []).slice(0, 8).join("、");
+          const ok = window.confirm(
+            `注意：这 ${pre.already_in_source.length} 张单在本仓已经建过（当时只结算了已关联的商品）：\n${codes}\n\n`
+            + `推到目标仓会把整张单（含本仓已结算的行）再记一次成本和收入。\n`
+            + `正确做法：先在本仓补关联把整单补齐，或先删掉本仓那张单再推。\n\n确定仍要推送吗？`);
+          if (!ok) {
+            if (out) out.innerHTML = evaPushResultHtml(pre) + `<div class="alert err">已取消推送（本仓已建过这些单，推送会重复计成本）</div>`;
+            return;
+          }
         }
-      } catch (e) { /* 自动试算失败不影响推送结果，用户可手动点「试算」 */ }
+        const r = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
+          { target_key: target, dry_run: false, mappings: maps });
+        closeModal();
+        toast(r.message || "已加入同步队列推送出库，可先关闭窗口", 4200);
+        if (window.TaskQueue) TaskQueue.poll(true);
+        startJstPoll();
+        return;
+      }
+      const r = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
+        { target_key: target, dry_run: true, mappings: maps });
+      if (out) {
+        out.innerHTML = evaPushResultHtml(r) + evaPushMapHtml(r);
+        evaPushApplyMaps(maps);
+        try { bindSearchable(out); } catch (e) {}
+      }
+      toast(r.message || "试算完成");
+    } catch (e) {
+      if (out) out.innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
+      toast((dryRun ? "试算失败：" : "推送失败：") + e.message);
+    } finally {
+      btns.forEach((b) => { b.disabled = false; });
     }
-    toast(r.message || "已处理");
-    // 推送后待办可能被保留（部分单没建成），刷新一下让状态同步
-    if (!dryRun) setTimeout(() => { renderJstPending(); checkJstPending(false); }, 800);
-  } catch (e) {
-    if (out) out.innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
-  } finally {
-    btns.forEach((b) => { b.disabled = false; });
-  }
+  }, { btn: dryRun ? $("pushWhTrial") : $("pushWhGo"), loadingText: dryRun ? "试算中…" : "入队中…" });
 }
 
 /* 目标仓还缺关联的商品：在弹窗里直接选对应商品（保存到目标仓的聚水潭关联，之后自动带上） */
@@ -1233,6 +1296,7 @@ function renderMvTable(res) {
     cost: '<span class="badge adjust">均价重估</span>',
     avg: '<span class="badge adjust">均价重估</span>',
     ucost: '<span class="badge adjust">成本单价</span>',
+    cost_set: '<span class="badge adjust">管理账调价</span>',
   };
 
   // 顶部紧凑汇总条
@@ -1398,6 +1462,7 @@ function renderMvPager(res) {
   p.innerHTML =
     `<span class="muted">第 ${fmtNum(total ? off + 1 : 0)}–${fmtNum(Math.min(off + size, total))} 条，`
     + `共 <b>${fmtNum(total)}</b> 条${res && res.merged ? "（出库已合并）" : ""}`
+    + (res && res.date_from ? ` · 实际范围 ${res.date_from} ~ ${res.date_to}` : "")
     + ` · 表格为完整流水，图表只统计真实库存进出</span>`
     + `<span class="pager-nav">`
     + nav("‹ 上一页", cur - 2, cur <= 1)
@@ -1870,6 +1935,8 @@ function startMaintenanceWatch() {
   checkJstPending(); // 自动出库待办（商品资料待补全 / 需要验证码）：有就弹窗提醒
   refreshPopPending(); // 京东 POP 待办数 → 侧边栏角标
   if (typeof refreshWxTodos === "function") refreshWxTodos(); // 微信群入库待办数 → 侧边栏角标
+  if (typeof refreshSysTodos === "function") refreshSysTodos(); // 系统与财务待办数 → 侧边栏角标
+  if (window.TaskQueue) TaskQueue.init(); // 双通道后台任务队列中心初始化
 })();
 
 /* =============== 批量导入 =============== */
@@ -1881,28 +1948,30 @@ async function doImport(kind) {
   const resMap = { products: "impProdResult", inbounds: "impInResult", outbounds: "impOutResult" };
   const file = $(idMap[kind]).files[0];
   if (!file) { toast("请先选择 Excel 文件"); return; }
-  const box = $(resMap[kind]);
-  box.innerHTML = `<div class="alert ok">⏳ 正在导入，请稍候…</div>`;
-  try {
-    const r = await apiUpload(`/api/import/${kind}`, file);
-    let html = `<div class="alert ok">✓ 导入完成：成功 <b>${r.created}</b> 条` +
-      (r.skipped ? `，跳过已存在 <b>${r.skipped}</b> 条` : "") +
-      (r.failed_count ? `，失败 <b>${r.failed_count}</b> 条` : "") + `</div>`;
-    if (r.failed && r.failed.length) {
-      html += `<table class="subtable" style="width:100%;"><tr><th style="width:80px;">行/单号</th><th>原因</th></tr>` +
-        r.failed.map((f) => `<tr><td>${esc(f.row)}</td><td class="muted">${esc(f.reason)}</td></tr>`).join("") + `</table>`;
+  return ActionGuard.run(`doImport:${kind}`, async () => {
+    const box = $(resMap[kind]);
+    box.innerHTML = `<div class="alert ok">⏳ 正在导入，请稍候…</div>`;
+    try {
+      const r = await apiUpload(`/api/import/${kind}`, file);
+      let html = `<div class="alert ok">✓ 导入完成：成功 <b>${r.created}</b> 条` +
+        (r.skipped ? `，跳过已存在 <b>${r.skipped}</b> 条` : "") +
+        (r.failed_count ? `，失败 <b>${r.failed_count}</b> 条` : "") + `</div>`;
+      if (r.failed && r.failed.length) {
+        html += `<table class="subtable" style="width:100%;"><tr><th style="width:80px;">行/单号</th><th>原因</th></tr>` +
+          r.failed.map((f) => `<tr><td>${esc(f.row)}</td><td class="muted">${esc(f.reason)}</td></tr>`).join("") + `</table>`;
+      }
+      if (r.warnings && r.warnings.length) {
+        html += `<div class="alert warn">⚠ ${r.warnings.map(esc).join("；")}</div>`;
+      }
+      box.innerHTML = html;
+      toast("导入完成");
+      PRODUCTS = await api("/api/products");
+      if (kind === "products") renderProducts();
+      else loadStock();
+    } catch (e) {
+      box.innerHTML = `<div class="alert err">导入失败：${esc(e.message)}</div>`;
     }
-    if (r.warnings && r.warnings.length) {
-      html += `<div class="alert warn">⚠ ${r.warnings.map(esc).join("；")}</div>`;
-    }
-    box.innerHTML = html;
-    toast("导入完成");
-    PRODUCTS = await api("/api/products");
-    if (kind === "products") renderProducts();
-    else loadStock();
-  } catch (e) {
-    box.innerHTML = `<div class="alert err">导入失败：${esc(e.message)}</div>`;
-  }
+  });
 }
 
 /* =============== 批量导入弹窗（入库/出库/聚水潭） =============== */
@@ -2284,30 +2353,29 @@ async function submitManualBrush() {
     outbound_id: Number(ck.dataset.id),
   }));
 
-  const btn = $("mbConfirmBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
-  try {
-    const r = await api("/api/brush-out/manual/confirm", "POST", {
-      product_id: pid,
-      date,
-      order_count: orders,
-      qty_per_order: qtyPer,
-      unit_price: price,
-      unit_brush_cost: cost,
-      per_order_express_fee: expFee,
-      warehouse_party: wh,
-      revert_targets: revertTargets,
-      remark,
-    });
-    closeModal();
-    toast(`刷单出库成功：建单 ${r.created} 单${r.revert_note ? `，${r.revert_note}` : ""}，净利 ${fmtMoney(r.net_profit)}`);
-    if (typeof loadOutbounds === "function") loadOutbounds();
-  } catch (e) {
-    if ($("mbSubmitMsg")) $("mbSubmitMsg").innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
-    toast("刷单出库失败：" + e.message);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "确认刷单出库"; }
-  }
+  return ActionGuard.run("submitManualBrush", async () => {
+    try {
+      const body = {
+        product_id: pid, date, order_count: orders, qty_per_order: qtyPer,
+        unit_price: price, unit_brush_cost: cost, per_order_express_fee: expFee,
+        warehouse_party: wh, revert_targets: revertTargets, remark,
+      };
+      const r = await TaskQueue.enqueueApiCall({
+        title: `手动刷单出库（${orders} 单）`,
+        summary: `日期 ${date}`,
+        method: "POST",
+        path: "/api/brush-out/manual/confirm",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey("manual_brush", body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      closeModal();
+      toast(r.message || "已加入队列处理刷单出库，可先关闭窗口", 3800);
+    } catch (e) {
+      if ($("mbSubmitMsg")) $("mbSubmitMsg").innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
+      toast("刷单出库失败：" + e.message);
+    }
+  }, { btn: $("mbConfirmBtn"), loadingText: "入队中…" });
 }
 /* 从「导入与关联」页带文件打开批量弹窗 */
 function batchFromImport(kind) {
@@ -2875,29 +2943,29 @@ async function aiApplyPlan(kind) {
   if (!codes.length) { toast("没有可关联的商品名"); return; }
   const box = $("bmAiBox");
   const btn = document.querySelector("#bmAiBox .btn.green");
-  if (btn) { btn.disabled = true; btn.textContent = "⏳ 正在新增…"; }
-  try {
-    const edits = collectAiPlanEdits();   // 用户可能改过目标大类 / 倍数，以页面上的为准
-    const plan = window.__AI_PLAN__
-      ? { ...window.__AI_PLAN__, mappings: edits || window.__AI_PLAN__.mappings, edited: !!edits }
-      : null;
-    const r = await api("/api/mappings/ai-suggest", "POST", {
-      source: "jushuitan", codes, apply: true, plan,
-    });
-    const add = (r.created_products || []).map((p) => p.name).join("、");
-    const addOrder = (r.created_orders || []).map((p) => p.name).join("、");
-    toast(r.message || "AI 关联完成");
-    if (box) box.innerHTML = `<div class="alert ok">✅ ${esc(r.message)}` +
-      `${add ? `<div class="muted" style="font-size:12px;margin-top:4px;">新增大类：${esc(add)}</div>` : ""}` +
-      `${addOrder ? `<div class="muted" style="font-size:12px;">新建订单小类：${esc(addOrder)}</div>` : ""}</div>`;
-    window.__AI_PLAN__ = null;
-    __AI_AUTO_SIG__ = ""; // 允许重新解析后按新的未关联集合再自动试算
-    setTimeout(() => { if (window.__BM_FILE__) runBatchModal(kind); }, 400);
-  } catch (e) {
-    toast("AI 关联失败：" + e.message);
-    if (btn) { btn.disabled = false; btn.textContent = "✓ 确认新增并重新解析"; }
-    if (box) box.innerHTML = `<div class="alert err">AI 关联失败：${esc(e.message)}</div>`;
-  }
+  return ActionGuard.run(`aiApplyPlan:${kind}`, async () => {
+    try {
+      const edits = collectAiPlanEdits();
+      const plan = window.__AI_PLAN__
+        ? { ...window.__AI_PLAN__, mappings: edits || window.__AI_PLAN__.mappings, edited: !!edits }
+        : null;
+      const r = await api("/api/mappings/ai-suggest", "POST", {
+        source: "jushuitan", codes, apply: true, plan,
+      });
+      const add = (r.created_products || []).map((p) => p.name).join("、");
+      const addOrder = (r.created_orders || []).map((p) => p.name).join("、");
+      toast(r.message || "AI 关联完成");
+      if (box) box.innerHTML = `<div class="alert ok">✅ ${esc(r.message)}` +
+        `${add ? `<div class="muted" style="font-size:12px;margin-top:4px;">新增大类：${esc(add)}</div>` : ""}` +
+        `${addOrder ? `<div class="muted" style="font-size:12px;">新建订单小类：${esc(addOrder)}</div>` : ""}</div>`;
+      window.__AI_PLAN__ = null;
+      __AI_AUTO_SIG__ = "";
+      setTimeout(() => { if (window.__BM_FILE__) runBatchModal(kind); }, 400);
+    } catch (e) {
+      toast("AI 关联失败：" + e.message);
+      if (box) box.innerHTML = `<div class="alert err">AI 关联失败：${esc(e.message)}</div>`;
+    }
+  }, { btn, loadingText: "⏳ 正在新增…" });
 }
 function draftLineCalc(inp) {
   const tr = inp.closest("tr");
@@ -2975,43 +3043,34 @@ async function confirmAggregate(kind) {
   submitDraftOrders(kind, orders);
 }
 async function submitDraftOrders(kind, orders) {
-  // 提交中等待提示：替换确认区为运行提示，防止用户反复点击
-  window.__CONFIRMING__ = true;
-  $("modalBox").innerHTML = `<h3>${BATCH_MODAL[kind].title} <button class="close" onclick="closeModal()">✕</button></h3>
-    <div class="alert ok" style="text-align:center;">
-      <div style="font-size:16px;font-weight:bold;margin-bottom:6px;">⏳ 正在提交出库，操作运行中…</div>
-      <div class="muted" style="font-size:13px;">共 ${orders.length} 单，一般数秒内完成；请勿关闭窗口或重复点击。完成后将自动展示结果。</div>
-    </div>`;
-  try {
-    const payload = { orders };
-    // 聚水潭（古法/手动导入）：带上来源文件名，后端会往「自动出库设置 → 执行记录」记一条
-    // 「古法导入」记录（见 imports._log_manual_jst_import）
-    if (isJstLike(kind)) payload.source = (window.__BM_FILE__ && window.__BM_FILE__.name) || "";
-    const r = await api(BATCH_MODAL[kind].confirm, "POST", payload);
-    let html = `<div class="alert ok">✓ 已创建 <b>${r.created}</b> 个出库单`;
-    if (r.failed_count) html += `，失败 <b>${r.failed_count}</b>`;
-    html += `</div>`;
-    // 刷单出库：推错仓的原单已回冲（删单回滚库存，盘点记录留明细）
-    if (r.revert_note) html += `<div class="alert ok">↩ ${esc(r.revert_note)}：原出库单已删除、库存与成本已回滚，「库存 → 盘点记录」里已留回冲明细。</div>`;
-    // 跨仓：商品在本仓停用/没建档而建到别的仓的，单独说明（利润也记在那个仓）
-    const otherWh = (r.by_warehouse || []).filter((w) => !w.current && w.created);
-    if (otherWh.length) html += `<div class="alert ok">📦 其中 ${otherWh.map((w) => `「${esc(w.wh_name)}」${w.created} 单`).join("、")} 已建到对应分仓（收入与利润记在那个仓）。</div>`;
-    if (r.warnings && r.warnings.length) html += `<div class="alert warn">⚠ ${r.warnings.map(esc).join("；")}</div>`;
-    if (r.failed && r.failed.length) html += `<div class="alert err">失败：${r.failed.map((f) => esc(f.reason)).join("；")}</div>`;
-    $("modalBox").innerHTML = `<h3>${BATCH_MODAL[kind].title} <button class="close" onclick="closeModal()">✕</button></h3>${html}
-      <div class="modal-foot"><button class="btn" onclick="closeModal()">完成</button></div>`;
-    // 把出库记录列表日期切到这批单据的日期范围，确保刚导入的单据可见
-    const dates = orders.map((o) => o.date).filter(Boolean);
-    if (dates.length) {
-      const ds = [...dates].sort();
-      $("outDateFrom").value = ds[0];
-      $("outDateTo").value = ds[ds.length - 1];
-    }
-    loadOutbounds(); loadStock();
-    if (r.revert_note) loadAdjustments();   // 刷单出库回冲后，盘点记录里刚写入的回冲明细马上可见
-    renderJstPending();   // 导入完立刻刷新「待办处理」（有新商品没关联 / 要验证码时马上就能看到）
-  } catch (e) { toast("确认出库失败：" + e.message); }
-  finally { window.__CONFIRMING__ = false; }
+  return ActionGuard.run(`submitDraft:${kind}`, async () => {
+    try {
+      const payload = { orders };
+      if (isJstLike(kind)) payload.source = (window.__BM_FILE__ && window.__BM_FILE__.name) || "";
+      const r = await TaskQueue.enqueueApiCall({
+        title: `${BATCH_MODAL[kind].title}（${orders.length} 单）`,
+        summary: payload.source || `批量出库确认`,
+        method: "POST",
+        path: BATCH_MODAL[kind].confirm,
+        body: payload,
+        dedupe_key: TaskQueue.contentDedupeKey(`draft_out:${kind}`, payload),
+        allow_recent_done_dedupe_sec: 5,
+        onDone: (t) => {
+          const res = t.result || {};
+          const dates = orders.map((o) => o.date).filter(Boolean);
+          if (dates.length) {
+            const ds = [...dates].sort();
+            if ($("outDateFrom")) $("outDateFrom").value = ds[0];
+            if ($("outDateTo")) $("outDateTo").value = ds[ds.length - 1];
+          }
+          if (res.revert_note && typeof loadAdjustments === "function") loadAdjustments();
+          renderJstPending();
+        },
+      });
+      closeModal();
+      toast(r.message || `已将 ${orders.length} 单加入出库队列，可先关闭窗口`, 4200);
+    } catch (e) { toast("确认出库失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 
 /* ---------- 批量入库预览/确认 ---------- */
@@ -3074,22 +3133,29 @@ async function confirmInbound(kind) {
   if (!items.length) { toast("没有可入库的数据"); return; }
   const priceWarn = inboundPriceWarnings(items);
   if (priceWarn.length && !(await uiConfirm(priceConfirmText(priceWarn, `共 ${items.length} 行批量入库`)))) return;
-  try {
-    const r = await api(BATCH_MODAL[kind].confirm, "POST", { items });
-    let html = `<div class="alert ok">✓ 已入库 <b>${r.created}</b> 条`;
-    if (r.failed_count) html += `，失败 <b>${r.failed_count}</b>`;
-    html += `</div>`;
-    if (r.failed && r.failed.length) html += `<div class="alert err">失败：${r.failed.map((f) => esc(f.reason)).join("；")}</div>`;
-    $("modalBox").innerHTML = `<h3>${BATCH_MODAL[kind].title} <button class="close" onclick="closeModal()">✕</button></h3>${html}
-      <div class="modal-foot"><button class="btn" onclick="closeModal()">完成</button></div>`;
-    const dates = items.map((it) => it.date).filter(Boolean);
-    if (dates.length) {
-      const ds = [...dates].sort();
-      $("inDateFrom").value = ds[0];
-      $("inDateTo").value = ds[ds.length - 1];
-    }
-    loadInbounds(); loadStock();
-  } catch (e) { toast("确认入库失败：" + e.message); }
+  return ActionGuard.run(`confirmInbound:${kind}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `${BATCH_MODAL[kind].title}（${items.length} 行）`,
+        summary: `批量入库确认`,
+        method: "POST",
+        path: BATCH_MODAL[kind].confirm,
+        body: { items },
+        dedupe_key: TaskQueue.contentDedupeKey(`batch_in:${kind}`, items),
+        allow_recent_done_dedupe_sec: 5,
+        onDone: () => {
+          const dates = items.map((it) => it.date).filter(Boolean);
+          if (dates.length) {
+            const ds = [...dates].sort();
+            if ($("inDateFrom")) $("inDateFrom").value = ds[0];
+            if ($("inDateTo")) $("inDateTo").value = ds[ds.length - 1];
+          }
+        },
+      });
+      closeModal();
+      toast(r.message || "已加入批量入库队列，可先关闭窗口", 3800);
+    } catch (e) { toast("确认入库失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 
 /* =============== 聚水潭编码关联 =============== */
@@ -3183,22 +3249,26 @@ async function mappingSave() {
   const pv = $("mpEditProduct").value;
   const product_id = pv ? +pv : null;
   if (!external_code) { toast("请填写聚水潭商品名"); return; }
-  try {
-    await api("/api/mappings", "POST", { source: "jushuitan", external_code, product_id });
-    toast("已保存"); closeModal();
-    MAPPINGS = await api("/api/mappings");
-    renderMappings();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("mappingSave", async () => {
+    try {
+      await api("/api/mappings", "POST", { source: "jushuitan", external_code, product_id });
+      toast("已保存"); closeModal();
+      MAPPINGS = await api("/api/mappings");
+      renderMappings();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 async function mappingDelete(id) {
   const m = (MAPPINGS?.items || []).find((x) => x.id === id);
   if (!(await uiConfirm(`确认删除关联「${m ? m.external_code : id}」？`))) return;
-  try {
-    await api("/api/mappings/" + id, "DELETE");
-    toast("已删除");
-    MAPPINGS = await api("/api/mappings");
-    renderMappings();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`mappingDel:${id}`, async () => {
+    try {
+      await api("/api/mappings/" + id, "DELETE");
+      toast("已删除");
+      MAPPINGS = await api("/api/mappings");
+      renderMappings();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 async function parseJushuitan() {
   const file = $("mpFile").files[0];
@@ -3223,16 +3293,20 @@ async function parseJushuitan() {
   } catch (e) { $("mpParseInfo").innerHTML = `<div class="alert err">解析失败：${esc(e.message)}</div>`; }
 }
 async function autoMapping() {
-  try {
-    const r = await api("/api/mappings/auto", "POST");
-    toast(`自动匹配 ${r.matched}/${r.total} 条`);
-    loadMappingPage();
-  } catch (e) { toast("匹配失败：" + e.message); }
+  return ActionGuard.run("autoMapping", async () => {
+    try {
+      const r = await api("/api/mappings/auto", "POST");
+      toast(`自动匹配 ${r.matched}/${r.total} 条`);
+      loadMappingPage();
+    } catch (e) { toast("匹配失败：" + e.message); }
+  });
 }
 async function clearMapping() {
   if (!(await uiConfirm("确认清空全部编码关联？"))) return;
-  try { await api("/api/mappings", "DELETE"); toast("已清空"); loadMappingPage(); }
-  catch (e) { toast("清空失败：" + e.message); }
+  return ActionGuard.run("clearMapping", async () => {
+    try { await api("/api/mappings", "DELETE"); toast("已清空"); loadMappingPage(); }
+    catch (e) { toast("清空失败：" + e.message); }
+  });
 }
 async function importJushuitan() {
   const file = $("mpImportFile").files[0];
@@ -3400,36 +3474,25 @@ async function loadAdProfit(refresh) {
 
 /* ---------------- 缺失花费自动补抓（调用 jdfenxi 抓取接口） ---------------- */
 async function adpBackfill() {
-  if (ADP_BF_TIMER) return;
   const from = $("adpDateFrom").value, to = $("adpDateTo").value;
   const btn = $("adpBackfillBtn"), hint = $("adpBfHint");
-  if (btn) btn.disabled = true;
-  if (hint) hint.textContent = "正在检查缺失区间…";
-  let d;
-  try {
-    d = await api(`/api/adprofit/backfill?date_from=${from}&date_to=${to}`, "POST");
-  } catch (e) {
-    if (btn) btn.disabled = false;
-    if (hint) hint.textContent = "";
-    toast("补抓启动失败：" + e.message);
-    return;
-  }
-  if (!d.ok) {
-    if (btn) btn.disabled = false;
-    if (hint) hint.textContent = "";
-    toast(d.error || "补抓启动失败");
-    return;
-  }
-  if (!d.count) {
-    if (btn) btn.disabled = false;
-    if (hint) hint.textContent = d.message || "所选区间没有缺失的花费缓存";
-    toast(d.message || "所选区间没有缺失的花费缓存");
-    return;
-  }
-  if (hint) hint.textContent = `已启动 ${d.count} 个补抓任务…`;
-  toast(`开始补抓 ${d.count} 个缺失区间（jdfenxi 会打开浏览器抓取，可能要几分钟）`);
-  ADP_BF_TIMER = setInterval(adpBackfillPoll, 3000);
-  adpBackfillPoll();
+  return ActionGuard.run("adpBackfill", async () => {
+    if (hint) hint.textContent = "正在加入补抓队列…";
+    try {
+      const d = await api(`/api/adprofit/backfill?date_from=${from}&date_to=${to}&async_queue=1`, "POST");
+      if (!d.ok) {
+        if (hint) hint.textContent = "";
+        toast(d.error || "补抓启动失败");
+        return;
+      }
+      if (hint) hint.textContent = d.message || "已加入同步队列";
+      toast(d.message || "已加入同步队列开始补抓", 4200);
+      if (window.TaskQueue) TaskQueue.poll(true);
+    } catch (e) {
+      if (hint) hint.textContent = "";
+      toast("补抓启动失败：" + e.message);
+    }
+  }, { btn, loadingText: "入队中…" });
 }
 
 async function adpBackfillPoll() {
@@ -3698,7 +3761,7 @@ function renderAdProfit(d) {
   renderAdpDealTable();
 }
 
-/* 入仓台账（备货结算）单独一张表：财务口径里含它，但成交口径不含它 */
+/* 入仓送货台账（备货结算）单独一张表：财务口径（入仓送货口径）含它，但成交口径（入仓销售口径 / 京东实际成交）不含它 */
 function renderAdpWhIn() {
   const t = $("adpWhInTable");
   if (!t) return;
@@ -3719,7 +3782,7 @@ function renderAdpWhIn() {
   t.innerHTML = `<thead><tr>
       <th>入仓品</th><th class="num">数量</th><th class="num">入仓收入</th>
       <th class="num">入仓成本</th><th class="num">入仓毛利</th>
-    </tr></thead><tbody>${body || `<tr><td colspan="5" class="empty">所选区间没有入仓台账</td></tr>`}</tbody>
+    </tr></thead><tbody>${body || `<tr><td colspan="5" class="empty">所选区间没有入仓送货记录</td></tr>`}</tbody>
     <tfoot><tr>
       <td><strong>合计</strong> <span class="muted">共 ${Number(wi.count) || 0} 单</span></td>
       <td class="num mono"><strong>${fmtNum(wi.qty)}</strong></td>
@@ -3763,18 +3826,18 @@ function renderAdpDealTable() {
 
   t.innerHTML = `<thead><tr><th>项目</th><th class="num">金额</th><th>说明</th></tr></thead><tbody>` +
     section("一、利润表（成交口径）") +
-    line("销售收入", rev, "ERP 出库销售 + 入仓品京东实际成交") +
+    line("销售收入", rev, "ERP 出库销售 + 入仓品京东实际成交（入仓销售口径）") +
     line("结转成本", -cogs, "商品成本 + 打包/快递 + 刷单结算") +
     line("毛利（广告前）", gross, "销售收入 − 结转成本") +
     line("广告费合计", -ads, "CPS + 京准通（与财务口径同一份缓存）") +
     `<tr><td><strong>广告后毛利</strong></td><td class="num mono"><strong>${fmtMoney(after)}</strong></td><td class="muted">毛利 − 广告费</td></tr>` +
     section("二、与财务口径对账（差额来源）") +
-    line("财务口径毛利（广告前）", fGross, "含入仓台账备货结算") +
-    line("减：入仓台账毛利", -whGross, "备货入仓/结算，不在成交口径") +
-    line("加：入仓品京东成交毛利", dealWhGross, "入仓品实际卖出部分（jdfenxi 月度利润）") +
+    line("财务口径毛利（广告前）", fGross, "含入仓送货台账（入仓送货口径 / 备货结算）") +
+    line("减：入仓送货台账毛利", -whGross, "入仓送货口径（备货台账），不在成交口径（入仓销售口径）") +
+    line("加：入仓品京东成交毛利", dealWhGross, "入仓销售口径（京东实际成交部分，jdfenxi 月度利润）") +
     `<tr><td><strong>成交口径毛利（广告前）</strong></td><td class="num mono"><strong>${fmtMoney(gross)}</strong></td><td class="muted">与第一节一致（0.01 尾差为逐行四舍五入）</td></tr>` +
     line("广告费差异", ads - (Number(fp.ads_total) || 0), "两边读同一份花费缓存，应为 0") +
-    line("广告后毛利差额（财务 − 成交）", fAfter - after, "= 入仓台账毛利 − 入仓品成交毛利") +
+    line("广告后毛利差额（财务 − 成交）", fAfter - after, "= 入仓送货台账毛利 − 入仓品京东成交毛利") +
     line("财务口径净利润（广告后）另扣期间费用", expense, "净利润 = 毛利 − 期间费用；成交口径只到毛利") +
     `</tbody>`;
 }

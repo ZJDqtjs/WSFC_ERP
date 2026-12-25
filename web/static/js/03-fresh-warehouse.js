@@ -1,56 +1,555 @@
-/* =============== 鲜货现采 =============== */
-let FRESH_PLAN = null;  // 今日订单需求演算结果（不落库，仅采购参考）
+/* =============== 鲜货现采（对齐最新需求统计 + 采货表导入 + 自动昨日盘点 + 排除白名单） =============== */
+let FRESH_PLAN = null;      // 兼容旧字段
+let FRESH_DEMAND = null;    // 当前订货单数据：{date_str, stocktake_date, order_items, spec_detail, void_rows, ...}
+let FRESH_VIEW = "stock";   // order / spec / void / stock
+let FRESH_STOCK_ITEMS = [];
+let FRESH_PREVIEW_DATA = null;
+let FRESH_DRAFT_TIMER = null;
+
+function freshExcelRoundup(x) {
+  if (!Number.isFinite(x) || Math.abs(x) < 1e-9) return 0;
+  return x > 0 ? Math.ceil(x - 1e-9) : -Math.ceil(-x - 1e-9);
+}
+
+function freshCalcRowDemand(it) {
+  const hasOrder = it.order_qty !== null && it.order_qty !== "" && it.order_qty !== undefined;
+  const o = hasOrder ? Number(it.order_qty) : 0;
+  const s = (it.stock_qty !== null && it.stock_qty !== "" && it.stock_qty !== undefined) ? Number(it.stock_qty) : 0;
+  const yr = Number(it.yield_rate || 0);
+  if ((!hasOrder && s === 0) || !(yr > 0)) return null;
+  return freshExcelRoundup((o - s) / yr);
+}
+
 async function loadFresh() {
   try {
-    const d = await api("/api/fresh");
-    renderFreshTable(d.items || []);
+    const dateEl = $("freshSyncDate");
+    if (dateEl && !dateEl.value) dateEl.value = today();
+    const targetDate = (dateEl && dateEl.value) || today();
+    const [d, dr] = await Promise.all([
+      api("/api/fresh"),
+      api(`/api/fresh/draft?date_str=${encodeURIComponent(targetDate)}`).catch(() => null),
+    ]);
+    FRESH_STOCK_ITEMS = d.items || [];
+    renderFreshTable(FRESH_STOCK_ITEMS);
+    if (dr && dr.exists && dr.draft && Array.isArray(dr.draft.order_items) && dr.draft.order_items.length) {
+      FRESH_DEMAND = dr.draft;
+      freshSyncToolbar();
+      renderFreshDemandAll();
+      freshRenderSummary();
+      if (FRESH_VIEW === "stock") freshSwitchView("order");
+    } else if (!FRESH_DEMAND) {
+      freshSyncToolbar();
+      freshSwitchView("stock");
+    }
   } catch (e) { toast("加载失败：" + e.message); }
 }
-async function freshPlan() {
-  const f = $("freshFile").files[0];
-  if (!f) return;
+
+async function freshOnDateChange() {
+  const ds = ($("freshSyncDate") && $("freshSyncDate").value) || today();
   try {
-    toast("正在演算今日订单需求…");
-    const d = await apiUpload("/api/fresh/plan", f);
-    FRESH_PLAN = d;
-    renderFreshTable(d.items || []);
-    const unmapped = d.unmapped || [];
-    $("freshSummary").innerHTML =
-      `今日订单 <b>${d.order_count}</b> 单，涉及 <b>${d.items.length}</b> 种蔬菜采购需求；` +
-      (d.failed_count ? `另有 <b>${d.failed_count}</b> 单因未配置换算跳过；` : "") +
-      (unmapped.length ? `未关联编码：<b style="color:var(--red)">${esc(unmapped.join("、"))}</b>` : "全部已关联 ✔");
-    $("freshSummary").style.display = "block";
-  } catch (e) { toast("演算失败：" + e.message); }
-  finally { $("freshFile").value = ""; }
+    const dr = await api(`/api/fresh/draft?date_str=${encodeURIComponent(ds)}`);
+    if (dr && dr.exists && dr.draft && Array.isArray(dr.draft.order_items) && dr.draft.order_items.length) {
+      FRESH_DEMAND = dr.draft;
+      freshSyncToolbar();
+      renderFreshDemandAll();
+      freshRenderSummary();
+      freshSwitchView("order");
+      toast(`已加载 ${ds} 已保存的采货表草稿`);
+    } else {
+      FRESH_DEMAND = null;
+      freshSyncToolbar();
+      if ($("freshSummary")) $("freshSummary").style.display = "none";
+      freshSwitchView("stock");
+    }
+  } catch (e) {}
 }
+
+function freshRenderSummary() {
+  const box = $("freshSummary");
+  if (!box || !FRESH_DEMAND) return;
+  const d = FRESH_DEMAND;
+  const extras = d.extra_categories || [];
+  const srcTxt = d.source === "jst_sync"
+    ? `聚水潭「<b>${esc(d.target_name || d.target_co_id || "芳谊昆明自持打单仓")}</b>」自动同步${d.synced_at ? `（${esc(d.synced_at)}）` : ""}`
+    : (d.source === "import_sheet" ? `采货表导入「<b>${esc(d.filename || "")}</b>」` : `手工导入订单「<b>${esc(d.filename || "")}</b>」`);
+  const syncedTag = d.stocktake_synced_at
+    ? ` · <span style="color:var(--green);font-weight:600;">✅ 昨日盘点已同步（${esc(d.stocktake_synced_at)}，调整 ${d.stocktake_applied_count || 0} 项）</span>`
+    : ` · <span style="color:#b45309;">填完「库存/公斤」后点「✓ 同步昨日盘点」即可实时更新库存</span>`;
+  box.innerHTML =
+    `${srcTxt} · 采货日 <b>${esc(d.date_str)}</b>（盘点日 <b>${esc(d.stocktake_date)}</b>）` +
+    (d.order_count != null ? ` · 有效订单 <b>${d.order_count}</b> 单（排除作废 <b>${d.void_count || 0}</b> 单）` : "") +
+    ` · 共 <b>${(d.order_items || []).length}</b> 个品类` +
+    (extras.length ? ` · <span style="color:#b45309;">新增 ${extras.length} 类已追加末尾</span>` : "") +
+    syncedTag;
+  box.style.display = "block";
+}
+
+async function freshSyncJst() {
+  const btn = $("freshSyncJstBtn");
+  const targetDate = ($("freshSyncDate") && $("freshSyncDate").value) || today();
+  return ActionGuard.run("freshSyncJst", async () => {
+    try {
+      const d = await api("/api/fresh/sync-jst", "POST", { date: targetDate, async_queue: true });
+      toast(d.message || `已加入同步队列，正在拉取 ${targetDate} 出库单`, 4200);
+      if (window.TaskQueue) TaskQueue.poll(true);
+    } catch (e) {
+      toast("聚水潭同步失败：" + e.message, 4500);
+    }
+  }, { btn, loadingText: "入队中…" });
+}
+
+function freshScheduleDraftSave() {
+  if (!FRESH_DEMAND || !FRESH_DEMAND.date_str) return;
+  clearTimeout(FRESH_DRAFT_TIMER);
+  FRESH_DRAFT_TIMER = setTimeout(async () => {
+    try {
+      await api("/api/fresh/draft", "POST", {
+        date_str: FRESH_DEMAND.date_str,
+        draft: FRESH_DEMAND,
+      });
+    } catch (e) {}
+  }, 600);
+}
+
+function freshSwitchView(view) {
+  FRESH_VIEW = view || "stock";
+  document.querySelectorAll("#freshViewSeg .seg-item").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === FRESH_VIEW);
+  });
+  const show = (id, on) => { const el = $(id); if (el) el.style.display = on ? "" : "none"; };
+  show("freshOrderPane", FRESH_VIEW === "order");
+  show("freshSpecPane", FRESH_VIEW === "spec");
+  show("freshVoidPane", FRESH_VIEW === "void");
+  show("freshStockPane", FRESH_VIEW === "stock");
+}
+
+function freshSyncToolbar() {
+  const has = !!(FRESH_DEMAND && Array.isArray(FRESH_DEMAND.order_items) && FRESH_DEMAND.order_items.length);
+  const seg = $("freshViewSeg"), syncBtn = $("freshSyncBtn"), expBtn = $("freshExportBtn");
+  if (seg) seg.style.display = has ? "" : "none";
+  if (syncBtn) {
+    syncBtn.style.display = has ? "" : "none";
+    if (has) syncBtn.textContent = `✓ 同步昨日盘点 (${FRESH_DEMAND.stocktake_date || "昨日"})`;
+  }
+  if (expBtn) expBtn.style.display = has ? "" : "none";
+  const vb = $("freshVoidBadge");
+  if (vb) {
+    const vn = (FRESH_DEMAND && FRESH_DEMAND.void_rows ? FRESH_DEMAND.void_rows.length : 0);
+    vb.textContent = vn ? String(vn) : "";
+    vb.style.display = vn ? "" : "none";
+  }
+}
+
+async function freshImportOrders() {
+  const f = $("freshFile") && $("freshFile").files[0];
+  if (!f) return;
+  return ActionGuard.run("freshImportOrders", async () => {
+    try {
+      toast("正在按最新规则统计今日订单需求…");
+      const d = await apiUpload("/api/fresh/demand", f);
+      FRESH_DEMAND = d;
+      freshSyncToolbar();
+      renderFreshDemandAll();
+      freshSwitchView("order");
+      const extras = d.extra_categories || [];
+      $("freshSummary").innerHTML =
+        `采货日期 <b>${esc(d.date_str)}</b>（对应盘点日 <b>${esc(d.stocktake_date)}</b>）· 有效订单 <b>${d.order_count}</b> 单` +
+        `（展开 <b>${d.expanded_count}</b> 行，排除作废 <b>${d.void_count}</b> 单）· 订货单共 <b>${(d.order_items || []).length}</b> 个品类` +
+        (extras.length ? ` · <span style="color:#b45309;">板式外新增 ${extras.length} 个品类已追加末尾：${esc(extras.join("、"))}</span>` : "");
+      $("freshSummary").style.display = "block";
+      toast("已生成今日订货单，可直接填写库存或导出 Excel");
+    } catch (e) { toast("解析失败：" + e.message); }
+    finally { if ($("freshFile")) $("freshFile").value = ""; }
+  });
+}
+
+async function freshImportSheet() {
+  const f = $("freshSheetFile") && $("freshSheetFile").files[0];
+  if (!f) return;
+  return ActionGuard.run("freshImportSheet", async () => {
+    try {
+      toast("正在解析采货表并计算昨日库存差异…");
+      const d = await apiUpload("/api/fresh/import-sheet", f);
+    FRESH_DEMAND = {
+      date_str: d.date_str,
+      date_slash: d.date_slash,
+      stocktake_date: d.stocktake_date,
+      order_items: d.order_items || [],
+      spec_detail: [],
+      void_rows: [],
+      extra_categories: [],
+    };
+    freshSyncToolbar();
+    renderFreshDemandAll();
+    freshSwitchView("order");
+    $("freshSummary").innerHTML =
+      `已导入采货表「<b>${esc(d.filename || d.sheet_name)}</b>」（采货日 <b>${esc(d.date_str)}</b> → 盘点日 <b>${esc(d.stocktake_date)}</b>）：` +
+      `共 <b>${d.row_count}</b> 个品类，其中已填剩余库存 <b>${d.filled_stock_count}</b> 项，留空默认清零 <b>${d.blank_stock_count}</b> 项。`;
+    $("freshSummary").style.display = "block";
+    if (d.stocktake_preview) {
+      FRESH_PREVIEW_DATA = d.stocktake_preview;
+      renderFreshStocktakeModal(d.stocktake_preview);
+    } else {
+      openFreshStocktakePreview();
+    }
+  } catch (e) { toast("导入采货表失败：" + e.message); }
+  finally { if ($("freshSheetFile")) $("freshSheetFile").value = ""; }
+  });
+}
+
+function freshPlan() { return freshImportOrders(); }
+
+function renderFreshDemandAll() {
+  if (!FRESH_DEMAND) return;
+  const items = FRESH_DEMAND.order_items || [];
+  const ot = $("freshOrderTable");
+  if (ot) {
+    ot.innerHTML = `<thead><tr>
+      <th>日期</th>
+      <th>品类</th>
+      <th>关联 ERP 库存商品</th>
+      <th class="num" style="width:120px;">库存/公斤<br><span class="muted" style="font-weight:400;font-size:11px;">留空=昨日清零</span></th>
+      <th class="num">订单/公斤</th>
+      <th class="num" style="width:92px;">出品率</th>
+      <th class="num">需求/公斤</th>
+      <th style="width:180px;">备注</th>
+    </tr></thead><tbody>` +
+      items.map((it, idx) => {
+        const dem = freshCalcRowDemand(it);
+        it.demand_qty = dem;
+        const mapHtml = it.product_id
+          ? `<b>${esc(it.product_name)}</b> <span class="muted" style="font-size:12px;">(账面 ${fmtNum(it.erp_stock)} ${esc(it.erp_unit)})</span>` +
+            (it.in_whitelist ? ` <span class="badge adjust">白名单</span>` : "")
+          : `<span class="muted" style="font-size:12px;">未关联（点「排除白名单 & 映射」配置）</span>`;
+        const sqVal = (it.stock_qty !== null && it.stock_qty !== "" && it.stock_qty !== undefined) ? String(it.stock_qty) : "";
+        const yrVal = (it.yield_rate !== null && it.yield_rate !== "" && it.yield_rate !== undefined) ? String(it.yield_rate) : "";
+        const oqTxt = (it.order_qty !== null && it.order_qty !== "" && it.order_qty !== undefined) ? fmtNum(it.order_qty) : "—";
+        const demTxt = dem === null ? "—" : `<b style="color:${dem > 0 ? "var(--red)" : "var(--green)"};">${dem}</b>`;
+        return `<tr>
+          <td class="mono">${esc(it.date || FRESH_DEMAND.date_slash || "")}</td>
+          <td><b>${esc(it.category)}</b>${it.in_layout === false ? ` <span class="badge warn">新增</span>` : ""}</td>
+          <td>${mapHtml}</td>
+          <td class="num"><input type="number" step="any" min="0" value="${esc(sqVal)}" placeholder="留空=0" style="width:96px;text-align:right;" oninput="freshEditCell(${idx},'stock_qty',this.value)" /></td>
+          <td class="num mono">${oqTxt}</td>
+          <td class="num"><input type="number" step="0.05" min="0.1" max="2" value="${esc(yrVal)}" placeholder="0.90" style="width:76px;text-align:right;" oninput="freshEditCell(${idx},'yield_rate',this.value)" /></td>
+          <td class="num mono" id="freshDem_${idx}">${demTxt}</td>
+          <td><input value="${esc(it.remark || "")}" placeholder="备注" style="width:100%;" oninput="freshEditCell(${idx},'remark',this.value)" /></td>
+        </tr>`;
+      }).join("") + `</tbody>`;
+  }
+
+  const st = $("freshSpecTable");
+  const specs = FRESH_DEMAND.spec_detail || [];
+  if (st) {
+    st.innerHTML = specs.length
+      ? `<thead><tr><th>大类</th><th>规格编码</th><th>单位</th><th class="num">每包规格</th><th class="num">包裹总数</th><th class="num">规格需求</th><th class="num">大类总需求</th></tr></thead><tbody>` +
+        specs.map((r) => `<tr><td><b>${esc(r.cat)}</b></td><td>${esc(r.code)}</td><td>${esc(r.unit)}</td><td class="num mono">${esc(r.spec_qty)}</td><td class="num mono">${esc(r.pkg_total)}</td><td class="num mono">${esc(r.spec_demand)}</td><td class="num mono"><b>${esc(r.cat_total)}</b></td></tr>`).join("") + `</tbody>`
+      : `<tr><td class="empty">导入「今日销售出库单」后显示规格明细（直接导入采货表不含原始规格明细）</td></tr>`;
+  }
+
+  const vt = $("freshVoidTable");
+  const voids = FRESH_DEMAND.void_rows || [];
+  if (vt) {
+    vt.innerHTML = voids.length
+      ? `<thead><tr><th>出仓单号</th><th>出库日期</th><th>状态</th><th>店铺名称</th><th>商品信息</th><th>卖家备注</th></tr></thead><tbody>` +
+        voids.map((v) => `<tr><td class="mono">${esc(v.order_no)}</td><td class="mono">${esc(v.out_date)}</td><td><span class="badge out">${esc(v.status || "作废")}</span></td><td>${esc(v.store)}</td><td>${esc(v.goods_info)}</td><td class="muted">${esc(v.seller_note)}</td></tr>`).join("") + `</tbody>`
+      : `<tr><td class="empty">未检测到作废/取消单 🎉</td></tr>`;
+  }
+}
+
+function freshEditCell(idx, field, rawVal) {
+  if (!FRESH_DEMAND || !FRESH_DEMAND.order_items || !FRESH_DEMAND.order_items[idx]) return;
+  const it = FRESH_DEMAND.order_items[idx];
+  const s = String(rawVal ?? "").trim();
+  if (field === "stock_qty") {
+    it.stock_qty = s === "" ? null : Number(s);
+    it.stock_provided = s !== "";
+  } else if (field === "yield_rate") {
+    it.yield_rate = s === "" ? null : Number(s);
+  } else {
+    it[field] = s;
+  }
+  const dem = freshCalcRowDemand(it);
+  it.demand_qty = dem;
+  const el = $(`freshDem_${idx}`);
+  if (el) el.innerHTML = dem === null ? "—" : `<b style="color:${dem > 0 ? "var(--red)" : "var(--green)"};">${dem}</b>`;
+  freshScheduleDraftSave();
+}
+
+async function freshExportExcel() {
+  if (!FRESH_DEMAND || !FRESH_DEMAND.order_items) return toast("请先导入今日订单或采货表");
+  try {
+    const res = await fetch(routePath("/api/fresh/export-excel"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        date_str: FRESH_DEMAND.date_str || today(),
+        order_items: FRESH_DEMAND.order_items || [],
+        spec_detail: FRESH_DEMAND.spec_detail || [],
+        void_rows: FRESH_DEMAND.void_rows || [],
+      }),
+    });
+    if (!res.ok) throw new Error("导出失败");
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `鲜货现采订货单_${(FRESH_DEMAND.date_str || today()).replace(/-/g, "")}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast("已导出 3-Sheet 订货单 Excel");
+  } catch (e) { toast("导出失败：" + e.message); }
+}
+
+async function openFreshStocktakePreview(clearUnlisted) {
+  if (!FRESH_DEMAND || !FRESH_DEMAND.order_items) return toast("请先导入今日订单或采货表");
+  const clearFlag = clearUnlisted === undefined ? true : !!clearUnlisted;
+  try {
+    const d = await api("/api/fresh/stocktake-preview", "POST", {
+      sheet_date: FRESH_DEMAND.date_str || today(),
+      clear_unlisted_fresh: clearFlag,
+      items: (FRESH_DEMAND.order_items || []).map((it) => ({
+        category: it.category,
+        product_id: it.product_id || null,
+        stock_qty: it.stock_qty,
+        stock_provided: !!it.stock_provided,
+      })),
+    });
+    FRESH_PREVIEW_DATA = d;
+    renderFreshStocktakeModal(d, clearFlag);
+  } catch (e) { toast("计算盘点差异失败：" + e.message); }
+}
+
+function renderFreshStocktakeModal(d, clearUnlisted = true) {
+  const rows = d.rows || [];
+  const wl = d.skipped_whitelist || [];
+  const unm = d.unmapped_categories || [];
+  const tagText = { filled: "采货表已填实盘", blank_zero: "未填默认清零", unlisted_zero: "未上表鲜货默认清零" };
+  openModal(`
+    <h3>确认同步昨日鲜货盘点（${esc(d.stocktake_date)}） <button class="close" onclick="closeModal()">✕</button></h3>
+    <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:8px 12px;background:#f8fafc;border-radius:8px;margin-bottom:10px;font-size:13px;">
+      <span>采货表日期：<b>${esc(d.sheet_date)}</b></span>
+      <span>盘点入账日：<b>${esc(d.stocktake_date)}</b></span>
+      <span>待调整：<b>${rows.length}</b> 项（盘亏 ${d.loss_count} 项 ¥${Number(d.est_loss_total || 0).toFixed(2)} · 盘盈 ${d.gain_count} 项 ¥${Number(d.est_gain_total || 0).toFixed(2)}）</span>
+      <label style="margin-left:auto;cursor:pointer;"><input type="checkbox" id="fstClearUnlisted" ${clearUnlisted ? "checked" : ""} onchange="openFreshStocktakePreview(this.checked)" /> 未上表的蔬菜/水果也默认清零</label>
+    </div>
+    ${d.already_synced_count ? `<div style="padding:8px 12px;background:#fffbeb;color:#92400e;border-radius:8px;margin-bottom:10px;font-size:12px;">⚠ 检测到 ${esc(d.stocktake_date)} 已有 <b>${d.already_synced_count}</b> 条鲜货日清盘点记录。<label style="margin-left:8px;cursor:pointer;"><input type="checkbox" id="fstReplaceOld" checked /> 先回退同日旧记录再重新生成（防重复叠加）</label></div>` : `<input type="checkbox" id="fstReplaceOld" checked style="display:none;" />`}
+    <div class="table-wrap" style="max-height:360px;overflow:auto;">
+      <table class="table" id="fstPreviewTable">
+        <thead><tr>
+          <th style="width:32px;"><input type="checkbox" checked onchange="document.querySelectorAll('.fst-ck').forEach(c=>c.checked=this.checked)" /></th>
+          <th>库存商品</th>
+          <th>判定依据</th>
+          <th class="num">账面库存</th>
+          <th class="num">实盘目标</th>
+          <th class="num">本次调整</th>
+          <th class="num">预估成本</th>
+          <th>利润表口径</th>
+        </tr></thead>
+        <tbody>${rows.length ? rows.map((r, i) => `<tr>
+          <td><input type="checkbox" class="fst-ck" data-idx="${i}" ${r.checked ? "checked" : ""} /></td>
+          <td><b>${esc(r.product_name)}</b><div class="muted" style="font-size:11px;">${esc((r.source_categories || []).join(" / ") || r.product_category)}</div></td>
+          <td><span class="badge ${r.source_tag === "filled" ? "income" : "adjust"}">${esc(tagText[r.source_tag] || r.source_tag)}</span></td>
+          <td class="num mono">${fmtNum(r.book_stock)} ${esc(r.unit)}</td>
+          <td class="num mono"><b>${fmtNum(r.target_stock)} ${esc(r.unit)}</b></td>
+          <td class="num mono" style="color:${r.delta < 0 ? "var(--red)" : "var(--green)"};"><b>${r.delta > 0 ? "+" : ""}${fmtNum(r.delta)} ${esc(r.unit)}</b></td>
+          <td class="num mono">¥${Number(r.est_amount || 0).toFixed(2)}</td>
+          <td class="muted" style="font-size:12px;">${esc(r.profit_effect)}</td>
+        </tr>`).join("") : `<tr><td colspan="8" class="empty">全部鲜货库存已与采货表一致，无需调整 🎉</td></tr>`}</tbody>
+      </table>
+    </div>
+    ${wl.length ? `<details style="margin-top:8px;font-size:12px;"><summary class="muted" style="cursor:pointer;">🛡 排除白名单已保护跳过 <b>${wl.length}</b> 项（点击查看）</summary><div style="margin-top:6px;color:#475569;">${wl.map((x) => `${esc(x.product_name)}(账面 ${fmtNum(x.book_stock)}${esc(x.unit)})`).join("、")}</div></details>` : ""}
+    ${unm.length ? `<details style="margin-top:6px;font-size:12px;"><summary style="color:#b45309;cursor:pointer;">ℹ 有 <b>${unm.length}</b> 个采货品类未关联 ERP 库存商品，已跳过（可在「排除白名单 & 映射」配置）</summary><div style="margin-top:6px;color:#92400e;">${unm.map((x) => esc(x.category)).join("、")}</div></details>` : ""}
+    <div class="modal-foot">
+      <button class="btn secondary" onclick="closeModal()">取消</button>
+      <button class="btn green" ${rows.length ? "" : "disabled"} onclick="applyFreshStocktake()">✓ 确认写入 ${esc(d.stocktake_date)} 盘点</button>
+    </div>`, "lg");
+}
+
+async function applyFreshStocktake() {
+  if (!FRESH_PREVIEW_DATA) return;
+  const rows = FRESH_PREVIEW_DATA.rows || [];
+  const picked = [];
+  document.querySelectorAll(".fst-ck").forEach((cb) => {
+    if (cb.checked) {
+      const r = rows[Number(cb.dataset.idx)];
+      if (r) picked.push({ product_id: r.product_id, target_stock: r.target_stock, source_tag: r.source_tag });
+    }
+  });
+  if (!picked.length) return toast("请至少勾选 1 项要盘点的商品");
+  const replaceExisting = !!($("fstReplaceOld") && $("fstReplaceOld").checked);
+  return ActionGuard.run("applyFreshStocktake", async () => {
+    try {
+      const body = {
+        sheet_date: FRESH_PREVIEW_DATA.sheet_date || "",
+        stocktake_date: FRESH_PREVIEW_DATA.stocktake_date,
+        replace_existing: replaceExisting,
+        items: picked,
+      };
+      const r = await TaskQueue.enqueueApiCall({
+        title: `鲜货昨日盘点同步（${body.stocktake_date}）`,
+        summary: `${picked.length} 项商品`,
+        method: "POST",
+        path: "/api/fresh/stocktake-apply",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey("fresh_st", body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      closeModal();
+      toast(r.message || "盘点任务已加入队列，完成后自动刷新", 3800);
+    } catch (e) { toast("盘点提交失败：" + e.message); }
+  }, { loadingText: "入队中…" });
+}
+
+/* ---------- 排除白名单 & 品类映射设置弹窗 ---------- */
+let FS_DATA = null;
+let FS_WL = new Set();
+let FS_CAT_MAP = {};
+
+async function openFreshSettingsModal() {
+  try {
+    const d = await api("/api/fresh/settings");
+    FS_DATA = d;
+    FS_WL = new Set((d.exclude_stocktake_ids || []).map(Number));
+    FS_CAT_MAP = { ...(d.category_map || {}) };
+    // 把当前订货单里出现的新品类也纳入映射列表方便配置
+    const extraCats = [];
+    const seen = new Set((d.layout || []).map((x) => x.category));
+    ((FRESH_DEMAND && FRESH_DEMAND.order_items) || []).forEach((it) => {
+      if (it.category && !seen.has(it.category)) {
+        seen.add(it.category);
+        extraCats.push({ category: it.category, mapped_product_id: it.product_id || null });
+      }
+    });
+    const allCats = [...(d.layout || []), ...extraCats];
+    const prods = d.products || [];
+    const jstTargets = d.jst_targets || [];
+    const jstOpts = jstTargets.length
+      ? jstTargets.map((t) => `<option value="${esc(t.co_id)}" data-name="${esc(t.name)}" ${t.co_id === d.jst_target_co_id ? "selected" : ""}>${esc(t.name)} (${esc(t.co_id)})</option>`).join("")
+      : `<option value="">尚未在「自动出库设置」配置聚水潭分仓</option>`;
+    const prodOpts = (selId) => `<option value="">（不关联 / 手动处理）</option>` + prods.map((p) =>
+      `<option value="${p.id}" ${Number(selId) === p.id ? "selected" : ""}>${esc(p.name)} [${esc(p.category)}]</option>`
+    ).join("");
+
+    openModal(`
+      <h3>鲜货现采：同步仓库、排除白名单 & 品类映射 <button class="close" onclick="closeModal()">✕</button></h3>
+      <div class="field" style="margin-bottom:10px;padding:8px 10px;background:#f8fafc;border-radius:8px;">
+        <label style="font-weight:600;">🔄 「同步聚水潭订单」拉取的目标仓库（默认自动匹配 芳谊昆明自持打单仓）</label>
+        <select id="fsJstTarget" style="width:100%;margin-top:4px;">${jstOpts}</select>
+      </div>
+      <p class="hint" style="margin-bottom:10px;">① 勾选「<b>排除白名单</b>」的商品在导入采货表或鲜货日清时<b>永远不会被自动清零或调平</b>（适合耐储存商品、多规格拆分品如红/黄彩椒、干货等）；② 可自定义采货表「品类」对应哪个 ERP 库存商品。</p>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
+        <div>
+          <div style="font-weight:600;margin-bottom:6px;">🛡 排除白名单（已选 <span id="fsWlCnt">${FS_WL.size}</span> 项）</div>
+          <input id="fsWlSearch" placeholder="搜索库存商品…" oninput="renderFreshWlList()" style="width:100%;margin-bottom:6px;" />
+          <div id="fsWlList" style="max-height:320px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:6px;"></div>
+        </div>
+        <div>
+          <div style="font-weight:600;margin-bottom:6px;">🔗 采货品类 ↔ ERP 库存商品映射</div>
+          <div style="max-height:360px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:6px;">
+            <table class="table" style="font-size:12px;">
+              <thead><tr><th>采货品类</th><th>对应 ERP 商品</th></tr></thead>
+              <tbody>${allCats.map((c) => {
+                const curId = FS_CAT_MAP[c.category] || c.mapped_product_id || "";
+                return `<tr><td><b>${esc(c.category)}</b></td><td><select class="fs-map-sel" data-cat="${esc(c.category)}" style="width:100%;">${prodOpts(curId)}</select></td></tr>`;
+              }).join("")}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn secondary" onclick="closeModal()">取消</button>
+        <button class="btn green" onclick="saveFreshSettings()">✓ 保存配置</button>
+      </div>`, "lg");
+    renderFreshWlList();
+  } catch (e) { toast("加载配置失败：" + e.message); }
+}
+
+function renderFreshWlList() {
+  const box = $("fsWlList");
+  if (!box || !FS_DATA) return;
+  const kw = (($("fsWlSearch") && $("fsWlSearch").value) || "").trim().toLowerCase();
+  const prods = (FS_DATA.products || []).filter((p) => !kw || `${p.name} ${p.category}`.toLowerCase().includes(kw));
+  box.innerHTML = prods.map((p) => {
+    const on = FS_WL.has(p.id);
+    return `<label style="display:flex;align-items:center;gap:8px;padding:5px 6px;border-radius:6px;cursor:pointer;background:${on ? "#fef3c7" : ""};">
+      <input type="checkbox" ${on ? "checked" : ""} onchange="fsToggleWl(${p.id}, this.checked)" />
+      <span style="flex:1;"><b>${esc(p.name)}</b> <span class="muted" style="font-size:11px;">${esc(p.category)} · 账面 ${fmtNum(p.stock)}${esc(p.unit)}</span></span>
+    </label>`;
+  }).join("") || `<div class="empty" style="padding:12px;">无匹配商品</div>`;
+  const cnt = $("fsWlCnt");
+  if (cnt) cnt.textContent = String(FS_WL.size);
+}
+
+function fsToggleWl(pid, checked) {
+  if (checked) FS_WL.add(Number(pid)); else FS_WL.delete(Number(pid));
+  renderFreshWlList();
+}
+
+async function saveFreshSettings() {
+  const cmap = {};
+  document.querySelectorAll(".fs-map-sel").forEach((sel) => {
+    const cat = sel.dataset.cat;
+    const pid = Number(sel.value || 0);
+    if (cat && pid > 0) cmap[cat] = pid;
+  });
+  const jstSel = $("fsJstTarget");
+  const jstCoId = jstSel ? (jstSel.value || "") : "";
+  const jstOpt = jstSel && jstSel.selectedOptions && jstSel.selectedOptions[0];
+  const jstName = jstOpt ? (jstOpt.dataset.name || jstOpt.textContent || "") : "";
+  return ActionGuard.run("saveFreshSettings", async () => {
+  try {
+    await api("/api/fresh/settings", "POST", {
+      exclude_stocktake_ids: [...FS_WL],
+      category_map: cmap,
+      jst_target_co_id: jstCoId,
+      jst_target_name: jstName,
+    });
+    toast("已保存鲜货白名单与品类映射");
+    closeModal();
+    loadFresh();
+    if (FRESH_DEMAND && FRESH_DEMAND.order_items) {
+      // 同步刷新当前表中的白名单标记与关联商品
+      const prodById = {};
+      ((FS_DATA && FS_DATA.products) || []).forEach((p) => { prodById[p.id] = p; });
+      FRESH_DEMAND.order_items.forEach((it) => {
+        if (cmap[it.category] && prodById[cmap[it.category]]) {
+          const p = prodById[cmap[it.category]];
+          it.product_id = p.id;
+          it.product_name = p.name;
+          it.erp_stock = p.stock;
+          it.erp_unit = p.unit;
+        }
+        it.in_whitelist = !!(it.product_id && FS_WL.has(Number(it.product_id)));
+      });
+      renderFreshDemandAll();
+    }
+  } catch (e) { toast("保存失败：" + e.message); }
+  });
+}
+
 function renderFreshTable(items) {
   const planMap = {};
   (FRESH_PLAN?.items || []).forEach((i) => { planMap[i.id] = i; });
   const t = $("freshTable");
+  if (!t) return;
   t.innerHTML = `<thead><tr>
-    <th>蔬菜</th>
+    <th>鲜货商品</th>
+    <th>分类</th>
     <th class="num">当前库存</th>
-    <th class="num">今日订单需求</th>
-    <th class="num">预计剩余</th>
-    <th class="num">建议采购</th>
     <th class="num">参考成本</th>
-    <th class="num">库存值</th></tr></thead><tbody>` +
-    items.map((p) => {
-      const pl = planMap[p.id];
-      const need = pl ? `${fmtNum(pl.need)}` : "—";
-      const remain = pl ? `${fmtNum(pl.remain)}` : "—";
-      const suggest = pl && pl.suggest > 0 ? `<span style="color:var(--red);font-weight:600;">${fmtNum(pl.suggest)}</span>` : (pl ? "0" : "—");
-      const remainColor = pl && pl.remain < 0 ? "var(--red)" : "";
-      return `<tr>
-        <td><b>${esc(p.name)}</b></td>
-        <td class="num mono">${fmtNum(p.stock)} ${esc(p.unit)}</td>
-        <td class="num mono">${need} ${esc(p.unit)}</td>
-        <td class="num mono" style="color:${remainColor}">${remain} ${esc(p.unit)}</td>
-        <td class="num">${suggest}</td>
-        <td class="num mono">${fmtMoney(p.avg_cost)}/${esc(p.unit)}</td>
-        <td class="num mono">${fmtMoney(p.stock_value)}</td></tr>`;
-    }).join("") + `</tbody>`;
-  if (!items.length) t.innerHTML = `<tr><td colspan="7" class="empty">暂无鲜货商品，可点「管理展示商品」添加</td></tr>`;
+    <th class="num">库存值</th>
+    <th>自动盘点保护</th></tr></thead><tbody>` +
+    items.map((p) => `<tr>
+      <td><b>${esc(p.name)}</b></td>
+      <td><span class="badge adjust">${esc(p.category || "—")}</span></td>
+      <td class="num mono">${fmtNum(p.stock)} ${esc(p.unit)}</td>
+      <td class="num mono">${fmtMoney(p.avg_cost)}/${esc(p.unit)}</td>
+      <td class="num mono">${fmtMoney(p.stock_value)}</td>
+      <td>${p.in_whitelist ? `<span class="badge warn">🛡 排除白名单（不自动清零）</span>` : `<span class="muted">跟随采货表日清</span>`}</td></tr>`).join("") + `</tbody>`;
+  if (!items.length) t.innerHTML = `<tr><td colspan="6" class="empty">暂无鲜货商品，可点「管理商品」添加</td></tr>`;
 }
 
 /* ---------- 展示清单管理（可自主增删/排序） ---------- */
@@ -127,14 +626,15 @@ function fcMove(i, d) {
 }
 function fcDel(i) { FC_SEL.splice(i, 1); renderFreshConfig(); }
 async function saveFreshConfig() {
-  try {
-    await api("/api/fresh/config", "POST", { ids: FC_SEL });
-    toast("已保存展示清单");
-    closeModal();
-    loadFresh();
-    // 鲜货入库页用的是同一份展示清单，正处于该页时一并刷新
-    if ($("page-fresh-in") && $("page-fresh-in").classList.contains("active")) loadFreshInbound();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("saveFreshConfig", async () => {
+    try {
+      await api("/api/fresh/config", "POST", { ids: FC_SEL });
+      toast("已保存展示清单");
+      closeModal();
+      loadFresh();
+      if ($("page-fresh-in") && $("page-fresh-in").classList.contains("active")) loadFreshInbound();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 
 /* =============== 鲜货入库（二级页） ===============
@@ -445,66 +945,77 @@ function finSummary() {
 
 /** 入库：rows 传了只入这些行（行尾「入库」/勾选入库），不传就按当前可提交的行（见 finSubmitTargets） */
 async function submitFreshInbound(rows) {
-  const date = ($("finDate") && $("finDate").value) || today();
-  const supplier = ($("finSupplier") && $("finSupplier").value || "").trim();
-  const operator = operatorName();
-  const remark = ($("finRemark") && $("finRemark").value || "").trim();
-  const checked = document.querySelector('input[name="finPay"]:checked');
-  const payStatus = checked ? checked.value : "paid";
-  const items = [], bad = [];
-  (Array.isArray(rows) ? rows : finSubmitTargets()).forEach((tr) => {
-    const p = finProduct(+(tr.dataset.pid || 0));
-    if (!p) return;
-    const qty = parseFloat((tr.querySelector(".in-qty") || {}).value) || 0;
-    if (!(qty > 0)) return;   // 没填数量 = 今天不入库
-    const unit = (tr.querySelector(".in-unit") || {}).value || finUnit(p);
-    const price = parseFloat((tr.querySelector(".in-price") || {}).value);
-    const freight = parseFloat((tr.querySelector(".in-freight") || {}).value) || 0;
-    const handling = parseFloat((tr.querySelector(".in-handling") || {}).value) || 0;
-    const fee = parseFloat((tr.querySelector(".in-fee") || {}).value) || 0;
-    if (isNaN(price)) { bad.push(p.name); return; }
-    // 这一行自己的备注（文字 + 附件）：行备注在前，顶部那条通用备注在后，两者都保留
-    const rowRemark = remarkValue(`finRemark_${p.id}`);
-    items.push({
-      product_id: p.id, unit, quantity: qty, unit_price: price,
-      supplier, operator, date, remark: [rowRemark, remark].filter(Boolean).join("\n"), pay_status: payStatus,
-      adjust_amount: 0, freight, handling, fee,
+  return ActionGuard.run("submitFreshInbound", async () => {
+    const date = ($("finDate") && $("finDate").value) || today();
+    const supplier = ($("finSupplier") && $("finSupplier").value || "").trim();
+    const operator = operatorName();
+    const remark = ($("finRemark") && $("finRemark").value || "").trim();
+    const checked = document.querySelector('input[name="finPay"]:checked');
+    const payStatus = checked ? checked.value : "paid";
+    const items = [], bad = [];
+    (Array.isArray(rows) ? rows : finSubmitTargets()).forEach((tr) => {
+      const p = finProduct(+(tr.dataset.pid || 0));
+      if (!p) return;
+      const qty = parseFloat((tr.querySelector(".in-qty") || {}).value) || 0;
+      if (!(qty > 0)) return;
+      const unit = (tr.querySelector(".in-unit") || {}).value || finUnit(p);
+      const price = parseFloat((tr.querySelector(".in-price") || {}).value);
+      const freight = parseFloat((tr.querySelector(".in-freight") || {}).value) || 0;
+      const handling = parseFloat((tr.querySelector(".in-handling") || {}).value) || 0;
+      const fee = parseFloat((tr.querySelector(".in-fee") || {}).value) || 0;
+      if (isNaN(price)) { bad.push(p.name); return; }
+      const rowRemark = remarkValue(`finRemark_${p.id}`);
+      items.push({
+        product_id: p.id, unit, quantity: qty, unit_price: price,
+        supplier, operator, date, remark: [rowRemark, remark].filter(Boolean).join("\n"), pay_status: payStatus,
+        adjust_amount: 0, freight, handling, fee,
+        sync_to_ledger: $("finSyncLedger") ? !!$("finSyncLedger").checked : true,
+      });
     });
-  });
-  if (bad.length) { toast(`这些商品没填单价：${bad.slice(0, 5).join("、")}${bad.length > 5 ? " 等" : ""}`); return; }
-  if (!items.length) { toast("还没填数量：先把今天要入库的数量填进「数量」列"); return; }
-  const goods = items.reduce((s, it) => s + it.quantity * it.unit_price, 0);
-  const fee = items.reduce((s, it) => s + it.freight + it.handling + it.fee, 0);
-  const priceWarn = inboundPriceWarnings(items);
-  const baseMsg = `确认入库 ${items.length} 个商品？\n日期 ${date}，货款 ¥${goods.toFixed(2)}${fee ? ` + 运费/装卸/手续费 ¥${fee.toFixed(2)}` : ""}，共 ${items.length} 张入库单`;
-  if (!(await uiConfirm(priceWarn.length ? priceConfirmText(priceWarn, baseMsg) : baseMsg))) return;
-  const btn = $("finSubmitBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "⏳ 正在入库…"; }
-  try {
-    const r = await api("/api/inbounds/batch", "POST", { items });
-    // 入库成功的商品记成「今日已入库」：先从列表隐藏，第二天 0 点自动回来
-    finDoneAdd(items.map((it) => it.product_id));
-    // 入库完清空数量 / 运费 / 装卸 / 手续费（单价保留），备注与附件也清掉，并去掉这行的勾选
-    items.forEach((it) => {
-      FIN_VALS[it.product_id] = { qty: "", price: "", freight: "", handling: "", fee: "", remark: "" };
-      FIN_PICK.delete(it.product_id);
-      clearRemarkField(`finRemark_${it.product_id}`);
-    });
-    await loadFreshInbound();   // 顺便刷新库存与单价
-    const box = $("finSummary");
-    if (box) {
-      box.style.display = "block";
-      box.innerHTML = `<b>✅ 已入库 ${r.created} 张单</b>（货款 ¥${goods.toFixed(2)}${fee ? ` ＋ 运费/装卸/手续费 ¥${fee.toFixed(2)}` : ""}）`
-        + (r.failed_count ? `<div class="alert err" style="margin-top:8px;">失败 ${r.failed_count} 行：${(r.failed || []).slice(0, 5).map((f) => esc(f.reason)).join("；")}</div>` : "")
-        + `<div style="margin-top:8px;"><button class="btn sm secondary" onclick="goPage('inbound');loadInbounds()">去入库列表查看</button></div>`;
+    if (bad.length) { toast(`这些商品没填单价：${bad.slice(0, 5).join("、")}${bad.length > 5 ? " 等" : ""}`); return; }
+    if (!items.length) { toast("还没填数量：先把今天要入库的数量填进「数量」列"); return; }
+    const goods = items.reduce((s, it) => s + it.quantity * it.unit_price, 0);
+    const fee = items.reduce((s, it) => s + it.freight + it.handling + it.fee, 0);
+    const priceWarn = inboundPriceWarnings(items);
+    const baseMsg = `确认将 ${items.length} 个商品加入入库队列？\n日期 ${date}，货款 ¥${goods.toFixed(2)}${fee ? ` + 运费/装卸/手续费 ¥${fee.toFixed(2)}` : ""}，共 ${items.length} 张入库单`;
+    if (!(await uiConfirm(priceWarn.length ? priceConfirmText(priceWarn, baseMsg) : baseMsg))) return;
+    const pids = items.map((it) => it.product_id);
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `鲜货入库（${items.length} 项）`,
+        summary: `日期 ${date} · 货款 ¥${goods.toFixed(2)}${fee ? ` + 运卸 ¥${fee.toFixed(2)}` : ""}`,
+        method: "POST",
+        path: "/api/inbounds/batch",
+        body: { items },
+        dedupe_key: TaskQueue.contentDedupeKey("fresh_in", items),
+        allow_recent_done_dedupe_sec: 5,
+        onDone: (t) => {
+          const res = t.result || {};
+          finDoneAdd(pids);
+          items.forEach((it) => {
+            FIN_VALS[it.product_id] = { qty: "", price: "", freight: "", handling: "", fee: "", remark: "" };
+            FIN_PICK.delete(it.product_id);
+            clearRemarkField(`finRemark_${it.product_id}`);
+          });
+          loadFreshInbound();
+          const box = $("finSummary");
+          if (box) {
+            box.style.display = "block";
+            box.innerHTML = `<b>✅ 已入库 ${res.created || 0} 张单</b>（货款 ¥${goods.toFixed(2)}${fee ? ` ＋ 运费/装卸/手续费 ¥${fee.toFixed(2)}` : ""}${res.ledger_synced ? ` · 已同步 ${res.ledger_synced} 笔至管理账` : ""}）`
+              + (res.failed_count ? `<div class="alert err" style="margin-top:8px;">失败 ${res.failed_count} 行：${(res.failed || []).slice(0, 5).map((f) => esc(f.reason)).join("；")}</div>` : "")
+              + `<div style="margin-top:8px;"><button class="btn sm secondary" onclick="goPage('inbound');loadInbounds()">去入库列表查看</button></div>`;
+          }
+        },
+        onFail: () => {
+          finSummary();
+        },
+      });
+      toast(r.message || "已加入鲜货入库队列，后台处理完成后自动刷新", 3800);
+    } catch (e) {
+      toast("入库失败：" + e.message);
+      finSummary();
     }
-    toast(`已入库 ${r.created} 张单${r.failed_count ? `，${r.failed_count} 行失败` : ""}`);
-  } catch (e) {
-    toast("入库失败：" + e.message);
-    if (btn) btn.disabled = false;
-    finSummary();
-  }
-  if (btn) btn.disabled = false;
+  }, { btn: $("finSubmitBtn"), loadingText: "入队中…" });
 }
 
 /* =============== 入仓 =============== */
@@ -779,18 +1290,22 @@ async function wprodSave(id) {
     pack_items: wCollectPacks(),
     is_active: true,
   };
-  try {
-    if (id) await api("/api/warehouse-in/products/" + id, "PUT", body);
-    else await api("/api/warehouse-in/products", "POST", body);
-    toast("已保存");
-    closeModal();
-    loadWarehouseProducts();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run(`wprodSave:${id || 0}`, async () => {
+    try {
+      if (id) await api("/api/warehouse-in/products/" + id, "PUT", body);
+      else await api("/api/warehouse-in/products", "POST", body);
+      toast("已保存");
+      closeModal();
+      loadWarehouseProducts();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 async function wprodDelete(id) {
   if (!(await uiConfirm("确认删除该入仓品？（已产生的入仓记录不受影响）"))) return;
-  try { await api("/api/warehouse-in/products/" + id, "DELETE"); toast("已删除"); loadWarehouseProducts(); }
-  catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`wprodDel:${id}`, async () => {
+    try { await api("/api/warehouse-in/products/" + id, "DELETE"); toast("已删除"); loadWarehouseProducts(); }
+    catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 
 /* ---------- 入仓记录 ---------- */
@@ -972,12 +1487,14 @@ async function batchDeleteWarehouseIns() {
   const ids = [...winSel];
   if (!ids.length) { toast("请先勾选要删除的记录"); return; }
   if (!(await uiConfirm(`确认删除选中的 ${ids.length} 条入仓记录？`))) return;
-  try {
-    const r = await api("/api/warehouse-in/batch-delete", "POST", { ids });
-    winSel.clear();
-    toast(`已删除 ${r.deleted} 条`);
-    loadWarehouseIns();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run("batchDelWin", async () => {
+    try {
+      const r = await api("/api/warehouse-in/batch-delete", "POST", { ids });
+      winSel.clear();
+      toast(`已删除 ${r.deleted} 条`);
+      loadWarehouseIns();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 /* 打开批次二级页（默认按商品汇总，可切换为记录明细） */
 function openWinGroup(groupKey) {
@@ -1130,13 +1647,15 @@ async function deleteWinGroup(groupKey) {
   const recs = (WINS || []).filter((r) => r.import_group === groupKey);
   if (!recs.length) { toast("未找到该批次"); return; }
   if (!(await uiConfirm(`确认删除该批次（共 ${recs.length} 条入仓记录）？`))) return;
-  try {
-    const r = await api("/api/warehouse-in/batch-delete", "POST", { ids: recs.map((x) => x.id) });
-    recs.forEach((x) => winSel.delete(x.id));
-    toast(`已删除 ${r.deleted} 条`);
-    if (WGROUP && WGROUP[0] && WGROUP[0].import_group === groupKey) { WGROUP = null; goPage("warehouse-in"); }
-    else loadWarehouseIns();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`delWinGrp:${groupKey}`, async () => {
+    try {
+      const r = await api("/api/warehouse-in/batch-delete", "POST", { ids: recs.map((x) => x.id) });
+      recs.forEach((x) => winSel.delete(x.id));
+      toast(`已删除 ${r.deleted} 条`);
+      if (WGROUP && WGROUP[0] && WGROUP[0].import_group === groupKey) { WGROUP = null; goPage("warehouse-in"); }
+      else loadWarehouseIns();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 /* 刷新入仓视图：列表始终刷新；若当前在批次明细页则同步刷新该批次 */
 async function refreshWinView() {
@@ -1293,18 +1812,22 @@ async function wInSave(id) {
     remark: $("wiRemark").value.trim(),
     pay_status: payOf("winPay"),
   };
-  try {
-    if (id) await api("/api/warehouse-in/" + id, "PUT", body);
-    else await api("/api/warehouse-in", "POST", body);
-    toast("已保存");
-    closeModal();
-    refreshWinView();
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run(`wInSave:${id || 0}`, async () => {
+    try {
+      if (id) await api("/api/warehouse-in/" + id, "PUT", body);
+      else await api("/api/warehouse-in", "POST", body);
+      toast("已保存");
+      closeModal();
+      refreshWinView();
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 async function wInDelete(id) {
   if (!(await uiConfirm("确认删除该入仓记录？"))) return;
-  try { await api("/api/warehouse-in/" + id, "DELETE"); toast("已删除"); refreshWinView(); }
-  catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`wInDel:${id}`, async () => {
+    try { await api("/api/warehouse-in/" + id, "DELETE"); toast("已删除"); refreshWinView(); }
+    catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 
 /* ---------- 导入《入仓配送明细》贴单（本分仓默认 常温贴单 / wh02 冷冻贴单） ---------- */
@@ -1477,12 +2000,22 @@ async function wImportConfirm() {
     });
   });
   if (!items.length) { toast("没有可入仓的数据"); return; }
-  try {
-    const r = await api("/api/warehouse-in/import/confirm", "POST", { date: $("wiImportDate")?.value || today(), items });
-    toast(`已入仓 ${r.created} 条${r.failed_count ? `，${r.failed_count} 条失败` : ""}`);
-    closeModal();
-    loadWarehouseIns();
-  } catch (e) { toast("入仓失败：" + e.message); }
+  return ActionGuard.run("wImportConfirm", async () => {
+    try {
+      const body = { date: $("wiImportDate")?.value || today(), items };
+      const r = await TaskQueue.enqueueApiCall({
+        title: `入仓贴单导入确认（${items.length} 条）`,
+        summary: `日期 ${body.date}`,
+        method: "POST",
+        path: "/api/warehouse-in/import/confirm",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey("win_import", body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      closeModal();
+      toast(r.message || "已加入入仓队列，后台处理完成后自动刷新", 3800);
+    } catch (e) { toast("入仓失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 
 /* ---------- 重算运费：按京东《运输转运费》账单里的实际结算金额重算命中采购单 ----------
@@ -1649,12 +2182,21 @@ async function frApply() {
   const newSum = items.reduce((s, x) => s + x.total, 0);
   const delta = newSum - oldSum;
   if (!(await uiConfirm(`确认按账单重算 ${items.length} 个采购单的运费？\n运费合计：${fmtMoney(oldSum)} → ${fmtMoney(newSum)}（${delta >= 0 ? "+" : ""}${fmtMoney(delta)}）\n未命中的记录保持不变。`))) return;
-  try {
-    const r = await api("/api/warehouse-in/freight/apply", "POST", { items });
-    toast(`已重算 ${r.purchase_orders} 个采购单 / ${r.records} 条记录：运费 ${fmtMoney(r.old_freight)} → ${fmtMoney(r.new_freight)}`);
-    closeModal();
-    loadWarehouseIns();
-  } catch (e) { toast("重算失败：" + e.message); }
+  return ActionGuard.run("frApply", async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `入仓运费分摊重算（${items.length} 个采购单）`,
+        summary: `${fmtMoney(oldSum)} → ${fmtMoney(newSum)}`,
+        method: "POST",
+        path: "/api/warehouse-in/freight/apply",
+        body: { items },
+        dedupe_key: TaskQueue.contentDedupeKey("win_freight", items),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      closeModal();
+      toast(r.message || "已加入运费重算队列，可先关闭窗口", 3800);
+    } catch (e) { toast("重算失败：" + e.message); }
+  }, { loadingText: "入队中…" });
 }
 
 function loadImportPage() {}

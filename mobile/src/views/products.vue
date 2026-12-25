@@ -17,7 +17,7 @@
             @click="ptype = t.key"
           >{{ t.label }}</div>
         </div>
-        <van-field v-model="kw" placeholder="搜索商品名称 / 分类 / 编码" style="background:var(--m-bg-soft);border-radius:6px;" />
+        <van-field v-model="kw" placeholder="搜索名称 / 编码 / 店铺 / #分类（；隔开多词）" style="background:var(--m-bg-soft);border-radius:6px;" />
         <div class="row wrap" style="gap:6px;margin-top:8px;">
           <van-tag v-for="c in cats" :key="c" :type="pcat === c ? 'primary' : 'default'" round @click="pcat = pcat === c ? '' : c">{{ c }}</van-tag>
         </div>
@@ -58,13 +58,27 @@
             <van-tag type="warning" plain>仓储方 {{ p.warehouse_party }}</van-tag>
           </div>
           <div class="item-meta">
-            售价 {{ fmtMoney(unitPrice(p, 'sale_price')) }} · 参考成本 {{ fmtMoney(unitPrice(p, 'unit_cost')) }}
-            <template v-if="p.product_type === 'stock'"> · 均价 {{ fmtMoney(unitPrice(p, 'avg_cost')) }}</template>
+            售价 {{ fmtMoney(unitPrice(p, 'sale_price')) }}
+            <template v-if="p.category === '人工'"> · 人工单价 {{ fmtMoney(refCostPrimary(p) * unitFactor(p, defaultUnit(p))) }}/{{ defaultUnit(p) }} · 工作量 {{ fmtNum(p.workload) }} 单</template>
+            <template v-else>
+              · 参考成本 {{ fmtMoney(unitPrice(p, 'unit_cost')) }}
+              <template v-if="p.product_type === 'stock'"> · 均价 {{ fmtMoney(unitPrice(p, 'avg_cost')) }}</template>
+            </template>
+            <template v-if="p.product_type === 'order' && num(p.labor_cost) > 0"> · 内置人工 {{ fmtMoney(p.labor_cost) }}/单</template>
+            <template v-if="p.free_shipping"> · 包邮</template>
             · {{ p.is_active ? '启用' : '停用' }}
+          </div>
+          <div v-if="auxConvSummary(p)" class="item-meta">
+            <van-tag type="success" plain size="mini">换算</van-tag> {{ auxConvSummary(p) }}
+          </div>
+          <div v-if="p.multi_code && (p.codes || []).length" class="item-meta">
+            <van-tag type="primary" plain size="mini">多端 {{ p.codes.length }}</van-tag>
+            {{ p.codes.map((c) => [c.shop, c.label, c.code, num(c.price) > 0 ? `¥${c.price}` : ''].filter(Boolean).join('/')).join('；') }}
           </div>
           <div v-if="p.product_type === 'order'" class="item-meta">
             <template v-if="orderLinks(p).length">
               关联库存：{{ orderLinks(p).map((l) => `${l.name} × ${fmtNum(l.multiplier)}`).join('、') }}
+              <template v-if="(p.stock_schemes || []).length > 1">（共 {{ p.stock_schemes.length }} 套方案）</template>
             </template>
             <template v-else><van-tag type="warning" plain>代发</van-tag> 不扣库存，只统计代发数量/成本</template>
           </div>
@@ -74,6 +88,7 @@
           </div>
           <div class="row" style="gap:8px;margin-top:6px;">
             <van-button size="mini" plain type="primary" @click="openProduct(p)">编辑</van-button>
+            <van-button size="mini" plain @click="duplicateProduct(p)">复制</van-button>
             <van-button size="mini" plain type="danger" @click="delProduct(p)">删除</van-button>
           </div>
         </div>
@@ -114,10 +129,68 @@
             <template #button><span class="muted">kg</span></template>
           </van-field>
           <van-field v-model="form.spec" label="规格说明" placeholder="选填" />
-          <van-field v-model="form.warehouse_party" label="仓储方" placeholder="留空 = 不限；多个用、分隔" />
+          <van-field v-model="form.warehouse_party" label="仓储方" placeholder="留空 = 不限；多个用、分隔">
+            <template v-if="whOptions.length" #button>
+              <van-button size="mini" plain @click="whPickShow = true">选择</van-button>
+            </template>
+          </van-field>
+          <van-field v-if="needUnitChangeRatio" v-model="form.unit_change_ratio" type="number" label="基准换算比" :placeholder="`1旧${origBaseUnit}=?新${formBaseUnit}`" />
         </van-cell-group>
 
+        <!-- 辅助 / 子单位换算（仅库存商品） -->
+        <template v-if="form.product_type === 'stock'">
+          <div class="row" style="justify-content:space-between;margin:10px 2px 6px;">
+            <span class="bold">辅助/子单位换算 <HelpTip title="单位换算说明" text="如 1 公斤 = 108 个 或 1 箱 = 10 公斤。AI 识图与微信待办会自动按此处换算折算数量与单价。" /></span>
+            <van-button size="mini" plain type="primary" icon="plus" @click="addAuxRow">添加换算</van-button>
+          </div>
+          <div v-if="!auxRows.length" class="muted" style="padding:4px 6px;">未配置自定义辅助/子单位换算</div>
+          <div v-for="(r, i) in auxRows" :key="i" class="pack-edit-row">
+            <div class="row" style="gap:6px;">
+              <van-button size="mini" plain @click="r.dir = r.dir === 'to_def' ? 'from_def' : 'to_def'">
+                {{ r.dir === 'to_def' ? `1单位=?${formDispUnit}` : `1${formDispUnit}=?单位` }}
+              </van-button>
+              <van-field v-model="r.unit" class="m-input" style="width:76px;" placeholder="单位名" />
+              <van-field v-model="r.ratio" type="number" class="m-input grow" placeholder="系数" />
+              <van-icon name="delete-o" color="var(--m-red)" @click="auxRows.splice(i, 1)" />
+            </div>
+            <div v-if="r.unit && num(r.ratio) > 0" class="muted" style="margin-top:4px;font-size:11.5px;">
+              预览：{{ r.dir === 'to_def' ? `1 ${r.unit} = ${fmtNum(r.ratio)} ${formDispUnit}` : `1 ${formDispUnit} = ${fmtNum(r.ratio)} ${r.unit}` }}
+            </div>
+          </div>
+        </template>
+
         <template v-if="form.product_type === 'order'">
+          <!-- 多端多编码 / 同店铺价格分档 -->
+          <van-cell-group inset style="margin-top:10px;">
+            <van-cell title="多端多编码 / 价格分档">
+              <template #right-icon><van-switch v-model="form.multi_code" size="20" /></template>
+            </van-cell>
+          </van-cell-group>
+          <template v-if="form.multi_code">
+            <div class="row" style="justify-content:space-between;margin:6px 2px;">
+              <span class="muted">同店铺可填分档名与参考进价，供开放接口按成交价自动归档</span>
+              <van-button size="mini" plain type="primary" icon="plus" @click="addCodeRow">加编码</van-button>
+            </div>
+            <div v-for="(c, i) in form.codes" :key="i" class="pack-edit-row">
+              <div class="row" style="gap:6px;">
+                <van-field v-model="c.code" class="m-input grow" placeholder="平台编码/SKU" />
+                <van-field v-model="c.price" type="number" class="m-input" style="width:88px;" placeholder="进价¥" />
+                <van-icon name="delete-o" color="var(--m-red)" @click="form.codes.splice(i, 1)" />
+              </div>
+              <div class="row mt8" style="gap:6px;">
+                <van-field v-model="c.shop" class="m-input grow" placeholder="店铺名">
+                  <template v-if="shopOptions.length" #button>
+                    <van-button size="mini" plain @click="openShopPick(i)">选</van-button>
+                  </template>
+                </van-field>
+                <van-field v-model="c.label" class="m-input grow" placeholder="分档如 优质货" />
+              </div>
+              <div class="chip-row mt8">
+                <button v-for="tl in tierPresets" :key="tl" type="button" class="chip-btn" :class="{ active: c.label === tl }" @click="c.label = tl">{{ tl }}</button>
+              </div>
+            </div>
+          </template>
+
           <div class="row" style="justify-content:space-between;margin:10px 2px 6px;">
             <span class="bold">关联库存商品 <HelpTip title="关联库存说明" text="卖 1 单本商品时按倍数扣减对应库存大类；不关联任何库存商品则视为「代发」（不扣库存，按参考成本计代发成本）。" /></span>
             <van-button size="mini" plain type="primary" icon="plus" @click="addStockLink">添加</van-button>
@@ -127,9 +200,27 @@
             <div v-for="(l, i) in form.stock_links" :key="i" class="row" style="gap:8px;align-items:center;padding:6px 10px;">
               <span class="grow pack-name" @click="openStockLinkPicker(i)">{{ nameOf(l.product_id) || '＋ 选择库存商品' }}</span>
               <van-field v-model="l.multiplier" type="number" label="倍数" style="max-width:150px;" />
-              <van-icon name="delete-o" color="#dc2626" @click="form.stock_links.splice(i, 1)" />
+              <van-icon name="delete-o" color="var(--m-red)" @click="form.stock_links.splice(i, 1)" />
             </div>
           </van-cell-group>
+
+          <!-- 多扣减方案 -->
+          <div class="row" style="justify-content:space-between;margin:10px 2px 6px;">
+            <span class="bold">多扣减方案（可选）</span>
+            <van-button size="mini" plain type="primary" icon="plus" @click="addScheme">加方案</van-button>
+          </div>
+          <div v-for="(sc, si) in form.stock_schemes" :key="si" class="pack-edit-row">
+            <div class="row" style="gap:6px;">
+              <van-field v-model="sc.name" class="m-input grow" placeholder="方案名如 方案2" />
+              <van-button size="mini" plain @click="sc.links.push({ product_id: null, multiplier: 1 })">＋商品</van-button>
+              <van-icon name="delete-o" color="var(--m-red)" @click="form.stock_schemes.splice(si, 1)" />
+            </div>
+            <div v-for="(l, li) in sc.links" :key="li" class="row mt8" style="gap:6px;">
+              <span class="grow pack-name" @click="openSchemeLinkPicker(si, li)">{{ nameOf(l.product_id) || '＋ 选择库存品' }}</span>
+              <van-field v-model="l.multiplier" type="number" class="m-input" style="width:74px;" placeholder="倍数" />
+              <van-icon name="cross" @click="sc.links.splice(li, 1)" />
+            </div>
+          </div>
         </template>
 
         <div class="divider"></div>
@@ -151,10 +242,14 @@
         </div>
 
         <van-cell-group inset style="margin-top:10px;">
+          <van-field v-if="form.product_type === 'order'" v-model="form.labor_cost" type="number" label="内置人工费/单" placeholder="元/单，可留空" />
           <van-field v-model="form.pack_fee" type="number" label="固定费用/单" placeholder="如人工打包费，元" />
+          <van-cell v-if="form.product_type === 'order'" title="包邮（不计快递费）">
+            <template #right-icon><van-switch v-model="form.free_shipping" size="20" /></template>
+          </van-cell>
           <van-field label="快递公司">
             <template #input>
-              <select class="pick" v-model="form.express_carrier">
+              <select class="pick" v-model="form.express_carrier" :disabled="form.free_shipping">
                 <option value="">跟随默认快递</option>
                 <option v-for="c in expressCarriers" :key="c.id" :value="c.id">{{ c.name }}</option>
               </select>
@@ -186,6 +281,16 @@
           <van-field v-model="batchForm.sale_price" type="number" label="售价" placeholder="留空不修改" />
           <van-field v-model="batchForm.unit_cost" type="number" label="参考成本" placeholder="留空不修改" />
           <van-field v-model="batchForm.pack_fee" type="number" label="固定费用" placeholder="留空不修改" />
+          <van-field v-model="batchForm.labor_cost" type="number" label="内置人工/单" placeholder="留空不修改" />
+          <van-field label="包邮设置">
+            <template #input>
+              <van-radio-group v-model="batchForm.free_shipping" direction="horizontal">
+                <van-radio :name="''">不修改</van-radio>
+                <van-radio :name="true">包邮</van-radio>
+                <van-radio :name="false">计快递</van-radio>
+              </van-radio-group>
+            </template>
+          </van-field>
           <van-field label="启用状态">
             <template #input>
               <van-radio-group v-model="batchForm.is_active" direction="horizontal">
@@ -299,6 +404,8 @@
     <van-action-sheet v-model:show="unitPickShow" :actions="unitActions" cancel-text="取消" @select="onUnitPick" />
     <van-action-sheet v-model:show="packUnitPickShow" :actions="packUnitActions" cancel-text="取消" @select="onPackUnitPick" />
     <van-action-sheet v-model:show="batchUnitPickShow" :actions="batchUnitActions" cancel-text="取消" @select="onBatchUnitPick" />
+    <van-action-sheet v-model:show="shopPickShow" :actions="shopActions" cancel-text="取消" @select="onShopPick" />
+    <van-action-sheet v-model:show="whPickShow" :actions="whActions" cancel-text="取消" @select="onWhPick" />
 
     <!-- 删除被拒：逐条列出「被什么引用」 -->
     <van-popup v-model:show="blockedShow" position="bottom" round :style="{ maxHeight: '80%' }">
@@ -321,9 +428,10 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { showToast, showConfirmDialog, showDialog } from 'vant'
-import api, { downloadFile } from '../api'
+import api, { downloadFile, downloadJson } from '../api'
 import ProductPicker from '../components/ProductPicker.vue'
-import { fmtMoney, fmtNum, num, defaultUnit, unitFactor, fmtStock, shrink } from '../utils/format'
+import { fmtMoney, fmtNum, num, defaultUnit, unitFactor, fmtStock, shrink, refCostPrimary } from '../utils/format'
+import { splitSearchKeywords, prodCatsOf, prodSearchHay, searchHit } from '../utils/search'
 
 const router = useRouter()
 const route = useRoute()
@@ -334,6 +442,9 @@ function goBack() {
 
 const PRODUCTS = ref([])
 const UNITS = ref([])
+const shopOptions = ref([])
+const whOptions = ref([])
+const tierPresets = ['优质货', '中等货', '一般货', '高价档', '低价档']
 const kw = ref('')
 const ptype = ref('')
 const pcat = ref('')
@@ -351,18 +462,15 @@ const typeTabs = [
 
 const cats = computed(() => shrink(PRODUCTS.value.map((p) => p.category)))
 const filtered = computed(() => {
-  const s = (kw.value || '').trim().toLowerCase()
-  return PRODUCTS.value.filter((p) => {
-    if (s) {
-      // 关键词：名称 / 分类 / 编码 / 规格 / 单位 / 出库方式（代发、扣减库存）/ 关联结算商品名
-      // 这样搜「代发」就能筛出未关联库存大类的订单商品
-      // 代发的关键词刻意不含「库存」二字：搜「库存」只出库存/扣减库存的商品，搜「代发」只出代发商品
+  const kws = splitSearchKeywords(kw.value)
+  const list = PRODUCTS.value.filter((p) => {
+    if (kws.length) {
       const way = p.product_type === 'order'
         ? (orderLinks(p).length ? `订单 扣减库存 ${orderLinks(p).map((l) => l.name).join(' ')}` : '订单 代发 外发')
         : '库存商品'
       const packs = (p.pack_items || []).map((it) => nameOf(it.product_id)).join(' ')
-      const hit = `${p.name || ''} ${p.category || ''} ${p.code || ''} ${p.spec || ''} ${p.unit || ''} ${p.base_unit || ''} ${way} ${packs}`
-      if (!hit.toLowerCase().includes(s)) return false
+      const hay = `${prodSearchHay(p)} ${p.spec || ''} ${p.unit || ''} ${p.base_unit || ''} ${way} ${packs}`
+      if (!searchHit(hay, kws, prodCatsOf(p, PRODUCTS.value))) return false
     }
     if (ptype.value === 'pack' || ptype.value === 'labor' || ptype.value === 'express') {
       const label = { pack: '包材', labor: '人工', express: '快递' }[ptype.value]
@@ -375,6 +483,7 @@ const filtered = computed(() => {
     if (pcat.value && p.category !== pcat.value) return false
     return true
   })
+  return list.slice().sort((a, b) => (a.is_active === false ? 1 : 0) - (b.is_active === false ? 1 : 0))
 })
 const allSel = computed(() => filtered.value.length > 0 && filtered.value.every((p) => selected.value.includes(p.id)))
 const stockProducts = computed(() => PRODUCTS.value.filter((p) => p.product_type === 'stock'))
@@ -396,6 +505,22 @@ function orderLinks(p) {
 async function load() {
   try { PRODUCTS.value = await api('/api/products') } catch (e) { showToast(e.message || '加载失败') }
   try { UNITS.value = await api('/api/units') } catch (e) {}
+  try { shopOptions.value = await api('/api/product-shops?limit=60') } catch (e) {}
+  try { whOptions.value = await api('/api/product-warehouses') } catch (e) {}
+}
+
+function auxConvSummary(p) {
+  if (!p || p.product_type !== 'stock' || !p.conversions) return ''
+  const du = defaultUnit(p)
+  const fDu = num(p.conversions[du]) || 1
+  const std = new Set(p.base_unit === '克' ? ['克', '斤', '公斤', '千克'] : [p.base_unit])
+  const parts = []
+  for (const [u, f] of Object.entries(p.conversions)) {
+    if (u === du || std.has(u) || !(num(f) > 0)) continue
+    if (num(f) >= fDu) parts.push(`1${u}=${fmtNum(num(f) / fDu)}${du}`)
+    else parts.push(`1${du}=${fmtNum(fDu / num(f))}${u}`)
+  }
+  return parts.join('，')
 }
 
 /* ---------- 选择 ---------- */
@@ -418,11 +543,19 @@ async function exportJson(kind) {
 /* ---------- 商品编辑 ---------- */
 const editShow = ref(false)
 const form = reactive({
-  id: 0, code: '', name: '', category: '', product_type: 'stock', unit: '斤',
+  id: 0, code: '', name: '', category: '', product_type: 'stock', unit: '公斤',
   sale_price: 0, unit_cost: 0, weight_kg: 0, spec: '', pack_items: [], pack_fee: 0,
-  stock_links: [], is_active: true, base_unit: '克', conversions: {},
-  warehouse_party: '', express_carrier: '',
+  stock_links: [], stock_schemes: [], is_active: true, base_unit: '克', conversions: {},
+  warehouse_party: '', express_carrier: '', labor_cost: 0, free_shipping: false,
+  multi_code: false, codes: [], unit_change_ratio: '',
 })
+const origBaseUnit = ref('')
+const auxRows = ref([]) // [{ dir: 'to_def'|'from_def', unit: '', ratio: '' }]
+const needUnitChangeRatio = computed(() =>
+  !!form.id && !!origBaseUnit.value && form.product_type === 'stock' &&
+  origBaseUnit.value !== formBaseUnit.value &&
+  ((origBaseUnit.value === '克' && formBaseUnit.value === '个') || (origBaseUnit.value === '个' && formBaseUnit.value === '克'))
+)
 
 /* 快递公司（商品可绑定默认快递，出库按它计费；空=跟随默认快递） */
 const expressCarriers = ref([])
@@ -434,18 +567,41 @@ async function loadExpressCarriers() {
   } catch (e) { expressCarriers.value = [] }
 }
 
-const stockUnitOptions = ['克', '斤', '公斤', '千克', '个', '袋', '包', '盒', '箱', '件', '份', '单']
+function defaultUnitForNewProduct(ptype, category) {
+  if (ptype === 'order') return '单'
+  if (category === '包材') return '个'
+  if (category === '人工') return '单'
+  return '公斤'
+}
+const stockUnitOptions = computed(() => {
+  const base = ['克', '斤', '公斤', '千克', '个', '袋', '包', '盒', '箱', '件', '份', '单']
+  const extra = (UNITS.value || []).map((u) => u.name).filter(Boolean)
+  return shrink([...base, ...extra])
+})
+function isWeightUnit(u) {
+  if (['克', '斤', '公斤', '千克'].includes(u)) return true
+  const found = (UNITS.value || []).find((x) => x.name === u)
+  return !!(found && found.category === 'weight')
+}
+function weightGrams(u) {
+  if (u === '克') return 1
+  if (u === '斤') return 500
+  if (u === '公斤' || u === '千克') return 1000
+  const found = (UNITS.value || []).find((x) => x.name === u)
+  return found && num(found.gram_per_unit) > 0 ? num(found.gram_per_unit) : 0
+}
 function deriveUnitPayload(pt, unit) {
   if (pt === 'order' || unit === '单') return { base_unit: '单', default_unit: '单', conversions: { 单: 1 } }
-  if (['克', '斤', '公斤', '千克'].includes(unit))
-    return { base_unit: '克', default_unit: unit, conversions: { 克: 1, 斤: 500, 公斤: 1000, 千克: 1000 } }
-  return { base_unit: '个', default_unit: unit, conversions: { 个: 1, [unit]: 1 } }
+  if (isWeightUnit(unit)) {
+    const conv = { 克: 1, 斤: 500, 公斤: 1000, 千克: 1000 }
+    const g = weightGrams(unit)
+    if (g > 0 && !conv[unit]) conv[unit] = g
+    return { base_unit: '克', default_unit: unit, conversions: conv }
+  }
+  return { base_unit: '个', default_unit: unit, conversions: { [unit]: 1 } }
 }
 
-/* 售价 / 参考成本：界面上按「默认单位」填（与桌面端一致），存库时折回基础单位。
-   以前是按基础单位填（重量类即 元/克），填 5.8 会存成 5.8 元/克 = 5800 元/公斤，太反直觉。
-   formFactor = 1 个当前单位等于多少个基础单位。 */
-const formDispUnit = ref('斤')
+const formDispUnit = ref('公斤')
 const formBaseUnit = ref('克')
 const formFactor = ref(1)
 function refreshFormUnit() {
@@ -453,64 +609,115 @@ function refreshFormUnit() {
   const du = up.default_unit || up.base_unit
   formDispUnit.value = du
   formBaseUnit.value = up.base_unit
-  // 编辑既有商品时优先用它自己的换算表，避免自定义换算被覆盖
   const conv = Object.keys(form.conversions || {}).length ? form.conversions : up.conversions
   formFactor.value = num(conv[du]) || num(up.conversions[du]) || 1
 }
 
+function loadAuxRowsFromConv(p) {
+  const conv = (p && p.conversions) || {}
+  const du = defaultUnit(p)
+  const fDu = num(conv[du]) || 1
+  const std = new Set(p && p.base_unit === '克' ? ['克', '斤', '公斤', '千克'] : [p ? p.base_unit : ''])
+  const rows = []
+  for (const [u, f] of Object.entries(conv)) {
+    if (u === du || std.has(u) || !(num(f) > 0)) continue
+    if (num(f) >= fDu) rows.push({ dir: 'to_def', unit: u, ratio: fmtNum(num(f) / fDu) })
+    else rows.push({ dir: 'from_def', unit: u, ratio: fmtNum(fDu / num(f)) })
+  }
+  auxRows.value = rows
+}
+function addAuxRow() { auxRows.value.push({ dir: 'from_def', unit: '', ratio: '' }) }
+function addCodeRow() { form.codes.push({ code: '', shop: '', label: '', price: '' }) }
+function addScheme() { form.stock_schemes.push({ name: `方案${form.stock_schemes.length + 1}`, links: [{ product_id: null, multiplier: 1 }] }) }
+
 function openProduct(p, prefillName = '') {
   loadExpressCarriers()
   if (!p) {
+    const du = defaultUnitForNewProduct('stock', pcat.value || '')
+    origBaseUnit.value = ''
+    auxRows.value = []
     Object.assign(form, {
-      id: 0, code: '', name: prefillName || '', category: pcat.value || '', product_type: 'stock', unit: '斤',
+      id: 0, code: '', name: prefillName || '', category: pcat.value || '', product_type: 'stock', unit: du,
       sale_price: 0, unit_cost: 0, weight_kg: 0, spec: '', pack_items: [], pack_fee: 0,
-      stock_links: [], is_active: true, conversions: {}, warehouse_party: '', express_carrier: '',
+      stock_links: [], stock_schemes: [], is_active: true, conversions: {}, warehouse_party: '',
+      express_carrier: '', labor_cost: 0, free_shipping: false, multi_code: false, codes: [], unit_change_ratio: '',
     })
     refreshFormUnit()
   } else {
     const u = p.default_unit || p.base_unit
+    origBaseUnit.value = p.base_unit || ''
     Object.assign(form, {
       id: p.id, code: p.code || '', name: p.name || '', category: p.category || '',
       product_type: p.product_type || 'stock',
-      unit: p.product_type === 'order' ? '单' : (stockUnitOptions.includes(u) ? u : '斤'),
+      unit: p.product_type === 'order' ? '单' : (u || '公斤'),
       sale_price: 0, unit_cost: 0, weight_kg: p.weight_kg || 0,
       spec: p.spec || '', pack_fee: p.pack_fee || 0,
       stock_links: orderLinks(p).map((l) => ({ product_id: l.product_id, multiplier: l.multiplier })),
+      stock_schemes: Array.isArray(p.stock_schemes)
+        ? p.stock_schemes.map((sc) => ({ name: sc.name || '', links: (sc.links || []).map((l) => ({ product_id: l.product_id, multiplier: l.multiplier || 1 })) }))
+        : [],
       is_active: p.is_active !== false,
       pack_items: (p.pack_items || []).map((it) => ({ product_id: it.product_id, quantity: it.quantity, unit: it.unit })),
-      conversions: p.conversions || {},
+      conversions: { ...(p.conversions || {}) },
       warehouse_party: p.warehouse_party || '',
       express_carrier: p.express_carrier || '',
+      labor_cost: num(p.labor_cost),
+      free_shipping: !!p.free_shipping,
+      multi_code: !!p.multi_code,
+      codes: Array.isArray(p.codes) ? p.codes.map((c) => ({ code: c.code || '', shop: c.shop || '', label: c.label || '', price: c.price != null && num(c.price) > 0 ? String(c.price) : '' })) : [],
+      unit_change_ratio: '',
     })
+    loadAuxRowsFromConv(p)
     refreshFormUnit()
-    // 存库的是基础单位价，界面按当前默认单位显示
     form.sale_price = +(num(p.sale_price) * formFactor.value).toFixed(6)
     form.unit_cost = +(num(p.unit_cost) * formFactor.value).toFixed(6)
   }
   editShow.value = true
+}
+function duplicateProduct(p) {
+  openProduct(p)
+  form.id = 0
+  form.name = `${p.name} 副本`
+  form.code = ''
+  form.codes = []
+  form.multi_code = false
 }
 
 function onTypeChange(v) {
   const fOld = formFactor.value || 1
   const baseSale = num(form.sale_price) / fOld
   const baseCost = num(form.unit_cost) / fOld
-  if (v === 'order') { form.unit = '单'; form.conversions = { 单: 1 }; form.base_unit = '单' }
-  else if (form.unit === '单') { form.unit = '斤'; form.conversions = {}; form.stock_links = [] }
+  if (v === 'order') { form.unit = '单'; form.conversions = { 单: 1 }; form.base_unit = '单'; auxRows.value = [] }
+  else if (form.unit === '单') { form.unit = defaultUnitForNewProduct('stock', form.category); form.conversions = {}; form.stock_links = []; form.stock_schemes = [] }
   refreshFormUnit()
   form.sale_price = +(baseSale * formFactor.value).toFixed(6)
   form.unit_cost = +(baseCost * formFactor.value).toFixed(6)
 }
 
-async function save() {
+function buildConversions(payload) {
+  // 保留基础换算 + 合并自定义辅助/子单位行
+  const conv = { ...payload.conversions }
+  const fDu = num(conv[payload.default_unit]) || 1
+  for (const r of auxRows.value) {
+    const u = (r.unit || '').trim()
+    const ratio = num(r.ratio)
+    if (!u || !(ratio > 0)) continue
+    conv[u] = r.dir === 'to_def' ? +(fDu * ratio).toFixed(8) : +(fDu / ratio).toFixed(8)
+  }
+  return conv
+}
+
+async function save(takeover = false) {
   if (!form.name.trim()) { showToast('请填写商品名称'); return }
   const payload = deriveUnitPayload(form.product_type, form.unit)
-  // 订单商品的扣减库存商品（可多个）：存在空行/倍数非法时拦住，避免保存出无效关联
+  if (needUnitChangeRatio.value && !(num(form.unit_change_ratio) > 0)) {
+    showToast('跨类切换基础单位请填写换算比')
+    return
+  }
   if (form.product_type === 'order' && form.stock_links.some((l) => !l.product_id || !(num(l.multiplier) > 0))) {
     showToast('关联库存商品存在无效行（商品/倍数需完整）')
     return
   }
-  // 订单商品不关联任何库存大类 = 代发（本仓不扣库存，只统计代发数量与代发成本）；
-  // 代发成本按「参考成本」计，没填会按 0 计，这里提醒但不拦保存。
   if (form.product_type === 'order' && !form.stock_links.length && !num(form.unit_cost)) {
     try {
       await showConfirmDialog({ title: '代发商品', message: '未关联库存大类（= 代发）且「参考成本」为 0，代发成本会按 0 计。仍要保存吗？' })
@@ -520,6 +727,8 @@ async function save() {
     showToast('关联结算清单存在无效行（商品/单位/数量需完整）')
     return
   }
+  const mergedConv = buildConversions(payload)
+  const fSave = num(mergedConv[payload.default_unit]) || formFactor.value || 1
   saving.value = true
   const body = {
     code: form.code,
@@ -530,29 +739,62 @@ async function save() {
     default_unit: payload.default_unit,
     spec: form.spec,
     warehouse_party: (form.warehouse_party || '').trim(),
-    // 界面按默认单位填，存库折回基础单位（与桌面端一致）
-    sale_price: +(num(form.sale_price) / (formFactor.value || 1)).toFixed(8),
-    unit_cost: +(num(form.unit_cost) / (formFactor.value || 1)).toFixed(8),
+    sale_price: +(num(form.sale_price) / fSave).toFixed(8),
+    unit_cost: +(num(form.unit_cost) / fSave).toFixed(8),
     weight_kg: num(form.weight_kg),
-    conversions: payload.conversions,
+    conversions: mergedConv,
     pack_items: form.pack_items.map((it) => ({ product_id: +it.product_id, quantity: num(it.quantity), unit: it.unit })),
     pack_fee: num(form.pack_fee),
-    express_carrier: (form.express_carrier || '').trim(),   // 空 = 跟随默认快递
-    // 多扣减关联；stock_product_id/multiplier 保留首项，兼容旧逻辑（扣点分类等）
+    labor_cost: form.product_type === 'order' ? num(form.labor_cost) : 0,
+    free_shipping: form.product_type === 'order' ? !!form.free_shipping : false,
+    express_carrier: form.free_shipping ? '' : (form.express_carrier || '').trim(),
+    multi_code: form.product_type === 'order' ? !!form.multi_code : false,
+    codes: form.product_type === 'order' && form.multi_code
+      ? form.codes.filter((c) => (c.code || '').trim()).map((c) => ({
+          code: c.code.trim(),
+          shop: (c.shop || '').trim(),
+          label: (c.label || '').trim(),
+          price: num(c.price) > 0 ? num(c.price) : null,
+        }))
+      : [],
     stock_links: form.product_type === 'order'
       ? form.stock_links.map((l) => ({ product_id: +l.product_id, multiplier: num(l.multiplier) || 1 }))
+      : [],
+    stock_schemes: form.product_type === 'order'
+      ? form.stock_schemes
+          .filter((sc) => (sc.links || []).some((l) => l.product_id))
+          .map((sc) => ({
+            name: (sc.name || '').trim() || '方案',
+            links: sc.links.filter((l) => l.product_id).map((l) => ({ product_id: +l.product_id, multiplier: num(l.multiplier) || 1 })),
+          }))
       : [],
     stock_product_id: form.product_type === 'order' && form.stock_links.length ? +form.stock_links[0].product_id : null,
     multiplier: form.product_type === 'order' && form.stock_links.length ? (num(form.stock_links[0].multiplier) || 1) : 1,
     is_active: form.is_active !== false,
   }
+  if (needUnitChangeRatio.value) body.unit_change_ratio = num(form.unit_change_ratio)
+  if (takeover) body.code_takeover = true
   try {
     if (form.id) await api(`/api/products/${form.id}`, 'PUT', body)
     else await api('/api/products', 'POST', body)
     showToast('商品已保存')
     editShow.value = false
     await load()
-  } catch (e) { showToast('保存失败：' + e.message) }
+  } catch (e) {
+    if (e.status === 409 && e.detail && e.detail.code_conflict && !takeover) {
+      const cf = e.detail.code_conflict
+      try {
+        await showConfirmDialog({
+          title: '编码冲突',
+          message: `编码「${cf.code}」已被商品「${cf.name}」占用，是否接管该编码并保存？`,
+        })
+        saving.value = false
+        return save(true)
+      } catch (_) {}
+    } else {
+      showToast('保存失败：' + e.message)
+    }
+  }
   saving.value = false
 }
 
@@ -622,12 +864,23 @@ const catPickShow = ref(false)
 const catActions = computed(() => cats.value.map((c) => ({ name: c, value: c })))
 function onCatPick(a) { form.category = a.value }
 
+const shopPickShow = ref(false)
+let shopPickIdx = -1
+const shopActions = computed(() => shopOptions.value.map((s) => ({ name: s.name || s, value: s.name || s })))
+function openShopPick(i) { shopPickIdx = i; shopPickShow.value = true }
+function onShopPick(a) {
+  if (shopPickIdx >= 0 && form.codes[shopPickIdx]) form.codes[shopPickIdx].shop = a.value
+  shopPickShow.value = false
+}
+const whPickShow = ref(false)
+const whActions = computed(() => whOptions.value.map((w) => ({ name: w.name || w, value: w.name || w })))
+function onWhPick(a) { form.warehouse_party = a.value; whPickShow.value = false }
+
 const unitPickShow = ref(false)
 const unitActions = computed(() =>
-  (form.product_type === 'order' ? ['单'] : stockUnitOptions).map((u) => ({ name: u, value: u }))
+  (form.product_type === 'order' ? ['单'] : stockUnitOptions.value).map((u) => ({ name: u, value: u }))
 )
 function onUnitPick(a) {
-  // 换单位：先把界面价折回基础单位，再按新单位显示，避免价格被凭空放大/缩小
   const fOld = formFactor.value || 1
   const baseSale = num(form.sale_price) / fOld
   const baseCost = num(form.unit_cost) / fOld
@@ -638,17 +891,33 @@ function onUnitPick(a) {
   form.unit_cost = +(baseCost * formFactor.value).toFixed(6)
 }
 
-/* 库存大类选择（支持多个扣减关联：按行索引回填） */
+/* 库存大类选择（支持多个扣减关联 / 多方案） */
 const stockLinkPickShow = ref(false)
 const stockLinkIndex = ref(-1)
+const schemePickTarget = ref(null)
 function addStockLink() {
   form.stock_links.push({ product_id: null, multiplier: 1 })
 }
 function openStockLinkPicker(i) {
+  schemePickTarget.value = null
   stockLinkIndex.value = i
   stockLinkPickShow.value = true
 }
+function openSchemeLinkPicker(si, li) {
+  schemePickTarget.value = { si, li }
+  stockLinkPickShow.value = true
+}
 function onStockLinkPick(p) {
+  if (schemePickTarget.value) {
+    const { si, li } = schemePickTarget.value
+    const sc = form.stock_schemes[si]
+    if (sc && sc.links && sc.links[li]) {
+      sc.links[li].product_id = p.id
+      if (!(num(sc.links[li].multiplier) > 0)) sc.links[li].multiplier = 1
+    }
+    schemePickTarget.value = null
+    return
+  }
   const i = stockLinkIndex.value
   const it = i >= 0 ? form.stock_links[i] : null
   if (!it) return
@@ -659,9 +928,9 @@ function onStockLinkPick(p) {
 /* ---------- 批量修改 ---------- */
 const batchEditShow = ref(false)
 const batchSaving = ref(false)
-const batchForm = reactive({ category: '', default_unit: '', sale_price: '', unit_cost: '', pack_fee: '', is_active: '' })
+const batchForm = reactive({ category: '', default_unit: '', sale_price: '', unit_cost: '', pack_fee: '', labor_cost: '', free_shipping: '', is_active: '' })
 const batchUnitPickShow = ref(false)
-const batchUnitActions = computed(() => ['', ...stockUnitOptions].map((u) => ({ name: u || '不修改', value: u })))
+const batchUnitActions = computed(() => ['', ...stockUnitOptions.value].map((u) => ({ name: u || '不修改', value: u })))
 function onBatchUnitPick(a) { batchForm.default_unit = a.value; batchUnitPickShow.value = false }
 
 async function submitBatchEdit() {
@@ -669,9 +938,11 @@ async function submitBatchEdit() {
   if (batchForm.category.trim()) body.category = batchForm.category.trim()
   if (batchForm.default_unit) body.default_unit = batchForm.default_unit
   if (batchForm.is_active !== '') body.is_active = batchForm.is_active
+  if (batchForm.free_shipping !== '') body.free_shipping = batchForm.free_shipping
   if (batchForm.sale_price !== '') body.sale_price = num(batchForm.sale_price)
   if (batchForm.unit_cost !== '') body.unit_cost = num(batchForm.unit_cost)
   if (batchForm.pack_fee !== '') body.pack_fee = num(batchForm.pack_fee)
+  if (batchForm.labor_cost !== '') body.labor_cost = num(batchForm.labor_cost)
   if (Object.keys(body).length <= 1) { showToast('请至少填写一个要修改的字段'); return }
   batchSaving.value = true
   try {
@@ -679,7 +950,7 @@ async function submitBatchEdit() {
     showToast(`已修改 ${r.updated} 项`)
     batchEditShow.value = false
     selected.value = []
-    Object.assign(batchForm, { category: '', default_unit: '', sale_price: '', unit_cost: '', pack_fee: '', is_active: '' })
+    Object.assign(batchForm, { category: '', default_unit: '', sale_price: '', unit_cost: '', pack_fee: '', labor_cost: '', free_shipping: '', is_active: '' })
     await load()
   } catch (e) { showToast('修改失败：' + e.message) }
   batchSaving.value = false

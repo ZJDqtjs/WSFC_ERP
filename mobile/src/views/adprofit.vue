@@ -15,14 +15,26 @@
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'today' }" @click="quick('today')">今天</button>
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'month' }" @click="quick('month')">本月</button>
           <button type="button" class="chip-btn" :class="{ active: quickKey === 'lastmonth' }" @click="quick('lastmonth')">上月</button>
+          <button type="button" class="chip-btn" :class="{ active: quickKey === 'all' }" @click="quick('all')">全部</button>
           <span class="grow"></span>
           <button type="button" class="chip-btn" :class="{ active: scope === 'all' }" @click="setScope('all')">全仓</button>
-          <button type="button" class="chip-btn" :class="{ active: scope === 'one' }" @click="setScope('one')">当前仓</button>
+          <button type="button" class="chip-btn" :class="{ active: scope === 'one' }" @click="setScope('one')">单仓</button>
+        </div>
+        <div v-if="scope === 'one' && whOptions.length" class="row mt8" style="gap:6px;">
+          <span class="muted">选择分仓</span>
+          <select v-model="selectedWh" class="pick grow" @change="load()">
+            <option value="">当前分仓</option>
+            <option v-for="w in whOptions" :key="w.key" :value="w.key">{{ w.name }}</option>
+          </select>
         </div>
         <div class="row mt8" style="justify-content:space-between;">
           <span class="muted" style="display:inline-flex;align-items:center;">排除其他收支 <HelpTip title="口径说明" :text="rangeHint || '与财务报表口径一致，排除零散其他收支。'" /></span>
-          <van-switch v-model="excludeOther" size="18" @update:model-value="load()" />
+          <div class="row" style="gap:8px;">
+            <van-button size="mini" plain type="primary" :loading="backfilling" @click="startBackfill">补抓缺失</van-button>
+            <van-switch v-model="excludeOther" size="18" @update:model-value="onExcludeChange" />
+          </div>
         </div>
+        <div v-if="backfillMsg" class="alert warn" style="margin-top:6px;">{{ backfillMsg }}</div>
       </div>
 
       <!-- 主口径切换 -->
@@ -154,10 +166,17 @@
             <option value="gross">按广告前毛利</option>
             <option value="gross_after">按广告后毛利</option>
           </select>
+          <van-switch v-model="splitCode" size="18" @update:model-value="onSplitChange" />
+          <span class="muted" style="font-size:12px;">按京东SKU拆行</span>
           <van-switch v-model="onlyAds" size="18" />
-          <span class="muted" style="font-size:12px;">只看有广告费</span>
+          <span class="muted" style="font-size:12px;">有广告</span>
+          <van-switch v-model="onlyLoss" size="18" />
+          <span class="muted" style="font-size:12px;">仅亏损</span>
         </div>
-        <van-search v-model="skuKw" placeholder="搜索 SKU / 商品名称" shape="round" />
+        <div v-if="splitCode" class="alert warn" style="margin-bottom:6px;">
+          已启用按京东 SKU 拆行：多编码商品按各 SKU 单独核对销量与广告费，总计与合并口径一致。
+        </div>
+        <van-search v-model="skuKw" placeholder="搜索 SKU / 商品名 / 状态标签" shape="round" />
 
         <div v-if="skuLoading" class="empty">按 SKU 加载中…</div>
         <template v-else>
@@ -168,6 +187,7 @@
             <div class="row">
               <span class="grow sku-name">{{ r.name || '—' }}</span>
               <van-tag v-if="r.source === 'profit'" type="warning" plain>入仓品</van-tag>
+              <van-tag v-else-if="r.ad_only && r.is_warehouse_in" type="warning" plain>入仓品无利润缓存</van-tag>
               <van-tag v-else-if="r.ad_only && r.unknown" type="danger" plain>未匹配 ERP</van-tag>
               <van-tag v-else-if="r.ad_only" type="warning" plain>有资料 · 无成交</van-tag>
               <van-tag v-else-if="r.no_code" plain>未填编码</van-tag>
@@ -180,20 +200,25 @@
               <span>京准通 <b>{{ fmtMoney(r.jzt) }}</b></span>
               <span>广告费 <b>{{ fmtMoney(r.ads_total) }}</b></span>
               <span>广告后 <b :class="num(r.gross_after) >= 0 ? 'down' : 'up'">{{ fmtMoney(r.gross_after) }}</b></span>
-              <span class="muted">费率 {{ r.ad_rate == null ? '—' : (num(r.ad_rate) * 100).toFixed(1) + '%' }} · ROI {{ r.roi == null ? '—' : num(r.roi).toFixed(2) }}</span>
+              <span class="muted">
+                毛利率 {{ r.gp_rate == null ? (num(r.revenue) ? ((num(r.gross_after) / num(r.revenue)) * 100).toFixed(1) + '%' : '—') : (num(r.gp_rate) * 100).toFixed(1) + '%' }}
+                · 费率 {{ r.ad_rate == null ? '—' : (num(r.ad_rate) * 100).toFixed(1) + '%' }}
+                · ROI {{ r.roi == null ? '—' : num(r.roi).toFixed(2) }}
+                · 毛利/广告 {{ num(r.ads_total) > 0 ? (num(r.gross_before) / num(r.ads_total)).toFixed(2) : '—' }}
+              </span>
             </div>
           </div>
 
           <div v-if="skuRows.length" class="sku-total">
             <div class="row">
-              <span class="grow bold">合计 {{ skuRows.length }} 个 SKU</span>
-              <span class="bold">{{ fmtMoney(skuTotals.ads_total) }}</span>
+              <span class="grow bold">筛选合计 {{ skuRows.length }} 个 SKU</span>
+              <span class="bold">{{ fmtMoney(skuFilteredTotals.ads) }}</span>
             </div>
             <div class="muted" style="font-size:12px;line-height:1.5;">
-              销售额 {{ fmtMoney(skuTotals.revenue_total != null ? skuTotals.revenue_total : skuTotals.erp_revenue) }}
-              · 广告前毛利 {{ fmtMoney(skuTotals.gross_before) }}
-              · 广告费 {{ fmtMoney(skuTotals.ads_total) }}
-              · 广告后 {{ fmtMoney(skuTotals.gross_after) }}
+              销售额 {{ fmtMoney(skuFilteredTotals.rev) }}
+              · 广告前毛利 {{ fmtMoney(skuFilteredTotals.gross) }}
+              · 广告费 {{ fmtMoney(skuFilteredTotals.ads) }}
+              · 广告后 {{ fmtMoney(skuFilteredTotals.after) }}
             </div>
             <div v-if="num(skuTotals.warehouse_sku_count)" class="muted" style="font-size:12px;line-height:1.5;">
               其中入仓品 {{ skuTotals.warehouse_sku_count }} 个 · 成交 {{ fmtNum(skuTotals.warehouse_qty) }} 件
@@ -222,11 +247,12 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast } from 'vant'
 import api from '../api'
 import { fmtMoney, fmtNum, num, todayStr, yesterdayStr, monthStartStr } from '../utils/format'
+import { getExcludeOther, setExcludeOther } from '../utils/reportPref'
 
 const router = useRouter()
 function goBack() {
@@ -238,17 +264,33 @@ const SKU_LIMIT = 40
 const df = ref(monthStartStr())
 const dt = ref(todayStr())
 const quickKey = ref('month')
-const scope = ref('all')          // all 全仓总览 / one 当前分仓
+const scope = ref('all')          // all 全仓总览 / one 单仓
+const selectedWh = ref('')
+const whOptions = ref([])
 const view = ref('overview')      // overview 财务口径 / whin 入仓台账 / sku 成交口径
-const excludeOther = ref(true)
+const excludeOther = ref(getExcludeOther())
 const loading = ref(false)
 const summary = ref({})
 const sku = ref(null)
 const skuLoading = ref(false)
 const skuKw = ref('')
 const onlyAds = ref(false)
+const onlyLoss = ref(false)
+const splitCode = ref(localStorage.getItem('adpSkuSplit') === '1')
 const skuSort = ref('ads')
 const skuFull = ref(false)
+const backfilling = ref(false)
+const backfillMsg = ref('')
+let bfTimer = null
+
+function onExcludeChange(v) {
+  setExcludeOther(v)
+  load()
+}
+function onSplitChange(v) {
+  try { localStorage.setItem('adpSkuSplit', v ? '1' : '0') } catch (e) {}
+  loadSku(buildQs())
+}
 
 const erp = computed(() => summary.value.erp || {})
 const profit = computed(() => summary.value.profit || {})
@@ -276,6 +318,7 @@ const bridge = computed(() => {
   return [
     { name: '销售收入', value: num(e.revenue) },
     { name: '结转成本', value: -num(e.cogs) },
+    ...(num(e.brush_cost) ? [{ name: '刷单成本', value: -num(e.brush_cost) }] : []),
     { name: '毛利（广告前）', value: num(p.gross_before_ads), bold: true },
     { name: '期间费用', value: -num(e.expense) },
     { name: '净利润（广告前）', value: num(p.net_before_ads), bold: true },
@@ -298,6 +341,10 @@ const accounts = computed(() => {
     })
   }
   const ads = summary.value.ads || {}
+  ;((ads.all_accounts) || []).forEach((a) => {
+    const k = a.label || a.key
+    if (!map.has(k)) map.set(k, { label: k, cps: null, jzt: null })
+  })
   merge('cps', ads.cps)
   merge('jzt', ads.jzt)
   return [...map.values()].map((m) => {
@@ -323,8 +370,10 @@ const skuRows = computed(() => {
   const kws = (skuKw.value || '').toLowerCase().split(/[；;\s]+/).filter(Boolean)
   const filtered = list.filter((r) => {
     if (onlyAds.value && !(num(r.ads_total) > 0)) return false
+    if (onlyLoss.value && !(num(r.gross_after) < 0)) return false
     if (!kws.length) return true
-    const hay = `${r.sku || ''} ${r.name || ''}`.toLowerCase()
+    const tag = r.source === 'profit' ? '入仓品' : (r.ad_only && r.is_warehouse_in ? '入仓品无利润缓存' : (r.ad_only && r.unknown ? '未匹配erp' : (r.ad_only ? '有资料无成交' : (r.no_code ? '未填编码' : ''))))
+    const hay = `${r.sku || ''} ${r.name || ''} ${tag}`.toLowerCase()
     return kws.some((k) => hay.includes(k))
   })
   const sorters = {
@@ -335,6 +384,12 @@ const skuRows = computed(() => {
   }
   return filtered.slice().sort(sorters[skuSort.value] || sorters.ads)
 })
+const skuFilteredTotals = computed(() => skuRows.value.reduce((a, r) => ({
+  rev: a.rev + num(r.revenue),
+  gross: a.gross + num(r.gross_before),
+  ads: a.ads + num(r.ads_total),
+  after: a.after + num(r.gross_after),
+}), { rev: 0, gross: 0, ads: 0, after: 0 }))
 const skuShown = computed(() => (skuFull.value ? skuRows.value : skuRows.value.slice(0, SKU_LIMIT)))
 const skuStat = computed(() => {
   const t = skuTotals.value
@@ -391,6 +446,7 @@ function quick(kind) {
   if (kind === 'yesterday') { df.value = yesterdayStr(); dt.value = yesterdayStr() }
   else if (kind === 'today') { df.value = t; dt.value = t }
   else if (kind === 'month') { df.value = monthStartStr(); dt.value = t }
+  else if (kind === 'all') { df.value = ''; dt.value = '' }
   else { const [a, b] = lastMonthRange(); df.value = a; dt.value = b }
   load()
 }
@@ -401,13 +457,18 @@ function setScope(v) {
   load()
 }
 
+function buildQs(refresh = false) {
+  const whParam = scope.value === 'all' ? '&wh=all' : (selectedWh.value ? `&wh=${encodeURIComponent(selectedWh.value)}` : '')
+  return `date_from=${df.value || ''}&date_to=${dt.value || ''}`
+    + `&exclude_other=${excludeOther.value ? 1 : 0}`
+    + whParam
+    + (refresh ? '&refresh=1' : '')
+}
+
 async function load(refresh = false) {
   loading.value = true
   skuFull.value = false
-  const qs = `date_from=${df.value || ''}&date_to=${dt.value || ''}`
-    + `&exclude_other=${excludeOther.value ? 1 : 0}`
-    + (scope.value === 'all' ? '&wh=all' : '')
-    + (refresh ? '&refresh=1' : '')
+  const qs = buildQs(refresh)
   try {
     summary.value = await api(`/api/adprofit/summary?${qs}`)
   } catch (e) {
@@ -422,7 +483,7 @@ async function load(refresh = false) {
 async function loadSku(qs) {
   skuLoading.value = true
   try {
-    sku.value = await api(`/api/adprofit/skus?${qs}`)
+    sku.value = await api(`/api/adprofit/skus?${qs}${splitCode.value ? '&split_code=1' : ''}`)
   } catch (e) {
     sku.value = null
     showToast('按 SKU 明细加载失败：' + e.message)
@@ -430,21 +491,56 @@ async function loadSku(qs) {
   skuLoading.value = false
 }
 
-onMounted(() => load())
+async function startBackfill() {
+  backfilling.value = true
+  try {
+    await api(`/api/adprofit/backfill?date_from=${df.value || ''}&date_to=${dt.value || ''}`, 'POST')
+    backfillMsg.value = '正在后台补抓缺失花费缓存…'
+    pollBackfill()
+  } catch (e) {
+    showToast('补抓失败：' + e.message)
+    backfilling.value = false
+  }
+}
+async function pollBackfill() {
+  clearTimeout(bfTimer)
+  try {
+    const st = await api('/api/adprofit/backfill/status')
+    if (st.running) {
+      backfillMsg.value = st.message || '后台补抓进行中…'
+      bfTimer = setTimeout(pollBackfill, 2500)
+    } else {
+      backfilling.value = false
+      backfillMsg.value = st.message || '补抓已完成'
+      if (st.ok !== false) load(true)
+    }
+  } catch (e) {
+    backfilling.value = false
+  }
+}
+
+onMounted(async () => {
+  try {
+    const w = await api('/api/warehouses')
+    whOptions.value = w.warehouses || []
+  } catch (e) {}
+  load()
+})
+onUnmounted(() => clearTimeout(bfTimer))
 </script>
 
 <style scoped>
 .sub-page { min-height: 100vh; background: var(--m-bg); }
 .mono { font-variant-numeric: tabular-nums; }
-.bridge-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid #f5f5f5; font-size: 13px; }
+.bridge-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--m-border-light); font-size: 13px; }
 .bridge-row:last-child { border-bottom: none; }
 .alert { border-radius: 8px; padding: 8px 10px; font-size: 12px; line-height: 1.5; }
-.alert.warn { background: #fffbe8; color: #ed6a0c; }
-.pick { font-size: 13px; padding: 5px 6px; border: 1px solid #dcdee0; border-radius: 6px; background: var(--m-card); color: var(--m-text); }
-.sku-item { padding: 10px 0; border-bottom: 1px solid #f5f5f5; }
+.alert.warn { background: var(--m-amber-light); color: var(--m-amber); }
+.pick { font-size: 13px; padding: 5px 6px; border: 1px solid var(--m-border); border-radius: 6px; background: var(--m-card); color: var(--m-text); }
+.sku-item { padding: 10px 0; border-bottom: 1px solid var(--m-border-light); }
 .sku-item:last-of-type { border-bottom: none; }
 .sku-name { font-weight: 600; font-size: 14px; }
 .sku-metrics { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; font-size: 12px; color: var(--m-text-sec); }
 .sku-metrics b { color: var(--m-text); font-variant-numeric: tabular-nums; }
-.sku-total { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #e5e5e5; }
+.sku-total { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--m-border); }
 </style>

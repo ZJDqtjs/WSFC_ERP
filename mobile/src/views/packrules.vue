@@ -7,8 +7,12 @@
     <div style="padding:12px;">
       <div class="card">
         <div class="row" style="gap:8px;">
-          <van-field v-model="kw" placeholder="搜索组合 / 商品 / 纸箱…" class="m-input grow" />
+          <van-field v-model="kw" placeholder="搜索组合 / 商品 / 纸箱 / #分类…" class="m-input grow" />
           <HelpTip title="一单多货说明" text="维护单笔订单含多种商品时的合并打包规则（纸箱 + 人工），区别于一单一货的关联结算。" />
+        </div>
+        <div v-if="boxTypes.length" class="chip-row mt8">
+          <button type="button" class="chip-btn" :class="{ active: boxFilter === '' }" @click="boxFilter = ''">全部箱型</button>
+          <button v-for="bt in boxTypes" :key="bt" type="button" class="chip-btn" :class="{ active: boxFilter === bt }" @click="boxFilter = bt">{{ bt }}</button>
         </div>
         <div class="row mt8" style="gap:6px;flex-wrap:wrap;">
           <van-button size="mini" plain icon="down" @click="exportJson">导出 JSON</van-button>
@@ -124,7 +128,8 @@ import { useRouter } from 'vue-router'
 import { showToast, showConfirmDialog } from 'vant'
 import api, { downloadJson } from '../api'
 import ProductPicker from '../components/ProductPicker.vue'
-import { fmtMoney, fmtNum, num } from '../utils/format'
+import { fmtMoney, fmtNum, num, shrink } from '../utils/format'
+import { splitSearchKeywords, prodCatsOf, searchHit } from '../utils/search'
 
 const router = useRouter()
 function goBack() {
@@ -135,6 +140,7 @@ function goBack() {
 const PRODUCTS = ref([])
 const RULES = ref([])
 const kw = ref('')
+const boxFilter = ref('')
 const selected = ref([])
 const saving = ref(false)
 
@@ -142,13 +148,23 @@ const nameOf = (pid) => (PRODUCTS.value.find((p) => p.id === +pid) || {}).name |
 const orderProducts = computed(() => PRODUCTS.value.filter((p) => p.product_type === 'order'))
 const stockProducts = computed(() => PRODUCTS.value.filter((p) => p.product_type === 'stock' && !['人工', '快递'].includes(p.category)))
 const boxProducts = computed(() => PRODUCTS.value.filter((p) => p.product_type === 'stock' && ['包材', '耗材', '包装'].includes(p.category)))
+const boxTypes = computed(() => shrink(RULES.value.map((r) => r.box_type)))
 
 const filtered = computed(() => {
-  const s = (kw.value || '').trim().toLowerCase()
-  if (!s) return RULES.value
-  return RULES.value.filter((r) =>
-    `${r.name || ''} ${r.box_type || ''} ${(r.items || []).map((i) => i.name).join(' ')}`.toLowerCase().includes(s)
-  )
+  const kws = splitSearchKeywords(kw.value)
+  const list = RULES.value.filter((r) => {
+    if (boxFilter.value && r.box_type !== boxFilter.value) return false
+    const hay = [r.name, r.box_type, r.remark, ...(r.items || []).map((i) => `${i.name} ${nameOf(i.stock_product_id)}`)].filter(Boolean).join(' ')
+    const cats = []
+    for (const it of r.items || []) {
+      for (const c of prodCatsOf(it, PRODUCTS.value)) if (!cats.includes(c)) cats.push(c)
+      if (it.stock_product_id) {
+        for (const c of prodCatsOf(it.stock_product_id, PRODUCTS.value)) if (!cats.includes(c)) cats.push(c)
+      }
+    }
+    return searchHit(hay, kws, cats)
+  })
+  return list.slice().sort((a, b) => (a.is_active === false ? 1 : 0) - (b.is_active === false ? 1 : 0))
 })
 
 async function load() {
@@ -284,7 +300,7 @@ onMounted(load)
 
 <style scoped>
 .sub-page { min-height: 100vh; background: var(--m-bg); }
-.batch-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; background: #fff7e6; border-radius: 8px; padding: 8px 10px; margin-top: 8px; }
-.edit-row { padding: 8px 0; border-bottom: 1px dashed #f0f0f0; }
-.pick-name { font-weight: 600; font-size: 13px; color: #1989fa; }
+.batch-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; background: var(--m-amber-light); border-radius: 8px; padding: 8px 10px; margin-top: 8px; }
+.edit-row { padding: 8px 0; border-bottom: 1px dashed var(--m-border); }
+.pick-name { font-weight: 600; font-size: 13px; color: var(--m-primary); }
 </style>

@@ -15,6 +15,7 @@ from ..database import (
 )
 from ..models import (
     CodeMapping,
+    DropshipBill,
     FinanceRecord,
     Inbound,
     Outbound,
@@ -43,6 +44,13 @@ class PackItem(BaseModel):
     unit: str = "个"
 
 
+class PackOrderLink(BaseModel):
+    """包材 → 关联结算（订单商品）的反向关联项：某订单商品每售出 1 单消耗本包材多少。"""
+    product_id: int
+    quantity: float
+    unit: str = "个"
+
+
 class StockLinkIn(BaseModel):
     """订单商品 → 库存商品（大类）的扣减关联项。"""
     product_id: int
@@ -56,10 +64,18 @@ class StockSchemeIn(BaseModel):
 
 
 class CodeEntry(BaseModel):
-    """多端商品的一条额外编码：code = 平台 SKU（如京东 skuId），shop = 该编码所属店铺名。"""
+    """多端商品的一条额外编码：
+    - code：平台 SKU（如京东 skuId）；
+    - shop：该编码所属店铺名（留空 = 通用）；
+    - label：可选档位名（如 优质货 / 中等货 / 一般货）；
+    - price：可选参考采购价（元/默认单位）；同店铺或通用下有 ≥2 条填了正数价格时，
+      对外成本接口按每笔出库单件成交价就近归类到对应 SKU。
+    """
 
     code: str = ""
     shop: str = ""
+    label: str = ""
+    price: float | None = None
 
 
 class ProductIn(BaseModel):
@@ -78,6 +94,9 @@ class ProductIn(BaseModel):
     express_carrier: str | None = None
     conversions: dict[str, float] = {}
     pack_items: list[PackItem] = []
+    # 包材 → 关联结算（订单商品）反向关联：None = 不改（兼容未升级客户端）；
+    # 传列表 = 以本次为准，同步这些订单商品 pack_items 里对本包材的引用（增/改/删）。
+    pack_order_links: list[PackOrderLink] | None = None
     pack_fee: float = 0.0
     # 订单商品自带的按单人工打包费（元/单，默认单位「单」；None = 未传，更新时保留原值）
     labor_cost: float | None = None
@@ -103,6 +122,10 @@ class ProductIn(BaseModel):
     # 编码冲突时是否「替换」：True = 把占用该编码的原商品（主编码 / 多端商品编码）上的那条编码清掉、改给当前商品。
     # 用户点前端弹出的「替换编码」按钮时传；不传就返回 409，让前端弹按钮。
     code_takeover: bool = False
+    # 代发价（参考成本）调整的生效日期 YYYY-MM-DD：改了 unit_cost 且传了它时，
+    # 保存后自动把该日期起（含）的历史代发销售行成本、单据总成本、代发应付账单一起按新价重算。
+    # 不传（None/空）= 只影响之后的新单（原有行为）。
+    unit_cost_effective_date: str | None = None
 
 
 def _last_in_map(db: Session) -> dict[int, dict]:
@@ -285,6 +308,66 @@ def _validate_stock_schemes(db: Session, data: ProductIn) -> list[dict]:
     return out
 
 
+def _validate_pack_order_links(
+    db: Session, links: list[PackOrderLink], exclude_id: int | None = None
+) -> dict[int, dict]:
+    """校验「包材 → 关联结算（订单商品）」反向关联清单，返回 {订单商品id: {quantity, unit}}。"""
+    desired: dict[int, dict] = {}
+    for it in links:
+        oid = int(it.product_id or 0)
+        if exclude_id and oid == exclude_id:
+            raise HTTPException(400, "包材不能关联自身")
+        op = db.get(Product, oid)
+        if not op:
+            raise HTTPException(400, "关联的「关联结算」商品不存在")
+        if op.product_type != "order":
+            raise HTTPException(400, f"「{op.name}」不是关联结算（订单商品），包材只能关联订单商品")
+        if oid in desired:
+            continue
+        qty = float(it.quantity or 0)
+        if qty <= 0:
+            raise HTTPException(400, f"关联结算「{op.name}」的使用数量必须大于 0")
+        desired[oid] = {"quantity": qty, "unit": (it.unit or "").strip() or "个"}
+    return desired
+
+
+def _sync_pack_order_links(db: Session, pack_pid: int, desired: dict[int, dict] | None) -> None:
+    """把「包材 → 关联结算」反向关联同步进订单商品的 pack_items（双向打通）。
+
+    desired=None 表示本次不改；{} 表示解除本包材的全部关联。
+    只增删改「本包材」在订单商品 pack_items 里的那一项，其它包材/人工项原样保留。
+    """
+    if desired is None:
+        return
+    order_prods = db.execute(select(Product).where(Product.product_type == "order")).scalars().all()
+    for op in order_prods:
+        items = [dict(it) for it in (op.pack_items or []) if isinstance(it, dict)]
+        want = desired.get(op.id)
+        new_items: list[dict] = []
+        inserted = False
+        changed = False
+        for it in items:
+            if int(it.get("product_id") or 0) == pack_pid:
+                if want is None:
+                    changed = True
+                    continue
+                if not inserted:
+                    entry = {"product_id": pack_pid, "quantity": want["quantity"], "unit": want["unit"]}
+                    if it != entry:
+                        changed = True
+                    new_items.append(entry)
+                    inserted = True
+                else:
+                    changed = True   # 去掉重复项
+                continue
+            new_items.append(it)
+        if want is not None and not inserted:
+            new_items.append({"product_id": pack_pid, "quantity": want["quantity"], "unit": want["unit"]})
+            changed = True
+        if changed:
+            op.pack_items = new_items
+
+
 @router.get("/product-shops")
 def list_product_shops(limit: int = 60, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """出库单里出现过的店铺 / 客户名（按单量倒序）。
@@ -398,21 +481,63 @@ def _code_pair(it) -> tuple[str, str]:
     return str(getattr(it, "code", "") or "").strip(), str(getattr(it, "shop", "") or "").strip()
 
 
-def _norm_codes(raw: list | None) -> list[dict]:
-    """规范化「多端商品」的额外编码 → [{code, shop}]：去空白、丢空编码、同编码只留第一条。"""
-    out: list[dict] = []
-    seen: set[str] = set()
-    for it in (raw or []):
-        code, shop = _code_pair(it)
-        if not code or code in seen:
-            continue
+def _norm_code_entry(it, strict: bool = True) -> dict | None:
+    """规范化单条多端编码项 → {code, shop[, label][, price]}。"""
+    code, shop = _code_pair(it)
+    if not code:
+        return None
+    raw_label = it.get("label") if isinstance(it, dict) else getattr(it, "label", "")
+    raw_price = it.get("price") if isinstance(it, dict) else getattr(it, "price", None)
+    label = str(raw_label or "").strip()
+    if strict:
         if len(code) > 128:
             raise HTTPException(400, f"编码「{code[:20]}…」过长（≤128 字）")
         if len(shop) > 64:
             raise HTTPException(400, f"店铺名「{shop[:20]}…」过长（≤64 字）")
-        seen.add(code)
-        out.append({"code": code, "shop": shop})
+        if len(label) > 32:
+            raise HTTPException(400, f"档位名「{label[:20]}…」过长（≤32 字）")
+    price: float | None = None
+    if raw_price is not None and str(raw_price).strip() != "":
+        try:
+            pv = float(raw_price)
+        except (TypeError, ValueError):
+            if strict:
+                raise HTTPException(400, f"编码「{code}」参考采购价格式无效：{raw_price}")
+            pv = 0.0
+        if pv < 0:
+            if strict:
+                raise HTTPException(400, f"编码「{code}」参考采购价不能为负数")
+            pv = 0.0
+        if pv > 0:
+            price = round(pv, 4)
+    entry: dict = {"code": code, "shop": shop}
+    if label:
+        entry["label"] = label
+    if price is not None:
+        entry["price"] = price
+    return entry
+
+
+def _norm_codes(raw: list | None) -> list[dict]:
+    """规范化「多端商品」的额外编码 → [{code, shop[, label][, price]}]：去空白、丢空编码、同编码只留第一条。"""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for it in (raw or []):
+        entry = _norm_code_entry(it, strict=True)
+        if not entry or entry["code"] in seen:
+            continue
+        seen.add(entry["code"])
+        out.append(entry)
     return out
+
+
+def _invalidate_open_api_cache() -> None:
+    """商品编码/多端分档变更后立即失效对外成本表进程缓存（无需等 10 分钟 TTL）。"""
+    try:
+        from .open_api import invalidate_cache
+        invalidate_cache()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _all_codes_of(p: Product) -> list[str]:
@@ -504,6 +629,12 @@ def create_product(data: ProductIn, db: Session = Depends(get_db), user: User = 
     if schemes and not stock_links:
         # 兼容：报表/移动端/需求预演算仍读 stock_links → 同步成第一套方案
         stock_links = [dict(x) for x in schemes[0]["links"]]
+    if data.pack_order_links is not None:
+        if data.product_type != "stock" or data.category.strip() != "包材":
+            raise HTTPException(400, "只有「包材」商品支持维护关联结算")
+        pack_order_links = _validate_pack_order_links(db, data.pack_order_links)
+    else:
+        pack_order_links = None
     first = stock_links[0] if stock_links else None
     conversions = data.conversions or default_conversions(data.base_unit)
     p = Product(
@@ -533,8 +664,11 @@ def create_product(data: ProductIn, db: Session = Depends(get_db), user: User = 
         is_active=data.is_active,
     )
     db.add(p)
+    db.flush()
+    _sync_pack_order_links(db, p.id, pack_order_links)
     db.commit()
     db.refresh(p)
+    _invalidate_open_api_cache()
     return _to_dict(p, db)
 
 
@@ -596,17 +730,102 @@ def _rescale_base_unit_change(db: Session, p: Product, new_base: str, ratio: flo
     return k
 
 
+def _recalc_dropship_cogs_from(db: Session, pid: int, effective_date: str, unit_cost: float) -> dict:
+    """代发价（参考成本）改动后，按生效日期自动重算该商品的历史代发单。
+
+    口径与出库建单完全一致：代发销售行 cogs = round(quantity_base × 参考成本, 2)；
+    随后同步单据总成本（明细合计）与代发应付账单（amount / unit_cost）。
+    只动 is_dropship=1 的销售行——关联库存大类的订单商品成本来自 FIFO，不受参考成本影响。
+    """
+    eff = (effective_date or "").strip()[:10]
+    try:
+        datetime.strptime(eff, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, "代发价生效日期格式应为 YYYY-MM-DD")
+
+    rows = list(db.execute(
+        select(OutboundLine, Outbound.date)
+        .join(Outbound, Outbound.id == OutboundLine.outbound_id)
+        .where(
+            OutboundLine.product_id == pid,
+            OutboundLine.line_type == "sale",
+            OutboundLine.is_dropship == True,  # noqa: E712 - SQL 条件=1
+            Outbound.date >= eff,
+        )
+        .order_by(Outbound.date, OutboundLine.id)
+    ).all())
+    summary = {"effective_date": eff, "orders": 0, "lines": 0, "old_cogs": 0.0, "new_cogs": 0.0}
+    if not rows:
+        return summary
+
+    affected: dict[int, list[OutboundLine]] = {}
+    old_sum = new_sum = 0.0
+    for line, _day in rows:
+        new_c = round(float(line.quantity_base or 0.0) * float(unit_cost or 0.0), 2)
+        old_sum += float(line.cogs or 0.0)
+        new_sum += new_c
+        line.cogs = new_c
+        affected.setdefault(line.outbound_id, []).append(line)
+    db.flush()
+
+    # 单据总成本 = 明细合计；代发应付账单按 (出库单, 商品, 规格) 汇总刷新金额与单价
+    for oid, lines in affected.items():
+        ob = db.get(Outbound, oid)
+        if ob is not None:
+            total = db.execute(
+                select(func.coalesce(func.sum(OutboundLine.cogs), 0.0)).where(OutboundLine.outbound_id == oid)
+            ).scalar()
+            ob.total_cogs = round(float(total or 0.0), 2)
+        bills = list(db.execute(
+            select(DropshipBill).where(DropshipBill.outbound_id == oid, DropshipBill.product_id == pid)
+        ).scalars())
+        by_spec: dict[str, list[OutboundLine]] = {}
+        for ln in lines:
+            by_spec.setdefault((ln.spec or "").strip(), []).append(ln)
+        for b in bills:
+            grp = by_spec.get((b.spec or "").strip())
+            if not grp:
+                continue
+            amt = round(sum(float(x.cogs or 0.0) for x in grp), 2)
+            qb = sum(float(x.quantity_base or 0.0) for x in grp)
+            b.amount = amt
+            b.unit_cost = round(amt / qb, 6) if qb else 0.0
+    db.flush()
+
+    summary.update({
+        "orders": len(affected),
+        "lines": len(rows),
+        "old_cogs": round(old_sum, 2),
+        "new_cogs": round(new_sum, 2),
+    })
+    return summary
+
+
 @router.put("/products/{pid}")
 def update_product(pid: int, data: ProductIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     p = db.get(Product, pid)
     if not p:
         raise HTTPException(404, "商品不存在")
+    old_unit_cost = float(p.unit_cost or 0.0)
+    # 生效日期先校验：格式不对直接 400，避免改了一半再报错
+    eff_date = (data.unit_cost_effective_date or "").strip()[:10]
+    if eff_date:
+        try:
+            datetime.strptime(eff_date, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(400, "代发价生效日期格式应为 YYYY-MM-DD")
     # 未传（None）= 保留原值，兼容未升级客户端（手机 App 不带这个字段）
     wp = (data.warehouse_party if data.warehouse_party is not None
           else (getattr(p, "warehouse_party", "") or "")).strip()
     _assert_product_name_available(db, data.name, wp, exclude_id=pid)
     if data.product_type not in ("stock", "order"):
         raise HTTPException(400, "商品类型必须为 stock 或 order")
+    if data.pack_order_links is not None:
+        if data.product_type != "stock" or data.category.strip() != "包材":
+            raise HTTPException(400, "只有「包材」商品支持维护关联结算")
+        pack_order_links = _validate_pack_order_links(db, data.pack_order_links, exclude_id=pid)
+    else:
+        pack_order_links = None
     # 多端商品：未传（None）= 保留原值 / 原编码清单，兼容未升级客户端（手机 App）
     multi = bool(data.multi_code) if data.multi_code is not None else bool(getattr(p, "multi_code", False))
     codes = (_norm_codes(data.codes) if data.codes is not None
@@ -663,12 +882,25 @@ def update_product(pid: int, data: ProductIn, db: Session = Depends(get_db), use
     p.stock_schemes = schemes
     p.is_active = data.is_active
     db.flush()
+    _sync_pack_order_links(db, p.id, pack_order_links)
     if unit_k:
         # 历史数量已按换算关系折算成新基础单位 → 库存/均价按新单位重算（FIFO，成本总额守恒）
         recompute_product(db, p.id)
+    # 代发价（参考成本）变了且给了生效日期 → 自动重算该日期起的历史代发单（成本 + 代发应付）
+    recalc = None
+    if eff_date and p.product_type == "order":
+        if abs(float(p.unit_cost or 0.0) - old_unit_cost) <= 1e-9:
+            recalc = {"effective_date": eff_date, "orders": 0, "lines": 0,
+                      "old_cogs": 0.0, "new_cogs": 0.0, "unchanged": True}
+        else:
+            recalc = _recalc_dropship_cogs_from(db, p.id, eff_date, float(p.unit_cost or 0.0))
     db.commit()
     db.refresh(p)
-    return _to_dict(p, db, _last_in_map(db))
+    _invalidate_open_api_cache()
+    out = _to_dict(p, db, _last_in_map(db))
+    if recalc is not None:
+        out["cost_recalc"] = recalc
+    return out
 
 
 @router.delete("/products/{pid}")
@@ -1091,15 +1323,16 @@ def copy_products_to_warehouse(
             codes: list[dict] = []
             if multi:
                 for it in (src.codes or []):
-                    c, shop = _code_pair(it)
-                    if not c:
+                    entry = _norm_code_entry(it, strict=False)
+                    if not entry:
                         continue
+                    c = entry["code"]
                     if c in owners:
                         warnings.append(
                             f"「{src.name}」多端编码「{c}」已被目标仓商品「{owners[c].name}」占用，已跳过"
                         )
                         continue
-                    codes.append({"code": c, "shop": shop})
+                    codes.append(entry)
 
             src_packs = [it for it in (src.pack_items or []) if isinstance(it, dict)]
             pack_items = _remap_ref_items(src_packs, mapping)

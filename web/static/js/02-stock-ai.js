@@ -88,6 +88,14 @@ function openAdjust(pid = 0) {
       <div class="field" style="grid-column:1/-1;"><label>商品 *</label><select id="adjProduct" onchange="adjPreview()">${opts}</select></div>
       <div class="field" style="grid-column:1/-1;"><span class="muted">当前库存：<b id="adjNow">—</b></span>　→　<span class="muted">调整后：<b id="adjAfter" style="color:var(--primary)">—</b></span></div>
       <div class="field" style="grid-column:1/-1;"><label>调整数量 *（相对当前库存，必带 +/-）</label><input id="adjQty" oninput="adjPreview()" placeholder="如 +100 增加 / -100 减少；留空则不调整" style="width:100%;" /></div>
+      <div class="field" style="grid-column:1/-1;">
+        <label>调整性质（决定是否进入月度管理利润表）</label>
+        <select id="adjReason" onchange="this.dataset.userTouched='1';adjPreview()">
+          <option value="real_loss">真实损耗 / 腐烂报废 / 次品转出（盘亏计入月度损耗结转）</option>
+          <option value="book_correction">账务纠错 / 漏入库 / 期初校正（仅改库存，永不进利润表）</option>
+        </select>
+        <div id="adjReasonHint" class="muted" style="font-size:12px;margin-top:4px;"></div>
+      </div>
       <div class="field"><label>平均成本（相对现均价，必带 +/-）</label><input id="adjAvgCost" oninput="adjPreview()" placeholder="如 +2 / -1；留空则不调整" /></div>
       <div class="field"><label>成本单价（相对现参考成本，必带 +/-）</label><input id="adjUnitCost" oninput="adjPreview()" placeholder="如 +2 / -1；留空则不调整" /></div>
       <div class="field"><label>日期</label><input id="adjDate" type="date" value="${today()}" /></div>
@@ -123,9 +131,22 @@ function adjPreview() {
   const now = p.stock / f;
   nowEl.textContent = `${fmtNum(now)} ${unit}`;
   const raw = ($("adjQty")?.value || "").trim();
+  const rSel = $("adjReason"), rHint = $("adjReasonHint");
   if (!raw) afterEl.textContent = `${fmtNum(now)} ${unit}（不调整）`;
   else if (!/^[+-]\d+(\.\d+)?$/.test(raw)) afterEl.textContent = "⚠ 需以 + 或 - 开头，如 +100 / -100";
-  else afterEl.textContent = `${fmtNum(now + parseFloat(raw))} ${unit}`;
+  else {
+    const dv = parseFloat(raw);
+    afterEl.textContent = `${fmtNum(now + dv)} ${unit}`;
+    if (rSel && !rSel.dataset.userTouched) {
+      rSel.value = dv > 0 ? "book_correction" : "real_loss";
+    }
+    if (rHint) {
+      if (dv > 0) rHint.innerHTML = `<span style="color:#b45309;">提示：盘盈多为漏录采购入库，建议优先补录采购入库单；默认归入「账务纠错」不计入利润。</span>`;
+      else rHint.innerHTML = rSel && rSel.value === "book_correction"
+        ? `仅修正账面库存，不计入月度管理利润表。`
+        : `将作为真实库存损耗，可在月底与「残次品变现收入」自动对冲。`;
+    }
+  }
 
   const avg = (p.avg_cost || 0) * f;
   nowAvg.textContent = avg > 0 ? `${fmtMoney(avg)}/${unit}` : "—（无均价）";
@@ -141,36 +162,41 @@ function adjPreview() {
   else if (!/^[+-]\d+(\.\d+)?$/.test(uraw)) afterUc.textContent = "⚠ 需以 + 或 - 开头，如 +2 / -1";
   else afterUc.textContent = `${fmtMoney(Math.max(uc + parseFloat(uraw), 0))}/${unit}`;
 }
-let ADJ_SUBMITTING = false;   // 防连点：提交中再点不重复发请求（曾出现连点 7 次写 7 条盘盈）
+let ADJ_SUBMITTING = false;   // 防连点：配合 ActionGuard 双重保护
 async function submitAdjust() {
-  const get = (id) => ($(id)?.value || "").trim();
-  const raw = get("adjQty"), araw = get("adjAvgCost"), uraw = get("adjUnitCost");
-  if (raw && !/^[+-]\d+(\.\d+)?$/.test(raw)) { toast("调整数量必须以 + 或 - 开头（如 +100 增加 / -100 减少），留空则不调整"); return; }
-  if (araw && !/^[+-]\d+(\.\d+)?$/.test(araw)) { toast("平均成本必须以 + 或 - 开头（如 +2 调高 / -1 调低），留空则不调整"); return; }
-  if (uraw && !/^[+-]\d+(\.\d+)?$/.test(uraw)) { toast("成本单价必须以 + 或 - 开头（如 +2 调高 / -1 调低），留空则不调整"); return; }
-  const p = PRODUCTS.find((x) => x.id === +$("adjProduct").value);
-  if (!p) { toast("请选择商品"); return; }
-  if (ADJ_SUBMITTING) return;
-  ADJ_SUBMITTING = true;
-  const btn = document.querySelector('.modal-foot button[onclick="submitAdjust()"]');
-  if (btn) btn.disabled = true;
-  try {
-    const r = await api("/api/adjust", "POST", {
+  return ActionGuard.run("submitAdjust", async () => {
+    const get = (id) => ($(id)?.value || "").trim();
+    const raw = get("adjQty"), araw = get("adjAvgCost"), uraw = get("adjUnitCost");
+    if (raw && !/^[+-]\d+(\.\d+)?$/.test(raw)) { toast("调整数量必须以 + 或 - 开头（如 +100 增加 / -100 减少），留空则不调整"); return; }
+    if (araw && !/^[+-]\d+(\.\d+)?$/.test(araw)) { toast("平均成本必须以 + 或 - 开头（如 +2 调高 / -1 调低），留空则不调整"); return; }
+    if (uraw && !/^[+-]\d+(\.\d+)?$/.test(uraw)) { toast("成本单价必须以 + 或 - 开头（如 +2 调高 / -1 调低），留空则不调整"); return; }
+    const p = PRODUCTS.find((x) => x.id === +$("adjProduct").value);
+    if (!p) { toast("请选择商品"); return; }
+    const body = {
       product_id: p.id,
       quantity: raw,
       unit: p.default_unit || p.base_unit,
       avg_cost_adj: araw,
       unit_cost_adj: uraw,
+      adjust_reason: ($("adjReason") && $("adjReason").value) || "",
       date: $("adjDate").value,
       operator: $("adjOperator").value,
-      remark: remarkValue("adjRemark"),   // 纯文本 + 附件路径（图片/PDF），与其它单据备注同一格式
-    });
-    closeModal();
-    toast(r && r.message ? r.message : (raw || araw || uraw ? "盘点调整成功" : "无调整"));
-    loadStock();
-    loadAdjustments();
-  } catch (e) { toast("操作失败：" + e.message); }
-  finally { ADJ_SUBMITTING = false; if (btn) btn.disabled = false; }
+      remark: remarkValue("adjRemark"),
+    };
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `盘点调整：${p.name}`,
+        summary: [raw ? `数量 ${raw}` : "", araw ? `均价 ${araw}` : "", uraw ? `成本 ${uraw}` : ""].filter(Boolean).join(" · ") || "盘点确认",
+        method: "POST",
+        path: "/api/adjust",
+        body,
+        dedupe_key: TaskQueue.contentDedupeKey("adjust", body),
+        allow_recent_done_dedupe_sec: 5,
+      });
+      closeModal();
+      toast(r.message || "已加入队列处理，可继续其他操作", 3600);
+    } catch (e) { toast("操作失败：" + e.message); }
+  }, { btn: document.querySelector('.modal-foot button[onclick="submitAdjust()"]'), loadingText: "入队中…" });
 }
 
 /* ---------- 盘点调整记录（查看谁盘点的，支持删除回退） ---------- */
@@ -202,6 +228,7 @@ function renderAdjustments() {
   t.innerHTML = `<thead><tr>
     <th data-key="date">日期${sortArrow("adjRecordTable", "date")}</th>
     <th data-key="product_name">商品${sortArrow("adjRecordTable", "product_name")}</th>
+    <th data-key="adjust_reason">调整性质${sortArrow("adjRecordTable", "adjust_reason")}</th>
     <th data-key="quantity" class="num">库存变动${sortArrow("adjRecordTable", "quantity")}</th>
     <th data-key="avg_cost_delta" class="num">均价调整${sortArrow("adjRecordTable", "avg_cost_delta")}</th>
     <th data-key="unit_cost_delta" class="num">成本单价${sortArrow("adjRecordTable", "unit_cost_delta")}</th>
@@ -210,9 +237,17 @@ function renderAdjustments() {
     <th>操作</th></tr></thead><tbody>` +
     rows.map((r) => {
       const deltaHtml = (v, unit) => v ? (v > 0 ? "+" : "") + fmtNum(v) + "元/" + esc(unit) : "—";
+      const rBadge = (() => {
+        const k = r.adjust_reason || "";
+        if (k === "real_loss") return `<span class="badge out">真实损耗</span>`;
+        if (k === "book_correction") return `<span class="badge adjust">账务纠错</span>`;
+        if (k === "fresh_daily") return `<span class="badge income">鲜货日清</span>`;
+        return `<span class="muted" style="font-size:12px;">历史未分类</span>`;
+      })();
       return `<tr>
         <td class="mono">${esc(r.date)}<div class="muted" style="font-size:11px">${esc(r.created_at)}</div></td>
         <td><b>${esc(r.product_name)}</b></td>
+        <td>${rBadge}</td>
         <td class="num">${r.quantity ? (r.quantity > 0 ? "+" : "") + fmtNum(r.quantity) + " " + esc(r.unit) : "—"}</td>
         <td class="num mono" style="color:${r.avg_cost_delta ? (r.avg_cost_delta > 0 ? "var(--green)" : "var(--red)") : ""}">${deltaHtml(r.avg_cost_delta, r.unit)}</td>
         <td class="num mono" style="color:${r.unit_cost_delta ? (r.unit_cost_delta > 0 ? "var(--green)" : "var(--red)") : ""}">${deltaHtml(r.unit_cost_delta, r.unit)}</td>
@@ -226,12 +261,14 @@ function renderAdjustments() {
 }
 async function deleteAdjustment(gid) {
   if (!(await uiConfirm("确认删除该盘点调整记录？将回退其对库存、平均成本与成本单价的影响。"))) return;
-  try {
-    await api(`/api/adjustments/${gid}`, "DELETE");
-    toast("已删除并回退调整");
-    loadAdjustments();
-    loadStock();
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`delAdj:${gid}`, async () => {
+    try {
+      await api(`/api/adjustments/${gid}`, "DELETE");
+      toast("已删除并回退调整");
+      loadAdjustments();
+      loadStock();
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 
 function viewProductMv(pid) {
@@ -479,20 +516,24 @@ async function aiMemAdd() {
   const el = $("aiMemText");
   const t = ((el && el.value) || "").trim();
   if (!t) { toast("先写一条要记住的规则，如「清芹就是水果西芹」"); return; }
-  try {
-    await api("/api/ai/memories", "POST", { text: t });
-    if (el) el.value = "";
-    toast("🧠 已记住，之后每次识别都会带上");
-    await loadAiMemories(true);
-  } catch (e) { toast("保存失败：" + e.message); }
+  return ActionGuard.run("aiMemAdd", async () => {
+    try {
+      await api("/api/ai/memories", "POST", { text: t });
+      if (el) el.value = "";
+      toast("🧠 已记住，之后每次识别都会带上");
+      await loadAiMemories(true);
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
 }
 async function aiMemDel(id) {
   if (!(await uiConfirm("删除这条记忆？删除后 AI 不再按它识别（历史单据不受影响）"))) return;
-  try {
-    await api(`/api/ai/memories/${id}`, "DELETE");
-    await loadAiMemories(true);
-    toast("已删除这条记忆");
-  } catch (e) { toast("删除失败：" + e.message); }
+  return ActionGuard.run(`aiMemDel:${id}`, async () => {
+    try {
+      await api(`/api/ai/memories/${id}`, "DELETE");
+      await loadAiMemories(true);
+      toast("已删除这条记忆");
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
 }
 /* 注：原来「识别完立刻弹确认框」的 aiParse / aiRecognizeOne 已由队列识别取代
    （见下方「AI 识别队列 · 待办处理」：入队 → 后台识别 → /eva 审核提交）。 */
@@ -767,7 +808,8 @@ function aiUnitSuggest(pid, curUnit) {
   push(curUnit);
   return set.map((u) => `<option value="${esc(u)}"></option>`).join("");
 }
-/* 手动改单位：能换算就按换算表把「实盘数」一起换（92袋 × 25公斤/袋 → 2300公斤），并重算库存基线 */
+/* 手动改单位：能换算就按换算表同步换算数量（与单价，保持总金额不变）；
+   无法换算的不同单位（如 公斤→个 / 张→包）立刻强提示，避免把 37公斤 直接当 37个 录进库。 */
 function aiUnitChanged(i) {
   const tr = aiLineEl(i);
   const line = AI_CONFIRM && AI_CONFIRM.lines ? AI_CONFIRM.lines[i] : null;
@@ -779,15 +821,34 @@ function aiUnitChanged(i) {
     const p = PRODUCTS.find((x) => x.id === (+tr.querySelector(".ai-pid").value || 0)) || null;
     const conv = (p && p.conversions) || {};
     const fOld = +conv[oldUnit] || 0, fNew = +conv[unit] || 0;
-    if (fOld && fNew && line.stock_counted != null) {
-      line.stock_counted = +((line.stock_counted * fOld) / fNew).toFixed(4);
-      line.unit_note = `单位「${oldUnit}」→「${unit}」，数量已按换算表同步换算`;
-    } else {
-      line.unit_note = `单位「${oldUnit || "空"}」→「${unit}」，数量请核对（该商品换算表里没有这两个单位，无法自动换算）`;
+    const opType = ($("aiType") && $("aiType").value) || (AI_CONFIRM && AI_CONFIRM.type) || "";
+    if (opType === "stocktake") {
+      if (fOld && fNew && line.stock_counted != null) {
+        line.stock_counted = +((line.stock_counted * fOld) / fNew).toFixed(4);
+        line.unit_note = `单位「${oldUnit}」→「${unit}」，数量已按换算表同步换算`;
+      } else {
+        line.unit_note = `单位「${oldUnit || "空"}」→「${unit}」，数量请核对（该商品换算表里没有这两个单位，无法自动换算）`;
+      }
+      line.unit = unit;
+      line.stock_unit = unit;
+      aiStockRefresh(i);
+      return;
+    }
+    const qtyEl = tr.querySelector(".ai-qty");
+    const priceEl = tr.querySelector(".ai-price");
+    const qtyVal = qtyEl ? parseFloat(qtyEl.value) : NaN;
+    const priceVal = priceEl ? parseFloat(priceEl.value) : NaN;
+    if (fOld && fNew) {
+      // 有明确换算关系（如 斤↔公斤）：数量与单价同步折算，总金额守恒
+      if (isFinite(qtyVal) && qtyVal > 0 && qtyEl) qtyEl.value = +((qtyVal * fOld) / fNew).toFixed(4);
+      if (isFinite(priceVal) && priceVal > 0 && priceEl) priceEl.value = +((priceVal * fNew) / fOld).toFixed(6);
+      toast(`单位「${oldUnit}」→「${unit}」，数量与单价已自动折算`, 2600);
+    } else if (oldUnit) {
+      toast(`⚠ 单位从「${oldUnit}」改为「${unit}」无法自动换算，请同步核对数量与单价（保持总金额不变）`, 5000);
     }
     line.unit = unit;
     line.stock_unit = unit;
-    aiStockRefresh(i);
+    if (typeof aiLineRecalc === "function") aiLineRecalc(i);
   } else if (line) {
     line.unit = unit;
   }
@@ -832,14 +893,25 @@ async function aiProdChanged(i) {
       const du = defaultUnit(p);
       const fOld = +conv[cur] || 0, fNew = +conv[du] || 0;
       if (du && du !== cur) {
+        const opType = ($("aiType") && $("aiType").value) || (AI_CONFIRM && AI_CONFIRM.type) || "";
         if (fOld && fNew && line && line.stock_counted != null) {
           line.stock_counted = +((line.stock_counted * fOld) / fNew).toFixed(4);
           line.unit_note = `单位已按商品「${p.name}」改为「${du}」（识别单位「${cur || "空"}」不适用），数量已按换算表同步换算`;
-        } else if (line) {
-          line.unit_note = `单位已按商品「${p.name}」改为「${du}」（识别单位「${cur || "空"}」不适用），数量请核对`;
+        } else if (fOld && fNew && opType !== "stocktake") {
+          const qtyEl = tr.querySelector(".ai-qty");
+          const priceEl = tr.querySelector(".ai-price");
+          const qv = qtyEl ? parseFloat(qtyEl.value) : NaN;
+          const pv = priceEl ? parseFloat(priceEl.value) : NaN;
+          if (isFinite(qv) && qv > 0 && qtyEl) qtyEl.value = +((qv * fOld) / fNew).toFixed(4);
+          if (isFinite(pv) && pv > 0 && priceEl) priceEl.value = +((pv * fNew) / fOld).toFixed(6);
+        } else {
+          if (line) line.unit_note = `单位已按商品「${p.name}」改为「${du}」（识别单位「${cur || "空"}」不适用），数量请核对`;
+          if (opType !== "stocktake" && cur) {
+            toast(`⚠ 「${p.name}」记账单位为「${du}」（票据原单位「${cur}」无法自动换算），请同步核对数量与单价！`, 5200);
+          }
         }
         unitInp.value = du;
-        if (line) line.unit = du;
+        if (line) { line.unit = du; line.stock_unit = du; }
       }
     }
     // 单位候选（datalist）跟着商品更新：换商品后可选单位不同
@@ -1517,20 +1589,22 @@ async function aiApplyClarification() {
     answers.selected_keys = [...document.querySelectorAll(".ai-cl-bill:checked")].map((x) => x.value);
     answers.fee = Math.max(0, parseFloat(($("aiClPayFee") || {}).value) || 0);
   }
-  try {
-    const resolved = await api("/api/ai/resolve-clarification", "POST", { draft: r, answers });
-    const job = aiCurrentJob();
-    if (job) {
-      job.result = resolved;
-      job.draft_at = new Date().toISOString();
-      aiQueueSave();
-      if ($("page-eva").classList.contains("active")) renderEva();
+  return ActionGuard.run("aiApplyClarification", async () => {
+    try {
+      const resolved = await api("/api/ai/resolve-clarification", "POST", { draft: r, answers });
+      const job = aiCurrentJob();
+      if (job) {
+        job.result = resolved;
+        job.draft_at = new Date().toISOString();
+        aiQueueSave();
+        if ($("page-eva").classList.contains("active")) renderEva();
+      }
+      openAiConfirm(resolved);
+      toast("✅ 已按所选方案生成结构化单据，核对后点击「确认提交」");
+    } catch (e) {
+      toast("方案应用失败：" + e.message);
     }
-    openAiConfirm(resolved);
-    toast("✅ 已按所选方案生成结构化单据，核对后点击「确认提交」");
-  } catch (e) {
-    toast("方案应用失败：" + e.message);
-  }
+  });
 }
 function openAiClarify(r) {
   AI_CONFIRM = r;
@@ -2043,6 +2117,7 @@ function openAiConfirm(r) {
   openModal(`
     <h3>确认${modalTitle} <button class="close" onclick="closeModal()">✕</button></h3>
     ${invImg}
+    ${r.review ? renderExpertReviewHtml(r.review, { collapsible: false }) : ""}
     <p class="hint" style="margin-bottom:12px;">已自动识别以下内容，请核对（可修改/可删除行）后提交；🆕 标记的商品为新物品，点「确认提交」后才会新增商品档案（取消不会创建）。<b>付款状态会按票据上的「赊欠 / 应付 / 未付 / 部分付款」自动识别</b>（未识别到赊欠等字样时默认已付款），也可逐行调整。</p>
     ${thinkHtml}
     <div class="form-grid">
@@ -2663,6 +2738,7 @@ async function aiFollowup() {
   if (!job || !askEl) { toast("这条识别结果不在待办队列里，无法追问"); return; }
   const ask = (askEl.value || "").trim();
   if (!ask) { toast("先写一句要让 AI 改什么，例如「灵芝是按公斤算的」"); return; }
+  return ActionGuard.run(`aiFollowup:${job.id}`, async () => {
   const prev = aiConfirmPrevJson();
   const setStage = (s) => { if (stage) stage.textContent = s; };
   if (btn) { btn.disabled = true; btn.textContent = "重新识别中…"; }
@@ -2718,6 +2794,7 @@ async function aiFollowup() {
   } finally {
     AI_QUEUE_CTRL = null;
   }
+  }, { btn, cooldownMs: 500 });
 }
 // 每行「是否已付款」开关（出库用）：默认已付款；识别到赊欠/未付或点成「待付款」后计入「待付款账单」
 function aiPayHtml(ln, i) {
@@ -2779,172 +2856,194 @@ function aiTypeChanged() {
   openAiConfirm(AI_CONFIRM);
 }
 async function aiSubmit() {
-  const type = $("aiType").value;
-  const date = $("aiDate").value;
-  const partyEl = $("aiParty");                       // 盘点/其他收支模式没有供应商/客户输入框
-  const party = partyEl ? partyEl.value.trim() : "";
-  const remark = remarkValue("aiRemark");   // 纯文本 + 附件（含识别票据），与其它单据备注同一格式
-  const autoFlags = (AI_CONFIRM && AI_CONFIRM.lines) || [];
-  let rows;
-  if (type === "expense") {
-    rows = aiLineEls().map((tr) => {
-      const kind = (tr.querySelector(".ai-exp-kind") || {}).value === "income" ? "income" : "expense";
-      const category = ((tr.querySelector(".ai-exp-cat") || {}).value || "").trim();
-      const amount = round2(Math.max(0, parseFloat((tr.querySelector(".ai-exp-amt") || {}).value) || 0));
-      const fee = kind === "income" ? 0 : round2(Math.max(0, parseFloat((tr.querySelector(".ai-exp-fee") || {}).value) || 0));
-      const payStatus = kind === "income" ? "paid" : (((tr.querySelector(".ai-pay-sel") || {}).value === "unpaid") ? "unpaid" : "paid");
-      return {
-        kind,
-        category,
-        amount,
-        fee,
-        pay_status: payStatus,
-        date: (tr.querySelector(".ai-date") || {}).value || date,
-        remark: ((tr.querySelector(".ai-exp-remark") || {}).value || "").trim(),
-      };
-    });
-    if (!rows.length) { toast("请至少填写一笔其他收支"); return; }
-    if (rows.some((r) => !r.category)) { toast("每笔其他收支都要填写费用类型"); return; }
-    if (rows.some((r) => !r.date)) { toast("每笔其他收支都要有日期"); return; }
-    if (rows.some((r) => !(r.amount > 0))) { toast("每笔金额必须大于 0"); return; }
-    if (rows.some((r) => r.kind !== "income" && r.fee > r.amount + 0.005)) { toast("其中手续费不能高于该笔金额"); return; }
-  } else if (type === "recovery") {
-    aiSyncModalToConfirm();
-    rows = (AI_CONFIRM.lines || []).filter((ln) => !ln._deleted);
-    if (!rows.length) { toast("请至少保留一笔二次转手明细"); return; }
-    if (rows.some((r) => !r.product_id)) { toast("请为每笔二次转手选择对应的库存商品"); return; }
-    if (rows.some((r) => !(r.quantity > 0))) { toast("每笔卖出数量必须大于 0"); return; }
-    if (rows.some((r) => (r.cost_mode === "custom" || r.cost_mode === "batches") && (r.cost_unit_price == null || r.cost_unit_price < 0))) {
-      toast("选择了按批次或手填成本价时，请填写有效的锁定进货单价（≥0）"); return;
-    }
-  } else if (type === "discount") {
-    aiSyncModalToConfirm();
-    rows = (AI_CONFIRM.lines || []).filter((ln) => !ln._deleted);
-    if (!rows.length) { toast("请至少保留一笔价格折让"); return; }
-    if (rows.some((r) => !r.product_id)) { toast("请为每笔折让选择对应的商品"); return; }
-    if (rows.some((r) => !(r.discount_amount > 0))) { toast("每笔折让金额必须大于 0"); return; }
-  } else if (type === "pay_settle") {
-    aiSyncModalToConfirm();
-    const feeVal = Math.max(0, parseFloat(($("aiPsFee") || {}).value) || 0);
-    if (AI_CONFIRM) AI_CONFIRM.fee = feeVal;
-    rows = (AI_CONFIRM.lines || []).filter((ln) => !ln._deleted && ln.selected);
-    if (!rows.length) { toast("请至少勾选一笔要核销结清的账单"); return; }
-  } else if (type === "multi") {
-    rows = (AI_CONFIRM && AI_CONFIRM.actions) || [];
-    if (!rows.length) { toast("没有可提交的子操作"); return; }
-  } else {
-    rows = aiLineEls().map((tr) => {
-      const idx = +tr.dataset.idx;                      // 按行号取回识别结果，删行后也不会串位
-      const line = autoFlags[idx] || {};
-      const pid = +tr.querySelector(".ai-pid").value || 0;
-      const nameEl = tr.querySelector(".ai-newname");
-      const typedName = nameEl ? nameEl.value.trim() : "";
-      // 选中「🆕 新建」（或原本就是新物品）：按输入的名字建档，名字可自行修改
-      const wantNew = !pid && (!!line.new_product || !!line.ambiguous || !!typedName);
-      const spec = wantNew ? {
-        name: typedName || line.recognized_name || line.product_name || "",
-        category: line.category || "stock",
-        unit: tr.querySelector(".ai-unit").value.trim() || line.recognized_unit || "个",
-      } : null;
-      const priceEl2 = tr.querySelector(".ai-price");           // 盘点模式没有单价输入框
-      const priceRaw = priceEl2 ? priceEl2.value.trim() : "";
-      const qtyVal = parseFloat(tr.querySelector(".ai-qty").value);
-      const unitPriceVal = priceRaw === "" ? 0 : parseFloat(priceRaw);
-      // 付款状态（入库列表下拉 / 入库卡片三态单选 / 出库开关）
-      let payStatus = aiPayStatusOf(line);
-      let paidAmount = 0;
-      const paySel = tr.querySelector(".ai-pay-sel");
-      const payRadio = tr.querySelector(".ai-pay-radio:checked");
-      if (paySel || payRadio) {
-        payStatus = (paySel ? paySel.value : payRadio.value) || "paid";
-        if (payStatus === "partial") {
-          paidAmount = parseFloat((tr.querySelector(".ai-pp-paid") || {}).value) || 0;
+  return ActionGuard.run("aiSubmit", async () => {
+    const type = $("aiType").value;
+    const date = $("aiDate").value;
+    const partyEl = $("aiParty");                       // 盘点/其他收支模式没有供应商/客户输入框
+    const party = partyEl ? partyEl.value.trim() : "";
+    const remark = remarkValue("aiRemark");   // 纯文本 + 附件（含识别票据），与其它单据备注同一格式
+    const autoFlags = (AI_CONFIRM && AI_CONFIRM.lines) || [];
+    let rows;
+    if (type === "expense") {
+      rows = aiLineEls().map((tr) => {
+        const kind = (tr.querySelector(".ai-exp-kind") || {}).value === "income" ? "income" : "expense";
+        const category = ((tr.querySelector(".ai-exp-cat") || {}).value || "").trim();
+        const amount = round2(Math.max(0, parseFloat((tr.querySelector(".ai-exp-amt") || {}).value) || 0));
+        const fee = kind === "income" ? 0 : round2(Math.max(0, parseFloat((tr.querySelector(".ai-exp-fee") || {}).value) || 0));
+        const payStatus = kind === "income" ? "paid" : (((tr.querySelector(".ai-pay-sel") || {}).value === "unpaid") ? "unpaid" : "paid");
+        return {
+          kind, category, amount, fee, pay_status: payStatus,
+          date: (tr.querySelector(".ai-date") || {}).value || date,
+          remark: ((tr.querySelector(".ai-exp-remark") || {}).value || "").trim(),
+        };
+      });
+      if (!rows.length) { toast("请至少填写一笔其他收支"); return; }
+      if (rows.some((r) => !r.category)) { toast("每笔其他收支都要填写费用类型"); return; }
+      if (rows.some((r) => !r.date)) { toast("每笔其他收支都要有日期"); return; }
+      if (rows.some((r) => !(r.amount > 0))) { toast("每笔金额必须大于 0"); return; }
+      if (rows.some((r) => r.kind !== "income" && r.fee > r.amount + 0.005)) { toast("其中手续费不能高于该笔金额"); return; }
+    } else if (type === "recovery") {
+      aiSyncModalToConfirm();
+      rows = (AI_CONFIRM.lines || []).filter((ln) => !ln._deleted);
+      if (!rows.length) { toast("请至少保留一笔二次转手明细"); return; }
+      if (rows.some((r) => !r.product_id)) { toast("请为每笔二次转手选择对应的库存商品"); return; }
+      if (rows.some((r) => !(r.quantity > 0))) { toast("每笔卖出数量必须大于 0"); return; }
+      if (rows.some((r) => (r.cost_mode === "custom" || r.cost_mode === "batches") && (r.cost_unit_price == null || r.cost_unit_price < 0))) {
+        toast("选择了按批次或手填成本价时，请填写有效的锁定进货单价（≥0）"); return;
+      }
+    } else if (type === "discount") {
+      aiSyncModalToConfirm();
+      rows = (AI_CONFIRM.lines || []).filter((ln) => !ln._deleted);
+      if (!rows.length) { toast("请至少保留一笔价格折让"); return; }
+      if (rows.some((r) => !r.product_id)) { toast("请为每笔折让选择对应的商品"); return; }
+      if (rows.some((r) => !(r.discount_amount > 0))) { toast("每笔折让金额必须大于 0"); return; }
+    } else if (type === "pay_settle") {
+      aiSyncModalToConfirm();
+      const feeVal = Math.max(0, parseFloat(($("aiPsFee") || {}).value) || 0);
+      if (AI_CONFIRM) AI_CONFIRM.fee = feeVal;
+      rows = (AI_CONFIRM.lines || []).filter((ln) => !ln._deleted && ln.selected);
+      if (!rows.length) { toast("请至少勾选一笔要核销结清的账单"); return; }
+    } else if (type === "multi") {
+      rows = (AI_CONFIRM && AI_CONFIRM.actions) || [];
+      if (!rows.length) { toast("没有可提交的子操作"); return; }
+    } else {
+      rows = aiLineEls().map((tr) => {
+        const idx = +tr.dataset.idx;
+        const line = autoFlags[idx] || {};
+        const pid = +tr.querySelector(".ai-pid").value || 0;
+        const nameEl = tr.querySelector(".ai-newname");
+        const typedName = nameEl ? nameEl.value.trim() : "";
+        const wantNew = !pid && (!!line.new_product || !!line.ambiguous || !!typedName);
+        const spec = wantNew ? {
+          name: typedName || line.recognized_name || line.product_name || "",
+          category: line.category || "stock",
+          unit: tr.querySelector(".ai-unit").value.trim() || line.recognized_unit || "个",
+        } : null;
+        const priceEl2 = tr.querySelector(".ai-price");
+        const priceRaw = priceEl2 ? priceEl2.value.trim() : "";
+        const qtyVal = parseFloat(tr.querySelector(".ai-qty").value);
+        const unitPriceVal = priceRaw === "" ? 0 : parseFloat(priceRaw);
+        let payStatus = aiPayStatusOf(line);
+        let paidAmount = 0;
+        const paySel = tr.querySelector(".ai-pay-sel");
+        const payRadio = tr.querySelector(".ai-pay-radio:checked");
+        if (paySel || payRadio) {
+          payStatus = (paySel ? paySel.value : payRadio.value) || "paid";
+          if (payStatus === "partial") {
+            paidAmount = parseFloat((tr.querySelector(".ai-pp-paid") || {}).value) || 0;
+          }
+        } else {
+          const sw = tr.querySelector(".ai-sw-in");
+          if (sw) payStatus = sw.checked ? "paid" : "unpaid";
         }
-      } else {
-        const sw = tr.querySelector(".ai-sw-in");
-        if (sw) payStatus = sw.checked ? "paid" : "unpaid";
-      }
-      const adjustAmount = parseFloat((tr.querySelector(".ai-adjust") || {}).value) || 0;
-      const freight = Math.max(0, parseFloat((tr.querySelector(".ai-freight") || {}).value) || 0);
-      const handling = Math.max(0, parseFloat((tr.querySelector(".ai-handling") || {}).value) || 0);
-      const fee = Math.max(0, parseFloat((tr.querySelector(".ai-fee") || {}).value) || 0);
-      return {
-        product_id: pid,
-        // 待新增商品：提交时才建档，避免用户取消也污染商品资料（含商品类型/包材）
-        new_product: (spec && spec.name) ? spec : null,
-        quantity: qtyVal,
-        unit: tr.querySelector(".ai-unit").value.trim(),
-        unit_price: unitPriceVal,   // 单价允许留空，提交后可在单据里补
-        auto_created: !!line.auto_created,
-        pay_status: payStatus,
-        paid: payStatus === "paid",
-        paid_amount: round2(paidAmount),
-        adjust_amount: round2(adjustAmount),
-        freight: round2(freight),
-        handling: round2(handling),
-        fee: round2(fee),
-        date: (tr.querySelector(".ai-date") || {}).value || date,   // 该行单据日期（对账单逐行日期）
-      };
-    }).filter((r) => r.product_id || r.new_product);
-    if (!rows.length) { toast("请至少填写一条商品"); return; }
-    if (rows.some((r) => !r.date)) { toast("每行都要有日期，请检查"); return; }
-    if (type === "stocktake") {
-      // 盘点填的是「实盘数」，换算出的增减量允许为 0（= 实盘数与当前库存一致，该行不调整、提交时跳过）
-      if (rows.some((r) => isNaN(r.quantity) || !r.unit)) { toast("请填写实盘数与单位"); return; }
-    } else if (type === "inbound") {
-      // 入库允许数量=0但有运费/装卸/手续费（仅记费用入库单），与新增入库单保持一致
-      if (rows.some((r) => isNaN(r.quantity) || r.quantity < 0 || !r.unit || (r.quantity === 0 && (r.freight + r.handling + r.fee) <= 0))) {
-        toast("请填写数量与单位（仅记运费/装卸/手续费时数量可填 0）"); return;
-      }
-      for (let k = 0; k < rows.length; k++) {
-        const r = rows[k];
-        if (r.pay_status === "partial") {
-          const due = round2(r.quantity * r.unit_price + r.adjust_amount + r.freight + r.handling + r.fee);
-          if (!(r.paid_amount > 0) || !(r.paid_amount < due)) {
-            toast(`第 ${k + 1} 行选了「部分付款」，已付金额需大于 0 且小于应付金额（${fmtMoney(due)}）`);
-            return;
+        const adjustAmount = parseFloat((tr.querySelector(".ai-adjust") || {}).value) || 0;
+        const freight = Math.max(0, parseFloat((tr.querySelector(".ai-freight") || {}).value) || 0);
+        const handling = Math.max(0, parseFloat((tr.querySelector(".ai-handling") || {}).value) || 0);
+        const fee = Math.max(0, parseFloat((tr.querySelector(".ai-fee") || {}).value) || 0);
+        return {
+          product_id: pid,
+          new_product: (spec && spec.name) ? spec : null,
+          quantity: qtyVal,
+          unit: tr.querySelector(".ai-unit").value.trim(),
+          unit_price: unitPriceVal,
+          auto_created: !!line.auto_created,
+          pay_status: payStatus,
+          paid: payStatus === "paid",
+          paid_amount: round2(paidAmount),
+          adjust_amount: round2(adjustAmount),
+          freight: round2(freight),
+          handling: round2(handling),
+          fee: round2(fee),
+          date: (tr.querySelector(".ai-date") || {}).value || date,
+        };
+      }).filter((r) => r.product_id || r.new_product);
+      if (!rows.length) { toast("请至少填写一条商品"); return; }
+      if (rows.some((r) => !r.date)) { toast("每行都要有日期，请检查"); return; }
+      if (type === "stocktake") {
+        if (rows.some((r) => isNaN(r.quantity) || !r.unit)) { toast("请填写实盘数与单位"); return; }
+      } else if (type === "inbound") {
+        if (rows.some((r) => isNaN(r.quantity) || r.quantity < 0 || !r.unit || (r.quantity === 0 && (r.freight + r.handling + r.fee) <= 0))) {
+          toast("请填写数量与单位（仅记运费/装卸/手续费时数量可填 0）"); return;
+        }
+        for (let k = 0; k < rows.length; k++) {
+          const r = rows[k];
+          if (r.pay_status === "partial") {
+            const due = round2(r.quantity * r.unit_price + r.adjust_amount + r.freight + r.handling + r.fee);
+            if (!(r.paid_amount > 0) || !(r.paid_amount < due)) {
+              toast(`第 ${k + 1} 行选了「部分付款」，已付金额需大于 0 且小于应付金额（${fmtMoney(due)}）`);
+              return;
+            }
           }
         }
+      } else if (rows.some((r) => !(r.quantity > 0) || !r.unit)) {
+        toast("请填写数量与单位（单价可留空，提交后在单据里补）"); return;
       }
-    } else if (rows.some((r) => !(r.quantity > 0) || !r.unit)) {
-      toast("请填写数量与单位（单价可留空，提交后在单据里补）"); return;
+      if (type !== "stocktake" && rows.some((r) => isNaN(r.unit_price))) { toast("单价填的不是数字，请检查"); return; }
     }
-    if (type !== "stocktake" && rows.some((r) => isNaN(r.unit_price))) { toast("单价填的不是数字，请检查"); return; }
-  }
-  const op = (CURRENT_USER && (CURRENT_USER.name || CURRENT_USER.username)) || "";
-  try {
-    // 出库：提交前按「当前行」重算一次包材/快递/固定成本（换过商品、改过数量也不会拿旧清单）
-    if (type === "outbound") await aiChargesRefresh();
-    const n = await submitDocRows({
-      type, party, remark, imageUrl: (AI_CONFIRM && AI_CONFIRM.image_url) || "", rows, op,
-      charges: type === "outbound" ? aiChargesFromModal() : null,   // 包材/快递/固定成本（服务端口径）
-      fee: type === "pay_settle" ? ((AI_CONFIRM && AI_CONFIRM.fee) || 0) : 0,
-      date,
-    });
-    if (n === null) { toast("已取消：入库单价与最近价不同，请改回原价或确认后再提交"); return; }
-    // 这次是从「待办处理」打开的：提交成功就把该待办标记为已完成，从待办列表消失
-    if (AI_QUEUE_CURRENT) {
-      const job = AI_QUEUE.find((x) => x.id === AI_QUEUE_CURRENT);
-      if (job) { job.status = "submitted"; job.submitted_at = new Date().toISOString(); aiQueueSave(); }
-      AI_QUEUE_CURRENT = null;
+    if (type === "inbound") {
+      for (let k = 0; k < rows.length; k++) {
+        const r = rows[k];
+        if (!r.product_id || !(Number(r.quantity) > 0)) continue;
+        const p = PRODUCTS.find((x) => x.id === +r.product_id);
+        if (!p) continue;
+        const conv = p.conversions || {};
+        const u = (r.unit || "").trim();
+        if (!u || !(u in conv) || !(Number(conv[u]) > 0)) {
+          const du = defaultUnit(p);
+          toast(`第 ${k + 1} 行「${p.name}」不支持按「${u || "空"}」入库（记账单位为「${du}」），请先折算后再提交`);
+          return;
+        }
+      }
+      const priceWarn = inboundPriceWarnings(rows.map((r) => ({ product_id: r.product_id, unit: r.unit, unit_price: r.unit_price })));
+      if (priceWarn.length && !(await uiConfirm(priceConfirmText(priceWarn, `${rows.length} 行入库`)))) {
+        toast("已取消：入库单价与最近价不同，请改回原价或确认后再提交");
+        return;
+      }
     }
-    closeModal();
-    AI_CONFIRM = null;
-    const msgMap = {
-      expense: `已记录 ${n} 笔其他收支`,
-      stocktake: `盘点完成（调整 ${n} 行）`,
-      inbound: `入库成功（${n} 行）`,
-      outbound: `出库成功（${n} 行）`,
-      recovery: `二次转手入账成功（${n} 笔）`,
-      discount: `价格折让记录成功（${n} 笔）`,
-      pay_settle: `已核销结清 ${n} 笔待付款账单`,
-      multi: `复合单据全部提交成功（共 ${n} 条）`,
-    };
-    toast(msgMap[type] || `提交成功（${n} 条）`);
-    loadDashboard(); loadStock(); refreshEvaBadge(); refreshPayBadge();
-    if ((type === "expense" || type === "multi") && typeof loadOtherExpenses === "function") loadOtherExpenses();
-    $("aiText").value = "";
-  } catch (e) { toast("提交失败：" + e.message); }
+    const op = (CURRENT_USER && (CURRENT_USER.name || CURRENT_USER.username)) || "";
+    try {
+      if (type === "outbound") await aiChargesRefresh();
+      const typeLabel = {
+        expense: "其他收支", stocktake: "盘点", inbound: "入库", outbound: "出库",
+        recovery: "二次转手", discount: "价格折让", pay_settle: "账单核销", multi: "复合单据",
+      }[type] || "单据";
+      const aiJobId = AI_QUEUE_CURRENT || "";
+      const payload = {
+        type, party, remark,
+        imageUrl: (AI_CONFIRM && AI_CONFIRM.image_url) || "",
+        rows, op,
+        charges: type === "outbound" ? aiChargesFromModal() : null,
+        fee: type === "pay_settle" ? ((AI_CONFIRM && AI_CONFIRM.fee) || 0) : 0,
+        date,
+        ai_job_id: aiJobId,
+      };
+      const dedupeKey = aiJobId ? `ai_submit:${aiJobId}` : TaskQueue.contentDedupeKey("ai_submit", payload);
+      const res = await TaskQueue.enqueue({
+        channel: "doc",
+        task_type: "ai_doc_submit",
+        title: `AI ${typeLabel}提交${party ? " · " + party : ""}`,
+        summary: `${rows.length} ${["expense", "recovery", "discount", "pay_settle"].includes(type) ? "笔" : "行"} · ${date || today()}`,
+        dedupe_key: dedupeKey,
+        allow_recent_done_dedupe_sec: 5,
+        payload,
+      });
+      if (aiJobId) {
+        const job = AI_QUEUE.find((x) => x.id === aiJobId);
+        if (job) {
+          job.status = "submitting";
+          job.queue_task_id = res.queue_task_id;
+          job.submit_error = "";
+          aiQueueSave();
+        }
+        AI_QUEUE_CURRENT = null;
+      }
+      closeModal();
+      AI_CONFIRM = null;
+      if ($("aiText")) $("aiText").value = "";
+      renderEva(); refreshEvaBadge();
+      toast(res.message || "已加入队列，后台正在处理，可先关闭窗口", 3800);
+    } catch (e) { toast("提交失败：" + e.message); }
+  }, { btn: document.querySelector('.modal-foot button[onclick="aiSubmit()"]'), loadingText: "入队中…" });
 }
 
 /* =============== AI 识别队列 · 待办处理（#/eva） ===============
@@ -3025,6 +3124,7 @@ function aiQueueSave() {
       think: (j.think || "").slice(-AI_QUEUE_THINK_KEEP), answer: (j.answer || "").slice(-4000),
       created_at: j.created_at, finished_at: j.finished_at || "", submitted_at: j.submitted_at || "",
       elapsed: j.elapsed || 0, draft_at: j.draft_at || "",
+      queue_task_id: j.queue_task_id || 0, submit_error: j.submit_error || "",
       chat: j.chat || [],                 // 连续对话的追问历史（重新打开还能看到问过什么）
     }));
     localStorage.setItem(aiQueueKey(), JSON.stringify(items));
@@ -3115,21 +3215,34 @@ async function aiQueueTick() {
       const fd = new FormData();
       fd.append("file", f);
       if (job.text) fd.append("text", job.text);
+      if (job.no_auto_review) fd.append("auto_review", "0");
       const res = await fetch(routePath("/api/ai/parse-image/stream"), { method: "POST", body: fd, signal: AI_QUEUE_CTRL.signal });
       result = await aiCollectStream(res, sink);
     } else {
       const res = await fetch(routePath("/api/ai/parse/stream"), {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: job.text }), signal: AI_QUEUE_CTRL.signal,
+        body: JSON.stringify({ text: job.text, auto_review: !job.no_auto_review }), signal: AI_QUEUE_CTRL.signal,
       });
       result = await aiCollectStream(res, sink);
     }
-    job.status = "done";
     job.result = result;
     if (result && result.image_url) job.image_url = result.image_url;   // 兜底：早期回执没收到也补上
     job.finished_at = new Date().toISOString();
     job.elapsed = Math.round((Date.now() - started) / 1000);
-    aiFinishThinking("队列识别完成");
+    if (result && result.auto_inbound) {
+      // 多轮识别一致 + 专家团全票无异议，后端已自动入库并留痕
+      job.status = "auto_submitted";
+      job.auto_inbound = result.auto_inbound;
+      const codes = (result.auto_inbound.inbound_codes || result.auto_inbound.inbound_ids || []).join("、");
+      aiFinishThinking("专家团全票通过，已自动入库");
+      toast(`✅ 专家团无异议，已自动入库【${result.auto_inbound.warehouse_name || ""}】（${codes}），可随时驳回重判`);
+      if (typeof loadAiReviews === "function") loadAiReviews(true);
+      if (typeof loadDashboard === "function") loadDashboard();
+      if (typeof loadStock === "function") loadStock();
+    } else {
+      job.status = "done";
+      aiFinishThinking("队列识别完成");
+    }
     AI_QUEUE_FILES.delete(job.id);        // 原图用完即弃，避免内存堆积
   } catch (e) {
     job.status = "error";
@@ -3188,8 +3301,8 @@ function refreshEvaBadge() {
    AI 识别下再分：ai 队列 / in 入库 / out 出库 / st 盘点（共用 EVA_TAB 一个状态）。 */
 let EVA_TAB = "all";
 let EVA_AI_LAST = "ai";                       // 回到「AI 识别」时停在上次的二级页
-const EVA_AI_TABS = ["ai", "in", "out", "st", "exp"];
-const EVA_TABS = ["all", "jst", "pop", "wx", ...EVA_AI_TABS];
+const EVA_AI_TABS = ["ai", "in", "auto", "out", "st", "exp"];
+const EVA_TABS = ["all", "queue", "sys", "jst", "pop", "wx", ...EVA_AI_TABS];
 /** 任意入口跳转到待办中心的某一页（工作台 / 出库页 / 设置页 / 登录弹窗都走这里） */
 function goTodo(tab) { EVA_TAB = EVA_TABS.includes(tab) ? tab : "all"; goPage("eva"); }
 function evaTab(tab) {
@@ -3200,25 +3313,33 @@ function evaTab(tab) {
   document.querySelectorAll("#evaSubSeg .seg-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === EVA_TAB));
   const show = (id, on) => { const el = $(id); if (el) el.style.display = on ? "" : "none"; };
   show("evaPanelAll", group === "all");
+  show("evaPanelQueue", group === "queue");
+  show("evaPanelSys", group === "sys");
   show("evaAiWrap", group === "ai");
   show("evaPanelJst", group === "jst");
   show("evaPanelPop", group === "pop");
   show("evaPanelWx", group === "wx");
-  [["ai", "evaPanelAi"], ["in", "evaPanelIn"], ["out", "evaPanelOut"], ["st", "evaPanelSt"], ["exp", "evaPanelExp"]]
+  [["ai", "evaPanelAi"], ["in", "evaPanelIn"], ["auto", "evaPanelAuto"], ["out", "evaPanelOut"], ["st", "evaPanelSt"], ["exp", "evaPanelExp"]]
     .forEach(([k, id]) => show(id, group === "ai" && k === EVA_TAB));
   if (EVA_TAB === "ai") evaRenderLive(); else { const c = $("evaLiveCard"); if (c) c.style.display = "none"; }
+  if (EVA_TAB === "auto") loadAiReviews(true);
   if (group === "all") renderEvaOverview();
+  if (group === "queue" && window.TaskQueue) TaskQueue.poll(true);
+  if (group === "sys") refreshSysTodos(true);
   if (group === "wx" && typeof wxOnTabOpen === "function") wxOnTabOpen();
 }
 function loadEva() {
   renderEva();
   evaTab(EVA_TAB);
   loadAiMemories(true);     // 「AI 记忆」（别名 / 装箱换算）
+  loadAiReviews(false);     // 「AI 自动入库留痕」角标与记录
   renderJstPending();       // 聚水潭待办（内联渲染到 #jstPendingList）
   refreshPopPending();      // 京东 POP SKU 未匹配
+  refreshSysTodos();
   if (typeof refreshWxTodos === "function") refreshWxTodos();
+  if (window.TaskQueue) TaskQueue.poll(true);
 }
-function evaRefresh() { renderEva(); refreshEvaBadge(); aiQueueTick(); loadAiMemories(true); renderJstPending(); refreshPopPending(); if (typeof refreshWxTodos === "function") refreshWxTodos(true); }
+function evaRefresh() { renderEva(); refreshEvaBadge(); aiQueueTick(); loadAiMemories(true); loadAiReviews(true); renderJstPending(); refreshPopPending(); refreshSysTodos(true); if (typeof refreshWxTodos === "function") refreshWxTodos(true); if (window.TaskQueue) TaskQueue.poll(true); }
 function evaRunQueue() {
   const waiting = AI_QUEUE.filter((j) => j.status === "waiting").length;
   toast(waiting ? `队列里还有 ${waiting} 项，继续识别…` : "队列已全部识别完");
@@ -3232,14 +3353,18 @@ function evaCounts() {
   const jst = (typeof JST_PENDING_N === "number" ? JST_PENDING_N : 0) || 0;
   const pop = (typeof POP_PENDING_N === "number" ? POP_PENDING_N : 0) || 0;
   const wx = (typeof WX_PENDING_N === "number" ? WX_PENDING_N : 0) || 0;
-  return { ai, jst, pop, wx, total: ai + jst + pop + wx };
+  const sys = (typeof SYS_TODO_PENDING_N === "number" ? SYS_TODO_PENDING_N : 0) || 0;
+  return { ai, jst, pop, wx, sys, total: ai + jst + pop + wx + sys };
 }
 /** 同步所有角标：侧边栏 / 顶部页签 / 出库页入口按钮；待办中心打开着就顺带刷新概览 */
 function evaSyncBadges() {
   const c = evaCounts();
+  const qActive = (window.TaskQueue && window.TaskQueue.counts) ? Number(window.TaskQueue.counts.active || 0) : 0;
   const setBadge = (id, n) => { const el = $(id); if (!el) return; el.textContent = n ? String(n) : ""; el.style.display = n ? "" : "none"; };
   setBadge("evaNavBadge", c.total);
   setBadge("evaTabAll", c.total);
+  setBadge("evaTabQueue", qActive);
+  setBadge("evaTabSys", c.sys);
   setBadge("evaTabAi", c.ai);
   setBadge("evaTabJst", c.jst);
   setBadge("evaTabPop", c.pop);
@@ -3259,13 +3384,26 @@ function renderEvaOverview() {
     `<button class="todo-card ${n ? cls : ""}" onclick="evaTab('${tab}')">
        <div class="todo-card-top"><svg class="ic"><use href="#${ico}"/></svg><span>${title}</span></div>
        <div class="todo-card-n">${n}</div><div class="todo-card-sub">${sub}</div></button>`;
+  const tqc = (window.TaskQueue && window.TaskQueue.counts) || {};
+  const tqActive = Number(tqc.active || 0);
   box.innerHTML =
+    card(tqActive ? "accent" : "", "i-list", "队列中心", tqActive, `处理中 ${tqc.running || 0} · 排队 ${tqc.queued || 0} · 完成 ${tqc.done || 0}`, "queue") +
+    card("accent", "i-todo", "系统待办", c.sys, "财务核对 / 库存事项 / 手动待办", "sys") +
     card("warn", "i-ai", "AI 识别", c.ai, `待审核 ${aiDone} · 识别中/排队 ${aiRun} · 失败 ${aiErr}`, EVA_AI_LAST) +
     card("accent", "i-in", "微信群", c.wx, "包材送货 / 票据自动识别", "wx") +
     card("danger", "i-todo", "聚水潭", c.jst, "新商品没规则 / 要验证码", "jst") +
     card("warn", "i-todo", "京东 POP", c.pop, "SKU 未匹配", "pop");
 
   const rows = [];
+  (typeof SYS_TODO_PENDING_LIST !== "undefined" ? SYS_TODO_PENDING_LIST : []).forEach((t) => rows.push({
+    lv: t.priority === "high" ? 0.5 : 1.8,
+    tag: `系统·${t.category_label || "待办"}`,
+    cls: t.priority === "high" ? "danger" : "accent",
+    title: t.title || "系统待办",
+    meta: [t.warehouse_name, t.due_date ? `截止 ${t.due_date}` : "", t.created_at].filter(Boolean).join(" · "),
+    btn: t.link_page ? "去处理" : "查看",
+    act: t.link_page ? `evaTab('sys')` : `evaTab('sys')`,
+  }));
   (typeof WX_PENDING_LIST !== "undefined" ? WX_PENDING_LIST : []).forEach((t) => rows.push({
     lv: 1.5, tag: `微信·${t.warehouse_name || t.warehouse_key}`, cls: "accent",
     title: t.title || `${t.group_name} 包材入库待办`,
@@ -3364,6 +3502,7 @@ function evaItemHtml(j, zone) {
         : `${activeLines.length} ${r0.type === "expense" ? "笔" : "行"} · ${fmtMoney(evaMoney(j))} · ${evaDateSpan(j)}`)
     : (j.status === "running" ? "识别中…" : (j.status === "waiting" ? "等待识别…" : ""));
   const draftTag = (j.status === "done" && j.draft_at) ? " · ✎已暂存" : "";   // 你改过并暂存过（打开会带着修改）
+  const errTag = (j.status === "done" && j.submit_error) ? ` <span class="ai-pay-tag unpaid" title="${esc(j.submit_error)}">上次提交失败</span>` : "";
   const payBadge = payTxt ? ` <span class="ai-pay-tag ${payTxt.includes("待付") ? "unpaid" : "partial"}">${esc(payTxt)}</span>` : "";
   const ck = zone === "ai" ? "" : `<input type="checkbox" class="eva-ck" data-id="${j.id}" title="勾选后可批量提交" />`;
   const side = zone === "ai"
@@ -3373,7 +3512,7 @@ function evaItemHtml(j, zone) {
   const label = `${esc(j.source || (j.kind === "image" ? "票据" : "文字"))} · ${esc(evaTitle(j).slice(0, 16))}`;
   return `<span class="eva-chip s-${j.status}">
       ${ck}
-      <button class="eva-chip-main" title="${esc(j.error || "点开核对 / 提交：" + evaTitle(j))}" onclick="evaOpen('${j.id}')">${label}<span class="muted">${esc(meta + draftTag)}</span>${payBadge}</button>
+      <button class="eva-chip-main" title="${esc(j.submit_error || j.error || "点开核对 / 提交：" + evaTitle(j))}" onclick="evaOpen('${j.id}')">${label}<span class="muted">${esc(meta + draftTag)}</span>${errTag}${payBadge}</button>
       ${side}
     </span>`;
 }
@@ -3463,49 +3602,61 @@ function evaRowsOf(job) {
     };
   });
 }
-/** 勾选后批量提交（入库/出库/盘点/其他收支各自成单；出库按「日期+付款状态」分单） */
+/** 勾选后批量提交（逐条加入后台队列串行处理，不再阻塞界面） */
 async function evaSubmitChecked(type) {
-  const boxId = { inbound: "evaInList", outbound: "evaOutList", stocktake: "evaStList", expense: "evaExpList" }[type] || "evaInList";
-  const label = { inbound: "入库", outbound: "出库", stocktake: "盘点", expense: "其他收支" }[type] || "入库";
-  const ids = [...document.querySelectorAll(`#${boxId} .eva-ck:checked`)].map((x) => x.dataset.id);
-  if (!ids.length) { toast("请先勾选要提交的待办（也可以在每条上点「审核提交」逐个核对）"); return; }
-  const jobs = ids.map((id) => AI_QUEUE.find((j) => j.id === id)).filter((j) => j && j.result);
-  if (!jobs.length) return;
-  const bad = jobs.filter((j) => !evaRowsOf(j).length);
-  if (bad.length) { toast(`有 ${bad.length} 条没有可提交的明细行，请先逐条审核`); return; }
-  const tip = type === "stocktake"
-    ? "：按增减量调整库存（可在「库存 → 盘点记录」回退）"
-    : "，日期用每行自己的单据日期";
-  const baseMsg = `批量提交 ${jobs.length} 条${label}待办？\n（按识别结果直接提交${tip}；要改明细请点「审核提交」）`;
-  // 入库批量提交：把所有待提交行的单价与最近入库价差异合并成一次确认，避免逐条弹框
-  const priceWarn = type === "inbound"
-    ? inboundPriceWarnings(jobs.flatMap((j) => evaRowsOf(j)))
-    : [];
-  if (!(await uiConfirm(priceWarn.length ? priceConfirmText(priceWarn, baseMsg) : baseMsg))) return;
-  const op = (CURRENT_USER && (CURRENT_USER.name || CURRENT_USER.username)) || "";
-  let okN = 0;
-  for (const j of jobs) {
-    const r = j.result || {};
-    try {
-      await submitDocRows({
-        type,
-        party: type === "outbound" ? (r.customer || "") : (type === "inbound" ? (r.supplier || "") : ""),   // 盘点不需要客户/供应商
-        remark: r.remark || "", imageUrl: r.image_url || "", rows: evaRowsOf(j), op,
-        // 出库：带上识别阶段算好的包材/快递/固定成本（口径与确认框一致）
-        charges: type === "outbound" ? aiChargesFromResult(r) : null,
-        skipPriceCheck: true,   // 上面已按整批差异确认过
-      });
-      j.status = "submitted";
-      j.submitted_at = new Date().toISOString();
-      aiQueueSave();
-      okN++;
-    } catch (e) {
-      toast(`「${evaTitle(j)}」提交失败：${e.message}`);
-      break;
+  return ActionGuard.run(`evaBatch:${type}`, async () => {
+    const boxId = { inbound: "evaInList", outbound: "evaOutList", stocktake: "evaStList", expense: "evaExpList" }[type] || "evaInList";
+    const label = { inbound: "入库", outbound: "出库", stocktake: "盘点", expense: "其他收支" }[type] || "入库";
+    const ids = [...document.querySelectorAll(`#${boxId} .eva-ck:checked`)].map((x) => x.dataset.id);
+    if (!ids.length) { toast("请先勾选要提交的待办（也可以在每条上点「审核提交」逐个核对）"); return; }
+    const jobs = ids.map((id) => AI_QUEUE.find((j) => j.id === id)).filter((j) => j && j.result && j.status === "done");
+    if (!jobs.length) return;
+    const bad = jobs.filter((j) => !evaRowsOf(j).length);
+    if (bad.length) { toast(`有 ${bad.length} 条没有可提交的明细行，请先逐条审核`); return; }
+    const tip = type === "stocktake"
+      ? "：按增减量调整库存（可在「库存 → 盘点记录」回退）"
+      : "，日期用每行自己的单据日期";
+    const baseMsg = `批量加入队列提交 ${jobs.length} 条${label}待办？\n（后台依次安全处理，可先离开本页；进度见「队列中心」${tip}）`;
+    const priceWarn = type === "inbound"
+      ? inboundPriceWarnings(jobs.flatMap((j) => evaRowsOf(j)))
+      : [];
+    if (!(await uiConfirm(priceWarn.length ? priceConfirmText(priceWarn, baseMsg) : baseMsg))) return;
+    const op = (CURRENT_USER && (CURRENT_USER.name || CURRENT_USER.username)) || "";
+    let okN = 0;
+    for (const j of jobs) {
+      const r = j.result || {};
+      try {
+        const res = await TaskQueue.enqueue({
+          channel: "doc",
+          task_type: "ai_doc_submit",
+          title: `AI 批量${label}：${evaTitle(j)}`,
+          summary: `${evaRowsOf(j).length} 行`,
+          dedupe_key: `ai_submit:${j.id}`,
+          allow_recent_done_dedupe_sec: 5,
+          payload: {
+            type,
+            party: type === "outbound" ? (r.customer || "") : (type === "inbound" ? (r.supplier || "") : ""),
+            remark: r.remark || "",
+            imageUrl: r.image_url || "",
+            rows: evaRowsOf(j),
+            op,
+            charges: type === "outbound" ? aiChargesFromResult(r) : null,
+            date: r.date || today(),
+            ai_job_id: j.id,
+          },
+        });
+        j.status = "submitting";
+        j.queue_task_id = res.queue_task_id;
+        j.submit_error = "";
+        aiQueueSave();
+        okN++;
+      } catch (e) {
+        toast(`「${evaTitle(j)}」入队失败：${e.message}`);
+      }
     }
-  }
-  toast(`已提交 ${okN}/${jobs.length} 条`);
-  renderEva(); refreshEvaBadge(); loadDashboard(); loadStock();
+    toast(`已加入队列 ${okN}/${jobs.length} 条，后台正在依次处理`, 3800);
+    renderEva(); refreshEvaBadge();
+  }, { loadingText: "入队中…" });
 }
 
 /* ---------- 提交单据（确认框 & 待办批量提交共用） ----------
@@ -3616,6 +3767,21 @@ async function submitDocRows({ type, party, remark, imageUrl, rows, op, charges,
     return n;
   }
   // 入库单价变动确认放在「创建新商品」之前：用户取消时不会留下半成品商品档案
+  if (type === "inbound") {
+    // 先校验已有商品的入库单位是否在换算表内（防止把「张」强塞进按「包」记账的商品）
+    for (let k = 0; k < rows.length; k++) {
+      const r = rows[k];
+      if (!r.product_id || !(Number(r.quantity) > 0)) continue;
+      const p = PRODUCTS.find((x) => x.id === +r.product_id);
+      if (!p) continue;
+      const conv = p.conversions || {};
+      const u = (r.unit || "").trim();
+      if (!u || !(u in conv) || !(Number(conv[u]) > 0)) {
+        const du = defaultUnit(p);
+        throw new Error(`第 ${k + 1} 行「${p.name}」不支持按「${u || "空"}」入库（该商品记账单位为「${du}」），请先折算成「${du}」并核对数量与单价，或新建商品`);
+      }
+    }
+  }
   if (type === "inbound" && !skipPriceCheck) {
     const priceWarn = inboundPriceWarnings(rows.map((r) => ({
       product_id: r.product_id, unit: r.unit, unit_price: r.unit_price,
@@ -3808,8 +3974,15 @@ function closeAttachmentPreview() {
 
 function __prevApplyTransform() {
   if (!__prevState) return;
-  const { img, zoomLbl, scale, tx, ty } = __prevState;
-  img.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+  const { img, zoomLbl, scale, tx, ty, isLong, baseW } = __prevState;
+  if (isLong && baseW) {
+    // 长图模式通过调整实际宽度缩放，原生滚动条始终与图片尺寸一致，不裁切、不压扁
+    img.style.width = `${Math.round(baseW * scale)}px`;
+    img.style.height = "auto";
+    img.style.transform = "";
+  } else {
+    img.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+  }
   if (zoomLbl) zoomLbl.textContent = `${Math.round(scale * 100)}%`;
 }
 
@@ -3844,7 +4017,17 @@ function __prevShowIndex(i) {
   __prevState.scale = 1;
   __prevState.tx = 0;
   __prevState.ty = 0;
+  __prevState.isLong = false;
+  __prevState.baseW = 0;
+  if (__prevState.stage) {
+    __prevState.stage.classList.remove("long");
+    __prevState.stage.scrollTop = 0;
+    __prevState.stage.scrollLeft = 0;
+  }
   __prevState.img.style.width = "";
+  __prevState.img.style.height = "";
+  __prevState.img.style.transform = "";
+  if (__prevState.capEl) __prevState.capEl.textContent = "滚轮可放大/缩小 · 点击空白处或按 Esc 关闭";
   __prevState.img.src = u;
   __prevState.img.alt = item.name || "附件";
   __prevState.titleEl.textContent = item.name || "票据凭证";
@@ -3916,24 +4099,44 @@ function openAttachmentPreview(url, name, gallery, startIdx) {
   img.draggable = false;
   img.addEventListener("click", (ev) => ev.stopPropagation());
   img.addEventListener("load", () => {
-    // 若图片原始分辨率较小（如微信缩略图），默认放大到清晰可读尺寸
-    if (img.naturalWidth > 0 && img.naturalWidth < 460 && __prevState && __prevState.scale === 1) {
-      const targetW = Math.min(window.innerWidth * 0.72, Math.max(img.naturalWidth * 2.4, 520));
-      img.style.width = `${Math.round(targetW)}px`;
+    if (!__prevState || !img.naturalWidth || !img.naturalHeight) return;
+    const nw = img.naturalWidth;
+    const nh = img.naturalHeight;
+    const ratio = nh / nw;
+    // 竖长截图（如手机订单/聊天长图）：按合适宽度等比展示 + 上下滚动，避免被 max-height 压扁或缩成细条
+    if (ratio >= 1.8) {
+      __prevState.isLong = true;
+      const targetW = Math.min(window.innerWidth * 0.84, Math.max(Math.min(nw, 760), 540));
+      __prevState.baseW = Math.round(targetW);
+      stage.classList.add("long");
+      stage.scrollTop = 0;
+      if (__prevState.capEl) __prevState.capEl.textContent = "长图模式：滚轮上下浏览 · Ctrl+滚轮或右上角缩放 · 点击空白处或按 Esc 关闭";
+      __prevApplyTransform();
+      return;
+    }
+    // 普通小图（如微信缩略图）：按宽高比安全放大，绝不超过视口高度造成拉伸变形
+    if (nw < 460 && __prevState.scale === 1) {
+      const maxWByH = (window.innerHeight * 0.74) * (nw / nh);
+      const targetW = Math.min(window.innerWidth * 0.72, maxWByH, Math.max(nw * 2.4, 520));
+      if (targetW > nw) {
+        img.style.width = `${Math.round(targetW)}px`;
+        img.style.height = "auto";
+      }
     }
   });
   img.addEventListener("error", () => {
     if (__prevState) __prevState.titleEl.textContent = "图片加载失败：" + (items[__prevState.idx]?.name || "");
   });
-  // 滚轮缩放
+  // 滚轮：普通图直接缩放；长图默认上下滚动浏览，按住 Ctrl+滚轮缩放
   stage.addEventListener("wheel", (ev) => {
+    if (__prevState && __prevState.isLong && !ev.ctrlKey) return;
     ev.preventDefault();
     __prevZoom(ev.deltaY < 0 ? 0.2 : -0.2);
   }, { passive: false });
-  // 拖拽平移
+  // 拖拽平移（普通图放大后使用）
   let dragStart = null;
   img.addEventListener("mousedown", (ev) => {
-    if (!__prevState || __prevState.scale <= 1) return;
+    if (!__prevState || __prevState.isLong || __prevState.scale <= 1) return;
     ev.preventDefault();
     dragStart = { x: ev.clientX - __prevState.tx, y: ev.clientY - __prevState.ty };
     img.classList.add("dragging");
@@ -3992,12 +4195,13 @@ function openAttachmentPreview(url, name, gallery, startIdx) {
 
   lay.appendChild(bar);
   lay.appendChild(stage);
+  let capEl = null;
   if (thumbsBar) lay.appendChild(thumbsBar);
   else {
-    const cap = document.createElement("div");
-    cap.className = "attach-preview-cap";
-    cap.textContent = "滚轮可放大/缩小 · 点击空白处或按 Esc 关闭";
-    lay.appendChild(cap);
+    capEl = document.createElement("div");
+    capEl.className = "attach-preview-cap";
+    capEl.textContent = "滚轮可放大/缩小 · 点击空白处或按 Esc 关闭";
+    lay.appendChild(capEl);
   }
 
   // 点击空白遮罩即可关闭
@@ -4008,7 +4212,7 @@ function openAttachmentPreview(url, name, gallery, startIdx) {
   document.body.appendChild(lay);
   document.addEventListener("keydown", __prevKeydown);
   __prevLayer = lay;
-  __prevState = { items, idx: initIdx, img, titleEl, countEl, zoomLbl, openBtn, thumbEls, scale: 1, tx: 0, ty: 0 };
+  __prevState = { items, idx: initIdx, stage, img, titleEl, countEl, zoomLbl, openBtn, thumbEls, capEl, scale: 1, tx: 0, ty: 0, isLong: false, baseW: 0 };
   __prevShowIndex(initIdx);
 }
 
@@ -4120,4 +4324,459 @@ function removeRemarkAttachment(textareaId, index) {
   if (index >= 0 && index < list.length) list.splice(index, 1);
   renderRemarkAttachments(textareaId);
 }
+
+/* ==================== 系统与财务待办（中央库 /api/todos） ==================== */
+let SYS_TODO_PENDING_N = 0;
+let SYS_TODO_PENDING_LIST = [];
+let SYS_TODO_LIST = [];
+let SYS_TODO_STATUS = "pending";
+
+function sysTodoFilterStatus(st) {
+  SYS_TODO_STATUS = st || "pending";
+  document.querySelectorAll("#sysTodoStatusSeg .seg-item").forEach((b) => {
+    b.classList.toggle("active", b.dataset.status === SYS_TODO_STATUS);
+  });
+  refreshSysTodos(true);
+}
+
+async function refreshSysTodos(forceRender) {
+  try {
+    const cat = ($("sysTodoCatFilter") && $("sysTodoCatFilter").value) || "";
+    const qs = `?status=${encodeURIComponent(SYS_TODO_STATUS)}&category=${encodeURIComponent(cat)}&limit=100`;
+    const d = await api(`/api/todos${qs}`);
+    SYS_TODO_PENDING_N = Number(d.pending_count || 0);
+    SYS_TODO_LIST = Array.isArray(d.items) ? d.items : [];
+    if (SYS_TODO_STATUS === "pending" && !cat) {
+      SYS_TODO_PENDING_LIST = SYS_TODO_LIST.slice();
+    } else if (SYS_TODO_PENDING_N > 0) {
+      try {
+        const dp = await api("/api/todos?status=pending&limit=30");
+        SYS_TODO_PENDING_LIST = Array.isArray(dp.items) ? dp.items : [];
+      } catch (e) {}
+    } else {
+      SYS_TODO_PENDING_LIST = [];
+    }
+    evaSyncBadges();
+    const panel = $("evaPanelSys");
+    if (forceRender || (panel && panel.style.display !== "none")) {
+      renderSysTodos();
+    }
+  } catch (e) {
+    // 静默忽略未登录或网络抖动
+  }
+}
+
+function renderSysTodos() {
+  const box = $("evaSysList");
+  if (!box) return;
+  if (!SYS_TODO_LIST.length) {
+    box.innerHTML = `<div class="empty" style="padding:28px;">${SYS_TODO_STATUS === "pending" ? "当前没有待处理的系统待办 🎉（可点右上角「＋ 新建待办」随手记录）" : "暂无该状态下的待办记录"}</div>`;
+    return;
+  }
+  const prioCls = { high: "danger", normal: "accent", low: "" };
+  const prioTxt = { high: "高优先", normal: "普通", low: "低" };
+  box.innerHTML = SYS_TODO_LIST.map((t) => {
+    const detailHtml = t.detail
+      ? `<div class="muted" style="margin-top:6px;white-space:pre-wrap;line-height:1.55;font-size:13px;">${esc(t.detail)}</div>`
+      : "";
+    const metaParts = [
+      t.warehouse_name,
+      t.due_date ? `截止 ${t.due_date}` : "",
+      t.operator ? `创建人 ${t.operator}` : "",
+      t.created_at,
+      t.resolved_at ? `处理于 ${t.resolved_at}（${t.resolved_by || ""}）` : "",
+    ].filter(Boolean);
+    const jumpBtn = t.link_page
+      ? `<button class="btn sm secondary" onclick="goPage('${esc(t.link_page)}')">去处理 →</button>`
+      : "";
+    const actBtns = t.status === "pending"
+      ? `${jumpBtn}
+         <button class="btn sm green" onclick="sysTodoSetStatus(${t.id}, 'done')">✓ 完成</button>
+         <button class="btn sm secondary" onclick="openSysTodoModal(${t.id})">编辑</button>
+         <button class="btn sm ghost" onclick="sysTodoSetStatus(${t.id}, 'ignored')">忽略</button>`
+      : `<button class="btn sm secondary" onclick="sysTodoSetStatus(${t.id}, 'pending')">重开</button>
+         <button class="btn sm danger" onclick="sysTodoDelete(${t.id})">删除</button>`;
+    return `<div style="padding:12px 14px;border:1px solid var(--border);border-radius:10px;margin-bottom:10px;background:#fff;">
+      <div style="display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+        <span class="todo-tag ${prioCls[t.priority] || ""}">${esc(t.category_label)} · ${prioTxt[t.priority] || "普通"}</span>
+        <div style="flex:1;min-width:220px;">
+          <div style="font-weight:600;font-size:14px;">${esc(t.title)}</div>
+          <div class="muted" style="font-size:12px;margin-top:2px;">${esc(metaParts.join(" · "))}</div>
+          ${detailHtml}
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">${actBtns}</div>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function openSysTodoModal(editId) {
+  const t = editId ? SYS_TODO_LIST.find((x) => x.id === Number(editId)) : null;
+  const whOpts = [{ key: "hq", name: "公司总部" }, ...((typeof WX_WAREHOUSES !== "undefined" && WX_WAREHOUSES.length) ? WX_WAREHOUSES : [])];
+  openModal(`
+    <h3>${t ? "编辑系统待办" : "新建系统待办"} <button class="close" onclick="closeModal()">✕</button></h3>
+    <div class="form-grid">
+      <div class="field" style="grid-column:1/-1;"><label>标题 *</label><input id="stTitle" value="${esc(t ? t.title : "")}" placeholder="例：核对本月临时工资归类 / 补录某批入库单" /></div>
+      <div class="field"><label>分类</label>
+        <select id="stCategory">
+          <option value="finance" ${t && t.category === "finance" ? "selected" : ""}>财务核对</option>
+          <option value="stock" ${t && t.category === "stock" ? "selected" : ""}>库存盘点</option>
+          <option value="fresh" ${t && t.category === "fresh" ? "selected" : ""}>鲜货现采</option>
+          <option value="general" ${!t || t.category === "general" ? "selected" : ""}>日常待办</option>
+        </select>
+      </div>
+      <div class="field"><label>优先级</label>
+        <select id="stPriority">
+          <option value="high" ${t && t.priority === "high" ? "selected" : ""}>高优先</option>
+          <option value="normal" ${!t || t.priority === "normal" ? "selected" : ""}>普通</option>
+          <option value="low" ${t && t.priority === "low" ? "selected" : ""}>低</option>
+        </select>
+      </div>
+      <div class="field"><label>快捷跳转页</label>
+        <select id="stLinkPage">
+          <option value="" ${!t || !t.link_page ? "selected" : ""}>无跳转</option>
+          <option value="ledger" ${t && t.link_page === "ledger" ? "selected" : ""}>管理账中心</option>
+          <option value="fresh" ${t && t.link_page === "fresh" ? "selected" : ""}>鲜货现采</option>
+          <option value="stock" ${t && t.link_page === "stock" ? "selected" : ""}>库存管理</option>
+          <option value="inbound" ${t && t.link_page === "inbound" ? "selected" : ""}>入库管理</option>
+          <option value="report" ${t && t.link_page === "report" ? "selected" : ""}>经营报表</option>
+        </select>
+      </div>
+      <div class="field"><label>截止日期（选填）</label><input id="stDueDate" type="date" value="${esc(t ? t.due_date : "")}" /></div>
+      <div class="field" style="grid-column:1/-1;"><label>详细说明 / 核对线索</label><textarea id="stDetail" rows="4" placeholder="可粘贴涉及单号、金额、待确认问题等">${esc(t ? t.detail : "")}</textarea></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn secondary" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="saveSysTodo(${t ? t.id : 0})">保存</button>
+    </div>`);
+}
+
+async function saveSysTodo(editId) {
+  const title = ($("stTitle") && $("stTitle").value || "").trim();
+  if (!title) return toast("请填写待办标题");
+  const payload = {
+    title,
+    detail: ($("stDetail") && $("stDetail").value || "").trim(),
+    category: ($("stCategory") && $("stCategory").value) || "general",
+    priority: ($("stPriority") && $("stPriority").value) || "normal",
+    link_page: ($("stLinkPage") && $("stLinkPage").value) || "",
+    due_date: ($("stDueDate") && $("stDueDate").value) || "",
+  };
+  return ActionGuard.run(`saveSysTodo:${editId || 0}`, async () => {
+    try {
+      if (editId) {
+        await api(`/api/todos/${editId}`, "PATCH", payload);
+        toast("待办已更新");
+      } else {
+        await api("/api/todos", "POST", payload);
+        toast("已新建待办");
+      }
+      closeModal();
+      refreshSysTodos(true);
+    } catch (e) { toast("保存失败：" + e.message); }
+  });
+}
+
+async function sysTodoSetStatus(id, status) {
+  return ActionGuard.run(`sysTodoStatus:${id}:${status}`, async () => {
+    try {
+      await api(`/api/todos/${id}`, "PATCH", { status });
+      toast(status === "done" ? "已标记完成" : status === "ignored" ? "已忽略" : "已重新打开");
+      refreshSysTodos(true);
+    } catch (e) { toast("操作失败：" + e.message); }
+  });
+}
+
+async function sysTodoDelete(id) {
+  if (!(await uiConfirm("确认永久删除这条系统待办？"))) return;
+  return ActionGuard.run(`sysTodoDel:${id}`, async () => {
+    try {
+      await api(`/api/todos/${id}`, "DELETE");
+      toast("已删除");
+      refreshSysTodos(true);
+    } catch (e) { toast("删除失败：" + e.message); }
+  });
+}
+
+/* ==================== 多轮交叉识别 + 专家团会审留痕 + 驳回重判 ==================== */
+let AI_REV_LIST = [];
+let AI_REV_AUTO_N = 0;
+let AI_REV_STATUS = "auto_confirmed";
+let AI_REV_CFG = null;
+
+/** 共用渲染：多轮识别对比 + 3 位评审专家意见 + 驳回留痕（供 AI 识别与微信待办共同复用） */
+function renderExpertReviewHtml(review, opts) {
+  if (!review || typeof review !== "object") return "";
+  const verdict = review.verdict || "need_review";
+  const boxCls = verdict === "auto_approved" ? "ok" : (verdict === "rejected" ? "rej" : "warn");
+  const badgeTxt = verdict === "auto_approved"
+    ? "✅ 专家团全票通过 · 已自动入库"
+    : (verdict === "rejected" ? "↩️ 已人工驳回重判" : "⚠️ 需人工复核");
+  const passes = Array.isArray(review.passes) ? review.passes : [];
+  const dis = Array.isArray(review.disagreements) ? review.disagreements : [];
+  const experts = Array.isArray(review.experts) ? review.experts : [];
+  const hist = Array.isArray(review.reject_history) ? review.reject_history : [];
+
+  const passesHtml = passes.length ? `<div class="ai-rev-passes">${passes.map((p) => {
+    const n = (p.lines || []).length;
+    const sum = (p.lines || []).reduce((s, x) => s + Number(x.quantity || 0) * Number(x.unit_price || 0), 0)
+      + Number(p.freight || 0) + Number(p.handling || 0) + Number(p.fee || 0) + Number(p.adjust_amount || 0);
+    return `<span class="ai-rev-pass">第 ${p.pass} 轮：${n} 项 · ¥${sum.toFixed(2)} · ${esc(p.pay_status || "paid")}</span>`;
+  }).join("")}<span class="ai-rev-pass" style="font-weight:600;color:${review.consensus ? "var(--green,#059669)" : "var(--amber,#d97706)"};">${review.consensus ? "✓ 多轮交叉一致" : "✕ 存在分歧或门禁拦截"}</span></div>` : "";
+
+  const disHtml = dis.length
+    ? `<ul class="ai-rev-dis">${dis.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : "";
+
+  const expHtml = experts.length
+    ? `<div class="ai-rev-experts">${experts.map((ex) => `
+        <div class="ai-rev-exp ${ex.approved ? "ok" : "no"}">
+          <div class="ai-rev-exp-top">
+            <span>${esc(ex.role || "评审专家")}</span>
+            <span style="color:${ex.approved ? "#166534" : "#991b1b"}">${ex.approved ? "✓ 无异议" : "✕ 有异议"}</span>
+          </div>
+          <div class="ai-rev-exp-cmt">${esc(ex.comment || (ex.approved ? "核验通过" : "建议人工复核"))}</div>
+        </div>`).join("")}</div>` : "";
+
+  const histHtml = hist.length
+    ? `<div class="ai-rev-hist"><b>驳回留痕：</b>${hist.map((h) =>
+        `<div>· ${esc((h.at || "").replace("T", " ").slice(0, 16))} ${esc(h.by || "")}：${esc(h.reason || "驳回重判")}${(h.rolled_back_inbound_ids || []).length ? `（已撤回入库单 #${h.rolled_back_inbound_ids.join(", #")}）` : ""}</div>`
+      ).join("")}</div>` : "";
+
+  const codes = (review.auto_inbound_codes || []).length
+    ? `<span class="mono" style="font-size:11.5px;color:#166534;">单号：${esc(review.auto_inbound_codes.join("、"))}</span>` : "";
+
+  const body = `
+    <div class="ai-rev-head">
+      <span class="ai-rev-badge ${boxCls}">${badgeTxt}</span>
+      <span class="ai-rev-sum">${esc(review.verdict_summary || "")}</span>
+      ${codes}
+    </div>
+    ${passesHtml}${disHtml}${expHtml}${histHtml}`;
+
+  if (opts && opts.collapsible) {
+    const open = (opts.openByDefault || verdict !== "auto_approved" || hist.length > 0) ? "open" : "";
+    return `<details class="ai-rev-box ${boxCls}" ${open}><summary style="cursor:pointer;font-weight:600;">👨‍⚖️ 多轮识别与专家团评审留痕（点击展开/收起）</summary><div style="margin-top:8px;">${body}</div></details>`;
+  }
+  return `<div class="ai-rev-box ${boxCls}">${body}</div>`;
+}
+
+async function openAutoReviewConfigModal() {
+  let cfg;
+  try {
+    cfg = await api("/api/ai/auto-review-config");
+    AI_REV_CFG = cfg;
+  } catch (e) {
+    toast("读取专家团配置失败：" + e.message);
+    return;
+  }
+  openModal(`
+    <h3>⚙ 多轮识别与专家团自动入库设置 <button class="close" onclick="closeModal()">✕</button></h3>
+    <p class="hint" style="margin-bottom:12px;">开启后，AI 识别与微信待办会自动安排多轮独立识别交叉比对，再由「票据核验 / 仓储商品 / 财务风控」3 位专家联合会审；全部一致且零异议时直接自动入库，并完整留痕供随时「驳回重判」。</p>
+    <div class="form-grid" style="grid-template-columns:1fr 1fr;">
+      <div class="field" style="grid-column:1/-1;">
+        <label style="display:flex;align-items:center;gap:8px;font-weight:600;cursor:pointer;">
+          <input type="checkbox" id="arCfgEnabled" ${cfg.enabled ? "checked" : ""} /> 启用多轮识别 + 专家团无异议自动入库（总开关）
+        </label>
+      </div>
+      <div class="field">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" id="arCfgWx" ${cfg.wechat_enabled ? "checked" : ""} /> 微信群待办启用自动入库
+        </label>
+      </div>
+      <div class="field">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" id="arCfgAi" ${cfg.ai_input_enabled ? "checked" : ""} /> 工作台 AI 录入启用自动入库
+        </label>
+      </div>
+      <div class="field">
+        <label>独立识别轮数</label>
+        <select id="arCfgPasses">
+          <option value="2" ${Number(cfg.passes) === 2 ? "selected" : ""}>2 轮交叉识别 + 专家团会审（推荐）</option>
+          <option value="3" ${Number(cfg.passes) === 3 ? "selected" : ""}>3 轮交叉识别 + 专家团会审（更严格）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>单笔自动入库金额上限（元，0 为不限）</label>
+        <input type="number" step="100" min="0" id="arCfgMaxAmt" value="${Number(cfg.max_auto_amount || 0)}" />
+      </div>
+      <div class="field">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" id="arCfgZeroPrice" ${cfg.allow_zero_price ? "checked" : ""} /> 允许单价为 0 时自动入库
+        </label>
+        <div class="field-hint">默认关闭：无历史价且票据未写单价时转人工补价。</div>
+      </div>
+      <div class="field">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" id="arCfgLedger" ${cfg.sync_to_ledger ? "checked" : ""} /> 自动入库后同步写入中央管理账
+        </label>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn secondary" onclick="closeModal()">取消</button>
+      <button class="btn green" onclick="saveAutoReviewConfigFromModal()">保存设置</button>
+    </div>`);
+}
+
+async function saveAutoReviewConfigFromModal() {
+  const payload = {
+    enabled: !!$("arCfgEnabled")?.checked,
+    wechat_enabled: !!$("arCfgWx")?.checked,
+    ai_input_enabled: !!$("arCfgAi")?.checked,
+    passes: Number($("arCfgPasses")?.value || 2),
+    max_auto_amount: Math.max(0, Number($("arCfgMaxAmt")?.value || 0)),
+    allow_zero_price: !!$("arCfgZeroPrice")?.checked,
+    sync_to_ledger: !!$("arCfgLedger")?.checked,
+  };
+  return ActionGuard.run("saveAutoReviewCfg", async () => {
+    try {
+      AI_REV_CFG = await api("/api/ai/auto-review-config", "POST", payload);
+      toast(AI_REV_CFG.enabled ? "已开启多轮评审 + 专家团自动入库" : "已关闭自动入库（仍保留人工审核）");
+      closeModal();
+    } catch (e) {
+      toast("保存失败：" + e.message);
+    }
+  });
+}
+
+function aiRevFilterStatus(st) {
+  AI_REV_STATUS = st || "auto_confirmed";
+  document.querySelectorAll("#aiRevStatusSeg .seg-item").forEach((b) => {
+    b.classList.toggle("active", b.dataset.status === AI_REV_STATUS);
+  });
+  loadAiReviews(true);
+}
+
+async function loadAiReviews(forceRender) {
+  try {
+    const d = await api(`/api/ai/reviews?status=${encodeURIComponent(AI_REV_STATUS)}&limit=60`);
+    AI_REV_AUTO_N = Number(d.auto_confirmed_count || 0);
+    AI_REV_LIST = Array.isArray(d.records) ? d.records : [];
+    AI_REV_CFG = d.config || AI_REV_CFG;
+    const b = $("evaTabAuto");
+    if (b) { b.textContent = AI_REV_AUTO_N ? String(AI_REV_AUTO_N) : ""; b.style.display = AI_REV_AUTO_N ? "" : "none"; }
+    if (forceRender || EVA_TAB === "auto") renderAiReviews();
+  } catch (e) {}
+}
+
+function renderAiReviews() {
+  const box = $("evaAutoList");
+  if (!box) return;
+  if (!AI_REV_LIST.length) {
+    box.innerHTML = `<div class="empty">${AI_REV_STATUS === "rejected" ? "暂无驳回记录" : "暂无 AI 自动入库留痕记录。工作台 AI 录入达成多轮共识且专家团全票通过的入库单会自动记录在这里。"}</div>`;
+    return;
+  }
+  box.innerHTML = AI_REV_LIST.map((r) => {
+    const d = r.draft || {};
+    const lines = Array.isArray(d.lines) ? d.lines : [];
+    const total = lines.reduce((s, ln) => s + Number(ln.quantity || 0) * Number(ln.unit_price || 0), 0)
+      + Number(d.freight || 0) + Number(d.handling || 0) + Number(d.fee || 0) + Number(d.adjust_amount || 0);
+    const thumb = r.image_url
+      ? `<img class="ai-rev-thumb" src="${esc(routePath(r.image_url))}" alt="原图" onclick="openAttachmentPreview('${esc(r.image_url)}', '${esc(r.title || "票据原图")}')" title="点击放大查看原图" />` : "";
+    const statusPill = r.status === "auto_confirmed"
+      ? `<span class="wx-pill ok">✓ 自动入库 · 单号 #${(r.inbound_ids || []).join(", #")}</span>`
+      : (r.status === "rejected"
+        ? `<span class="wx-pill err">↩ 已驳回重判（${esc(r.rejected_by || "")}）</span>`
+        : `<span class="wx-pill info">转人工复核</span>`);
+    const linesTbl = lines.length ? `<div class="ai-rev-lines"><table>
+      <thead><tr><th>商品</th><th>日期</th><th>数量</th><th>单价</th><th>小计</th></tr></thead>
+      <tbody>${lines.map((ln) => {
+        const q = Number(ln.quantity || 0), p = Number(ln.unit_price || 0);
+        return `<tr><td>${esc(ln.product_name || ln.recognized_name || "")}</td><td class="mono">${esc(ln.date || d.date || "")}</td><td class="mono">${fmtNum(q)} ${esc(ln.unit || "")}</td><td class="mono">¥${p.toFixed(2)}</td><td class="mono">¥${(q * p).toFixed(2)}</td></tr>`;
+      }).join("")}</tbody></table></div>` : "";
+    const rejectBtn = r.status === "auto_confirmed"
+      ? `<button class="btn sm danger" onclick="aiOpenRejectReviewModal(${r.id})">↩ 驳回重判</button>` : "";
+    return `<div class="ai-rev-card">
+      <div class="ai-rev-card-head">
+        ${thumb}
+        <div style="flex:1;min-width:180px;">
+          <div style="font-weight:600;font-size:14px;">${esc(r.title || "AI 入库")} <span class="wx-wh">${esc(r.warehouse_name || r.warehouse_key)}</span></div>
+          <div class="muted" style="font-size:12px;margin-top:2px;">${r.source === "ai_image" ? "票据图片" : "文字录入"} · 合计 ¥${total.toFixed(2)} · 操作人 ${esc(r.operator || "")} · ${esc((r.created_at || "").replace("T", " "))}</div>
+        </div>
+        ${statusPill}
+        ${rejectBtn}
+      </div>
+      ${r.input_text ? `<div class="muted" style="font-size:12px;margin-bottom:6px;">原始说明：${esc(r.input_text.slice(0, 200))}</div>` : ""}
+      ${renderExpertReviewHtml(r.review, { collapsible: true, openByDefault: r.status !== "auto_confirmed" })}
+      ${linesTbl}
+    </div>`;
+  }).join("");
+}
+
+function aiOpenRejectReviewModal(recId) {
+  const r = AI_REV_LIST.find((x) => x.id === Number(recId));
+  if (!r) return;
+  openModal(`
+    <h3>↩ 驳回重判：${esc(r.title || "AI 自动入库")} <button class="close" onclick="closeModal()">✕</button></h3>
+    <div class="alert warn" style="margin-bottom:10px;">
+      驳回将自动<b>撤回已生成的入库单</b>（#${(r.inbound_ids || []).join(", #")}，同步回滚【${esc(r.warehouse_name || r.warehouse_key)}】库存、FIFO 成本与管理账），保留完整评审与驳回留痕，并退回「入库待办」供你人工重判。
+    </div>
+    <div class="field">
+      <label>驳回原因 / 纠错意见（可选；填别名或换算规则会自动记入 AI 记忆）</label>
+      <textarea id="aiRejReason" rows="2" placeholder="例如：数量看错了应为 20 件；或 1件清芹就是13公斤水果西芹"></textarea>
+    </div>
+    <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin:8px 0;">
+      <input type="checkbox" id="aiRejReRun" checked /> 撤回后按上述意见重新加入 AI 队列重认（不再自动入库，停在待办由我终审）
+    </label>
+    <div class="modal-foot">
+      <button class="btn secondary" onclick="closeModal()">取消</button>
+      <button class="btn danger" id="aiRejSubmitBtn" onclick="aiSubmitRejectReview(${r.id})">确认撤回并驳回重判</button>
+    </div>`);
+}
+
+async function aiSubmitRejectReview(recId) {
+  const reason = ($("aiRejReason")?.value || "").trim();
+  const reRun = !!$("aiRejReRun")?.checked;
+  return ActionGuard.run(`aiReject:${recId}`, async () => {
+    try {
+      const r = await TaskQueue.enqueueApiCall({
+        title: `驳回重判 AI 自动入库 #${recId}`,
+        summary: reason ? reason.slice(0, 60) : "撤回入库单并保留留痕",
+        method: "POST",
+        path: `/api/ai/reviews/${recId}/reject`,
+        body: { reason },
+        dedupe_key: `ai_reject:${recId}`,
+        onDone: (t) => {
+          const res = t.result || {};
+          const rec = res.record || {};
+          const delN = (res.rolled_back && res.rolled_back.deleted) || 0;
+          const memSaved = res.memory && (res.memory.added || res.memory.reactivated);
+          toast(`已撤回 ${delN} 条入库单并保留驳回留痕${memSaved ? "，已记住规则 💡" : ""}`);
+          if (reRun && (rec.image_url || rec.input_text)) {
+            const mergedText = [rec.input_text || "", reason ? `【人工驳回纠错】${reason}` : ""].filter(Boolean).join("\n");
+            const jid = aiEnqueue({
+              kind: rec.image_url ? "image" : "text",
+              text: mergedText,
+              image_url: rec.image_url || "",
+              source: "驳回重判",
+            });
+            const job = AI_QUEUE.find((x) => x.id === jid);
+            if (job) { job.no_auto_review = true; aiQueueSave(); }
+            evaTab("ai");
+          } else if (rec.draft && (rec.draft.lines || []).length) {
+            const draftCopy = Object.assign({}, rec.draft, { review: rec.review, image_url: rec.image_url || rec.draft.image_url || "" });
+            delete draftCopy.auto_inbound;
+            const jid = "rej_" + Date.now();
+            AI_QUEUE.push({
+              id: jid, kind: rec.image_url ? "image" : "text", text: rec.input_text || "",
+              image_url: rec.image_url || "", source: "驳回重判", status: "done",
+              no_auto_review: true, result: draftCopy, created_at: new Date().toISOString(), finished_at: new Date().toISOString(),
+            });
+            aiQueueSave();
+            renderEva();
+            evaTab("in");
+          }
+          if (typeof loadAiReviews === "function") loadAiReviews(true);
+          if (typeof loadDashboard === "function") loadDashboard();
+          if (typeof loadStock === "function") loadStock();
+          refreshEvaBadge();
+        },
+      });
+      closeModal();
+      toast(r.message || "已加入队列撤回并驳回重判，可先关闭窗口", 3800);
+    } catch (e) {
+      toast("驳回失败：" + e.message);
+    }
+  }, { btn: $("aiRejSubmitBtn"), loadingText: "入队中…" });
+}
+
 

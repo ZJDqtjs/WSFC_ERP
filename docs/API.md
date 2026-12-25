@@ -730,9 +730,9 @@ data: {"done": true}
 
 ## 12.5 对外成本表（京东投放工具）
 
-`GET /api/open/sku-costs?date_from=&date_to=`
+`GET /api/open/sku-costs?sku=&date_from=&date_to=`
 
-供京东投放工具（JD_AdOperation）拉取「每个京东 SKU 的单件成本」，用来算保本 ROI。
+供京东投放工具（JD_AdOperation）拉取「每个京东 SKU 的单件成本」，用来算保本 ROI；同时返回每个 SKU 的**单件毛利**与所选时间段的**毛利合计**。
 
 * **鉴权与登录会话无关**：请求头带 `X-Api-Token: <token>`（也兼容 `Authorization: Bearer <token>`）。
   令牌配在仓库根 `config.local.json`：
@@ -750,6 +750,23 @@ data: {"done": true}
   `YYYY-MM-DD` 字符串、区间过滤走字符串比较，若直接拿 `2026-10-1` 去比，
   `'2026-10-06' >= '2026-10-1'` 会因第 9 位 `'0' < '1'` 判为假，10-01~10-09 会被整段过滤掉。
   响应的 `meta.date_from` / `meta.date_to` 回显规范化结果，`meta.date_from_raw` / `date_to_raw` 回显原始输入。
+
+* **指定 SKU 查询**：`sku=100284897924`；可一次查多个，用英文逗号、中文逗号或空格分隔（如 `sku=100284897924,100024877397`）。
+  不传 / 留空返回全部 SKU（与旧版完全一致）。过滤只作用于响应，不改变计算口径（快照/实时链路都在输出前过滤）；
+  未命中的 skuId 列在 `meta.sku_missing`，`meta.sku_filter` 回显请求的 sku 列表，`meta.sku_count` 是本次返回的 SKU 数
+  （其余 `sale_sku_count` 等仍是全量汇总口径）。
+
+* **单件毛利 / 时间段毛利**（每个 SKU 都带，也可配合 `sku` 只查一个）：
+  * `unitProfit`：**单件毛利（元/件）**。毛利口径与财务报表 / 广告利润「按 SKU」一致：
+    `毛利 = 收入 + 客户代收的关联结算 − 总成本`，总成本 = 商品成本（FIFO/入仓成本）+ 打包人工 + 包材耗材 + 其他关联结算 + 快递费 + 刷单结算。
+    - 出库商品：口径同 `_period` —— 所选区间内有出库取「区间实际毛利 ÷ 区间销量」；区间内无出库用全量历史兜底并标 `_period=all`。
+    - 入仓品：所选区间内有入仓记录取「区间毛利 ÷ 区间袋数」；否则取全部入仓记录 `毛利合计 ÷ 袋数`
+      （`_period=spec` 只有资料价、无实际入仓记录时返回 `null`）。
+  * `periodProfit`：**所选时间段（`date_from`~`date_to`）的毛利合计（元）**。
+    - 出库商品：所选区间实际毛利合计；区间内无出库为 `0`（不拿全量兜底数顶替）。
+    - 入仓品：所选区间内入仓记录的毛利合计（按入仓日期过滤 `warehouse_ins.date`）；无入仓记录为 `0`。
+    - 未传 `date_from` / `date_to` 时等于全量历史毛利合计。
+  * 毛利已按真实结算成本（FIFO/入仓成本、关联包材人工快递、刷单）计算，**不是**用 `supply − shipping − package − labor` 估算的近似值。
 
 * **区间内没有出库记录的商品也会返回**（`skus` 始终是全部有编码的商品，成本表永远完整，
   对方不会因为「这个月没卖」而查不到成本、回落全店口径）。用 `_period` 区分成本取自哪段数据：
@@ -782,19 +799,36 @@ data: {"done": true}
 
 | 字段 | 含义与来源 |
 | --- | --- |
-| `supply` | **京东结算给我们的单件金额**（出库明细 `amount` ÷ 件数；入仓品为入仓收入 ÷ 袋数）。注意不是我方买货成本 |
-| `supplyGross` | 扣点前的单件金额（`gross_sales` ÷ 件数 / 入仓采购价） |
+| `supply` | **最近一个有效结算日**的京东结算给我们的单件金额（出库取 `_priceDate` 当日正向成交 `amount` ÷ 件数，排除退货红冲与非正数量；入仓品取最近有效入仓日收入 ÷ 袋数；无有效正向成交或仅有资料价 `_period=spec` 时回落区间/全量均价）。注意不是我方买货成本 |
+| `supplyGross` | **最近一个有效结算日**的扣点前单件金额（口径同 `supply`，无有效正向成交或仅有资料价时回落区间/全量均价） |
+| `avgSupply` | 区间（或全量兜底）加权均价（扣点后，保留原区间均值口径供对账） |
+| `avgSupplyGross` | 区间（或全量兜底）加权均价（扣点前，保留原区间均值口径供对账） |
 | `price` | 固定 `null`，请继续用报表里的真实客单价 |
 | `shipping` | 单件快递运费（出库关联结算的快递费 ÷ 件数；入仓品为入仓运费 ÷ 袋数） |
 | `package` | 单件包材耗材 |
 | `labor` | 单件打包人工（入仓品恒为 0） |
-| `platformRate` | 扣点比例。导入时已按店铺扣点从销售额里扣掉，这里按 `1 − amount ÷ gross_sales` 反推 |
+| `platformRate` | 扣点比例，与 `supply` / `supplyGross` 同取价口径（出库按 `1 − supply ÷ supplyGross` 反推；入仓品取最近有效入仓日扣点） |
 | `returnRate` | 固定 `null`，ERP 不记退货率，回落到 `default` |
-| `_period` | 成本口径：`range` = 所选区间均值；`all` = 区间内没卖，用了全量历史兜底 |
+| `unitProfit` | 单件毛利（元/件），口径同 `_period`：出库取区间实际毛利 ÷ 区间销量（区间无出库用全量历史兜底）；入仓品区间有入仓记录取区间毛利 ÷ 区间袋数，否则取全部入仓记录毛利 ÷ 袋数（`_period=spec` 时为 `null`） |
+| `periodProfit` | 所选时间段毛利合计（元）：出库按所选区间实际毛利、入仓品按所选区间入仓记录毛利；区间内无记录为 `0`，未传日期时为全量历史合计 |
+| `_period` | 成本口径：`range` = 所选区间；`all` = 区间内没卖，用了全量历史兜底；`spec` = 仅有入仓品资料 |
+| `_priceDate` | `supply` / `supplyGross` 实际取自哪个结算日 / 入仓日（`YYYY-MM-DD`；资料价或回落均价时为空串） |
+| `_tier` | 多端商品价格分档备注（如 `优质货` / `中等货` / `一般货`；未配档位名时为空串）。同店铺/通用下配置 ≥2 条带「参考采购价」的编码时，接口按每笔出库单件扣点前成交价就近归入对应 SKU |
 
 * `null` 字段由对方回落到 `default`（可在 `backend/json/sku_cost_defaults.json` 维护）。
 * `_` 前缀的是附带信息（名称、销量、我方买货成本、毛利率、数据日期），对方可忽略。
-* 结果按「规范化后的区间」缓存 10 分钟，避免对方高频拉取反复扫全量出库单。
+* **数据源：日粒度独立快照库**（`backend/data/openapi_snapshot.db`，与各分仓业务 SQLite 物理隔离）：
+  * `sale_daily`：按「分仓 × 日期 × SKU」预汇总销售数量/金额/各项成本/客户代收关联结算/刷单结算/毛利，
+    以及当日正向有效成交价（供 `supply` / `_priceDate` 取最近结算日价）；
+  * `warehouse_daily`：按「分仓 × 日期 × SKU」预汇总入仓记录（数量/收入/商品成本/运费/包材/固定成本/毛利/扣点）；
+  * `warehouse_spec`：只有入仓品资料、还没录入仓记录的入仓品兜底快照；
+  * 接口只对日表按所选区间聚合（毫秒级），支持任意日期区间与 `sku` 指定，不再在请求链路里扫描全量出库单。
+  * 后台同步线程每 60 秒检查各分仓业务库的 SQLite `data_version`（任何业务提交都会感知），
+    再结合「按日指纹 + 商品/入仓品指纹」只重建发生变化的日期；商品编码/多端编码/单位换算等映射变化会触发该分仓销售日表全量重建；
+    入仓品资料/入仓记录变化触发入仓日表重建；每次写入为单事务原子替换。
+  * 快照是派生缓存：删除快照文件会自动全量重建，不参与业务自动备份；`meta.snapshot_updated_at` 给出快照数据最后更新时间。
+  * 首次部署/快照尚未构建完成或快照读取异常时，接口自动回退实时计算链路（口径与快照一致），保证接口始终可用。
+  * 日表按天四舍五入后汇总，与单次实时区间汇总可能存在分位级（约 ≤0.01 元/项）四舍五入差异。
 
 响应：
 
@@ -803,16 +837,58 @@ data: {"done": true}
   "updatedAt": "2026-10-07",
   "default": { "shipping": 5.0, "platformRate": 0.0, "package": 0.0, "labor": 0.0, "returnRate": 0.05 },
   "skus": {
-    "100284897924": { "supply": 18.47, "supplyGross": 19.0, "price": null, "shipping": 0.0,
-                      "package": 0.6, "labor": 0.4, "platformRate": 0.0278, "returnRate": null,
-                      "_name": "牛奶芋头4.5斤50g＋", "_source": "sale", "_qty": 1405.0 },
-    "100024877397": { "supply": 23.5, "supplyGross": 25.0, "price": null, "shipping": 1.5,
-                      "package": 0.0, "labor": 0.0, "platformRate": 0.06, "returnRate": null,
-                      "_name": "白拇指玉米", "_source": "warehouse", "_marginRate": 36.16 }
+    "100284897924": { "supply": 18.47, "supplyGross": 19.0, "avgSupply": 18.55, "avgSupplyGross": 19.08,
+                      "price": null, "shipping": 0.0, "package": 0.6, "labor": 0.4, "platformRate": 0.0278, "returnRate": null,
+                      "unitProfit": 3.42, "periodProfit": 4805.1,
+                      "_name": "牛奶芋头4.5斤50g＋", "_source": "sale", "_qty": 1405.0, "_priceDate": "2026-10-06" },
+    "100024877397": { "supply": 23.5, "supplyGross": 25.0, "avgSupply": 23.5, "avgSupplyGross": 25.0,
+                      "price": null, "shipping": 1.5, "package": 0.0, "labor": 0.0, "platformRate": 0.06, "returnRate": null,
+                      "unitProfit": 8.49, "periodProfit": 2037.6,
+                      "_name": "白拇指玉米", "_source": "warehouse", "_marginRate": 36.16, "_priceDate": "2026-10-05" }
   },
   "meta": { "sku_count": 15, "sale_sku_count": 7, "warehouse_sku_count": 8, "failed": [] }
 }
 ```
+
+**下游对接示例**（查单个 SKU 在 2026-12-01~2026-12-31 的单件毛利与时间段毛利）：
+
+```bash
+curl -H "X-Api-Token: <token>" \
+  "http://<服务器地址>/api/open/sku-costs?sku=100284897924&date_from=2026-12-01&date_to=2026-12-31"
+```
+
+响应（节选）：
+
+```json
+{
+  "skus": {
+    "100284897924": {
+      "supply": 18.47, "supplyGross": 19.0, "avgSupply": 18.55, "avgSupplyGross": 19.08,
+      "shipping": 1.6, "package": 0.6, "labor": 0.4, "platformRate": 0.0278,
+      "unitProfit": 3.42, "periodProfit": 1026.0,
+      "_period": "range", "_qty": 300.0, "_turnover": 5541.0,
+      "_name": "牛奶芋头4.5斤50g＋", "_source": "sale", "_priceDate": "2026-12-30"
+    }
+  },
+  "meta": {
+    "date_from": "2026-12-01", "date_to": "2026-12-31",
+    "sku_filter": ["100284897924"], "sku_missing": [], "sku_count": 1,
+    "snapshot_updated_at": "2026-12-30T18:35:02"
+  }
+}
+```
+
+对接要点：
+1. 只需毛利时优先传 `sku`（可多个逗号分隔），响应仅含目标 SKU；不传仍兼容旧的「返回全部 SKU」用法。
+2. `unitProfit` 是每件真实毛利（元/件），`periodProfit` 是所选时间段毛利合计（元）；
+   需要「区间毛利率」可用 `periodProfit ÷ (_turnover + 代收关联结算)` 或直接用报表口径，但注意 `_turnover` 是扣点后结算额。
+3. 区间内没有出库的 SKU 仍会返回（`_period=all`），此时 `_qty=0`、`_turnover=0`、`periodProfit=0`，
+   `unitProfit` 是历史兜底的单件毛利；判断该 SKU 区间内是否有成交请看 `_qty` / `periodProfit` / `_period`。
+4. 入仓品的成本字段不随区间变化（`_period=all`），但 `periodProfit` 与 `unitProfit` 在所选区间有入仓记录时按区间汇总；
+   区间无入仓记录时 `periodProfit=0`、`unitProfit` 回落到全部入仓记录口径；`_period=spec` 时 `unitProfit=null`。
+5. 快照由后台每 60 秒增量同步业务库变更（出入库/导入/编辑/删除、商品编码/多端配置/入仓品资料变更等）；
+   `refresh=1` 会先同步强制重建所选区间（不传 `date_from`/`date_to` 则全量重建）再返回，改完商品编码/店铺后要立即生效可带它，也可作为手工兜底。
+6. 响应 `meta.snapshot_updated_at` 是快照数据最后更新时间（无该字段时表示走了实时回退链路）。
 
 ***
 
