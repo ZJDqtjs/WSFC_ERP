@@ -65,6 +65,8 @@ class PreviewIn(BaseModel):
     express_fee: float | None = None
     # 用哪家快递公司的计费规则（快递费规则页配置的 id；不填=默认快递）
     express_carrier: str | None = None
+    # 区域阶梯模式（zone）的目的区域（区域名或省份名；不填=该规则第一个区域/普通地区）
+    express_zone: str | None = None
     # 手动挑选的关联出库物品（追加在自动带出的结算项后面）：让预览也按 FIFO 算它们的成本
     extra_pack_lines: list[PackLine] = Field(default=[])
     # 客户承担的关联结算类别（material 包材 / labor 人工 / express 快递费）：预览随之返回 settle_income
@@ -86,6 +88,8 @@ class OutboundIn(BaseModel):
     express_fee: float | None = None
     # 用哪家快递公司的计费规则（快递费规则页配置的 id；不填=默认快递）
     express_carrier: str | None = None
+    # 区域阶梯模式（zone）的目的区域（区域名或省份名；不填=第一个区域/普通地区）
+    express_zone: str | None = None
     pay_status: str = "paid"  # paid 已付款/已回款（默认）/ unpaid 待付款（先进「待付款账单」）
     # 金额调整（给客户抹零/凑整）：正=加收，负=抹零。商品成本不变，差额自动记「金额调整」其他收支
     adjust_amount: float = 0.0
@@ -496,7 +500,7 @@ def preview(data: PreviewIn, db: Session = Depends(get_db), user: User = Depends
         return build_order(db, data.lines, [], None, data.auto_express,
                            allow_self_stock=True, extra_pack_lines=data.extra_pack_lines,
                            settle_cats=data.settle_cats, express_fee=data.express_fee,
-                           express_carrier=data.express_carrier)
+                           express_carrier=data.express_carrier, express_zone=data.express_zone)
     except ValueError as e:
         raise HTTPException(400, str(e))
 

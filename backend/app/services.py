@@ -258,11 +258,66 @@ def default_conversions(base_unit: str) -> dict:
 # ---------------- 快递费（多快递公司 + 多段计费，规则页可实时维护） ----------------
 EXPRESS_CONFIG_FILE = os.path.join(os.path.dirname(__file__), "..", "..", "json", "express_config.json")
 EXPRESS_BOX_WEIGHT_KG = 0.1      # 每个包裹在净重基础上统一加 0.1kg 箱重
+EXPRESS_ZONE_OVER_MODES = ("per_kg", "step")
+
+
+def _norm_province_name(s: str) -> str:
+    """省份名去掉「省/市/自治区」等后缀，方便「北京」「北京市」互相匹配。"""
+    s = str(s or "").strip()
+    for suf in ("维吾尔自治区", "壮族自治区", "回族自治区", "自治区", "特别行政区", "省", "市"):
+        if s.endswith(suf) and len(s) > len(suf):
+            return s[:-len(suf)]
+    return s
+
+
+def _normalize_express_zones(raw) -> list[dict]:
+    """规范化「区域阶梯」配置：[{name, provinces:[...], tiers:[{max_kg,fee}], over_mode, over_step_kg, over_price}]。"""
+    if not isinstance(raw, list):
+        return []
+    out, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        prov_raw = item.get("provinces")
+        if isinstance(prov_raw, str):
+            prov_raw = re.split(r"[\s,，、;；/]+", prov_raw)
+        provs, seen_p = [], set()
+        for p in (prov_raw or []):
+            pn = _norm_province_name(p)
+            if pn and pn not in seen_p:
+                seen_p.add(pn)
+                provs.append(pn)
+        over_mode = str(item.get("over_mode") or "").strip()
+        if over_mode not in EXPRESS_ZONE_OVER_MODES:
+            over_mode = "per_kg"
+        try:
+            over_price = max(0.0, float(item.get("over_price") or 0))
+        except (TypeError, ValueError):
+            over_price = 0.0
+        try:
+            over_step = float(item.get("over_step_kg") or 0)
+        except (TypeError, ValueError):
+            over_step = 0.0
+        out.append({
+            "name": name,
+            "provinces": provs,
+            "tiers": _normalize_express_tiers(item.get("tiers")),
+            "over_mode": over_mode,
+            "over_step_kg": over_step if over_step > 0 else 1.0,
+            "over_price": over_price,
+        })
+    return out
+
+
 # 一家快递公司的计费规则
 DEFAULT_EXPRESS_CARRIER = {
     "id": "jd",
     "name": "京东快递",
-    "mode": "tiered",      # tiered=首重+续重；steps=分段阶梯+续重；flat=每kg单价
+    "mode": "tiered",      # tiered=首重+续重；steps=分段阶梯+续重；flat=每kg单价；zone=按目的区域阶梯
     "first_kg": 1.0,       # tiered 模式：首重重量（kg，支持 0.5 / 1 / 3 等任意正数）
     "first_kg_fee": 3.6,   # tiered 模式：首重以内费用（元）
     "extra_step_kg": 1.0,  # 续重步长（kg，支持 0.5 / 1 等，如每超 0.5kg 加收）
@@ -270,6 +325,9 @@ DEFAULT_EXPRESS_CARRIER = {
     "tiers": [],           # steps 模式：[{max_kg: 0.5, fee: 2.5}, {max_kg: 1, fee: 3.0}, ...]
     "rate_per_kg": 3.6,    # flat 模式：每 1kg 单价
     "round_up": True,      # 续重是否按 extra_step_kg 步长向上取整
+    "zones": [],           # zone 模式：按目的省份分区，每区一套重量分段价目表
+    "label_fee": 0.0,      # 每单附加费（面单费，元/单），0 = 不加收
+    "vol_divisor": 0.0,    # 计泡系数（如 8000：体积重 kg = 长×宽×高 cm ÷ 系数），0 = 不计泡
     "note": "",            # 备注（渠道/时效说明，仅展示）
 }
 # 配置文件结构：{"default_carrier": "jd", "carriers": [ {一家快递公司}, ... ]}
@@ -311,13 +369,21 @@ def normalize_express_carrier(raw: dict | None, index: int = 0) -> dict:
     for k in EXPRESS_CARRIER_FIELDS:
         if k in src and src[k] is not None:
             cfg[k] = src[k]
+    for k in ("label_fee", "vol_divisor"):
+        if k in src and src[k] is not None:
+            cfg[k] = src[k]
     mode = str(cfg.get("mode") or "tiered").strip()
-    cfg["mode"] = mode if mode in ("tiered", "steps", "flat") else "tiered"
-    for k in ("first_kg_fee", "per_extra_kg", "rate_per_kg"):
+    cfg["mode"] = mode if mode in ("tiered", "steps", "flat", "zone") else "tiered"
+    for k in ("first_kg_fee", "per_extra_kg", "rate_per_kg", "label_fee"):
         try:
-            cfg[k] = float(cfg.get(k) or 0)
+            cfg[k] = max(0.0, float(cfg.get(k) or 0))
         except (TypeError, ValueError):
             cfg[k] = 0.0
+    try:
+        vd = float(cfg.get("vol_divisor") or 0)
+        cfg["vol_divisor"] = vd if vd > 0 else 0.0
+    except (TypeError, ValueError):
+        cfg["vol_divisor"] = 0.0
     for k in ("first_kg", "extra_step_kg"):
         try:
             v = float(cfg.get(k) or 0)
@@ -325,6 +391,7 @@ def normalize_express_carrier(raw: dict | None, index: int = 0) -> dict:
         except (TypeError, ValueError):
             cfg[k] = 1.0
     cfg["tiers"] = _normalize_express_tiers(cfg.get("tiers"))
+    cfg["zones"] = _normalize_express_zones(src.get("zones"))
     cfg["round_up"] = bool(cfg.get("round_up", True))
     cfg["note"] = str(src.get("note") or "")
     return cfg
@@ -384,19 +451,85 @@ def express_carrier_cfg(cfg: dict | None = None, carrier_id: str | None = None) 
     return normalize_express_carrier(cfg)
 
 
+def _resolve_express_zone(cfg: dict, zone: str | None) -> dict | None:
+    """在 zone 模式里定位区域：先按区域名，再按省份名/省份包含关系；都没命中回落到第一个区域（通常是普通地区）。"""
+    zones = cfg.get("zones") or []
+    if not zones:
+        return None
+    key = str(zone or "").strip()
+    if not key:
+        return zones[0]
+    for z in zones:
+        if z.get("name") == key:
+            return z
+    nk = _norm_province_name(key)
+    if nk:
+        for z in zones:
+            for p in z.get("provinces") or []:
+                np = _norm_province_name(p)
+                if np and (np == nk or np in key or nk in np):
+                    return z
+    return zones[0]
+
+
+def _compute_zone_fee(weight: float, zone: dict) -> float:
+    """单个区域的计费：命中重量分段按固定价；超过最高分段后按 over_mode（per_kg=整体重量×单价，step=续重步长加收）。"""
+    every_tiers = zone.get("tiers") or []
+    w = max(0.0, float(weight))
+    for t in every_tiers:
+        if w <= t["max_kg"] + 1e-9:
+            return float(t["fee"])
+    over_mode = zone.get("over_mode") or "per_kg"
+    price = float(zone.get("over_price") or 0.0)
+    if over_mode == "step":
+        if every_tiers:
+            last = every_tiers[-1]
+            over = max(0.0, w - last["max_kg"])
+            if over <= 1e-9:
+                return float(last["fee"])
+            step = float(zone.get("over_step_kg") or 1.0)
+            if step <= 0:
+                step = 1.0
+            units = float(math.ceil(round(over / step, 9)))
+            return float(last["fee"]) + units * price
+        step = float(zone.get("over_step_kg") or 1.0)
+        if step <= 0:
+            step = 1.0
+        return float(math.ceil(round(w / step, 9))) * price
+    # per_kg：超过最高档后按「整体重量 × 单价」计（如 5.01kg 以上 重量×2 元/KG）
+    return w * price
+
+
 def compute_express_fee(weight_kg: float, cfg: dict | None = None,
-                        carrier_id: str | None = None) -> float:
+                        carrier_id: str | None = None, zone: str | None = None,
+                        volume_cm3: float | None = None) -> float:
     """快递费（按某家快递公司的规则）。
     - tiered：first_kg 以内收 first_kg_fee；每超 extra_step_kg 加收 per_extra_kg（round_up 时按步长向上取整）。
     - steps：按重量阶梯 tiers（[{max_kg, fee}]）命中对应档位；超过最高档后按 extra_step_kg/per_extra_kg 续重。
     - flat：weight × rate_per_kg。
+    - zone：按目的地分区（zone=区域名或省份名，不传用第一个区域）各有一套重量分段价目表；
+            超过最高分段后按该区域的 over_mode/over_price 计算（整体重量×单价 或 每步长加收）。
+    所有模式统一：vol_divisor > 0 且传了 volume_cm3 时，计费重量取 max(实重, 体积重=体积cm³÷系数)；
+    label_fee > 0 时每单固定加收（面单费）。
     cfg 不传 → 读配置文件、用默认快递公司；carrier_id 指定用哪家快递公司计费。
     """
     cfg = express_carrier_cfg(cfg, carrier_id)
     w = max(0.0, float(weight_kg))
+    try:
+        vd = float(cfg.get("vol_divisor") or 0)
+        vol = float(volume_cm3 or 0)
+        if vd > 0 and vol > 0:
+            w = max(w, round(vol / vd, 3))
+    except (TypeError, ValueError):
+        pass
+    label_fee = float(cfg.get("label_fee") or 0.0)
     mode = cfg.get("mode") or "tiered"
     if mode == "flat":
-        return round(w * float(cfg.get("rate_per_kg") or 0.0), 2)
+        return round(w * float(cfg.get("rate_per_kg") or 0.0) + label_fee, 2)
+    if mode == "zone":
+        z = _resolve_express_zone(cfg, zone)
+        fee = _compute_zone_fee(w, z) if z else 0.0
+        return round(fee + label_fee, 2)
 
     step = float(cfg.get("extra_step_kg") or 1.0)
     if step <= 0:
@@ -409,13 +542,13 @@ def compute_express_fee(weight_kg: float, cfg: dict | None = None,
         if tiers:
             for t in tiers:
                 if w <= t["max_kg"] + 1e-9:
-                    return round(t["fee"], 2)
+                    return round(t["fee"] + label_fee, 2)
             last = tiers[-1]
             over = max(0.0, w - last["max_kg"])
             if over <= 1e-9:
-                return round(last["fee"], 2)
+                return round(last["fee"] + label_fee, 2)
             units = float(math.ceil(round(over / step, 9))) if round_up else (over / step)
-            return round(last["fee"] + units * per_extra, 2)
+            return round(last["fee"] + units * per_extra + label_fee, 2)
 
     first_kg = float(cfg.get("first_kg") or 1.0)
     if first_kg <= 0:
@@ -423,9 +556,9 @@ def compute_express_fee(weight_kg: float, cfg: dict | None = None,
     first_fee = float(cfg.get("first_kg_fee") or 0.0)
     over = max(0.0, w - first_kg)
     if over <= 1e-9:
-        return round(first_fee, 2)
+        return round(first_fee + label_fee, 2)
     units = float(math.ceil(round(over / step, 9))) if round_up else (over / step)
-    return round(first_fee + units * per_extra, 2)
+    return round(first_fee + units * per_extra + label_fee, 2)
 
 
 def deduction_net_weight_kg(target: Product | None, deduction_base: float) -> float:
@@ -1972,7 +2105,8 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
                 allow_self_stock: bool = False, extra_pack_lines=None,
                 settle_cats=None, brush: bool = False,
                 express_fee: float | None = None,
-                express_carrier: str | None = None) -> dict:
+                express_carrier: str | None = None,
+                express_zone: str | None = None) -> dict:
     """构建出库单明细：销售行 + 关联结算行(包装材料) + 费用，并校验库存。不落库。
 
     成本结转按「先进先出(FIFO)」：从商品最早的入库批次依次扣减，成本 = Σ(批次单位成本 × 扣减数量)。
@@ -1981,7 +2115,8 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
     其余批量导入/聚水潭等流程不传该参数，保持「按整单毛重自动计快递费」的原行为。
 
     express_carrier：用哪家快递公司的计费规则（快递费规则页配置的 id 或名称）。
-    不传 = 用规则页的「默认快递」。
+    不传 = 用规则页的「默认快递」。express_zone：区域阶梯模式的目的区域（区域名或省份名），
+    不传 = 该规则第一个区域（通常是普通地区）。
 
     allow_self_stock（手动出库）：销售行直接选的就是「库存商品（大类）」时，扣它自己的库存。
     导入路径必须保持 False —— 平台商品名误指到大类时应当报错，而不是悄悄扣大类的库存改账。
@@ -2269,7 +2404,8 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
         total_weight = round(express_weight + EXPRESS_BOX_WEIGHT_KG, 3)
         # 快递公司优先级：出库单显式指定（关联结算里选的）> 商品资料绑定的 > 默认快递
         carrier = express_carrier_cfg(None, (express_carrier or "").strip() or carrier_hint)
-        auto_fee = compute_express_fee(total_weight, carrier)
+        zone_cfg = _resolve_express_zone(carrier, express_zone) if carrier.get("mode") == "zone" else None
+        auto_fee = compute_express_fee(total_weight, carrier, zone=(express_zone or None))
         # 手动改过快递费（自动算的不对）：按用户手填的金额记，单位成本=该金额（数量固定 1 单）
         fee_used = round(float(express_fee), 2) if express_fee is not None else auto_fee
         if fee_used > 0:
@@ -2284,6 +2420,7 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
                     # 这一单用的是哪家快递公司的规则（前端提示/核对用）
                     "express_carrier": carrier.get("name") or "",
                     "express_carrier_id": carrier.get("id") or "",
+                    "express_zone": (zone_cfg or {}).get("name") or "",
                     "spec": f"{total_weight:.3f}kg",
                     # 自动算出来的建议值：前端「恢复自动」时展示/核对用
                     "auto_express_fee": auto_fee,
@@ -2402,6 +2539,7 @@ def create_outbound(db: Session, payload: dict, operator: str = "", import_group
         express_fee=payload.get("express_fee"),
         # 用哪家快递公司的规则计费（不填=默认快递）
         express_carrier=payload.get("express_carrier"),
+        express_zone=payload.get("express_zone"),
         brush=brush,
     )
     op = (payload.get("operator") or "").strip() or operator
