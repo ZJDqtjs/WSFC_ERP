@@ -905,10 +905,13 @@ def push_to_warehouse(
 
     - mappings：在弹窗里给「目标仓也缺关联」的商品补选的关联（保存到**目标仓**的聚水潭关联，
       以后同一个商品名在该仓自动带上）；
+    - codes：本次推送范围（待办里勾选的聚水潭商品名；不传/空=待办全部）。只推「含有这些商品」的单，
+      没勾的商品不会推，也不会因为它在目标仓没建档而卡住整个待办；
     - only_affected=True（默认）：只推「含有待办里那些未关联商品」的单；同一文件里
       其它已经在本仓正常出库的单不会重复推到目标仓；
     - 目标仓已建过的单按出库单号跳过（幂等，重复点不会建两份）；
     - dry_run=True：只解析给预览（能建几张 / 目标仓还缺哪些关联 / 可选的系统商品），不写任何库。
+    - 正式推送返回 resolved_codes（已落到目标仓、可从待办划掉的商品）与 remaining_codes。
     """
     from ..routers.imports import jushuitan_rows, parse_jushuitan_name, read_rows
 
@@ -934,6 +937,9 @@ def push_to_warehouse(
         "skipped_files": [],
         "mappings_saved": 0,      # 本次在弹窗里补选、保存到目标仓的关联条数
         "products": [],           # 目标仓商品清单（仅试算时返回，供弹窗补选关联）
+        "codes": [],              # 本次推送范围（待办里勾选的聚水潭商品名）
+        "resolved_codes": [],     # 已在目标仓建单、可从待办里划掉的商品（正式推送时返回）
+        "remaining_codes": [],    # 本次范围内没推成的商品（仍留在待办）
         "message": "",
     }
     if not exists:
@@ -977,11 +983,15 @@ def push_to_warehouse(
             if m.get("external_code") and m.get("product_id")
         }
         want = {str(c).strip() for c in (codes or []) if str(c).strip()}
+        res["codes"] = sorted(want)
         dup_docs: set[str] = set()
         failed: list[dict[str, Any]] = []
         warns: list[str] = []
         detail: dict[str, dict[str, Any]] = {}
         already_src: set[str] = set()
+        # 每个勾选商品出现在哪些聚水潭单里 / 这些单的日期：推送后据此判断哪些商品已真正推到目标仓
+        code_docs: dict[str, set[str]] = {}
+        doc_dates: dict[str, str] = {}
         for f in exists:
             _set_state(step=f"正在解析 {f.name} …")
             try:
@@ -991,6 +1001,16 @@ def push_to_warehouse(
                 continue
             docs = {str(r.get("doc_no")) for r in jrows if r.get("doc_no")}
             res["orders_in_file"] += len(docs)
+            if want:
+                for r in jrows:
+                    dn = str(r.get("doc_no") or "")
+                    if not dn:
+                        continue
+                    if r.get("date") and dn not in doc_dates:
+                        doc_dates[dn] = str(r.get("date"))
+                    for nm, _q in parse_jushuitan_name(r.get("name")):
+                        if nm in want:
+                            code_docs.setdefault(nm, set()).add(dn)
             if only_affected:
                 affected = {
                     str(r["doc_no"]) for r in jrows
@@ -1036,6 +1056,28 @@ def push_to_warehouse(
         res["unmapped_detail"] = sorted(detail.values(), key=lambda x: -int(x.get("count") or 0))
         res["unmapped"] = [str(it.get("external_code")) for it in res["unmapped_detail"]]
         res["already_in_source"] = sorted(already_src)
+
+        if not dry_run and want:
+            # 推送后判断勾选的商品里哪些已经真正落到目标仓（目标仓出库单备注带「单{聚水潭单号}」）：
+            # 它出现的每一张单都已建过（本次新建或之前已建被跳过），且它本身在目标仓不缺关联 → 已搞定。
+            built_docs: set[str] = set()
+            try:
+                dates = {d for d in doc_dates.values() if d}
+                if dates:
+                    tdb = get_sessionmaker(target_key)()
+                    try:
+                        built_docs = imported_doc_nos(tdb, dates)
+                    finally:
+                        tdb.close()
+            except Exception as e:  # noqa: BLE001 - 只是推算待办能否划掉，查不到就保守保留
+                log.info("推送后查目标仓已建单失败：%s", e)
+            missing = set(res["unmapped"])
+            resolved = [
+                c for c in sorted(want)
+                if c not in missing and code_docs.get(c) and code_docs[c] <= built_docs
+            ]
+            res["resolved_codes"] = resolved
+            res["remaining_codes"] = sorted(want - set(resolved))
 
         if dry_run:
             res["ok"] = True

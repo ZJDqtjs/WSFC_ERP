@@ -843,6 +843,7 @@ function evaUnmappedCard(t) {
       <h3>🆕 商品资料待补全（${(t.items || []).length} 种）</h3>
       <span class="hint">${esc(t.message)}</span>
     </div>
+    ${t.note ? `<div class="muted" style="margin:0 0 6px;font-size:12px;">${esc(t.note)}</div>` : ""}
     <div id="eva-body-${t.id}">
       <div class="table-wrap"><table>
         <thead><tr><th style="width:42%;">聚水潭商品名</th><th class="num" style="width:80px;">出现次数</th><th>关联到系统商品</th></tr></thead>
@@ -1002,14 +1003,19 @@ async function evaPushOther(tid) {
   } catch (e) { toast("读取分仓列表失败：" + e.message); return; }
   if (!list.length) { toast("只有当前分仓，没有其它分仓可推"); return; }
   const items = t.items || [];
-  const names = items.slice(0, 3).map((it) => it.external_code).join("、");
   const opts = list.map((w) => `<option value="${esc(w.key)}">${esc(w.name)}（${esc(w.key)}）</option>`).join("");
+  // 推送范围：只推勾选的待办商品。默认全选；不属于目标仓的商品取消勾选即可，
+  // 不会因为它在目标仓没建档而把整条待办卡住。
+  const itemBoxes = items.map((it) => `<label style="display:flex;align-items:center;gap:6px;padding:3px 0;cursor:pointer;">
+      <input type="checkbox" class="push-wh-item" value="${esc(it.external_code)}" checked>
+      <span>${esc(it.external_code)} <span class="muted">× ${it.count || 0}${it.spec ? ` · ${esc(it.spec)}` : ""}</span></span>
+    </label>`).join("");
   $("modalBox").classList.remove("wide");
   openModal(`<h3>📦 推其他仓出库 <button class="close" onclick="closeModal()">✕</button></h3>
     <div class="hint" style="margin-bottom:10px;">
       把这条待办涉及的单推到别的分仓建出库单：用那个仓<b>自己的</b>商品资料与关联结算重新解析，
       本仓的数据不动。<br>
-      · 只推「含有这些未关联商品」的单：${esc(names)}${items.length > 3 ? ` 等 ${items.length} 种` : ""}<br>
+      · 只推「含有<b>勾选商品</b>」的单（默认全选；不属于目标仓的商品请取消勾选）<br>
       · 目标仓已经建过的单按出库单号自动跳过，重复点不会建两份。<br>
       · 目标仓<b>也没有关联</b>的商品：那一行不会建（整张单一行都建不了就不建单）。先「试算」，下面会列出来让你现场选对应商品。
     </div>
@@ -1019,6 +1025,11 @@ async function evaPushOther(tid) {
         <div class="field-hint">建议先「试算」看一眼能建几张、目标仓还缺哪些关联，再「确认推送」。</div>
       </div>
     </div>
+    ${itemBoxes ? `<div class="field" style="margin-top:10px;">
+      <label>要推的商品（已勾 ${items.length} 种，可取消勾选无关商品）</label>
+      <div id="pushWhItems">${itemBoxes}</div>
+      <div class="field-hint">只推勾选商品所在的单；没勾的商品不会被推，也不会因为它在目标仓没建档而拦住这次推送。</div>
+    </div>` : ""}
     <div id="pushWhOut" style="margin:12px 0;"></div>
     <div class="modal-foot">
       <button class="btn secondary" id="pushWhTrial" onclick="evaPushOtherRun('${t.id}', true)">试算（不写库）</button>
@@ -1027,10 +1038,19 @@ async function evaPushOther(tid) {
     </div>`);
 }
 
+/** 收集弹窗里勾选的待办商品；没有勾选框（老待办没明细）时返回 null = 全部 */
+function evaPushCollectCodes() {
+  const boxes = [...document.querySelectorAll("#pushWhItems input.push-wh-item")];
+  if (!boxes.length) return null;
+  return boxes.filter((b) => b.checked).map((b) => b.value);
+}
+
 async function evaPushOtherRun(tid, dryRun) {
   const sel = $("pushWhSel");
   const target = sel ? sel.value : "";
   if (!target) { toast("请选择要推送到的分仓"); return; }
+  const codes = evaPushCollectCodes();
+  if (codes && !codes.length) { toast("请至少勾选一种要推送的商品"); return; }
   const out = $("pushWhOut");
   const maps = evaPushCollectMaps();
   const btns = [$("pushWhTrial"), $("pushWhGo")].filter(Boolean);
@@ -1040,20 +1060,20 @@ async function evaPushOtherRun(tid, dryRun) {
     try {
       if (!dryRun) {
         const pre = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
-          { target_key: target, dry_run: true, mappings: maps });
+          { target_key: target, dry_run: true, mappings: maps, codes });
         if ((pre.unmapped || []).length) {
           if (out) {
             out.innerHTML = evaPushResultHtml(pre) + evaPushMapHtml(pre);
             evaPushApplyMaps(maps);
             try { bindSearchable(out); } catch (e) {}
           }
-          toast(`目标仓还缺 ${pre.unmapped.length} 种商品关联：先在下面选好对应商品，再点「确认推送」`);
+          toast(`目标仓还缺 ${pre.unmapped.length} 种商品关联：先补选对应商品；若它们不属于该仓，取消勾选对应商品后再试算`, 5200);
           return;
         }
         if ((pre.already_in_source || []).length) {
-          const codes = (pre.already_in_source || []).slice(0, 8).join("、");
+          const codesTxt = (pre.already_in_source || []).slice(0, 8).join("、");
           const ok = window.confirm(
-            `注意：这 ${pre.already_in_source.length} 张单在本仓已经建过（当时只结算了已关联的商品）：\n${codes}\n\n`
+            `注意：这 ${pre.already_in_source.length} 张单在本仓已经建过（当时只结算了已关联的商品）：\n${codesTxt}\n\n`
             + `推到目标仓会把整张单（含本仓已结算的行）再记一次成本和收入。\n`
             + `正确做法：先在本仓补关联把整单补齐，或先删掉本仓那张单再推。\n\n确定仍要推送吗？`);
           if (!ok) {
@@ -1062,7 +1082,7 @@ async function evaPushOtherRun(tid, dryRun) {
           }
         }
         const r = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
-          { target_key: target, dry_run: false, mappings: maps });
+          { target_key: target, dry_run: false, mappings: maps, codes });
         closeModal();
         toast(r.message || "已加入同步队列推送出库，可先关闭窗口", 4200);
         if (window.TaskQueue) TaskQueue.poll(true);
@@ -1070,7 +1090,7 @@ async function evaPushOtherRun(tid, dryRun) {
         return;
       }
       const r = await api(`/api/jst-auto/pending/${encodeURIComponent(tid)}/push-warehouse`, "POST",
-        { target_key: target, dry_run: true, mappings: maps });
+        { target_key: target, dry_run: true, mappings: maps, codes });
       if (out) {
         out.innerHTML = evaPushResultHtml(r) + evaPushMapHtml(r);
         evaPushApplyMaps(maps);
