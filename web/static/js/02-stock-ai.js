@@ -4511,7 +4511,9 @@ function renderExpertReviewHtml(review, opts) {
   const boxCls = verdict === "auto_approved" ? "ok" : (verdict === "rejected" ? "rej" : "warn");
   const badgeTxt = verdict === "auto_approved"
     ? "✅ 专家团全票通过 · 已自动入库"
-    : (verdict === "rejected" ? "↩️ 已人工驳回重判" : "⚠️ 需人工复核");
+    : (verdict === "rejected"
+      ? "↩️ 已人工驳回重判"
+      : (verdict === "blacklisted" ? "🚫 评审黑名单 · 已跳过自动入库" : "⚠️ 需人工复核"));
   const passes = Array.isArray(review.passes) ? review.passes : [];
   const dis = Array.isArray(review.disagreements) ? review.disagreements : [];
   const experts = Array.isArray(review.experts) ? review.experts : [];
@@ -4610,6 +4612,11 @@ async function openAutoReviewConfigModal() {
           <input type="checkbox" id="arCfgLedger" ${cfg.sync_to_ledger ? "checked" : ""} /> 自动入库后同步写入中央管理账
         </label>
       </div>
+      <div class="field" style="grid-column:1/-1;">
+        <label>评审黑名单群（一行一个群名或关键词，命中后不自动评审/自动入库，仍生成待处理待办由人工审核）</label>
+        <textarea id="arCfgBlacklist" rows="3" placeholder="例如：云南好物清芹采购" style="width:100%;resize:vertical;">${esc((cfg.blacklist_groups || []).join("\n"))}</textarea>
+        <div class="field-hint">按群名模糊包含匹配（忽略空格与大小写）；填多少就按多少生效，留空即不设黑名单。</div>
+      </div>
     </div>
     <div class="modal-foot">
       <button class="btn secondary" onclick="closeModal()">取消</button>
@@ -4626,6 +4633,7 @@ async function saveAutoReviewConfigFromModal() {
     max_auto_amount: Math.max(0, Number($("arCfgMaxAmt")?.value || 0)),
     allow_zero_price: !!$("arCfgZeroPrice")?.checked,
     sync_to_ledger: !!$("arCfgLedger")?.checked,
+    blacklist_groups: String($("arCfgBlacklist")?.value || "").split(/[\n,，、;；]+/).map((s) => s.trim()).filter(Boolean),
   };
   return ActionGuard.run("saveAutoReviewCfg", async () => {
     try {

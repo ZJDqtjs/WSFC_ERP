@@ -200,6 +200,9 @@
           <van-cell title="允许 0 元单价自动"><template #right-icon><van-switch v-model="revCfg.allow_zero_price" size="20" /></template></van-cell>
           <van-cell title="同步记入管理账"><template #right-icon><van-switch v-model="revCfg.sync_to_ledger" size="20" /></template></van-cell>
         </van-cell-group>
+        <div class="sheet-title" style="margin-top:12px;">评审黑名单群</div>
+        <div class="muted" style="margin-bottom:6px;">一行一个群名或关键词；命中的群不自动评审、不自动入库，仍生成待处理待办由人工审核。</div>
+        <van-field v-model="revCfg.blacklist_text" type="textarea" rows="3" autosize placeholder="例如：云南好物清芹采购" />
         <div class="sheet-foot">
           <van-button block plain @click="revCfgShow = false">取消</van-button>
           <van-button block type="primary" :loading="revCfgSaving" @click="saveReviewCfg">保存设置</van-button>
@@ -265,6 +268,7 @@ const revCfgSaving = ref(false)
 const revCfg = reactive({
   enabled: false, wechat_enabled: true, ai_input_enabled: true,
   passes: 2, max_auto_amount: 0, allow_zero_price: false, sync_to_ledger: true,
+  blacklist_text: '',
 })
 
 const aiQKey = () => (whKey.value ? `wsfc_ai_queue:${whKey.value}` : 'wsfc_ai_queue')
@@ -352,6 +356,7 @@ async function openReviewCfg() {
       max_auto_amount: num(c.max_auto_amount),
       allow_zero_price: !!c.allow_zero_price,
       sync_to_ledger: c.sync_to_ledger !== false,
+      blacklist_text: (c.blacklist_groups || []).join('\n'),
     })
   } catch (e) { showToast(e.message) }
 }
@@ -366,6 +371,7 @@ async function saveReviewCfg() {
       max_auto_amount: num(revCfg.max_auto_amount),
       allow_zero_price: !!revCfg.allow_zero_price,
       sync_to_ledger: !!revCfg.sync_to_ledger,
+      blacklist_groups: String(revCfg.blacklist_text || '').split(/[\n,，、;；]+/).map((s) => s.trim()).filter(Boolean),
     })
     showToast('专家团设置已保存')
     revCfgShow.value = false
