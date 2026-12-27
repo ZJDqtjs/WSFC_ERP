@@ -459,7 +459,7 @@ def create_price_discount(
             outbound_id=rec.id,
             product_id=p.id,
             line_type="sale",
-            spec=(p.spec or "").strip(),
+            spec=(p.spec or p.name or "").strip(),
             unit=unit,
             quantity=0.0,
             quantity_base=0.0,

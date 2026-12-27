@@ -2180,10 +2180,11 @@ def build_order(db: Session, lines, pack_lines=None, fee_total=None, auto_expres
             raise ValueError("商品不存在")
         if quantity <= 0:
             raise ValueError(f"「{p.name}」数量必须大于 0")
-        # 规格：导入单（聚水潭）会带「每件2斤」这类规格，手动单没有 → 回退用商品维护的「规格说明」，
-        # 这样「出库明细（每天×每种规格）」对手动单也能按规格归类。
+        # 规格：聚水潭导入会带外部商品名（jst_spec_label），其余（手动单/京东POP/货款回收/刷单）没有 →
+        # 回退用商品维护的「规格说明」，规格说明也没填就用商品名（商品名本身就是规格描述）。
+        # 不回退到商品名的话，京东POP 等没填规格说明的商品会整批落进报表的「未标规格」。
         if not spec:
-            spec = (p.spec or "").strip()
+            spec = (p.spec or "").strip() or (p.name or "").strip()
         qty_base = unit_to_base(p, unit, quantity)
         amount = round(quantity * price, 2)
         # 扣点前销售金额（原始金额）：导入扣点单传入；否则等于实际销售金额
