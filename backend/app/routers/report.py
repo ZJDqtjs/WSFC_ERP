@@ -498,6 +498,13 @@ def _compact_summary_one(db: Session, wh_key: str, date_from: str, date_to: str,
 
     op = compute_operating_totals_one(db, date_from, date_to, wh_key, exclude_other=exclude_other)
     stock_value = round(float(db.execute(select(func.coalesce(func.sum(Product.stock_value), 0.0))).scalar() or 0.0), 2)
+    def _df(q, model):
+        if date_from:
+            q = q.where(model.date >= date_from)
+        if date_to:
+            q = q.where(model.date <= date_to)
+        return q
+
     purchase = op.get("purchase")
     if purchase is None:
         in_status = func.coalesce(Inbound.pay_status, PAID)
@@ -507,43 +514,39 @@ def _compact_summary_one(db: Session, wh_key: str, date_from: str, date_to: str,
             (in_status == "partial", func.max(0.0, func.min(func.coalesce(Inbound.paid_amount, 0.0), landed))),
             else_=landed,
         )
-        in_conds = _date_filter(select(func.coalesce(func.sum(pur_expr), 0.0)).where(
+        in_conds = _df(select(func.coalesce(func.sum(pur_expr), 0.0)).where(
             in_status != "unpaid",
             or_(func.abs(func.coalesce(Inbound.quantity_base, 0.0)) > 1e-9, Inbound.fee_in_cost == True),  # noqa: E712
-        ), date_from, date_to)
+        ), Inbound)
         purchase = round(float(db.execute(in_conds).scalar() or 0.0), 2)
     else:
         purchase = round(float(purchase), 2)
 
     ad_prepay = op.get("ad_prepay")
     if ad_prepay is None:
-        ad_q = select(func.coalesce(func.sum(OtherExpense.amount), 0.0)).where(
+        ad_q = _df(select(func.coalesce(func.sum(OtherExpense.amount), 0.0)).where(
             func.coalesce(OtherExpense.pay_status, PAID) != "unpaid",
             OtherExpense.category.like(f"{AD_PREPAID_CATEGORY}%"),
-        )
-        if date_from:
-            ad_q = ad_q.where(OtherExpense.date >= date_from)
-        if date_to:
-            ad_q = ad_q.where(OtherExpense.date <= date_to)
+        ), OtherExpense)
         ad_prepay = round(float(db.execute(ad_q).scalar() or 0.0), 2)
     else:
         ad_prepay = round(float(ad_prepay), 2)
 
-    # 轻量待付款/待收款汇总
-    in_pending = list(db.execute(_date_filter(
-        select(Inbound).where(Inbound.pay_status.in_(("unpaid", "partial"))), date_from, date_to
+    # 轻量待付款/待收款汇总（每张表必须使用自身 date 列，严禁复用绑定 FinanceRecord 的 _date_filter）
+    in_pending = list(db.execute(_df(
+        select(Inbound).where(Inbound.pay_status.in_(("unpaid", "partial"))), Inbound
     )).scalars())
-    ob_pending = list(db.execute(_date_filter(
-        select(*OUTBOUND_COLS).where(Outbound.pay_status == "unpaid"), date_from, date_to
+    ob_pending = list(db.execute(_df(
+        select(*OUTBOUND_COLS).where(Outbound.pay_status == "unpaid"), Outbound
     )).all())
-    oe_pending = list(db.execute(_date_filter(
-        select(OtherExpense).where(OtherExpense.pay_status == "unpaid"), date_from, date_to
+    oe_pending = list(db.execute(_df(
+        select(OtherExpense).where(OtherExpense.pay_status == "unpaid"), OtherExpense
     )).scalars())
-    fin_pending = list(db.execute(_date_filter(
-        select(FinanceRecord).where(FinanceRecord.pay_status == "unpaid"), date_from, date_to
+    fin_pending = list(db.execute(_df(
+        select(FinanceRecord).where(FinanceRecord.pay_status == "unpaid"), FinanceRecord
     )).scalars())
-    wi_pending = list(db.execute(_date_filter(
-        select(WarehouseIn).where(WarehouseIn.pay_status == "unpaid"), date_from, date_to
+    wi_pending = list(db.execute(_df(
+        select(WarehouseIn).where(WarehouseIn.pay_status == "unpaid"), WarehouseIn
     )).scalars())
     pending = _pending_stats(in_pending, ob_pending, oe_pending, fin_pending, wi_pending)
 

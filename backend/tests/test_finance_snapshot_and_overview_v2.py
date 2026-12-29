@@ -283,14 +283,20 @@ class TestFinanceSnapshotAndOverviewV2(unittest.TestCase):
                 p.stop()
 
     def test_compact_summary_matches_full_summary(self):
+        import warnings
+
         self._seed_wh1_rich()
         patches = self._patch_stack()
         try:
             snap.sync_warehouse("wh01", force=True)
             for excl in (True, False):
-                with self.maker1() as db:
-                    full = report_router._summary_of(db, "2026-11-01", "2026-11-30", "wh01", excl)
-                    comp = report_router._compact_summary_one(db, "wh01", "2026-11-01", "2026-11-30", excl)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    with self.maker1() as db:
+                        full = report_router._summary_of(db, "2026-11-01", "2026-11-30", "wh01", excl)
+                        comp = report_router._compact_summary_one(db, "wh01", "2026-11-01", "2026-11-30", excl)
+                cart_warns = [str(w.message) for w in caught if "cartesian product" in str(w.message).lower()]
+                self.assertEqual(cart_warns, [], f"unexpected cartesian product warning: {cart_warns}")
                 for k in (
                     "revenue", "settle_income", "cogs", "goods_cogs", "brush_cost",
                     "gross_profit", "expense", "other_expense", "excluded_other_expense",
@@ -299,6 +305,7 @@ class TestFinanceSnapshotAndOverviewV2(unittest.TestCase):
                     "warehouse_in_revenue", "warehouse_in_cogs", "warehouse_in_goods_cogs",
                 ):
                     self.assertAlmostEqual(float(comp[k]), float(full[k]), places=2, msg=f"excl={excl} key={k}")
+                self.assertEqual(comp["pending"], full["pending"], f"excl={excl} pending mismatch")
         finally:
             for p in patches:
                 p.stop()
