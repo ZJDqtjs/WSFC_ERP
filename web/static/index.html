@@ -919,11 +919,13 @@
               <div class="lg-hero-actions">
                 <button class="btn secondary sm" id="lgHeroOtherExpBtn" onclick="lgSwitchTab('otherexp')" title="只读查看当前分仓的历史及实时同步其他收支"><svg class="ic"><use href="#i-wallet"/></svg> 其他收支</button>
                 <button class="btn secondary sm" id="lgHeroProfitBtn" onclick="lgSwitchTab('profit')"><svg class="ic"><use href="#i-chart"/></svg> 看本月利润</button>
+                <button class="btn secondary sm" id="lgHeroExportBtn" onclick="lgExportFinanceExcel()" title="导出包含经营总览、利润表、分仓贡献、应收应付账龄与明细的 6 Sheet 标准财务 Excel"><svg class="ic"><use href="#i-download"/></svg> 导出财务 Excel</button>
                 <button class="btn sm" onclick="lgOpenEntryModal()"><svg class="ic"><use href="#i-plus"/></svg> 手工记一笔</button>
               </div>
             </div>
             <div class="lg-tabs" id="lgTabSeg" role="tablist">
               <button class="lg-tab active" data-tab="ai" onclick="lgSwitchTab('ai')"><svg class="ic"><use href="#i-ai"/></svg> AI 随手记</button>
+              <button class="lg-tab" data-tab="overview" onclick="lgSwitchTab('overview')"><svg class="ic"><use href="#i-home"/></svg> 经营总览</button>
               <button class="lg-tab" data-tab="profit" onclick="lgSwitchTab('profit')"><svg class="ic"><use href="#i-chart"/></svg> 月度管理利润表</button>
               <button class="lg-tab" data-tab="entries" onclick="lgSwitchTab('entries')"><svg class="ic"><use href="#i-list"/></svg> 公司台账明细</button>
               <button class="lg-tab" data-tab="reconcile" onclick="lgSwitchTab('reconcile')"><svg class="ic"><use href="#i-truck"/></svg> 快递账单回冲</button>
@@ -993,6 +995,70 @@
                   <div id="lgRecentBox" class="lg-recent-list"><div class="hint">加载中…</div></div>
                 </div>
               </div>
+            </div>
+          </div>
+
+          <!-- Tab 1.5: 经营总览（企业驾驶舱 + 财务体检 + 应收应付账龄 + 一键 Excel） -->
+          <div class="lg-panel" data-panel="overview" style="display:none;">
+            <div class="card filter-card">
+              <div class="lg-bar" style="margin-bottom:10px;">
+                <div class="lg-mstep">
+                  <button type="button" title="上个月" onclick="lgStepMonth('lgOvMonth', -1, lgLoadOverview)">◀</button>
+                  <input id="lgOvMonth" type="month" onchange="lgLoadOverview()" />
+                  <button type="button" title="下个月" onclick="lgStepMonth('lgOvMonth', 1, lgLoadOverview)">▶</button>
+                </div>
+                <button class="btn sm secondary" onclick="lgQuickMonth('lgOvMonth', 0, lgLoadOverview)">本月</button>
+                <button class="btn sm secondary" onclick="lgQuickMonth('lgOvMonth', -1, lgLoadOverview)">上月</button>
+                <div class="lg-bar-grow"></div>
+                <button class="btn sm secondary" onclick="lgLoadOverview()"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
+                <button class="btn sm green" id="lgOvExportBtn" onclick="lgExportFinanceExcel($('lgOvMonth')?.value, $('lgOvWh')?.value)"><svg class="ic"><use href="#i-download"/></svg> 导出标准 Excel</button>
+              </div>
+              <div class="lg-pills" id="lgOvWhPills"></div>
+              <select id="lgOvWh" style="display:none;" onchange="lgLoadOverview()"></select>
+            </div>
+
+            <div id="lgOvMetaBox"></div>
+            <div id="lgOvHealthBox"></div>
+            <div id="lgOvKpis"></div>
+
+            <div class="grid-2" style="margin-bottom:14px;">
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-head compact">
+                  <h3>近 6 个月营收与管理净利趋势</h3>
+                  <div class="lg-ov-legend">
+                    <span><i class="lg-wf-dot" style="background:var(--primary);"></i>主营收入</span>
+                    <span><i class="lg-wf-dot" style="background:var(--green);"></i>管理净利</span>
+                  </div>
+                </div>
+                <div id="lgOvTrendBox"><div class="hint" style="padding:18px 0;">加载中…</div></div>
+              </div>
+
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-head compact">
+                  <h3>分仓经营贡献</h3>
+                  <span class="hint" id="lgOvWhContribHint">点击分仓行下钻</span>
+                </div>
+                <div id="lgOvWhContribBox"><div class="hint" style="padding:18px 0;">加载中…</div></div>
+              </div>
+            </div>
+
+            <div class="card" id="lgOvAgingCard">
+              <div class="card-head compact" style="flex-wrap:wrap;gap:8px;">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  <h3>往来账龄分析</h3>
+                  <div class="lg-mode-seg" id="lgAgingDirSeg">
+                    <button type="button" class="lg-mode-btn active" data-dir="payable" onclick="lgSetAgingDir('payable')">应付账龄（含代发）</button>
+                    <button type="button" class="lg-mode-btn" data-dir="receivable" onclick="lgSetAgingDir('receivable')">应收账龄</button>
+                  </div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span class="hint" id="lgAgingAsOfHint"></span>
+                  <input id="lgAgingSearch" type="text" placeholder="筛选往来方…" oninput="lgRenderAgingTable()" style="width:170px;" />
+                  <button class="btn sm ghost" onclick="lgLoadAging()" title="刷新账龄"><svg class="ic"><use href="#i-refresh"/></svg></button>
+                </div>
+              </div>
+              <div id="lgAgingBuckets"></div>
+              <div id="lgAgingTableBox"><div class="hint" style="padding:16px 0;">加载中…</div></div>
             </div>
           </div>
 
@@ -1186,6 +1252,7 @@
             </div>
 
             <div id="lgAdKpis"></div>
+            <div id="lgAdCoverageBox"></div>
 
             <div class="grid-2" style="margin-bottom:14px;">
               <div class="card" style="margin-bottom:0;">
@@ -1289,6 +1356,7 @@
             </div>
             <!-- 利润表 -->
             <div id="rep-panel-summary" style="display:none;">
+              <div id="repSummaryMetaWarn" class="alert danger" style="display:none;margin-bottom:12px;"></div>
               <div class="stat-grid" id="repStats"></div>
               <div class="alert info" id="repCaliberNote">
                 <b>口径说明：</b>「销售收入」＝ 已付款出库单实收（出库销售：库存出库 / 代发 / 货款回收 / 刷单）＋ 已付款入仓记录金额。
@@ -1359,6 +1427,7 @@
 
             <!-- 余额表 -->
             <div id="rep-panel-bal" style="display:none;">
+              <div id="repBalMetaWarn" class="alert warn" style="display:none;margin-bottom:12px;"></div>
               <div class="card" id="repBalCard">
                 <div class="card-head">
                   <h3>

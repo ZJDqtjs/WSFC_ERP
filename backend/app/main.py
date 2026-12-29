@@ -20,7 +20,7 @@ from .database import (
 from .idempotency import IdempotencyMiddleware
 from .initdb import ensure_schema, init_warehouse
 from .maintenance import on_service_start, record_request, should_record, start_activity_store
-from .routers import ad_local, adprofit, ai, auth, backup, brush_out, deductions, express, express_reconcile, fresh, imports, inbound, inventory, jst_auto, ledger, maintenance, open_api, others, outbound, pack_rules, payables, pop_auto, product_data, products, reconcile, report, task_queue, todos, uploads, warehouse_in, warehouses, wechat_ingest
+from .routers import ad_local, adprofit, ai, auth, backup, brush_out, deductions, express, express_reconcile, finance_insights, fresh, imports, inbound, inventory, jst_auto, ledger, maintenance, open_api, others, outbound, pack_rules, payables, pop_auto, product_data, products, reconcile, report, task_queue, todos, uploads, warehouse_in, warehouses, wechat_ingest
 from .task_queue import start_task_queue_workers, stop_task_queue_workers
 from .routers.backup import create_backup_file, create_json_backup_file, load_config
 
@@ -280,6 +280,7 @@ app.include_router(pack_rules.router)
 app.include_router(deductions.router)
 app.include_router(express.router)
 app.include_router(report.router)
+app.include_router(finance_insights.router)  # 企业经营总览、财务体检、应收应付账龄、月度趋势、标准多 Sheet Excel 导出
 app.include_router(adprofit.router)      # 广告利润（报表口径 + 挂载服务 CPS/京准通花费）
 app.include_router(imports.router)
 app.include_router(brush_out.router)   # 刷单出库（放单仓刷单；推错仓时先回冲原出库单）

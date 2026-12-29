@@ -115,11 +115,51 @@ function repViewWarehouse(key) {
   else loadReport();
 }
 
+/** 统一渲染分仓完整性与接口级告警（meta.completeness + meta.warnings） */
+function repRenderMetaAlert(elId, meta, extraErrors = []) {
+  const el = $(elId);
+  if (!el) return;
+  const msgs = [];
+  let isIncomplete = false;
+  const comp = meta && meta.completeness;
+  if (comp && comp.is_complete === false) {
+    isIncomplete = true;
+    const failedNames = (comp.failed_warehouses || []).map((w) => {
+      if (typeof w === "string") return w;
+      const nm = (w && (w.name || w.warehouse_name || w.key || w.warehouse_key)) || "未知分仓";
+      return w && w.error ? `${nm}（${w.error}）` : nm;
+    }).filter(Boolean);
+    msgs.push(`分仓数据不完整：预期 ${comp.expected_warehouses ?? "?"} 个分仓，实际读取 ${comp.loaded_warehouses ?? "?"} 个`
+      + (failedNames.length ? `；失败分仓：${failedNames.join("、")}` : ""));
+  }
+  if (extraErrors && extraErrors.length) {
+    isIncomplete = true;
+    msgs.push(...extraErrors);
+  }
+  const warns = (meta && Array.isArray(meta.warnings)) ? meta.warnings : [];
+  warns.forEach((w) => {
+    const m = typeof w === "string" ? w : (w && (w.message || w.title || w.detail));
+    if (m) msgs.push(m);
+  });
+  if (!msgs.length) {
+    el.style.display = "none";
+    el.textContent = "";
+    return;
+  }
+  el.className = isIncomplete ? "alert danger" : "alert warn";
+  el.style.display = "block";
+  el.textContent = (isIncomplete ? "⚠ " : "提示：") + msgs.join("；");
+}
+
+let REP_ALL_WH_SEQ = 0;
+
 /** 全仓总览：各分仓收入 / 支出 / 利润 */
-async function loadAllWarehouses(from, to) {
+async function loadAllWarehouses(from, to, parentSeq) {
   const t = $("repAllTable");
+  const seq = ++REP_ALL_WH_SEQ;
   try {
     const d = await api(`/api/report/all-warehouses?date_from=${from || ""}&date_to=${to || ""}${excludeOtherQs()}`);
+    if (seq !== REP_ALL_WH_SEQ || (parentSeq != null && parentSeq !== REP_REQ_SEQ)) return;
     const items = d.items || [];
     const tot = d.total || {};
     const rate = (v, base) => (base ? ((v / base) * 100).toFixed(1) + "%" : "—");
@@ -134,12 +174,8 @@ async function loadAllWarehouses(from, to) {
       + ((pend.payables_amount || pend.receivables_amount)
         ? `；另有 ${pend.payables_count || 0} 笔待付款 ${fmtMoney(pend.payables_amount)} / ${pend.receivables_count || 0} 笔待收款 ${fmtMoney(pend.receivables_amount)} 未计入`
         : "");
-    const warn = $("repAllWarn");
     const bad = items.filter((x) => x.error);
-    if (warn) {
-      warn.style.display = bad.length ? "block" : "none";
-      warn.textContent = bad.map((x) => `${x.name}：${x.error}`).join("；");
-    }
+    repRenderMetaAlert("repAllWarn", d.meta, bad.map((x) => `${x.name}：${x.error}`));
     const rows = items.filter((x) => !x.error);
     const totalRow = `<tr>
       <td><b>全仓合计</b></td>
@@ -182,6 +218,7 @@ async function loadAllWarehouses(from, to) {
         : `<tr><td colspan="11" class="empty">暂无分仓数据</td></tr>`) +
       `</tbody>` + (rows.length ? `<tfoot>${totalRow}</tfoot>` : "");
   } catch (e) {
+    if (seq !== REP_ALL_WH_SEQ || (parentSeq != null && parentSeq !== REP_REQ_SEQ)) return;
     t.innerHTML = `<tbody><tr><td class="empty">加载失败：${esc(e.message)}</td></tr></tbody>`;
   }
 }
@@ -441,17 +478,17 @@ function finSearchInput() {
   _finSearchTimer = setTimeout(() => { FIN.limit = FIN_PAGE; renderFinanceTable(); }, 250);
 }
 
-let REP_LOADING = false;
+let REP_REQ_SEQ = 0;        // 报表主请求序号：允许随时发起最新查询，自动丢弃过期旧响应
+let REP_CASH_REQ_SEQ = 0;   // 现金流量表请求序号保护
+let REP_BAL_REQ_SEQ = 0;    // 余额表请求序号保护
 let REP_CASH = null;        // 现金流量表缓存（按区间+分仓 key）
 let REP_CASH_KEY = "";
 
-/** 报表加载遮罩 + 禁用「查询」按钮：重接口期间给明确反馈，避免连点（连点会在后端并发闸里排队）。 */
+/** 报表加载遮罩：不禁用筛选与切换按钮，避免用户切换条件时最新查询被吞掉 */
 function repShowLoading(on) {
   const el = $("repLoading");
   if (el) el.style.display = on ? "flex" : "none";
-  // 加载期间禁用报表页的查询/快捷区间/口径切换，避免「界面变了但数据没刷」的错位
-  document.querySelectorAll("#page-report .toolbar .btn, #page-report .seg-item").forEach((b) => {
-    b.disabled = !!on;
+  document.querySelectorAll("#page-report .toolbar .btn").forEach((b) => {
     if ((b.getAttribute("onclick") || "").indexOf("loadReport()") >= 0) {
       b.textContent = on ? "查询中…" : "查询";
     }
@@ -459,19 +496,16 @@ function repShowLoading(on) {
 }
 
 async function loadReport() {
-  // 上一次还没回来就直接忽略：后端「重汇总」是全局串行的，连点只会让两个请求排队、等更久
-  if (REP_LOADING) return;
-  REP_LOADING = true;
+  const seq = ++REP_REQ_SEQ;
   repShowLoading(true);
   try {
-    await _loadReportInner();
+    await _loadReportInner(seq);
   } finally {
-    REP_LOADING = false;
-    repShowLoading(false);
+    if (seq === REP_REQ_SEQ) repShowLoading(false);
   }
 }
 
-async function _loadReportInner() {
+async function _loadReportInner(seq) {
   REP_CASH = null;   // 区间/分仓变了，现金流缓存作废（切到现金流页时再按需加载）
   // 本次会话首次进入沿用上次查过的区间（存 sessionStorage，其他收支页会跟着它）；新会话默认昨天
   if (!reportInited) {
@@ -480,6 +514,7 @@ async function _loadReportInner() {
     if (!$("repDateFrom").value) $("repDateFrom").value = saved ? saved[0] : yesterday();
     if (!$("repDateTo").value) $("repDateTo").value = saved ? saved[1] : yesterday();
     await repEnsureWhOptions();
+    if (seq !== REP_REQ_SEQ) return;
   }
   const from = $("repDateFrom").value, to = $("repDateTo").value;
   saveReportRange(from, to);
@@ -490,6 +525,7 @@ async function _loadReportInner() {
   let rep, finance, bal = null;
   // 余额表：全仓（wh=all）由后端逐仓汇总；单仓用所选分仓。失败只影响这张卡，不影响损益。
   const balQs = all ? "&wh=all" : (REP_WH ? `&wh=${encodeURIComponent(REP_WH)}` : "");
+  const balSeq = ++REP_BAL_REQ_SEQ;
   try {
     [rep, finance, bal] = await Promise.all([
       api(`/api/report/summary?date_from=${from || ""}&date_to=${to || ""}${whQs}${excludeOtherQs()}`),
@@ -500,9 +536,12 @@ async function _loadReportInner() {
           .catch((e) => { console.warn("余额表加载失败", e); return null; }),
     ]);
   } catch (e) {
+    if (seq !== REP_REQ_SEQ) return;
     toast("加载报表失败：" + e.message);
     return;
   }
+  if (seq !== REP_REQ_SEQ) return;
+  repRenderMetaAlert("repSummaryMetaWarn", rep && rep.meta);
   const rh = $("repRangeHint");
   if (rh) {
     // 口径：明确「其他收支」算没算进来，避免和「其他收支」页的数字对不上
@@ -547,7 +586,7 @@ async function _loadReportInner() {
     <div class="stat blue"><div class="label">${pre}当前库存总值</div><div class="value">${fmtMoney(rep.stock_value)}</div></div>`;
 
   renderReportBridge(rep);
-  renderBalances(bal, all);
+  if (balSeq === REP_BAL_REQ_SEQ) renderBalances(bal, all);
   renderRevenueBreakdown(rep);
   renderCostBreakdown(rep);
   renderExpenseSummary(rep);
@@ -570,7 +609,8 @@ async function _loadReportInner() {
   renderFinanceTable();
 
   // 全仓总览：额外加载「各分仓收入 / 支出 / 利润」明细表（汇总分区里）
-  if (all) await loadAllWarehouses(from, to);
+  if (all) await loadAllWarehouses(from, to, seq);
+  if (seq !== REP_REQ_SEQ) return;
   // 当前正停在「现金流」分区：报表重查后顺带刷新它
   const cashPanel = $("rep-panel-cash");
   if (cashPanel && cashPanel.style.display !== "none") await loadCashflow();
@@ -585,12 +625,15 @@ async function loadCashflow(force) {
   const key = `${from}|${to}|${whQs}`;
   const t = $("repCashTable");
   if (!force && REP_CASH && REP_CASH_KEY === key) { renderCashflow(REP_CASH, all); return; }
+  const seq = ++REP_CASH_REQ_SEQ;
   if (t) t.innerHTML = `<tbody><tr><td class="muted">加载中…</td></tr></tbody>`;
   try {
     const d = await api(`/api/report/cashflow?date_from=${from || ""}&date_to=${to || ""}${whQs}`);
+    if (seq !== REP_CASH_REQ_SEQ) return;
     REP_CASH = d; REP_CASH_KEY = key;
     renderCashflow(d, all);
   } catch (e) {
+    if (seq !== REP_CASH_REQ_SEQ) return;
     REP_CASH = null;
     if (t) t.innerHTML = `<tbody><tr><td class="muted">现金流量表加载失败：${esc(e.message)}</td></tr></tbody>`;
   }
@@ -663,6 +706,7 @@ function renderBalances(bal, all) {
   card.style.display = "";          // 全仓/单仓都要显示（后端现在支持 wh=all）
   if (wt) wt.innerHTML = "";
   if (!bal || !bal.ok) {
+    repRenderMetaAlert("repBalMetaWarn", null);
     t.innerHTML = `<tbody><tr><td class="muted">余额表加载失败（不影响上面的损益数据；可稍后点「查询」重试）</td></tr></tbody>`;
     return;
   }
@@ -672,6 +716,19 @@ function renderBalances(bal, all) {
   const ad = bal.ad_prepay || {};
   const cd = bal.count_diff || {};
   const neg = Number(inv.negative_count || 0);
+  const hasDropshipPay = pay.dropship_total != null || pay.consolidated_total != null;
+  const dsPayTotal = Number(pay.dropship_total || 0);
+  const consolidatedPay = pay.consolidated_total != null
+    ? Number(pay.consolidated_total)
+    : ((Number(pay.total) || 0) + dsPayTotal);
+  const histUnavailable = pay.historical_available === false || rec.historical_available === false;
+  const extraBalWarns = [];
+  if (histUnavailable) {
+    extraBalWarns.push("往来为当前实时未结清余额，历史时点暂不可完整还原");
+  }
+  if (pay.warning) extraBalWarns.push(pay.warning);
+  repRenderMetaAlert("repBalMetaWarn", bal.meta, extraBalWarns);
+
   const srcText = (m) => Object.entries(m || {})
     .filter(([, v]) => Math.abs(Number(v) || 0) >= 0.005)
     .map(([k, v]) => `${esc(k)} ${fmtMoney(v)}`).join(" · ");
@@ -680,6 +737,7 @@ function renderBalances(bal, all) {
       + (bal.warehouse && bal.warehouse.name ? ` · ${bal.warehouse.name}` : "")
       + (bal.is_all ? `（${bal.warehouse_count || 0} 个分仓）` : "")
       + (inv.basis === "as_of" ? ` · 库存已按 FIFO 重放回算到 ${bal.as_of}` : " · 库存为当前结存")
+      + (histUnavailable ? " · 往来为当前实时未结清余额" : "")
       + "；只回答「钱和货还在哪」，不改变上面的损益口径";
   }
   const stockDesc = inv.basis === "as_of"
@@ -694,14 +752,21 @@ function renderBalances(bal, all) {
         ? `，截至 ${bal.as_of} 为 ${fmtMoney(ad.balance)}` : "")
       + `；区间充值 ${fmtMoney(ad.recharged_period)} − 区间消费 ${fmtMoney(ad.spent_total)}`
       + (Number(ad.unmapped_accounts || []).length ? ` · 未映射店铺 ${esc(ad.unmapped_accounts.join("、"))}` : "");
+  const histTag = histUnavailable ? "（当前实时未结清，历史时点暂不可完整还原）" : "";
   const rows = [
     { kind: "资产", name: "库存结存总值", value: inv.stock_value,
       desc: (neg ? `其中 ${neg} 个商品为负库存（数量 ${fmtNum(inv.negative_qty)}），说明有超卖/漏入库，需盘点冲正；` : "") + stockDesc },
     { kind: "资产", name: "广告账户可用余额（jdfenxi）", value: ad.balance == null ? null : ad.balance, desc: adDesc },
-    { kind: "负债", name: "应付未付（要付出去）", value: pay.total || 0,
-      desc: srcText(pay.by_source) || "没有未结清的应付款" },
+    { kind: "负债", name: hasDropshipPay ? "业务应付未付（入库/费用/单据）" : "应付未付（要付出去）", value: pay.total || 0,
+      desc: (srcText(pay.by_source) || "没有未结清的业务应付款") + histTag },
+    ...(hasDropshipPay ? [
+      { kind: "负债", name: "代发应付未付", value: dsPayTotal,
+        desc: `未结清代发成本账单（详见「待付款账单 → 代发」）${histTag}` },
+      { kind: "负债", name: "合并应付总额（业务 + 代发）", value: consolidatedPay, strong: true,
+        desc: `业务应付 ${fmtMoney(pay.total || 0)} ＋ 代发应付 ${fmtMoney(dsPayTotal)}${pay.warning ? ` · ${esc(pay.warning)}` : ""}` },
+    ] : []),
     { kind: "应收", name: "应收未收（要收进来）", value: rec.total || 0,
-      desc: srcText(rec.by_source) || "没有未回款的应收款" },
+      desc: (srcText(rec.by_source) || "没有未回款的应收款") + histTag },
     { kind: "盘点", name: "区间内盘点差异（未计入损益）", value: cd.net_value || 0,
       desc: `盘盈入账 ${fmtMoney(cd.gain_value)}（${cd.gain_lines || 0} 笔） / 盘亏成本 ${fmtMoney(cd.loss_value)}（${cd.loss_lines || 0} 笔）；`
         + (cd.booked_expense ? `已记「库存损耗」费用 ${fmtMoney(cd.booked_expense)}` : "盘亏只冲库存，未记「库存损耗」费用") },
@@ -711,24 +776,29 @@ function renderBalances(bal, all) {
     <thead><tr><th>类别</th><th>项目</th><th class="num">金额</th><th>说明</th></tr></thead>
     <tbody>${rows.map((r) => `<tr>
       <td><span class="badge">${esc(r.kind)}</span></td>
-      <td>${esc(r.name)}</td>
-      <td class="num mono">${r.value == null ? "—" : fmtMoney(r.value)}</td>
+      <td>${r.strong ? `<strong>${esc(r.name)}</strong>` : esc(r.name)}</td>
+      <td class="num mono">${r.value == null ? "—" : (r.strong ? `<strong>${fmtMoney(r.value)}</strong>` : fmtMoney(r.value))}</td>
       <td class="muted">${r.desc}</td>
     </tr>`).join("")}</tbody>
     ${warn ? `<tfoot><tr><td colspan="4" class="muted">提示：${esc(warn)}</td></tr></tfoot>` : ""}`;
 
   // 全仓：各分仓余额明细（避免只看一个合计数不知道来自哪个仓）
   const whs = bal.warehouses || [];
+  const whHasDs = whs.some((w) => w.dropship_payables_total != null || w.consolidated_payables_total != null);
   if (wt && all && whs.length) {
     wt.innerHTML = `<thead><tr>
-        <th>分仓</th><th class="num">库存结存</th><th class="num">应付未付</th>
+        <th>分仓</th><th class="num">库存结存</th><th class="num">${whHasDs ? "业务应付" : "应付未付"}</th>
+        ${whHasDs ? '<th class="num">代发应付</th><th class="num">合并应付</th>' : ""}
         <th class="num">应收未收</th><th class="num">盘点差异</th><th class="num">广告预付余额</th>
       </tr></thead><tbody>${whs.map((w) => {
         const wa = w.ad_prepay || {};
+        const wDs = Number(w.dropship_payables_total || 0);
+        const wCons = w.consolidated_payables_total != null ? Number(w.consolidated_payables_total) : ((Number(w.payables_total) || 0) + wDs);
         return `<tr>
           <td>${esc(w.name || w.key)}</td>
           <td class="num mono">${fmtMoney((w.inventory || {}).stock_value)}</td>
           <td class="num mono">${fmtMoney(w.payables_total)}</td>
+          ${whHasDs ? `<td class="num mono">${fmtMoney(wDs)}</td><td class="num mono"><b>${fmtMoney(wCons)}</b></td>` : ""}
           <td class="num mono">${fmtMoney(w.receivables_total)}</td>
           <td class="num mono">${fmtMoney((w.count_diff || {}).net_value)}</td>
           <td class="num mono">${wa.balance == null ? "—" : fmtMoney(wa.balance)}</td>
@@ -3134,9 +3204,10 @@ async function loadDropshipBills() {
     DS_TRUNCATED = !!d.truncated;
     DS_LIMIT = d.limit || 0;
     DS_LOADED = true;
-    // 列表被截断时给一句提示（合计仍按全部算），并说明缩小范围的办法
+    // 列表被截断时给一句提示（合计仍按全部算，兼容后端精准 unpaid_total），并说明缩小范围的办法
+    const srvUnpaid = DS_TOTAL.unpaid_total != null ? Number(DS_TOTAL.unpaid_total) : Number(DS_TOTAL.pending_amount || 0);
     dsAlert(d.truncated
-      ? `共 ${DS_TOTAL.groups || 0} 行（按商品+规格+日期分行），这里只列最近 ${DS_LIMIT} 行；待结清合计 ${fmtMoney(DS_TOTAL.pending_amount || 0)}。用上面的日期区间可以缩小范围。`
+      ? `共 ${DS_TOTAL.groups || 0} 行（按商品+规格+日期分行），这里只列最近 ${DS_LIMIT} 行；全部待结清合计 ${fmtMoney(srvUnpaid)}。用上面的日期区间可以缩小范围。`
       : "");
     renderDropshipBills();
   } catch (e) {
@@ -3190,15 +3261,32 @@ const DS_NUM4 = (v) => { const s = Number(v || 0).toFixed(4).replace(/0+$/, "").
 
 let DS_ROWS = [];   // 当前渲染（筛选后）的行，勾选项用它的下标索引
 
+function dsGroupUnpaidAmt(g) {
+  if (g.unpaid_amount != null) return Number(g.unpaid_amount) || 0;
+  if (g.unpaid_total != null) return Number(g.unpaid_total) || 0;
+  return g.pay_status === "unpaid" ? (Number(g.amount) || 0) : 0;
+}
+
+function dsGroupPaidAmt(g) {
+  if (g.paid_amount != null) return Number(g.paid_amount) || 0;
+  if (g.paid_total != null) return Number(g.paid_total) || 0;
+  return Math.max(0, (Number(g.amount) || 0) - dsGroupUnpaidAmt(g));
+}
+
 function renderDropshipBills() {
   const t = $("dsTable");
   if (!t) return;
   datePhSync(["dsFrom", "dsTo"]);   // 选了日期要收起占位，否则日期文字被占位/掩码盖住看不见
   const { groups, active } = dsFilterGroups();
   DS_ROWS = groups;
-  const sum = groups.reduce((a, g) => a + (g.amount || 0), 0);
-  const pend = groups.filter((g) => g.pay_status === "unpaid");
-  const pendAmt = pend.reduce((a, g) => a + (g.amount || 0), 0);
+  const sum = groups.reduce((a, g) => a + (Number(g.amount) || 0), 0);
+  const pend = groups.filter((g) => g.pay_status === "unpaid" || g.pay_status === "partial" || dsGroupUnpaidAmt(g) > 0.004);
+  const rowPendAmt = groups.reduce((a, g) => a + dsGroupUnpaidAmt(g), 0);
+  const rowPaidAmt = groups.reduce((a, g) => a + dsGroupPaidAmt(g), 0);
+  // 未筛选且未截断时若后端返回精准 unpaid_total，优先以服务端精准汇总口径校对
+  const srvUnpaidTotal = DS_TOTAL.unpaid_total != null ? Number(DS_TOTAL.unpaid_total) : null;
+  const pendAmt = (!active && !DS_TRUNCATED && srvUnpaidTotal != null) ? srvUnpaidTotal : rowPendAmt;
+  const paidAmt = (!active && !DS_TRUNCATED && DS_TOTAL.paid_total != null) ? Number(DS_TOTAL.paid_total) : rowPaidAmt;
   const orders = groups.reduce((a, g) => a + (g.order_count || 0), 0);
   // 单量合计 = 各行「单量」相加（不是单据/出库单张数，两者在代发里经常不相等）
   const qtySum = groups.reduce((a, g) => a + (Number(g.quantity) || 0), 0);
@@ -3213,27 +3301,37 @@ function renderDropshipBills() {
       `<span><b>${groups.length}</b> 行 <span class="muted">/ ${days} 天 / 单量合计 ${qtyText} · ${orders} 张出库单</span></span>` +
       `<span class="pay-sum-total">合计 <b class="mono">${fmtMoney(sum)}</b></span>` +
       `<span class="muted">待结清 <b class="mono" style="color:var(--danger, #dc2626);">${fmtMoney(pendAmt)}</b></span>` +
-      (DS_VIEW === "all" ? `<span class="muted">已结清 <b class="mono" style="color:var(--green, #16a34a);">${fmtMoney(sum - pendAmt)}</b></span>` : "") +
+      ((DS_VIEW === "all" || paidAmt > 0.004) ? `<span class="muted">已结清 <b class="mono" style="color:var(--green, #16a34a);">${fmtMoney(paidAmt)}</b></span>` : "") +
       `<span class="grow"></span>` +
       (active ? `<span class="muted">已按 ${[$("dsFrom")?.value || $("dsTo")?.value ? "日期" : "", $("dsSearch")?.value.trim() ? "关键词" : ""].filter(Boolean).join(" + ")} 筛选</span>` : "");
   }
 
   const rows = groups.map((g, idx) => {
-    const paid = g.pay_status !== "unpaid";
+    const unpaidPart = dsGroupUnpaidAmt(g);
+    const paidPart = dsGroupPaidAmt(g);
+    const isPartial = g.pay_status === "partial" || (unpaidPart > 0.004 && paidPart > 0.004);
+    const paid = !isPartial && g.pay_status === "paid";
     // 规格已经写在商品名里（如「雪莲果大果8斤」）就不重复显示
     const specTxt = g.spec && !(g.product_name || "").includes(g.spec) ? ` <span class="muted">· ${esc(g.spec)}</span>` : "";
-    return `<tr${paid ? ' style="opacity:.55;"' : ""}>
+    const statusBadge = isPartial
+      ? ` <span class="badge" style="background:rgba(217,119,6,.14);color:#b45309;">部分已付</span>`
+      : (paid
+        ? ` <span class="badge income">已付</span>`
+        : ` <span class="badge expense">未付</span>`);
+    const splitSub = isPartial
+      ? `<div class="muted" style="font-size:11px;">未付 <b style="color:var(--danger);">${fmtMoney(unpaidPart)}</b> · 已付 <b style="color:var(--green);">${fmtMoney(paidPart)}</b></div>`
+      : `<div class="muted" style="font-size:11px;color:${paid ? "var(--green)" : "var(--danger)"};">${paid ? "代发成本已付" : "代发成本待付"} ${fmtMoney(g.amount)}</div>`;
+    return `<tr${paid ? ' style="opacity:.58;"' : ""}>
       <td><input type="checkbox" class="ds-pick" value="${idx}" /></td>
       <td class="num mono">${esc(g.date || g.date_from || g.date_to || "")}</td>
       <td><span class="badge adjust">${esc(g.customer || "—")}</span></td>
-      <td><b>${esc(g.product_name || "代发商品")}</b>${specTxt}
-        <div class="muted" style="font-size:11px;color:var(--danger);">代发成本 ${fmtMoney(g.amount)}</div></td>
+      <td><b>${esc(g.product_name || "代发商品")}</b>${specTxt}${statusBadge}${splitSub}</td>
       <td class="num mono">${fmtMoney(g.unit_price)}</td>
       <td class="num mono">${DS_NUM4(g.quantity)}${esc(g.unit || "")}</td>
-      <td class="num mono"><b style="color:var(--danger, #dc2626);">${fmtMoney(g.amount)}</b></td>
+      <td class="num mono"><b style="color:${paid ? "var(--green, #16a34a)" : "var(--danger, #dc2626)"};">${fmtMoney(isPartial ? unpaidPart : g.amount)}</b>${isPartial ? `<div class="muted" style="font-size:11px;">总 ${fmtMoney(g.amount)}</div>` : ""}</td>
       <td class="num">${paid
         ? `<button class="btn sm secondary" title="已付 ${esc(g.paid_at || "")}，点此撤销" onclick="dsMarkPaid(${idx}, false)">已付·撤销</button>`
-        : `<button class="btn sm green" onclick="dsMarkPaid(${idx}, true)">已支付</button>`}</td>
+        : `<button class="btn sm green" onclick="dsMarkPaid(${idx}, true)">${isPartial ? "付清未付" : "已支付"}</button>`}</td>
     </tr>`;
   });
 
@@ -3256,7 +3354,7 @@ function renderDropshipBills() {
       ? `<tfoot><tr>
           <td></td>
           <td><b>${active ? "筛选合计" : "列出合计"}</b></td>
-          <td class="muted" colspan="4">${groups.length} 行 · ${days} 天 · 待结清 ${pend.length} 行 · 单量合计 ${qtyText}</td>
+          <td class="muted" colspan="4">${groups.length} 行 · ${days} 天 · 待结清 ${pend.length} 行（${fmtMoney(pendAmt)}）${paidAmt > 0.004 ? ` · 已结清 ${fmtMoney(paidAmt)}` : ""} · 单量合计 ${qtyText}</td>
           <td class="num mono"><b>应付 ${fmtMoney(sum)}</b></td>
           <td></td>
         </tr></tfoot>`

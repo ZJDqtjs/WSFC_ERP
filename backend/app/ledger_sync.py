@@ -13,10 +13,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import date as _date
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from .database import (
@@ -62,6 +63,7 @@ def upsert_synced_ledger_entry(
     legacy_wh_key: str = "",
     legacy_oe_id: int | None = None,
     only_if_exists: bool = False,
+    attachments_json: str = "[]",
 ) -> int | None:
     """按 sync_key 幂等写入或更新中央管理账；amount <= 0 时自动清理旧同步行。"""
     sk = (sync_key or "").strip()[:128]
@@ -103,7 +105,7 @@ def upsert_synced_ledger_entry(
                     ref_product_name=(ref_product_name or "")[:128],
                     counterparty=(counterparty or "")[:128],
                     remark=(remark or "")[:500],
-                    attachments_json="[]",
+                    attachments_json=attachments_json or "[]",
                     source="auto_sync",
                     sync_key=sk,
                     legacy_wh_key=legacy_wh_key or "",
@@ -129,6 +131,8 @@ def upsert_synced_ledger_entry(
                 row.ref_product_name = (ref_product_name or "")[:128]
                 row.counterparty = (counterparty or "")[:128]
                 row.remark = (remark or "")[:500]
+                if attachments_json and attachments_json != "[]":
+                    row.attachments_json = attachments_json
                 if legacy_wh_key:
                     row.legacy_wh_key = legacy_wh_key
                 if legacy_oe_id is not None:
@@ -251,6 +255,7 @@ def sync_dropship_to_ledger(
     remark: str,
     operator: str,
     paid: bool,
+    attachments_json: str = "[]",
 ) -> int | None:
     """同步代发结清到中央管理账 goods_purchase（代发结款）；撤销支付时删除对应同步行。"""
     if not paid or round(float(amount or 0.0), 2) <= 0:
@@ -266,6 +271,198 @@ def sync_dropship_to_ledger(
         warehouse_key=wh_key,
         remark=remark,
         operator=operator,
+        attachments_json=attachments_json,
+    )
+
+
+def _format_dropship_bills_remark(bills_map: dict[str, dict]) -> str:
+    """根据代发账单明细映射生成可读备注（单笔 vs 批量）。"""
+    if len(bills_map) == 1:
+        b = next(iter(bills_map.values()))
+        pname = (b.get("product_name") or "").strip() or "代发账单"
+        spec = (b.get("spec") or "").strip()
+        day = (b.get("date") or "").strip()
+        return f"代发结清：{pname}{(' · ' + spec) if spec else ''}{f' ({day})' if day else ''}"[:500]
+    uniq = list(dict.fromkeys(
+        (v.get("product_name") or "").strip()
+        for v in bills_map.values()
+        if (v.get("product_name") or "").strip()
+    ))
+    head = f"{uniq[0]} 等 {len(uniq)} 款" if len(uniq) > 1 else (uniq[0] if uniq else "代发账单")
+    return f"批量代发结清：{head}（共 {len(bills_map)} 笔）"[:500]
+
+
+def rollback_dropship_bills_from_ledger(
+    wh_key: str,
+    bill_ids: list[int],
+    *,
+    kind: str = "",
+    outbound_ids: list[int] | None = None,
+    raw_ids: list[int] | None = None,
+) -> int:
+    """精确反冲代发结清管理账记录：
+
+    - 对带 `_sync_meta="dropship_bills"` 清单的批量/单笔记录：按 bill_id / outbound_id 精确剔除，
+      剩余账单重算金额、备注与 sync_key；若全部清空则删除整条管理账；
+    - 对历史遗留的旧同步键（`dropship_item_batch:` / `dropship_batch:` / `dropship_item:` / `dropship_ob:` / `dropship:`）：
+      精确匹配清理，保证老数据撤销兼容且不误删无关批次。
+    返回实际删除或更新的管理账条数（失败或无匹配返回 0）。
+    """
+    revoke_set = {int(bid) for bid in (bill_ids or []) if bid}
+    ob_set = {int(oid) for oid in (outbound_ids or []) if oid}
+    raw_set = {int(rid) for rid in (raw_ids or []) if rid}
+    if not revoke_set and not ob_set and not raw_set:
+        return 0
+
+    legacy_keys: set[str] = set()
+    for bid in revoke_set:
+        legacy_keys.add(f"dropship:{wh_key}:{bid}")
+        legacy_keys.add(f"dropship_item:{wh_key}:{bid}")
+    for oid in ob_set:
+        legacy_keys.add(f"dropship_ob:{wh_key}:{oid}")
+    if revoke_set:
+        legacy_keys.add(dropship_batch_sync_key(wh_key, "dropship_item", list(revoke_set)))
+        legacy_keys.add(dropship_batch_sync_key(wh_key, "dropship", list(revoke_set)))
+    if ob_set:
+        legacy_keys.add(dropship_batch_sync_key(wh_key, "dropship", list(ob_set)))
+    if kind and raw_set:
+        legacy_keys.add(dropship_batch_sync_key(wh_key, kind, list(raw_set)))
+
+    try:
+        with get_sessionmaker(DEFAULT_WAREHOUSE_KEY)() as cdb:
+            rows = list(cdb.execute(
+                select(LedgerEntry).where(
+                    LedgerEntry.source == "auto_sync",
+                    LedgerEntry.sync_key.like("dropship%"),
+                    or_(
+                        LedgerEntry.warehouse_key == wh_key,
+                        LedgerEntry.sync_key.like(f"%:{wh_key}:%"),
+                    ),
+                )
+            ).scalars())
+            if not rows:
+                return 0
+
+            used_keys = {r.sync_key for r in rows}
+            affected = 0
+            for r in rows:
+                meta = None
+                try:
+                    parsed = json.loads(r.attachments_json or "[]")
+                    if (
+                        isinstance(parsed, dict)
+                        and parsed.get("_sync_meta") == "dropship_bills"
+                        and isinstance(parsed.get("bills"), dict)
+                    ):
+                        meta = parsed
+                except Exception:
+                    meta = None
+
+                if meta is not None:
+                    bills_map = dict(meta["bills"])
+                    to_remove = []
+                    for k_str, v in bills_map.items():
+                        try:
+                            bid_int = int(k_str)
+                        except (TypeError, ValueError):
+                            bid_int = 0
+                        ob_int = int((v or {}).get("outbound_id") or 0)
+                        if (bid_int and bid_int in revoke_set) or (ob_int and ob_int in ob_set):
+                            to_remove.append(k_str)
+                    if not to_remove:
+                        continue
+                    for k_str in to_remove:
+                        bills_map.pop(k_str, None)
+                    affected += 1
+                    used_keys.discard(r.sync_key)
+                    if not bills_map:
+                        cdb.delete(r)
+                        continue
+                    new_total = round(sum(float((v or {}).get("amount") or 0.0) for v in bills_map.values()), 2)
+                    if new_total <= 0:
+                        cdb.delete(r)
+                        continue
+                    r.amount = new_total
+                    meta["bills"] = bills_map
+                    r.attachments_json = json.dumps(meta, ensure_ascii=False)
+                    r.remark = _format_dropship_bills_remark(bills_map)
+                    rem_ids = sorted(int(k) for k in bills_map.keys())
+                    if len(rem_ids) == 1:
+                        new_sk = f"dropship:{wh_key}:{rem_ids[0]}"
+                    else:
+                        new_sk = dropship_batch_sync_key(wh_key, "dropship_item", rem_ids)
+                    if new_sk not in used_keys:
+                        r.sync_key = new_sk
+                    used_keys.add(r.sync_key)
+                    r.updated_at = datetime.now()
+                elif r.sync_key in legacy_keys:
+                    used_keys.discard(r.sync_key)
+                    cdb.delete(r)
+                    affected += 1
+
+            if affected > 0:
+                cdb.commit()
+            return affected
+    except Exception as exc:
+        print(f"[ledger_sync] rollback dropship ({wh_key}) 失败（已忽略）: {exc}")
+        return 0
+
+
+def sync_dropship_bills_to_ledger(
+    wh_key: str,
+    kind: str,
+    bills: list[dict],
+    *,
+    date: str,
+    operator: str,
+) -> int | None:
+    """将一条或多条代发账单幂等同步到中央管理账（内置账单清单，支持后续任意单条/部分精确反冲）。"""
+    bills_map: dict[str, dict] = {}
+    ob_ids: set[int] = set()
+    for b in bills or []:
+        bid = int(b.get("bill_id") or 0)
+        amt = round(float(b.get("amount") or 0.0), 2)
+        if bid <= 0 or amt <= 0:
+            continue
+        oid = int(b.get("outbound_id") or 0)
+        if oid > 0:
+            ob_ids.add(oid)
+        bills_map[str(bid)] = {
+            "amount": amt,
+            "product_name": (b.get("product_name") or "").strip(),
+            "spec": (b.get("spec") or "").strip(),
+            "outbound_id": oid,
+            "date": (b.get("date") or "").strip(),
+        }
+    if not bills_map:
+        return None
+
+    sorted_ids = sorted(int(k) for k in bills_map.keys())
+    # 先从已有的单条/批量代发管理账中剔除本次涉及的账单，彻底防止重复入账
+    rollback_dropship_bills_from_ledger(
+        wh_key,
+        sorted_ids,
+        kind=kind,
+        outbound_ids=list(ob_ids) if kind == "dropship" else None,
+        raw_ids=list(ob_ids) if kind == "dropship" else sorted_ids,
+    )
+
+    total_amt = round(sum(v["amount"] for v in bills_map.values()), 2)
+    if len(sorted_ids) == 1:
+        sk = f"dropship:{wh_key}:{sorted_ids[0]}"
+    else:
+        sk = dropship_batch_sync_key(wh_key, kind or "dropship_item", sorted_ids)
+    rmk = _format_dropship_bills_remark(bills_map)
+    meta_json = json.dumps({"_sync_meta": "dropship_bills", "bills": bills_map}, ensure_ascii=False)
+    return sync_dropship_to_ledger(
+        wh_key,
+        sk,
+        amount=total_amt,
+        date=date,
+        remark=rmk,
+        operator=operator,
+        paid=True,
+        attachments_json=meta_json,
     )
 
 
@@ -400,6 +597,7 @@ def sync_other_expense_to_ledger(
     oe_info: dict,
     *,
     operator: str = "",
+    pay_date_override: str = "",
 ) -> list[int]:
     """把老入口（移动端/Flutter/待付款结清）写入的 OtherExpense 同步到中央管理账（不回写 other_expenses）。"""
     oe_id = oe_info.get("id")
@@ -434,10 +632,11 @@ def sync_other_expense_to_ledger(
     # 先清掉超出新拆单数量的旧分片
     delete_synced_ledger_entries(prefix=prefix)
     created: list[int] = []
+    override_day = (pay_date_override or "").strip()[:10]
     for idx, p in enumerate(proposals):
         eid = upsert_synced_ledger_entry(
             f"{prefix}{idx}",
-            date=p["date"],
+            date=override_day or p["date"],
             direction=p["direction"],
             nature=p["nature"],
             category=p["category"],

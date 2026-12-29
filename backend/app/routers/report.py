@@ -1,3 +1,4 @@
+import re
 import threading
 import time
 
@@ -11,12 +12,24 @@ from ..brush import BRUSH_WAREHOUSES, brush_adjust, brush_adjust_sql, brush_fee_
 from ..report_cost_components import replay_cost_components
 from ..database import (
     current_warehouse_name,
+    get_current_key,
     get_db,
     get_db_wh,
     get_sessionmaker,
     get_warehouses,
     resolve_key,
 )
+from ..finance.cache import (
+    HEAVY_GATE as _HEAVY_GATE,
+    PROFIT_CACHE_TTL as _PROFIT_STMT_TTL,
+    PROFIT_GATE as _PROFIT_GATE,
+    get_finance_version,
+    heavy_cached,
+    invalidate_finance,
+)
+from ..finance.calendar import is_full_month_range, month_bounds_exact, parse_month
+from ..finance.contracts import build_report_meta
+from ..finance.operating import compute_operating_totals_all, compute_operating_totals_one
 from ..models import (
     DropshipBill,
     FinanceRecord,
@@ -39,76 +52,38 @@ from ..services import (
 router = APIRouter(prefix="/api", tags=["report"])
 
 
-# ---------------- 重汇总的并发闸 + 短缓存 ----------------
-# 背景：/report/summary（尤其 wh=all）、/report/all-warehouses、/finance?wh=all 都会逐仓跑重查询。
-# 手机端打开「全仓合计」会一次发多个；若并发执行，CPU / 内存 / 数据库连接池会被同时打满，
-# 1.6G 小内存机器直接 OOM 崩溃（2026-10-13 事故）。这里做三层保护：
-#   ① 单飞：同一 key（接口+区间+分仓+口径）并发时只算一次，其余等待复用；
-#   ② 并发闸：全局同一时刻只跑一个重汇总，其余排队，绝不叠加；
-#   ③ 短缓存：结果缓存 _HEAVY_TTL 秒，反复刷新秒回。
-_HEAVY_GATE = threading.Semaphore(1)
-# 财务流水只是「一条走索引的查询」（实测 wh01 本月 0.29 秒），和逐仓重汇总不是一个量级。
-# 让它挤同一把全局闸，等于排在 5~8 秒的汇总后面干等，所以给它独立的、可并发的闸。
+# ---------------- 重汇总的版本化缓存与并发闸 ----------------
+# 委托给 app.finance.cache.heavy_cached：
+#   ① 任何财务写入调用 invalidate_finance() 立即递增版本号，下一次查询立即可见；
+#   ② 不完整结果（含失败分仓）绝不写入正常缓存；
+#   ③ 保留同键单飞（single-flight）与 Semaphore 并发闸门保护小内存机器。
 _FIN_GATE = threading.Semaphore(4)
-_HEAVY_LOCK = threading.Lock()
-_HEAVY_CACHE: dict = {}
-_HEAVY_INFLIGHT: dict = {}
-_HEAVY_TTL = 60.0
-_HEAVY_CACHE_MAX = 32
-# 行列表超过这个条数就不进缓存：全仓流水一条结果能占几十 MB，缓存 32 条足以吃掉整台 1.6G 机器
-_HEAVY_CACHE_LIST_MAX = 2000
-# 月度管理利润表（尤其 wh=all）单跑要遍历全仓月度汇总，实测 8~17 秒、瞬时多吃 ~110MB；
-# 结果本身只有几十 KB，是典型「算得慢、结果小」的重接口 → 缓存 5 分钟，反复打开/切页秒回。
-_PROFIT_STMT_TTL = 300.0
+_KEY_WITH_WH_PREFIX = (
+    "summary",
+    "summary_by_code",
+    "balances",
+    "cashflow",
+    "finance",
+    "finance_page",
+    "profit-statement",
+)
 
 
-def _heavy_cached(key, compute, gate=_HEAVY_GATE, ttl=None):
-    """带单飞 + 并发闸 + 短缓存的汇总计算。key 必须能唯一标识「同一次结果」。
-
-    ttl 缺省用 _HEAVY_TTL；个别特别重的接口（如月度管理利润表 wh=all 单跑 ~8-17 秒）
-    可传更长的 ttl。缓存条目按各自 ttl 过期后直接清掉（旧实现过期后仍占着内存直到被挤出）。
-    """
-    ttl = _HEAVY_TTL if ttl is None else float(ttl)
-    hit = _HEAVY_CACHE.get(key)
-    if hit and time.time() - hit[0] < hit[1]:
-        return hit[2]
-    with _HEAVY_LOCK:
-        hit = _HEAVY_CACHE.get(key)
-        if hit and time.time() - hit[0] < hit[1]:
-            return hit[2]
-        ev = _HEAVY_INFLIGHT.get(key)
-        if ev is None:
-            ev = threading.Event()
-            _HEAVY_INFLIGHT[key] = ev
-            leader = True
-        else:
-            leader = False
-    if not leader:
-        # 已在算同一个 key：等它算完复用，绝不再算一遍
-        ev.wait(timeout=300)
-        hit = _HEAVY_CACHE.get(key)
-        if hit:
-            return hit[2]
-        # 领导者异常退出且无缓存：退回自己算一次兜底（放弃单飞，避免死等）
-        with gate:
-            return compute()
-    try:
-        with gate:
-            result = compute()
-        with _HEAVY_LOCK:
-            now = time.time()
-            for k in [k for k, v in _HEAVY_CACHE.items() if now - v[0] >= v[1]]:
-                _HEAVY_CACHE.pop(k, None)
-            if not isinstance(result, list) or len(result) <= _HEAVY_CACHE_LIST_MAX:
-                _HEAVY_CACHE[key] = (now, ttl, result)
-            while len(_HEAVY_CACHE) > _HEAVY_CACHE_MAX:
-                oldest = min(_HEAVY_CACHE, key=lambda k: _HEAVY_CACHE[k][0])
-                _HEAVY_CACHE.pop(oldest, None)
-        return result
-    finally:
-        with _HEAVY_LOCK:
-            _HEAVY_INFLIGHT.pop(key, None)
-        ev.set()
+def _heavy_cached(key, compute, gate=_HEAVY_GATE, ttl=None, warehouse_key: str | None = None,
+                  copy_result: bool = False):
+    """带版本隔离、单飞、并发闸与不完整结果保护的汇总缓存执行器。"""
+    wk = warehouse_key
+    if wk is None and isinstance(key, tuple) and len(key) >= 2:
+        if key[0] in _KEY_WITH_WH_PREFIX and isinstance(key[1], str):
+            wk = key[1] or "all"
+    return heavy_cached(
+        key,
+        compute,
+        gate=gate,
+        ttl=ttl,
+        warehouse_key=wk or "all",
+        copy_result=copy_result,
+    )
 
 
 class FinanceIn(BaseModel):
@@ -213,6 +188,7 @@ OUTBOUND_COLS = (
     Outbound.id, Outbound.code, Outbound.date, Outbound.operator, Outbound.remark,
     Outbound.total_amount, Outbound.total_cogs, Outbound.settle_income, Outbound.pay_status,
     Outbound.brush_cost, Outbound.brush_fee, Outbound.brush_auto_fee,
+    Outbound.is_return,
 )
 
 
@@ -526,9 +502,10 @@ def summary(
     user: User = Depends(get_current_user),
 ):
     """经营汇总：默认本登录会话的分仓；wh=all 时合并所有分仓（各自是独立账套）。"""
+    wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
     key = (
         "summary",
-        ALL_WH if wh == ALL_WH else resolve_key(wh),
+        wh_key,
         date_from,
         date_to,
         int(exclude_other),
@@ -536,12 +513,14 @@ def summary(
     )
 
     def _compute():
-        if wh == ALL_WH:
+        if wh_key == ALL_WH:
             return _summary_all(date_from, date_to, bool(exclude_other), bool(exclude_brush))
-        return _summary_of(db, date_from, date_to, resolve_key(wh), bool(exclude_other),
+        return _summary_of(db, date_from, date_to, wh_key, bool(exclude_other),
                            exclude_brush=bool(exclude_brush))
 
-    return _heavy_cached(key, _compute)
+    res = _heavy_cached(key, _compute, warehouse_key=wh_key)
+    # 会话相关的 is_current 不进共享缓存，返回前按当前请求会话动态注入，防止跨用户串台
+    return {**res, "is_current": (wh_key != ALL_WH and wh_key == resolve_key(""))}
 
 
 # ---------------- 余额表 ----------------
@@ -554,47 +533,67 @@ _STOCK_ASOF_MAX = 128
 
 
 def _stock_value_at(db: Session, wh_key: str, as_of: str) -> dict:
-    """按库存流水 FIFO 重放到 as_of（含）的结存价值与负库存统计。"""
+    """按库存流水 FIFO 重放到 as_of（含）的结存价值与负库存统计。
+
+    与 services._movement_rows + services.recompute_product 保持完全一致：
+    - 按 (StockMovement.date, StockMovement.id) 排序（确保补录/改日期入库顺序正确）；
+    - 读取 cost_locked 与 remark（完整支持 [锁价] 与 cost_set 锚点）；
+    - 排除人工/快递非库存商品及订单商品的 work 流水，避免把工作量误计为存货。
+    """
     from collections import defaultdict
 
-    mv_count, mv_max_id, mv_sum_qty, mv_sum_amt = db.execute(
+    mv_count, mv_max_id, mv_sum_qty, mv_sum_amt, mv_locked_cnt, mv_min_date, mv_max_date = db.execute(
         select(
             func.count(),
             func.coalesce(func.max(StockMovement.id), 0),
             func.coalesce(func.sum(StockMovement.quantity_base), 0.0),
             func.coalesce(func.sum(StockMovement.amount), 0.0),
+            func.coalesce(func.sum(case((StockMovement.cost_locked == True, 1), else_=0)), 0),  # noqa: E712
+            func.coalesce(func.min(StockMovement.date), ""),
+            func.coalesce(func.max(StockMovement.date), ""),
         ).where(StockMovement.date <= as_of)
     ).one()
     p_cnt, p_cost_sum = db.execute(
         select(func.count(), func.coalesce(func.sum(Product.unit_cost), 0.0))
     ).one()
+    fin_ver = get_finance_version(wh_key)
+    bind_id = id(db.get_bind()) if db.get_bind() is not None else 0
     fingerprint = (
+        fin_ver,
+        bind_id,
         int(mv_count or 0),
         int(mv_max_id or 0),
         round(float(mv_sum_qty or 0.0), 4),
         round(float(mv_sum_amt or 0.0), 2),
+        int(mv_locked_cnt or 0),
+        str(mv_min_date or ""),
+        str(mv_max_date or ""),
         int(p_cnt or 0),
         round(float(p_cost_sum or 0.0), 4),
     )
-    cache_key = (wh_key, as_of)
+    cache_key = (wh_key, as_of, bind_id)
     now = time.time()
     with _STOCK_ASOF_LOCK:
         hit = _STOCK_ASOF_CACHE.get(cache_key)
         if hit and hit[0] == fingerprint:
             return hit[2]
 
-    # 按主键 id 顺序扫描即可（免去 SQLite 对几十万行做 TEMP B-TREE FOR ORDER BY product_id, id），
-    # 分桶后每个商品内的流水天然按 id 升序，与原 ORDER BY product_id, id 完全等价。
     rows = db.execute(
         select(
             StockMovement.product_id, StockMovement.id, StockMovement.move_type,
             StockMovement.quantity_base, StockMovement.amount,
             StockMovement.ref_type, StockMovement.ref_id,
+            StockMovement.cost_locked, StockMovement.date, StockMovement.remark,
         )
         .where(StockMovement.date <= as_of)
-        .order_by(StockMovement.id)
+        .order_by(StockMovement.date, StockMovement.id)
     ).all()
-    costs = dict(db.execute(select(Product.id, Product.unit_cost)).all())
+    prod_info: dict[int, tuple[float, str, str]] = {
+        int(pid): (float(uc or 0.0), str(pt or "stock"), str(cat or "").strip())
+        for pid, uc, pt, cat in db.execute(
+            select(Product.id, Product.unit_cost, Product.product_type, Product.category)
+        ).all()
+    }
     byp: dict[int, list] = defaultdict(list)
     for r in rows:
         byp[r.product_id].append(r)
@@ -603,9 +602,16 @@ def _stock_value_at(db: Session, wh_key: str, as_of: str) -> dict:
     neg_count = 0
     neg_qty = 0.0
     for pid, moves in byp.items():
-        stock, val, _layers, _base, _out = _fifo_replay(
-            moves, fallback=float(costs.get(pid, 0.0) or 0.0)
-        )
+        fallback, ptype, pcat = prod_info.get(pid, (0.0, "stock", ""))
+        # 人工 / 快递分类不记库存（与 services.recompute_product 一致）
+        if pcat in ("人工", "快递"):
+            continue
+        # 订单商品的按单打包 work 流水只计工作量，不参与 FIFO 库存/价值重放
+        if ptype == "order":
+            moves = [m for m in moves if m.move_type != "work"]
+            if not moves:
+                continue
+        stock, val, _layers, _base, _out = _fifo_replay(moves, fallback=fallback)
         value += val
         if abs(stock) > 1e-9:
             count += 1
@@ -804,7 +810,9 @@ def _balances_one(db: Session, wh_key: str, date_from: str, as_of: str,
         "negative_qty": round(float(neg_qty or 0.0), 4),
         "negative_value": round(float(neg_value or 0.0), 2),
     })
-    if as_of < _date.today().isoformat():
+    today_iso = _date.today().isoformat()
+    is_historical_asof = bool(as_of and as_of < today_iso)
+    if is_historical_asof:
         hist = _stock_value_at(db, wh_key, as_of)
         stock.update({
             "stock_value": hist["stock_value"],
@@ -824,6 +832,26 @@ def _balances_one(db: Session, wh_key: str, date_from: str, as_of: str,
     for r in pending:
         bucket = payables if r["direction"] == "out" else receivables
         bucket[r["source"]] = round(bucket.get(r["source"], 0.0) + float(r["amount"] or 0), 2)
+
+    # 代发应付（与 payables.py 的 /payables/dropship 同口径：未结清 DropshipBill 汇总）
+    ds_cnt, ds_total = db.execute(
+        select(
+            func.count(),
+            func.coalesce(func.sum(DropshipBill.amount), 0.0),
+        ).where(func.coalesce(DropshipBill.pay_status, "unpaid").in_(("unpaid", "partial")))
+    ).one()
+    ds_cnt = int(ds_cnt or 0)
+    ds_total = round(float(ds_total or 0.0), 2)
+    business_payables_total = round(sum(payables.values()), 2)
+    consolidated_payables_total = round(business_payables_total + ds_total, 2)
+
+    hist_open_warning = "当前往来为实时未结清余额，暂不支持按历史时点精确还原"
+    open_item_flags = {
+        "basis": "current_open_items",
+        "historical_available": False,
+        "requested_as_of": as_of,
+        "warning": hist_open_warning if is_historical_asof else "",
+    }
 
     # ---- 广告充值预付 ----
     ad = _ad_prepay_of([db], date_from, as_of, wh_key, with_ads, account_wh)
@@ -852,6 +880,20 @@ def _balances_one(db: Session, wh_key: str, date_from: str, as_of: str,
         .where(OtherExpense.category == "库存损耗")
     ).scalar() or 0.0), 2)
 
+    meta_warnings: list[dict] = []
+    if is_historical_asof:
+        meta_warnings.append({
+            "code": "HISTORICAL_OPEN_ITEMS_UNAVAILABLE",
+            "severity": "warning",
+            "message": hist_open_warning,
+        })
+    for w_msg in (ad.get("warnings") or []):
+        meta_warnings.append({
+            "code": "AD_PREPAY_WARNING",
+            "severity": "warning",
+            "message": str(w_msg),
+        })
+
     return {
         "ok": True,
         "as_of": as_of,
@@ -860,12 +902,23 @@ def _balances_one(db: Session, wh_key: str, date_from: str, as_of: str,
         "is_all": False,
         "inventory": stock,
         "payables": {
-            "total": round(sum(payables.values()), 2),
+            "total": business_payables_total,
+            "business_total": business_payables_total,
+            "dropship_total": ds_total,
+            "dropship_count": ds_cnt,
+            "consolidated_total": consolidated_payables_total,
             "by_source": dict(sorted(payables.items(), key=lambda kv: -kv[1])),
+            **open_item_flags,
+        },
+        "dropship_payables": {
+            "total": ds_total,
+            "count": ds_cnt,
+            **open_item_flags,
         },
         "receivables": {
             "total": round(sum(receivables.values()), 2),
             "by_source": dict(sorted(receivables.items(), key=lambda kv: -kv[1])),
+            **open_item_flags,
         },
         "ad_prepay": ad,
         "count_diff": {
@@ -876,31 +929,50 @@ def _balances_one(db: Session, wh_key: str, date_from: str, as_of: str,
             "net_value": round(gain - loss, 2),
             "booked_expense": booked,
         },
+        "meta": build_report_meta(
+            basis="balances_as_of" if is_historical_asof else "balances_current",
+            date_basis="as_of_date",
+            warehouse_scope=wh_key,
+            includes_hq=False,
+            data_version=get_finance_version(wh_key),
+            expected_warehouses=1,
+            loaded_warehouses=1,
+            failed_warehouses=[],
+            warnings=meta_warnings,
+        ),
     }
 
 
 def _balances_all(date_from: str, as_of: str, with_ads: bool) -> dict:
     """全仓余额表：逐仓算完再合计；广告预付在全仓口径下按全部门店汇总。"""
+    from datetime import date as _date
     from .adprofit import load_account_warehouses
 
     account_wh = load_account_warehouses()
     parts: list[dict] = []
     sessions: list[tuple[str, Session]] = []
     errors: list[str] = []
+    failed_warehouses: list[dict] = []
     try:
         for w in get_warehouses():
             key = str(w.get("key") or "")
+            wname = str(w.get("name") or key)
             if not key:
                 continue
             try:
                 sessions.append((key, get_sessionmaker(key)()))
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"{w.get('name') or key} 打开失败：{exc}")
+                err_msg = f"{wname} 打开失败：{exc}"
+                errors.append(err_msg)
+                failed_warehouses.append({"key": key, "name": wname, "error": err_msg})
         for key, session in sessions:
             try:
                 parts.append(_balances_one(session, key, date_from, as_of, with_ads, account_wh))
             except Exception as exc:  # noqa: BLE001 - 单个仓坏了不拖垮全仓
-                errors.append(f"{current_warehouse_name(key)} 余额计算失败：{exc}")
+                wname = current_warehouse_name(key)
+                err_msg = f"{wname} 余额计算失败：{exc}"
+                errors.append(err_msg)
+                failed_warehouses.append({"key": key, "name": wname, "error": err_msg})
         ad = _ad_prepay_of([s for _, s in sessions], date_from, as_of,
                            ALL_WH, with_ads, account_wh)
     finally:
@@ -918,7 +990,21 @@ def _balances_all(date_from: str, as_of: str, with_ads: bool) -> dict:
         for src, amt in (p["receivables"].get("by_source") or {}).items():
             receivables[src] = round(receivables.get(src, 0.0) + float(amt or 0), 2)
 
-    want_asof = any(p["inventory"].get("basis") == "as_of" for p in parts)
+    business_payables_total = round(sum(payables.values()), 2)
+    ds_total = round(sum(float((p.get("dropship_payables") or {}).get("total") or 0.0) for p in parts), 2)
+    ds_cnt = int(sum(int((p.get("dropship_payables") or {}).get("count") or 0) for p in parts))
+    consolidated_payables_total = round(business_payables_total + ds_total, 2)
+
+    is_historical_asof = bool(as_of and as_of < _date.today().isoformat())
+    hist_open_warning = "当前往来为实时未结清余额，暂不支持按历史时点精确还原"
+    open_item_flags = {
+        "basis": "current_open_items",
+        "historical_available": False,
+        "requested_as_of": as_of,
+        "warning": hist_open_warning if is_historical_asof else "",
+    }
+
+    want_asof = any(p["inventory"].get("basis") == "as_of" for p in parts) or is_historical_asof
     inventory = {
         "stock_value": _sum("inventory", "stock_value"),
         "stock_value_current": _sum("inventory", "stock_value_current"),
@@ -938,6 +1024,20 @@ def _balances_all(date_from: str, as_of: str, with_ads: bool) -> dict:
         "booked_expense": _sum("count_diff", "booked_expense"),
     }
     warnings = list(ad.get("warnings") or []) + errors
+    meta_warnings: list[dict] = []
+    if is_historical_asof:
+        meta_warnings.append({
+            "code": "HISTORICAL_OPEN_ITEMS_UNAVAILABLE",
+            "severity": "warning",
+            "message": hist_open_warning,
+        })
+    for w_msg in (ad.get("warnings") or []):
+        meta_warnings.append({
+            "code": "AD_PREPAY_WARNING",
+            "severity": "warning",
+            "message": str(w_msg),
+        })
+
     return {
         "ok": True,
         "as_of": as_of,
@@ -945,11 +1045,27 @@ def _balances_all(date_from: str, as_of: str, with_ads: bool) -> dict:
         "warehouse": {"key": ALL_WH, "name": "全仓合计"},
         "is_all": True,
         "warehouse_count": len(parts),
+        "failed": failed_warehouses,
         "inventory": inventory,
-        "payables": {"total": round(sum(payables.values()), 2),
-                     "by_source": dict(sorted(payables.items(), key=lambda kv: -kv[1]))},
-        "receivables": {"total": round(sum(receivables.values()), 2),
-                        "by_source": dict(sorted(receivables.items(), key=lambda kv: -kv[1]))},
+        "payables": {
+            "total": business_payables_total,
+            "business_total": business_payables_total,
+            "dropship_total": ds_total,
+            "dropship_count": ds_cnt,
+            "consolidated_total": consolidated_payables_total,
+            "by_source": dict(sorted(payables.items(), key=lambda kv: -kv[1])),
+            **open_item_flags,
+        },
+        "dropship_payables": {
+            "total": ds_total,
+            "count": ds_cnt,
+            **open_item_flags,
+        },
+        "receivables": {
+            "total": round(sum(receivables.values()), 2),
+            "by_source": dict(sorted(receivables.items(), key=lambda kv: -kv[1])),
+            **open_item_flags,
+        },
         "ad_prepay": ad,
         "count_diff": count_diff,
         "warehouses": [
@@ -958,6 +1074,8 @@ def _balances_all(date_from: str, as_of: str, with_ads: bool) -> dict:
                 "name": p["warehouse"]["name"],
                 "inventory": p["inventory"],
                 "payables_total": p["payables"]["total"],
+                "dropship_payables_total": (p.get("dropship_payables") or {}).get("total", 0.0),
+                "payables_consolidated_total": p["payables"]["consolidated_total"],
                 "receivables_total": p["receivables"]["total"],
                 "count_diff": p["count_diff"],
                 "ad_prepay": p["ad_prepay"],
@@ -965,6 +1083,17 @@ def _balances_all(date_from: str, as_of: str, with_ads: bool) -> dict:
             for p in parts
         ],
         "warnings": warnings,
+        "meta": build_report_meta(
+            basis="balances_as_of" if is_historical_asof else "balances_current",
+            date_basis="as_of_date",
+            warehouse_scope=ALL_WH,
+            includes_hq=False,
+            data_version=get_finance_version(ALL_WH),
+            expected_warehouses=len(parts) + len(failed_warehouses),
+            loaded_warehouses=len(parts),
+            failed_warehouses=failed_warehouses,
+            warnings=meta_warnings,
+        ),
     }
 
 
@@ -999,7 +1128,7 @@ def balances(
         return _balances_one(db, wh_key, date_from, as_of, bool(with_ads),
                              load_account_warehouses())
 
-    return _heavy_cached(key, _compute)
+    return _heavy_cached(key, _compute, warehouse_key=wh_key)
 
 
 # ---------------- 现金流量表（实收实付） ----------------
@@ -1146,6 +1275,17 @@ def _cashflow_one(db: Session, wh_key: str, date_from: str, date_to: str) -> dic
         "opening_cash": round(opening, 2),
         "closing_cash": round(opening + period["net"], 2),
         "range": {"date_from": date_from, "date_to": end},
+        "meta": build_report_meta(
+            basis="cashflow_direct",
+            date_basis="payment_date",
+            warehouse_scope=wh_key,
+            includes_hq=False,
+            data_version=get_finance_version(wh_key),
+            expected_warehouses=1,
+            loaded_warehouses=1,
+            failed_warehouses=[],
+            warnings=[],
+        ),
     }
 
 
@@ -1156,20 +1296,27 @@ def _cashflow_all(date_from: str, date_to: str) -> dict:
     parts: list[dict] = []
     sessions: list[tuple[str, Session]] = []
     errors: list[str] = []
+    failed_warehouses: list[dict] = []
     try:
         for w in get_warehouses():
             key = str(w.get("key") or "")
+            wname = str(w.get("name") or key)
             if not key:
                 continue
             try:
                 sessions.append((key, get_sessionmaker(key)()))
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"{w.get('name') or key} 打开失败：{exc}")
+                err_msg = f"{wname} 打开失败：{exc}"
+                errors.append(err_msg)
+                failed_warehouses.append({"key": key, "name": wname, "error": err_msg})
         for key, session in sessions:
             try:
                 parts.append(_cashflow_one(session, key, date_from, end))
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"{current_warehouse_name(key)} 现金流计算失败：{exc}")
+                wname = current_warehouse_name(key)
+                err_msg = f"{wname} 现金流计算失败：{exc}"
+                errors.append(err_msg)
+                failed_warehouses.append({"key": key, "name": wname, "error": err_msg})
     finally:
         for _k, session in sessions:
             session.close()
@@ -1198,6 +1345,7 @@ def _cashflow_all(date_from: str, date_to: str) -> dict:
         "is_all": True,
         "warehouse": {"key": ALL_WH, "name": "全仓合计"},
         "warehouse_count": len(parts),
+        "failed": failed_warehouses,
         "range": {"date_from": date_from, "date_to": end},
         "inflow": inflow,
         "outflow": outflow,
@@ -1215,6 +1363,17 @@ def _cashflow_all(date_from: str, date_to: str) -> dict:
             for p in parts
         ],
         "warnings": errors,
+        "meta": build_report_meta(
+            basis="cashflow_direct",
+            date_basis="payment_date",
+            warehouse_scope=ALL_WH,
+            includes_hq=False,
+            data_version=get_finance_version(ALL_WH),
+            expected_warehouses=len(parts) + len(failed_warehouses),
+            loaded_warehouses=len(parts),
+            failed_warehouses=failed_warehouses,
+            warnings=[],
+        ),
     }
 
 
@@ -1238,7 +1397,7 @@ def cashflow(
             return _cashflow_all(date_from, end)
         return _cashflow_one(db, wh_key, date_from, end)
 
-    return _heavy_cached(key, _compute, gate=_FIN_GATE)
+    return _heavy_cached(key, _compute, gate=_FIN_GATE, warehouse_key=wh_key)
 
 
 def _inbound_landed(i) -> float:
@@ -2113,8 +2272,8 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         b[kind] += amount or 0.0
         b["count"] += 1
 
-    for i in inbounds:  # 采购/进货（与顶部「本期进货」同源；含运费/装卸）
-        if float(getattr(i, "quantity_base", 0.0) or 0.0) <= 0:
+    for i in inbounds:  # 采购/进货（与顶部「本期进货」同源；含运费/装卸与采购退货净额）
+        if abs(float(getattr(i, "quantity_base", 0.0) or 0.0)) <= 1e-9:
             # 零数量运费单：待摊/已并入批次的按「采购运卸费」计现金流出；历史仅开支/被跳过的走其他收支或不计
             if getattr(i, "fee_in_cost", False):
                 amt = _inbound_landed(i)
@@ -2258,12 +2417,14 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
     # 日期倒序；同一天保持「采购 → 其他收支 → 手工记账」顺序（稳定排序）
     expense_items.sort(key=lambda r: r["date"], reverse=True)
 
+    order_count = sum(1 for o in outbounds if not getattr(o, "is_return", False))
+    return_count = sum(1 for o in outbounds if getattr(o, "is_return", False))
+
     return {
         "date_from": date_from,
         "date_to": date_to,
-        # 本报表是哪个分仓的（单仓总览可切换分仓查看）
+        # 本报表是哪个分仓的（单仓总览可切换分仓查看）；会话相关的 is_current 不进缓存，在路由层动态注入
         "warehouse": {"key": key, "name": current_warehouse_name(key)},
-        "is_current": key == resolve_key(""),
         # 以下金额一律只含「已付款」单据（待付款 / 部分付款的未付余额在 pending 里，点「已支付」后自动转入）
         "pending": _pending_stats(unpaid_inbounds + partial_inbounds, unpaid_outbounds, unpaid_others,
                                   unpaid_finances, unpaid_warehouse_ins),
@@ -2278,6 +2439,7 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         "warehouse_in_goods_cogs": wi_goods,
         "warehouse_in_freight": wi_freight,
         "warehouse_in_pack": wi_pack,
+        "warehouse_in_fixed": wi_fixed,
         "warehouse_in_qty": round(sum(w.quantity or 0.0 for w in warehouse_ins), 4),
         "warehouse_in_count": len(warehouse_ins),
         # 刷单结算（芳谊放单仓）：刷单成本 + 固定费覆盖差，已从下面的毛利/净利里扣掉
@@ -2301,7 +2463,9 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
         # （采购已进结转成本、刷单成本已在毛利里扣过，都不进期间费用，净利不受影响）
         "total_expense": round(purchase_db + expense + brush_total, 2),
         "stock_value": stock_value,
-        "order_count": len(outbounds),
+        # 销售单数口径与 _overview_of / dashboard 统一：排除退货红冲单，退货单数另记 return_count
+        "order_count": order_count,
+        "return_count": return_count,
         "inbound_count": sum(
             1 for i in inbounds if float(getattr(i, "quantity_base", 0.0) or 0.0) > 0
         ),   # 零数量开支单不算进货笔数
@@ -2325,6 +2489,17 @@ def _summary_of(db: Session, date_from: str, date_to: str, key: str, exclude_oth
             **pack_costs,
             **{k: v for k, v in manual_fees.items() if k not in pack_costs},
         },
+        "meta": build_report_meta(
+            basis="operating_summary",
+            date_basis="business_date",
+            warehouse_scope=key,
+            includes_hq=False,
+            data_version=get_finance_version(key),
+            expected_warehouses=1,
+            loaded_warehouses=1,
+            failed_warehouses=[],
+            warnings=[],
+        ),
     }
 
 
@@ -2485,7 +2660,6 @@ def _merge_summaries(parts: list[dict], date_from: str, date_to: str, failed: li
         "date_from": date_from,
         "date_to": date_to,
         "warehouse": {"key": ALL_WH, "name": "全仓合计"},
-        "is_current": False,
         # 前端据此给流水/支出明细加「分仓」列、给统计卡加「全仓」前缀
         "is_all": True,
         "warehouse_count": len(parts),
@@ -2505,6 +2679,7 @@ def _merge_summaries(parts: list[dict], date_from: str, date_to: str, failed: li
         "warehouse_in_goods_cogs": s("warehouse_in_goods_cogs"),
         "warehouse_in_freight": s("warehouse_in_freight"),
         "warehouse_in_pack": s("warehouse_in_pack"),
+        "warehouse_in_fixed": s("warehouse_in_fixed"),
         "warehouse_in_qty": s("warehouse_in_qty"),
         "warehouse_in_count": i("warehouse_in_count"),
         # 刷单结算（芳谊放单仓）合计：各分仓已按同口径扣减，这里只相加
@@ -2525,6 +2700,7 @@ def _merge_summaries(parts: list[dict], date_from: str, date_to: str, failed: li
         "total_expense": s("total_expense"),
         "stock_value": s("stock_value"),
         "order_count": i("order_count"),
+        "return_count": i("return_count"),
         "inbound_count": i("inbound_count"),
         "by_product": product_rows,
         # 商品维度是否排除刷单单 + 被排除部分的合计（各分仓相加）
@@ -2544,6 +2720,17 @@ def _merge_summaries(parts: list[dict], date_from: str, date_to: str, failed: li
         "expense_by_month": merge_expense_rows("expense_by_month", "month"),
         "expense_items": expense_items,
         "fee_breakdown": {**pack_costs, **{k: v for k, v in manual_fees.items() if k not in pack_costs}},
+        "meta": build_report_meta(
+            basis="operating_summary",
+            date_basis="business_date",
+            warehouse_scope=ALL_WH,
+            includes_hq=False,
+            data_version=get_finance_version(ALL_WH),
+            expected_warehouses=len(parts) + len(failed),
+            loaded_warehouses=len(parts),
+            failed_warehouses=failed,
+            warnings=[],
+        ),
     }
 
 
@@ -3341,9 +3528,10 @@ def _overview_of(db: Session, key: str, name: str, date_from: str, date_to: str,
         ).one()
         return int(cnt), float(amt or 0)
 
-    orders, revenue, cogs, brush, settle_total = db.execute(
-        # 单数不含退货单（红冲单）
+    orders, return_orders, revenue, cogs, brush, settle_total = db.execute(
+        # 单数不含退货单（红冲单）；退货单数单列 return_count，与 _summary_of 口径完全一致
         select(func.coalesce(func.sum(_not_return(Outbound)), 0),
+               func.coalesce(func.sum(case((Outbound.is_return == True, 1), else_=0)), 0),  # noqa: E712
                func.coalesce(func.sum(_income_expr()), 0),
                func.coalesce(func.sum(Outbound.total_cogs), 0),
                # 芳谊放单仓刷单结算（刷单成本 + 固定费覆盖差），与 /report/summary 同口径
@@ -3355,7 +3543,7 @@ def _overview_of(db: Session, key: str, name: str, date_from: str, date_to: str,
     revenue, cogs, brush = float(revenue), float(cogs), round(float(brush), 2)
     settle_total = round(float(settle_total or 0), 2)
 
-    # 入仓（入仓品卖到京东）：与出库同为销售渠道，收入/成本一并计入（口径与 /report/summary 一致）
+    # 入仓（入仓品卖到京东）：与出库同为销售渠道，收入/成本（含固定成本 fixed_total）一并计入，与 /report/summary 一致
     wi_cnt, wi_revenue, wi_cogs = db.execute(
         select(
             func.count(),
@@ -3364,6 +3552,7 @@ def _overview_of(db: Session, key: str, name: str, date_from: str, date_to: str,
                 func.coalesce(WarehouseIn.cogs, 0)
                 + func.coalesce(WarehouseIn.freight_total, 0)
                 + func.coalesce(WarehouseIn.pack_cost, 0)
+                + func.coalesce(WarehouseIn.fixed_total, 0)
             ), 0),
         ).where(*_date_conds(WarehouseIn), paid(WarehouseIn))
     ).one()
@@ -3383,21 +3572,34 @@ def _overview_of(db: Session, key: str, name: str, date_from: str, date_to: str,
                func.coalesce(OtherExpense.ref_type, "").notin_([INBOUND_FEE_REF, INBOUND_FEE_PENDING_REF]),
                _not_ad_prepay())   # 广告费充值是预付，广告利润页按实际消耗扣
     ).scalar() or 0.0), 2)
-    # 部分付款：已付部分算本期进货，未付余额算待付款（与 /report/summary 同口径）
+    # 本期进货与 _summary_of 完全同口径：
+    #   - 货款 + 运费 + 装卸费 + 手续费；
+    #   - 部分付款按 max(0, min(paid_amount, landed)) 计；
+    #   - 纳入采购退货（负数 quantity_base 冲减采购额）；
+    #   - 纳入已资本化的零数量运费单（abs(quantity_base) <= 1e-9 且 fee_in_cost=True）。
     inbound_landed = (Inbound.total_amount + func.coalesce(Inbound.freight, 0)
                       + func.coalesce(Inbound.handling, 0) + func.coalesce(Inbound.fee, 0))
     inbound_due = inbound_landed + func.coalesce(Inbound.adjust_amount, 0)
     inbound_paid = func.coalesce(Inbound.paid_amount, 0)
     inb_partial = func.coalesce(Inbound.pay_status, PAID) == "partial"
+    partial_landed = case(
+        (inbound_paid < 0, 0.0),
+        (inbound_landed < 0, 0.0),
+        (inbound_paid < inbound_landed, inbound_paid),
+        else_=inbound_landed,
+    )
+    inb_amt_expr = case((inb_partial, partial_landed), else_=inbound_landed)
+    qty_abs = func.abs(func.coalesce(Inbound.quantity_base, 0))
+    is_purchase_row = or_(
+        qty_abs > 1e-9,
+        and_(qty_abs <= 1e-9, Inbound.fee_in_cost.is_(True)),
+    )
     inb_cnt, purchase = db.execute(
         select(
-            func.count(),
-            # 本期进货 = 货款 + 入库运费/装卸费（与「支出」分区采购口径、支出合计一致）
-            func.coalesce(func.sum(
-                case((inb_partial & (inbound_paid < inbound_landed), inbound_paid), else_=inbound_landed)
-            ), 0),
+            func.coalesce(func.sum(case((func.coalesce(Inbound.quantity_base, 0) > 0, 1), else_=0)), 0),
+            func.coalesce(func.sum(inb_amt_expr), 0),
         )
-        .where(*_date_conds(Inbound), paid(Inbound), Inbound.quantity_base > 0)
+        .where(*_date_conds(Inbound), paid(Inbound), is_purchase_row)
     ).one()
     purchase = float(purchase)
     stock_value = round(float(db.execute(
@@ -3406,6 +3608,8 @@ def _overview_of(db: Session, key: str, name: str, date_from: str, date_to: str,
 
     other_expense = 0.0 if exclude_other else other_raw
     expense = round(manual_expense + other_expense, 2)
+    gross = round(revenue - cogs - brush, 2)
+    net_profit = round(gross - expense, 2)
 
     # 待付款/待收款：与 _pending_stats 同口径（按来源单据算，避免自动流水重复计）
     ib_c, ib_a = unpaid_count_sum(Inbound, Inbound.total_amount)
@@ -3437,7 +3641,7 @@ def _overview_of(db: Session, key: str, name: str, date_from: str, date_to: str,
         "warehouse_in_revenue": round(wi_revenue, 2),
         "warehouse_in_cogs": round(wi_cogs, 2),
         "brush_cost": brush,
-        "gross": round(revenue - cogs - brush, 2),
+        "gross": gross,
         "expense": expense,
         "other_expense": other_expense,
         "manual_expense": round(manual_expense, 2),
@@ -3446,8 +3650,10 @@ def _overview_of(db: Session, key: str, name: str, date_from: str, date_to: str,
         "purchase": round(purchase, 2),
         # 全部支出 = 采购 + 其他收支 + 手工记账 + 刷单成本（与单仓 /report/summary 同口径）
         "total_expense": round(purchase + expense + brush, 2),
-        "net_profit": round(revenue - cogs - brush - expense, 2),
+        "net_profit": net_profit,
         "orders": int(orders),
+        "order_count": int(orders),
+        "return_count": int(return_orders),
         "inbounds": int(inb_cnt),
         "warehouse_ins": wi_cnt,
         "stock_value": stock_value,
@@ -3468,10 +3674,13 @@ def all_warehouses(
     user: User = Depends(get_current_user),
 ):
     """全仓总览：把所有分仓的收入 / 支出 / 利润汇总成一张表 + 合计。"""
-    return _heavy_cached(
+    res = _heavy_cached(
         ("all-warehouses", date_from, date_to, int(exclude_other)),
         lambda: _all_warehouses_impl(date_from, date_to, bool(exclude_other)),
+        warehouse_key=ALL_WH,
     )
+    # 会话相关的 current 分仓不写入共享缓存，返回前动态注入，防止跨用户工作仓串台
+    return {**res, "current": resolve_key("")}
 
 
 def _all_warehouses_impl(date_from: str, date_to: str, exclude_other: bool) -> dict:
@@ -3495,6 +3704,10 @@ def _all_warehouses_impl(date_from: str, date_to: str, exclude_other: bool) -> d
                 db.close()
 
     ok = [x for x in items if "error" not in x]
+    failed = [
+        {"key": x["key"], "name": x["name"], "error": x["error"]}
+        for x in items if "error" in x
+    ]
 
     def s(field: str) -> float:
         return round(sum(float(x.get(field) or 0) for x in ok), 2)
@@ -3502,6 +3715,8 @@ def _all_warehouses_impl(date_from: str, date_to: str, exclude_other: bool) -> d
     def p(field: str) -> float:
         return round(sum(float((x.get("pending") or {}).get(field) or 0) for x in ok), 2)
 
+    total_orders = int(sum(int(x.get("orders") or 0) for x in ok))
+    total_returns = int(sum(int(x.get("return_count") or 0) for x in ok))
     total = {
         "revenue": s("revenue"),
         "cogs": s("cogs"),
@@ -3518,7 +3733,9 @@ def _all_warehouses_impl(date_from: str, date_to: str, exclude_other: bool) -> d
         "purchase": s("purchase"),
         "total_expense": s("total_expense"),
         "net_profit": s("net_profit"),
-        "orders": int(sum(int(x.get("orders") or 0) for x in ok)),
+        "orders": total_orders,
+        "order_count": total_orders,
+        "return_count": total_returns,
         "inbounds": int(sum(int(x.get("inbounds") or 0) for x in ok)),
         "warehouse_ins": int(sum(int(x.get("warehouse_ins") or 0) for x in ok)),
         "stock_value": s("stock_value"),
@@ -3534,9 +3751,20 @@ def _all_warehouses_impl(date_from: str, date_to: str, exclude_other: bool) -> d
         "date_from": date_from,
         "date_to": date_to,
         "exclude_other_expense": bool(exclude_other),
-        "current": resolve_key(""),   # 本登录会话所在分仓（前端默认选中）
+        "failed": failed,
         "items": items,
         "total": total,
+        "meta": build_report_meta(
+            basis="warehouse_overview",
+            date_basis="business_date",
+            warehouse_scope=ALL_WH,
+            includes_hq=False,
+            data_version=get_finance_version(ALL_WH),
+            expected_warehouses=len(items),
+            loaded_warehouses=len(ok),
+            failed_warehouses=failed,
+            warnings=[],
+        ),
     }
 
 
@@ -3555,6 +3783,7 @@ def list_finance(
     # 单仓分页：直接在 SQL 层执行 COUNT(*) + LIMIT/OFFSET，
     # 避免先把整月 5~6 万条流水全拉进 Python 构造成 dict 再切片丢弃（且因超 2000 条不进缓存反复重算）。
     if wh != ALL_WH and lim > 0:
+        wh_key = resolve_key(wh)
         def _page():
             total = int(db.execute(
                 _date_filter(select(func.count()).select_from(FinanceRecord), date_from, date_to)
@@ -3562,9 +3791,10 @@ def list_finance(
             rows = _finance_of(db, date_from, date_to, limit=lim, offset=off)
             return {"rows": rows, "total": total}
         return _heavy_cached(
-            ("finance_page", resolve_key(wh), date_from, date_to, lim, off),
+            ("finance_page", wh_key, date_from, date_to, lim, off),
             _page,
             gate=_FIN_GATE,
+            warehouse_key=wh_key,
         )
 
     if wh == ALL_WH:
@@ -3572,12 +3802,15 @@ def list_finance(
             ("finance", "all", date_from, date_to),
             lambda: _finance_all(date_from, date_to),
             gate=_FIN_GATE,
+            warehouse_key=ALL_WH,
         )
     else:
+        wh_key = resolve_key(wh)
         rows = _heavy_cached(
-            ("finance", resolve_key(wh), date_from, date_to),
+            ("finance", wh_key, date_from, date_to),
             lambda: _finance_of(db, date_from, date_to),
             gate=_FIN_GATE,
+            warehouse_key=wh_key,
         )
     if lim > 0:
         return {"rows": rows[off:off + lim], "total": len(rows)}
@@ -3658,6 +3891,7 @@ def create_finance(data: FinanceIn, db: Session = Depends(get_db), user: User = 
     db.add(f)
     db.commit()
     db.refresh(f)
+    invalidate_finance(domains={"finance", "report"}, warehouse_key=get_current_key())
     return {"ok": True, "id": f.id}
 
 
@@ -3670,6 +3904,7 @@ def delete_finance(fid: int, db: Session = Depends(get_db), user: User = Depends
         raise HTTPException(400, "该记录由入库/出库自动生成，请在对应单据中删除")
     db.delete(f)
     db.commit()
+    invalidate_finance(domains={"finance", "report"}, warehouse_key=get_current_key())
     return {"ok": True}
 
 
@@ -3681,6 +3916,79 @@ def _months_in_range(date_from: str, date_to: str) -> list[str]:
     if not date_from or not date_to:
         return []
     return month_list(date_from[:7], date_to[:7])
+
+
+_JD_CARRIER_RE = re.compile(r"(京东|(?<![a-z])jd(?![a-z])|京物流)", re.I)
+_NON_JD_CARRIERS: tuple[tuple[str, re.Pattern], ...] = (
+    ("顺丰", re.compile(r"(顺丰|(?<![a-z])sf(?![a-z]))", re.I)),
+    ("德邦", re.compile(r"德邦", re.I)),
+    ("中通", re.compile(r"中通", re.I)),
+    ("圆通", re.compile(r"圆通", re.I)),
+    ("申通", re.compile(r"申通", re.I)),
+    ("韵达", re.compile(r"韵达", re.I)),
+    ("极兔", re.compile(r"极兔", re.I)),
+    ("邮政", re.compile(r"(邮政|(?<![a-z])ems(?![a-z]))", re.I)),
+    ("跨越", re.compile(r"跨越", re.I)),
+    ("安能", re.compile(r"安能", re.I)),
+    ("菜鸟", re.compile(r"菜鸟", re.I)),
+    ("百世", re.compile(r"百世", re.I)),
+    ("宅急送", re.compile(r"宅急送", re.I)),
+    ("丹鸟", re.compile(r"丹鸟", re.I)),
+    ("优速", re.compile(r"优速", re.I)),
+    ("丰网", re.compile(r"丰网", re.I)),
+    ("天天", re.compile(r"天天快递", re.I)),
+)
+
+
+def _express_entry_carrier_kind(e) -> tuple[str, str]:
+    """识别 express_settle 台账所属承运商：('jd','京东') / ('non_jd',承运商) / ('generic','')。"""
+    text = f"{getattr(e, 'category', '') or ''} {getattr(e, 'counterparty', '') or ''} {getattr(e, 'remark', '') or ''}"
+    if _JD_CARRIER_RE.search(text):
+        return "jd", "京东"
+    for cname, pat in _NON_JD_CARRIERS:
+        if pat.search(text):
+            return "non_jd", cname
+    return "generic", ""
+
+
+def _split_express_ledger_against_batches(exp_rows: list, batches: list) -> tuple[list, list]:
+    """导入物流月结账单后，按承运商粒度拆出 (应跳过的台账行, 应保留的非账单承运商台账行)。
+
+    - 若当月存在京东类账单（含默认京东快递/京东物流），仅跳过京东类与未指明承运商的通用快递月结；
+    - 顺丰/德邦/中通等明确非京东承运商的 express_settle 实付予以保留，防止误扣漏算。
+    """
+    has_jd_bill = False
+    batch_non_jd: set[str] = set()
+    for b in batches:
+        c = str(getattr(b, "carrier", "") or "")
+        if _JD_CARRIER_RE.search(c):
+            has_jd_bill = True
+            continue
+        matched_non_jd = False
+        for cname, pat in _NON_JD_CARRIERS:
+            if pat.search(c):
+                batch_non_jd.add(cname)
+                matched_non_jd = True
+        if not matched_non_jd:
+            # 未标明承运商的账单默认视作京东物流账单
+            has_jd_bill = True
+
+    skipped: list = []
+    kept: list = []
+    for e in exp_rows:
+        kind, cname = _express_entry_carrier_kind(e)
+        if kind == "non_jd":
+            if cname in batch_non_jd:
+                skipped.append(e)
+            else:
+                kept.append(e)
+        else:
+            # jd 或 generic（未指定承运商的通用快递月结）
+            if has_jd_bill:
+                skipped.append(e)
+            else:
+                kept.append(e)
+    return skipped, kept
 
 
 def compute_management_profit_statement(
@@ -3710,16 +4018,36 @@ def compute_management_profit_statement(
     is_all = wh_key == ALL_WH
     months = _months_in_range(date_from, date_to)
 
-    # 1) 业务毛利层（Track A 运营单品轨）：固定 exclude_other=True（彻底隔离旧 other_expenses）
+    # 1) 业务毛利层（Track A 运营单品轨）：走轻量纯 SQL 聚合引擎（零商品明细构造），口径与 _summary_of 100% 一致
     if is_all:
-        base = _summary_all(date_from, date_to, exclude_other=True)
+        base = compute_operating_totals_all(
+            date_from,
+            date_to,
+            exclude_other=True,
+            get_warehouses_fn=get_warehouses,
+            get_sessionmaker_fn=get_sessionmaker,
+            warehouse_name_fn=current_warehouse_name,
+        )
+        expected_whs = int(base.get("expected_warehouses") or 0)
+        loaded_whs = int(base.get("loaded_warehouses") or 0)
+        failed_whs = list(base.get("failed_warehouses") or [])
     else:
         sess = wh_db or get_sessionmaker(wh_key)()
         try:
-            base = _summary_of(sess, date_from, date_to, wh_key, exclude_other=True)
+            base = compute_operating_totals_one(
+                sess,
+                date_from,
+                date_to,
+                wh_key,
+                exclude_other=True,
+                warehouse_name_fn=current_warehouse_name,
+            )
         finally:
             if wh_db is None:
                 sess.close()
+        expected_whs = 1
+        loaded_whs = 1
+        failed_whs = []
 
     revenue = round(float(base.get("revenue") or 0.0), 2)
     cogs = round(float(base.get("cogs") or 0.0), 2)
@@ -3839,7 +4167,7 @@ def compute_management_profit_statement(
                 labor_diff_total = round(labor_diff_total + rec["diff_amount"], 2)
                 labor_actual_total = round(labor_actual_total + rec["actual_labor"], 2)
 
-    # 4) 快递月结估实调差（旧口径） + 解耦实付物流（新口径：优先京东账单，无账单回退台账 express_settle，防重复）
+    # 4) 快递月结估实调差（旧口径） + 解耦实付物流（新口径：京东账单仅跳过京东/通用快递月结，保留顺丰/德邦/中通等非京东承运商实付）
     express_details: list[dict] = []
     express_diff_total = 0.0
     express_actual_total = 0.0
@@ -3870,22 +4198,41 @@ def compute_management_profit_statement(
                 and (e.settle_month or (e.date or "")[:7]).strip() == ym
             ]
             if batches_m:
-                actual_m = round(sum(float(b.total_actual or 0.0) for b in batches_m), 2)
+                bill_actual_m = round(sum(float(b.total_actual or 0.0) for b in batches_m), 2)
+                skipped_rows, kept_rows = _split_express_ledger_against_batches(exp_rows_m, batches_m)
+                kept_actual_m = round(sum(float(e.amount or 0.0) for e in kept_rows), 2)
+                actual_m = round(bill_actual_m + kept_actual_m, 2)
                 logistics_actual_decoupled = round(logistics_actual_decoupled + actual_m, 2)
-                logistics_details.append({
-                    "month": ym,
-                    "source": "express_bill",
-                    "actual": actual_m,
-                    "batch_count": len(batches_m),
-                })
                 logistics_sources.add("express_bill")
-                if exp_rows_m:
-                    skipped_amt = round(sum(float(e.amount or 0.0) for e in exp_rows_m), 2)
+                if kept_rows:
+                    logistics_sources.add("ledger_settle")
+                    logistics_details.append({
+                        "month": ym,
+                        "source": "mixed",
+                        "actual": actual_m,
+                        "bill_actual": bill_actual_m,
+                        "non_jd_ledger_actual": kept_actual_m,
+                        "batch_count": len(batches_m),
+                        "non_jd_entries_count": len(kept_rows),
+                    })
+                else:
+                    logistics_details.append({
+                        "month": ym,
+                        "source": "express_bill",
+                        "actual": bill_actual_m,
+                        "batch_count": len(batches_m),
+                    })
+                if skipped_rows:
+                    skipped_amt = round(sum(float(e.amount or 0.0) for e in skipped_rows), 2)
+                    note = f"{ym} 已导入京东物流账单 ¥{bill_actual_m:.2f}，台账同月京东/通用快递实付 ¥{skipped_amt:.2f} 已自动跳过防重复扣减"
+                    if kept_actual_m > 0:
+                        note += f"（另保留非京东承运商实付 ¥{kept_actual_m:.2f}）"
                     logistics_overlap_memo.append({
                         "month": ym,
                         "skipped_ledger_amount": skipped_amt,
-                        "bill_amount": actual_m,
-                        "note": f"{ym} 已导入京东物流账单 ¥{actual_m:.2f}，台账同月快递实付 ¥{skipped_amt:.2f} 已自动跳过防重复扣减",
+                        "kept_non_jd_amount": kept_actual_m,
+                        "bill_amount": bill_actual_m,
+                        "note": note,
                     })
             elif exp_rows_m:
                 actual_m = round(sum(float(e.amount or 0.0) for e in exp_rows_m), 2)
@@ -3904,45 +4251,81 @@ def compute_management_profit_statement(
                     "actual": 0.0,
                 })
     else:
-        # 单仓视角：汇总该月全部 active 账单中已精准归属到本仓的快递/转运实付
+        # 单仓视角：汇总该月全部 active 账单中已精准归属到本仓的快递/转运实付，并保留本仓非京东台账快递实付
         for ym in months:
-            b_ids = list(
+            batches_m = list(
                 central_db.execute(
-                    select(ExpressBillBatch.id)
+                    select(ExpressBillBatch)
                     .where(ExpressBillBatch.settle_month == ym, ExpressBillBatch.status == "active")
                 ).scalars()
             )
-            if not b_ids:
-                logistics_details.append({"month": ym, "source": "unsettled", "actual": 0.0})
-                continue
-            act_v, est_v, diff_v = central_db.execute(
-                select(
-                    func.coalesce(func.sum(ExpressBillItem.actual_fee), 0.0),
-                    func.coalesce(func.sum(ExpressBillItem.estimated_fee), 0.0),
-                    func.coalesce(func.sum(ExpressBillItem.diff_fee), 0.0),
-                ).where(
-                    ExpressBillItem.batch_id.in_(b_ids),
-                    ExpressBillItem.warehouse_key == wh_key,
-                )
-            ).one()
+            b_ids = [b.id for b in batches_m]
+            exp_rows_m = [
+                e for e in all_ledger
+                if e.warehouse_key == wh_key
+                and e.nature == "express_settle"
+                and (e.settle_month or (e.date or "")[:7]).strip() == ym
+            ]
+            act_v = est_v = diff_v = 0.0
+            if b_ids:
+                act_v, est_v, diff_v = central_db.execute(
+                    select(
+                        func.coalesce(func.sum(ExpressBillItem.actual_fee), 0.0),
+                        func.coalesce(func.sum(ExpressBillItem.estimated_fee), 0.0),
+                        func.coalesce(func.sum(ExpressBillItem.diff_fee), 0.0),
+                    ).where(
+                        ExpressBillItem.batch_id.in_(b_ids),
+                        ExpressBillItem.warehouse_key == wh_key,
+                    )
+                ).one()
             if float(act_v or 0.0) > 0:
-                act_m = round(float(act_v or 0.0), 2)
+                bill_act_m = round(float(act_v or 0.0), 2)
+                skipped_rows, kept_rows = _split_express_ledger_against_batches(exp_rows_m, batches_m)
+                kept_act_m = round(sum(float(e.amount or 0.0) for e in kept_rows), 2)
+                total_act_m = round(bill_act_m + kept_act_m, 2)
                 express_diff_total = round(express_diff_total + float(diff_v or 0.0), 2)
-                express_actual_total = round(express_actual_total + act_m, 2)
+                express_actual_total = round(express_actual_total + bill_act_m, 2)
                 express_details.append({
                     "month": ym, "source": "express_bill_wh", "batch_ids": b_ids,
                     "has_settlement": True,
                     "system_estimated": round(float(est_v or 0.0), 2),
-                    "actual_express": act_m,
+                    "actual_express": bill_act_m,
                     "diff_amount": round(float(diff_v or 0.0), 2),
                 })
-                logistics_actual_decoupled = round(logistics_actual_decoupled + act_m, 2)
-                logistics_details.append({"month": ym, "source": "express_bill_wh", "actual": act_m})
+                logistics_actual_decoupled = round(logistics_actual_decoupled + total_act_m, 2)
                 logistics_sources.add("express_bill_wh")
+                if kept_rows:
+                    logistics_sources.add("ledger_settle")
+                    logistics_details.append({
+                        "month": ym,
+                        "source": "mixed",
+                        "actual": total_act_m,
+                        "bill_actual": bill_act_m,
+                        "non_jd_ledger_actual": kept_act_m,
+                    })
+                else:
+                    logistics_details.append({"month": ym, "source": "express_bill_wh", "actual": bill_act_m})
+                if skipped_rows:
+                    skipped_amt = round(sum(float(e.amount or 0.0) for e in skipped_rows), 2)
+                    logistics_overlap_memo.append({
+                        "month": ym,
+                        "skipped_ledger_amount": skipped_amt,
+                        "kept_non_jd_amount": kept_act_m,
+                        "bill_amount": bill_act_m,
+                        "note": f"{ym} 已导入京东物流账单 ¥{bill_act_m:.2f}，本仓台账同月京东/通用快递实付 ¥{skipped_amt:.2f} 已自动跳过防重复扣减",
+                    })
+            elif exp_rows_m:
+                actual_m = round(sum(float(e.amount or 0.0) for e in exp_rows_m), 2)
+                logistics_actual_decoupled = round(logistics_actual_decoupled + actual_m, 2)
+                logistics_details.append({
+                    "month": ym, "source": "ledger_settle", "actual": actual_m,
+                    "entries_count": len(exp_rows_m),
+                })
+                logistics_sources.add("ledger_settle")
             else:
                 logistics_details.append({"month": ym, "source": "unsettled", "actual": 0.0})
 
-    if "express_bill" in logistics_sources and "ledger_settle" in logistics_sources:
+    if ("express_bill" in logistics_sources or "express_bill_wh" in logistics_sources) and "ledger_settle" in logistics_sources:
         logistics_source = "mixed"
     elif "express_bill" in logistics_sources:
         logistics_source = "express_bill"
@@ -3971,20 +4354,67 @@ def compute_management_profit_statement(
     ) if include_ads else {"has_data": False, "total": 0.0, "by_channel": {}, "by_account": []}
     ad_spend_total = round(float(ad_info.get("total") or 0.0), 2)
 
-    # 7) 可选：月度存货人工估调（零库存表依赖）
-    adj_rows: list[FinanceMonthAdjust] = []
+    # 7) 可选：月度存货人工估调（wh=all 时优先公司级 override，无覆盖则自动汇总各分仓估调）
+    inventory_adjust_total = 0.0
+    inventory_adjust_remarks: list[str] = []
+    inventory_adjust_by_warehouse: dict[str, float] = {}
+    inventory_adjust_policy = "none"
     if months:
-        adj_wh = ALL_WH if is_all else wh_key
-        adj_rows = list(
-            central_db.execute(
-                select(FinanceMonthAdjust).where(
-                    FinanceMonthAdjust.month.in_(months),
-                    FinanceMonthAdjust.warehouse_key == adj_wh,
-                )
-            ).scalars()
-        )
-    inventory_adjust_total = round(sum(float(a.amount or 0.0) for a in adj_rows), 2)
-    inventory_adjust_remark = "；".join(a.remark.strip() for a in adj_rows if (a.remark or "").strip())
+        if is_all:
+            all_adj_rows = list(
+                central_db.execute(
+                    select(FinanceMonthAdjust).where(FinanceMonthAdjust.month.in_(months))
+                ).scalars()
+            )
+            by_month: dict[str, list[FinanceMonthAdjust]] = {}
+            for a in all_adj_rows:
+                by_month.setdefault(a.month, []).append(a)
+            policies_used: set[str] = set()
+            for ym in months:
+                m_rows = by_month.get(ym) or []
+                override_row = next((a for a in m_rows if a.warehouse_key == ALL_WH), None)
+                wh_rows = [a for a in m_rows if a.warehouse_key != ALL_WH]
+                if override_row is not None:
+                    policies_used.add("override")
+                    inventory_adjust_total = round(
+                        inventory_adjust_total + float(override_row.amount or 0.0), 2
+                    )
+                    if (override_row.remark or "").strip():
+                        inventory_adjust_remarks.append(override_row.remark.strip())
+                elif wh_rows:
+                    policies_used.add("sum_warehouses")
+                    for a in wh_rows:
+                        amt_a = round(float(a.amount or 0.0), 2)
+                        inventory_adjust_total = round(inventory_adjust_total + amt_a, 2)
+                        wk_a = a.warehouse_key
+                        inventory_adjust_by_warehouse[wk_a] = round(
+                            inventory_adjust_by_warehouse.get(wk_a, 0.0) + amt_a, 2
+                        )
+                        if (a.remark or "").strip():
+                            inventory_adjust_remarks.append(
+                                f"{current_warehouse_name(wk_a)}：{a.remark.strip()}"
+                            )
+            if not policies_used:
+                inventory_adjust_policy = "none"
+            elif len(policies_used) == 1:
+                inventory_adjust_policy = next(iter(policies_used))
+            else:
+                inventory_adjust_policy = "mixed"
+        else:
+            adj_rows = list(
+                central_db.execute(
+                    select(FinanceMonthAdjust).where(
+                        FinanceMonthAdjust.month.in_(months),
+                        FinanceMonthAdjust.warehouse_key == wh_key,
+                    )
+                ).scalars()
+            )
+            if adj_rows:
+                inventory_adjust_policy = "override"
+                inventory_adjust_total = round(sum(float(a.amount or 0.0) for a in adj_rows), 2)
+                inventory_adjust_by_warehouse[wh_key] = inventory_adjust_total
+                inventory_adjust_remarks = [a.remark.strip() for a in adj_rows if (a.remark or "").strip()]
+    inventory_adjust_remark = "；".join(inventory_adjust_remarks)
 
     # 8) Track B（解耦财务实付净利）
     finance_net_profit = round(
@@ -4012,6 +4442,14 @@ def compute_management_profit_statement(
     for ov in logistics_overlap_memo:
         finance_warnings.append(ov["note"])
 
+    meta_warnings: list[dict] = []
+    if date_from and date_to and not is_full_month_range(date_from, date_to):
+        meta_warnings.append({
+            "code": "PARTIAL_MONTH_RANGE",
+            "severity": "warning",
+            "message": f"当前查询区间 {date_from} ~ {date_to} 非完整自然月，月结物流/工资/摊销与存货估调按整月口径汇总，仅供参考",
+        })
+
     # 9) 双轨交叉核对（运营单品预估参考净利 vs 财务实付净利润）
     operating_ref_net = round(gross_estimated - ad_spend_total - period_total - amort_total, 2)
     other_pack_cogs = round(cogs - goods_cogs - est_material_cogs - est_express_cogs - est_labor_cogs, 2)
@@ -4032,6 +4470,7 @@ def compute_management_profit_statement(
         "range": {"date_from": date_from, "date_to": date_to, "months": months},
         "warehouse": {"key": wh_key, "name": "全公司合并（含总部）" if is_all else current_warehouse_name(wh_key)},
         "is_all": is_all,
+        "failed": failed_whs,
         "finance": {
             "revenue": revenue,
             "defect_recovery": defect_income,
@@ -4054,6 +4493,8 @@ def compute_management_profit_statement(
             "amortized_expense": amort_total,
             "inventory_adjust": inventory_adjust_total,
             "inventory_adjust_remark": inventory_adjust_remark,
+            "inventory_adjust_policy": inventory_adjust_policy,
+            "inventory_adjust_by_warehouse": inventory_adjust_by_warehouse,
             "net_profit": finance_net_profit,
             "net_margin": finance_net_margin,
             "warnings": finance_warnings,
@@ -4125,6 +4566,17 @@ def compute_management_profit_statement(
         "reconciled_net_profit": reconciled_net_profit,
         "net_profit": final_net,
         "net_margin": round(final_net / revenue * 100, 2) if revenue else 0.0,
+        "meta": build_report_meta(
+            basis=f"management_profit_{eff_mode}",
+            date_basis="business_date_and_settle_month",
+            warehouse_scope=wh_key,
+            includes_hq=is_all,
+            data_version=get_finance_version(wh_key),
+            expected_warehouses=expected_whs,
+            loaded_warehouses=loaded_whs,
+            failed_warehouses=failed_whs,
+            warnings=meta_warnings,
+        ),
     }
 
 
@@ -4142,10 +4594,11 @@ def profit_statement(
     """新版双轨管理账「月度/区间管理利润表」（默认 mode=decoupled 解耦财务净利，可选 reconciled 兼容旧口径）。"""
     from datetime import date as _date
     from ..database import DEFAULT_WAREHOUSE_KEY
-    from .ledger import MONTH_RE
 
-    if month and MONTH_RE.match(month):
-        d_from, d_to = f"{month}-01", f"{month}-31"
+    if month:
+        if not parse_month(month):
+            raise HTTPException(400, f"无效月份格式：{month}，应为 YYYY-MM（月份 01~12）")
+        d_from, d_to = month_bounds_exact(month)
     else:
         today = _date.today()
         d_from = (date_from or "").strip() or today.replace(day=1).isoformat()
@@ -4159,5 +4612,5 @@ def profit_statement(
                 central_db, None if wh_key == ALL_WH else db, wh_key, d_from, d_to, bool(include_ads), mode=mode
             )
 
-    # 同 summary：单飞（并发只算一次）+ 全局并发闸（不叠加内存）+ 5 分钟缓存
-    return _heavy_cached(key, _compute, ttl=_PROFIT_STMT_TTL)
+    # 同 summary：版本隔离 + 单飞 + 独立利润表闸门 + 5 分钟缓存（含不完整结果不缓存保护）
+    return _heavy_cached(key, _compute, gate=_PROFIT_GATE, ttl=_PROFIT_STMT_TTL, warehouse_key=wh_key)

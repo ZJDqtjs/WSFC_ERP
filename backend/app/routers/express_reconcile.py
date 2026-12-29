@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 from datetime import date as _date
 from datetime import datetime, timedelta
@@ -33,6 +34,7 @@ from ..database import (
     get_warehouses,
     key_exists,
 )
+from ..finance.cache import invalidate_finance
 from ..models import (
     ExpressBillBatch,
     ExpressBillItem,
@@ -134,15 +136,77 @@ def _infer_bill_type(subject_name: str, filename: str, headers: list[str]) -> st
     return "generic"
 
 
+_RECON_MARKER = "||__RECON__:"
+_RECON_TOLERANCE = 0.50
+
+
+def _compute_recon_meta(total_actual: float, summary_total: float | None) -> dict:
+    """比对汇总页金额 summary_total 与解析明细合计 total_actual，输出校验结果。"""
+    if summary_total is None:
+        return {
+            "summary_total": None,
+            "recon_diff": None,
+            "recon_status": "no_summary",
+        }
+    st = round(float(summary_total), 2)
+    rd = round(round(float(total_actual or 0.0), 2) - st, 2)
+    status = "matched" if abs(rd) <= _RECON_TOLERANCE else "mismatch"
+    return {
+        "summary_total": st,
+        "recon_diff": rd,
+        "recon_status": status,
+    }
+
+
+def _encode_batch_remark(user_remark: str, recon_meta: dict) -> str:
+    """在不改动数据库表结构的前提下，将汇总校验元数据安全持久化到 ExpressBillBatch.remark。"""
+    clean = (user_remark or "").strip()
+    if _RECON_MARKER in clean:
+        clean = clean.split(_RECON_MARKER, 1)[0].strip()
+    payload = json.dumps(recon_meta, ensure_ascii=False, separators=(",", ":"))
+    max_clean = max(0, 500 - len(_RECON_MARKER) - len(payload) - 1)
+    if len(clean) > max_clean:
+        clean = clean[:max_clean].rstrip()
+    return f"{clean} {_RECON_MARKER}{payload}".strip()
+
+
+def parse_batch_recon(batch: ExpressBillBatch) -> dict:
+    """从 ExpressBillBatch.remark 解析出汇总页校验元信息与干净备注。"""
+    raw = str(getattr(batch, "remark", "") or "")
+    if _RECON_MARKER in raw:
+        clean, payload_str = raw.split(_RECON_MARKER, 1)
+        clean = clean.strip()
+        try:
+            meta = json.loads(payload_str.strip())
+            if isinstance(meta, dict):
+                st = meta.get("summary_total")
+                rd = meta.get("recon_diff")
+                rs = str(meta.get("recon_status") or "no_summary")
+                return {
+                    "summary_total": round(float(st), 2) if st is not None else None,
+                    "recon_diff": round(float(rd), 2) if rd is not None else None,
+                    "recon_status": rs,
+                    "clean_remark": clean,
+                }
+        except Exception:
+            pass
+    return {
+        "summary_total": None,
+        "recon_diff": None,
+        "recon_status": "no_summary",
+        "clean_remark": raw.strip(),
+    }
+
+
 def _parse_jd_summary_sheet(ws) -> dict:
     """从京东物流账单的「汇总页」提取客户名称、结算日期、结算单号、费用科目、应付合计。"""
     ws.reset_dimensions()
-    meta = {
+    meta: dict = {
         "customer_name": "",
         "settle_month": "",
         "bill_no": "",
         "subject_name": "",
-        "summary_total": 0.0,
+        "summary_total": None,
     }
     for row in ws.iter_rows(max_row=35, values_only=True):
         cells = [str(c or "").strip() for c in row]
@@ -163,7 +227,7 @@ def _parse_jd_summary_sheet(ws) -> dict:
                 meta["bill_no"] = nxt
             elif key == "费用科目" and nxt and not meta["subject_name"]:
                 meta["subject_name"] = nxt
-            elif key == "应付合计" and nxt and not meta["summary_total"]:
+            elif key == "应付合计" and nxt and meta["summary_total"] is None:
                 meta["summary_total"] = round(_to_float(nxt), 2)
     return meta
 
@@ -248,12 +312,12 @@ def parse_express_file(filename: str, raw: bytes) -> dict:
     原生兼容京东物流「汇总页 + 明细_1..N」多工作表结构，强制 reset_dimensions 防止截断。
     """
     fn = (filename or "").lower()
-    meta = {
+    meta: dict = {
         "customer_name": "",
         "settle_month": "",
         "bill_no": "",
         "subject_name": "",
-        "summary_total": 0.0,
+        "summary_total": None,
         "bill_type": "generic",
     }
     # 文件名兜底提取结算单号与月份（如 ..._2026-11-01_2026-11-30_BR0000000000000000001_...）
@@ -298,7 +362,7 @@ def parse_express_file(filename: str, raw: bytes) -> dict:
             if "汇总" in name:
                 sm = _parse_jd_summary_sheet(wb[name])
                 for k, v in sm.items():
-                    if v:
+                    if v is not None and v != "":
                         meta[k] = v
                 break
 
@@ -538,6 +602,7 @@ def _reconcile_rows_with_ctx(
     subject_name: str = "",
     customer_name: str = "",
     remark: str = "",
+    summary_total: float | None = None,
 ) -> dict:
     """核心单文件回冲入库（使用 bulk_insert_mappings，5 万行 < 1 秒落库）。"""
     # 幂等替换策略：
@@ -799,6 +864,8 @@ def _reconcile_rows_with_ctx(
     batch.unmatched_actual = round(batch.total_actual - batch.matched_actual, 2)
     batch.system_estimated = round(batch_est, 2)
     batch.diff_amount = round(batch.total_actual - batch.system_estimated, 2)
+    recon_meta = _compute_recon_meta(batch.total_actual, summary_total)
+    batch.remark = _encode_batch_remark(remark, recon_meta)
     central_db.flush()
     return _batch_to_dict(batch)
 
@@ -816,17 +883,19 @@ def reconcile_express_rows(
     bill_type: str = "delivery",
     subject_name: str = "",
     customer_name: str = "",
+    summary_total: float | None = None,
 ) -> dict:
     """兼容单文件直接调用的回冲入口（单元测试与接口共用）。"""
     ctx = _scan_warehouse_context_for_month(settle_month)
     return _reconcile_rows_with_ctx(
         central_db, settle_month, carrier, filename, rows, operator, ctx,
         bill_no=bill_no, bill_type=bill_type, subject_name=subject_name,
-        customer_name=customer_name, remark=remark,
+        customer_name=customer_name, remark=remark, summary_total=summary_total,
     )
 
 
 def _batch_to_dict(b: ExpressBillBatch) -> dict:
+    recon = parse_batch_recon(b)
     return {
         "id": b.id,
         "settle_month": b.settle_month,
@@ -845,8 +914,11 @@ def _batch_to_dict(b: ExpressBillBatch) -> dict:
         "unmatched_actual": round(float(b.unmatched_actual or 0.0), 2),
         "system_estimated": round(float(b.system_estimated or 0.0), 2),
         "diff_amount": round(float(b.diff_amount or 0.0), 2),
+        "summary_total": recon["summary_total"],
+        "recon_diff": recon["recon_diff"],
+        "recon_status": recon["recon_status"],
         "status": b.status,
-        "remark": b.remark or "",
+        "remark": recon["clean_remark"],
         "operator": b.operator or "",
         "created_at": b.created_at.isoformat(timespec="seconds") if b.created_at else "",
     }
@@ -1007,10 +1079,12 @@ async def import_express_bill(
             subject_name=meta.get("subject_name", ""),
             customer_name=meta.get("customer_name", ""),
             remark=remark,
+            summary_total=meta.get("summary_total"),
         )
         created_batches.append(info)
 
     db.commit()
+    invalidate_finance(domains={"express", "stock_loss", "profit", "report"}, warehouse_key="all")
     return {
         "ok": True,
         "count": len(created_batches),
@@ -1046,6 +1120,7 @@ def delete_express_batch(
     db.execute(delete(ExpressBillItem).where(ExpressBillItem.batch_id == batch_id))
     db.delete(b)
     db.commit()
+    invalidate_finance(domains={"express", "stock_loss", "profit", "report"}, warehouse_key="all")
     return {"ok": True}
 
 
@@ -1359,6 +1434,7 @@ def close_stock_loss(
     cl.updated_at = datetime.now()
     db.commit()
     db.refresh(cl)
+    invalidate_finance(domains={"express", "stock_loss", "profit", "report"}, warehouse_key="all")
     return {"ok": True, "closure": {
         "id": cl.id, "month": cl.month, "warehouse_key": cl.warehouse_key,
         "gain_value": cl.gain_value, "loss_value": cl.loss_value,
@@ -1379,4 +1455,5 @@ def void_stock_loss_closure(
     cl.status = "void"
     cl.updated_at = datetime.now()
     db.commit()
+    invalidate_finance(domains={"express", "stock_loss", "profit", "report"}, warehouse_key="all")
     return {"ok": True}

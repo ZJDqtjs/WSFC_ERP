@@ -34,6 +34,7 @@ from ..database import (
     get_warehouses,
     key_exists,
 )
+from ..finance.cache import invalidate_finance
 from ..models import (
     AdDailySpend,
     FinanceMonthAdjust,
@@ -132,6 +133,32 @@ class LedgerEntryIn(BaseModel):
     remark: str = ""
     attachments: list[str] = []
     source: str = "manual"
+
+
+class LedgerEntryUpdate(BaseModel):
+    """管理账局部/全量编辑入参：未显式传入的 pay_status / attachments / direction 保留原值。"""
+    date: str | None = None
+    direction: str | None = None
+    nature: str | None = None
+    category: str | None = None
+    amount: float | None = None
+    fee: float | None = None
+    scope_type: str | None = None
+    warehouse_key: str | None = None
+    amort_start_month: str | None = None
+    amort_end_month: str | None = None
+    settle_month: str | None = None
+    pay_status: str | None = None
+    ref_product_name: str | None = None
+    ref_product_id: int | None = None
+    quantity: float | None = None
+    unit: str | None = None
+    unit_price: float | None = None
+    sync_product_cost: bool | None = None
+    counterparty: str | None = None
+    remark: str | None = None
+    attachments: list[str] | None = None
+    source: str | None = None
 
 
 # ---------------- 月份与跨期摊销工具 ----------------
@@ -300,8 +327,12 @@ def _wh_label(scope_type: str, warehouse_key: str) -> str:
 
 def _to_dict(e: LedgerEntry) -> dict:
     try:
-        atts = json.loads(e.attachments_json or "[]")
-        if not isinstance(atts, list):
+        raw_atts = json.loads(e.attachments_json or "[]")
+        if isinstance(raw_atts, list):
+            atts = raw_atts
+        elif isinstance(raw_atts, dict) and isinstance(raw_atts.get("files"), list):
+            atts = raw_atts["files"]
+        else:
             atts = []
     except Exception:
         atts = []
@@ -572,13 +603,14 @@ def create_ledger(
     item = _to_dict(row)
     mirror_ledger_to_other_expense(item)
     cost_update = sync_ledger_product_cost(item)
+    invalidate_finance(domains={"ledger", "profit", "report"}, warehouse_key=row.warehouse_key or "all")
     return {"ok": True, "item": item, "cost_update": cost_update}
 
 
 @router.put("/ledger/{entry_id}")
 def update_ledger(
     entry_id: int,
-    data: LedgerEntryIn,
+    data: LedgerEntryUpdate,
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
@@ -587,7 +619,80 @@ def update_ledger(
     row = db.get(LedgerEntry, entry_id)
     if not row:
         raise HTTPException(404, "台账记录不存在")
-    clean = _clean_entry(data)
+
+    old_wh = row.warehouse_key or "all"
+    old_pay_status = row.pay_status or "paid"
+    old_paid_at = row.paid_at or ""
+    old_attachments_json = row.attachments_json or "[]"
+
+    fields_set = set(getattr(data, "model_fields_set", set()) or set())
+
+    def _has(name: str) -> bool:
+        return name in fields_set and getattr(data, name, None) is not None
+
+    pay_status_explicit = _has("pay_status")
+    attachments_explicit = _has("attachments")
+    direction_explicit = _has("direction")
+
+    try:
+        raw_atts = json.loads(old_attachments_json)
+        existing_atts = raw_atts if isinstance(raw_atts, list) else (
+            raw_atts.get("files", []) if isinstance(raw_atts, dict) and isinstance(raw_atts.get("files"), list) else []
+        )
+    except Exception:
+        raw_atts = []
+        existing_atts = []
+
+    if _has("warehouse_key") and not _has("scope_type"):
+        wk_val = (data.warehouse_key or "").strip()
+        eff_scope = HQ_KEY if wk_val in ("", HQ_KEY) else "warehouse"
+        eff_wh = wk_val
+    else:
+        eff_scope = data.scope_type if _has("scope_type") else (row.scope_type or "warehouse")
+        eff_wh = data.warehouse_key if _has("warehouse_key") else (row.warehouse_key or HQ_KEY)
+
+    merged = LedgerEntryIn(
+        date=data.date if _has("date") else (row.date or ""),
+        direction=data.direction if direction_explicit else (row.direction or "expense"),
+        nature=data.nature if _has("nature") else (row.nature or "period_expense"),
+        category=data.category if _has("category") else (row.category or ""),
+        amount=data.amount if _has("amount") else float(row.amount or 0.0),
+        fee=data.fee if _has("fee") else float(row.fee or 0.0),
+        scope_type=eff_scope,
+        warehouse_key=eff_wh,
+        amort_start_month=data.amort_start_month if _has("amort_start_month") else (row.amort_start_month or ""),
+        amort_end_month=data.amort_end_month if _has("amort_end_month") else (row.amort_end_month or ""),
+        settle_month=data.settle_month if _has("settle_month") else (row.settle_month or ""),
+        pay_status=data.pay_status if pay_status_explicit else old_pay_status,
+        ref_product_name=data.ref_product_name if _has("ref_product_name") else (row.ref_product_name or ""),
+        ref_product_id=data.ref_product_id if ("ref_product_id" in fields_set) else getattr(row, "ref_product_id", None),
+        quantity=data.quantity if _has("quantity") else float(getattr(row, "quantity", 0.0) or 0.0),
+        unit=data.unit if _has("unit") else (getattr(row, "unit", "") or ""),
+        unit_price=data.unit_price if _has("unit_price") else float(getattr(row, "unit_price", 0.0) or 0.0),
+        sync_product_cost=data.sync_product_cost if _has("sync_product_cost") else bool(getattr(row, "sync_product_cost", False)),
+        counterparty=data.counterparty if _has("counterparty") else (row.counterparty or ""),
+        remark=data.remark if _has("remark") else (row.remark or ""),
+        attachments=data.attachments if attachments_explicit else existing_atts,
+        source=row.source or "manual",
+    )
+
+    clean = _clean_entry(merged)
+    if not pay_status_explicit and clean["pay_status"] == old_pay_status:
+        clean["paid_at"] = old_paid_at
+    elif clean["pay_status"] == "paid" and old_paid_at and clean["pay_status"] == old_pay_status:
+        clean["paid_at"] = old_paid_at
+
+    if not attachments_explicit:
+        clean["attachments_json"] = old_attachments_json
+    elif isinstance(raw_atts, dict) and raw_atts.get("_sync_meta"):
+        preserved = dict(raw_atts)
+        new_files = json.loads(clean["attachments_json"])
+        if new_files:
+            preserved["files"] = new_files
+        else:
+            preserved.pop("files", None)
+        clean["attachments_json"] = json.dumps(preserved, ensure_ascii=False)
+
     for k, v in clean.items():
         if k == "source":
             continue
@@ -598,6 +703,8 @@ def update_ledger(
     item = _to_dict(row)
     mirror_ledger_to_other_expense(item)
     cost_update = sync_ledger_product_cost(item)
+    new_wh = row.warehouse_key or "all"
+    invalidate_finance(domains={"ledger", "profit", "report"}, warehouse_key=new_wh if new_wh == old_wh else "all")
     return {"ok": True, "item": item, "cost_update": cost_update}
 
 
@@ -612,10 +719,12 @@ def delete_ledger(
     row = db.get(LedgerEntry, entry_id)
     if not row:
         raise HTTPException(404, "台账记录不存在")
+    wh_key = row.warehouse_key or "all"
     db.delete(row)
     db.commit()
     delete_ledger_mirror_other_expense(entry_id)
     rollback_ledger_product_cost(entry_id)
+    invalidate_finance(domains={"ledger", "profit", "report"}, warehouse_key=wh_key)
     return {"ok": True}
 
 
@@ -961,6 +1070,7 @@ def migrate_legacy_other_expenses(
             db.add(row)
             created += 1
         db.commit()
+        invalidate_finance(domains={"ledger", "profit", "report"}, warehouse_key="all")
 
     by_nature: dict[str, dict] = {}
     for p in proposals:
@@ -1077,6 +1187,7 @@ def save_finance_month_adjust(
         row.updated_at = datetime.now()
     db.commit()
     db.refresh(row)
+    invalidate_finance(domains={"ledger", "profit", "report"}, warehouse_key=wk)
     return _adjust_to_dict(row, ym, wk)
 
 
@@ -1177,6 +1288,7 @@ def ai_confirm_ledger(
             db.add(ad_row)
             db.flush()
             created_ad_ids.append(ad_row.id)
+            created_entries[-1] = _to_dict(row)
 
     mem_info = None
     rule = (data.remember_rule or "").strip()
@@ -1196,6 +1308,12 @@ def ai_confirm_ledger(
         cu = sync_ledger_product_cost(entry_dict)
         if cu:
             cost_updates.append(cu)
+    wh_keys = {e.get("warehouse_key") or "all" for e in created_entries}
+    inv_wh = next(iter(wh_keys)) if len(wh_keys) == 1 else "all"
+    domains = {"ledger", "profit", "report"}
+    if created_ad_ids:
+        domains.add("ads")
+    invalidate_finance(domains=domains, warehouse_key=inv_wh)
     return {
         "ok": True,
         "created_count": len(created_entries),

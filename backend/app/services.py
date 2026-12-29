@@ -2744,15 +2744,19 @@ def create_sales_return(db: Session, outbound_id: int, items: list[dict], date: 
         if m.line_id:
             moves_by_line.setdefault(m.line_id, []).append(m)
 
-    plan: list[tuple] = []   # (原行, 退货数量, 基础数量, 退货金额, 退货成本, [(库存商品id, 回补基础数量, 回补成本)])
+    merged_qty: dict[int, float] = {}
     for it in items or []:
         lid = int((it or {}).get("line_id") or 0)
         qty = round(float((it or {}).get("quantity") or 0.0), 6)
         if qty <= 0:
             continue
-        line = sale_lines.get(lid)
-        if not line:
+        if lid not in sale_lines:
             raise ValueError("退货行不属于这张出库单")
+        merged_qty[lid] = round(merged_qty.get(lid, 0.0) + qty, 6)
+
+    plan: list[tuple] = []   # (原行, 退货数量, 基础数量, 退货金额, 退货成本, [(库存商品id, 回补基础数量, 回补成本)])
+    for lid, qty in merged_qty.items():
+        line = sale_lines[lid]
         name = line.product.name if line.product else str(line.product_id)
         remain = round(float(line.quantity or 0.0) - done.get(lid, 0.0), 6)
         if qty > remain + 1e-6:
@@ -2814,7 +2818,7 @@ def create_sales_return(db: Session, outbound_id: int, items: list[dict], date: 
             cogs=-cogs,
             gross_sales=-amount,
             pack_fee=0.0,
-            is_dropship=False,
+            is_dropship=bool(getattr(line, "is_dropship", False)),
             src_line_id=line.id,
         )
         db.add(row)

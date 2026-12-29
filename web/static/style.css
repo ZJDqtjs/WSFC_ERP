@@ -2915,3 +2915,271 @@ tr.draft-off { opacity: 0.45; }
   .ob-kpi:nth-child(3) { border-right: none; }
   .ob-kpi:nth-child(-n+3) { border-bottom: 1px solid var(--border-light); }
 }
+
+
+/* ============ 经营总览驾驶舱 + 财务体检 + 趋势对比 + 往来账龄 ============ */
+.lg-banner.err {
+  background: var(--red-light);
+  border-color: rgba(220, 38, 38, 0.34);
+  color: var(--red);
+}
+.lg-banner strong { font-weight: 700; }
+
+.lg-ov-kpis {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+@media (max-width: 1120px) {
+  .lg-ov-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .lg-ov-kpis { grid-template-columns: 1fr; }
+}
+
+.lg-delta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.lg-delta-pill.good { background: var(--green-light); color: var(--green); }
+.lg-delta-pill.bad  { background: var(--red-light); color: var(--red); }
+.lg-delta-pill.flat { background: var(--bg-soft); color: var(--muted); }
+
+/* 财务体检条 */
+.lg-health-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 12px 16px;
+  margin-bottom: 14px;
+  box-shadow: var(--shadow-card);
+}
+.lg-health-card.st-good     { border-left: 4px solid var(--green); }
+.lg-health-card.st-warning  { border-left: 4px solid var(--amber); }
+.lg-health-card.st-critical { border-left: 4px solid var(--red); }
+
+.lg-health-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.lg-health-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.lg-health-score {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+}
+.lg-health-score.st-good     { background: var(--green-light); color: var(--green); }
+.lg-health-score.st-warning  { background: var(--amber-light); color: var(--amber); }
+.lg-health-score.st-critical { background: var(--red-light); color: var(--red); }
+.lg-health-score small { font-size: 11px; font-weight: 600; opacity: 0.85; }
+
+.lg-health-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lg-health-list {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lg-health-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-light);
+  background: var(--bg-soft);
+}
+.lg-health-item.sev-critical { border-color: rgba(220, 38, 38, 0.3); background: rgba(220, 38, 38, 0.04); }
+.lg-health-item.sev-warning  { border-color: rgba(217, 119, 6, 0.28); background: rgba(217, 119, 6, 0.04); }
+.lg-health-item-main { min-width: 0; flex: 1; }
+.lg-health-item-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.lg-health-item-detail {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 3px;
+  line-height: 1.45;
+}
+.lg-health-item-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* 6 个月趋势对比柱状图（纯 CSS） */
+.lg-ov-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.lg-trend-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lg-trend-chart {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+  align-items: end;
+  height: 196px;
+  padding: 16px 6px 4px;
+  border-bottom: 1px solid var(--border);
+}
+.lg-trend-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  height: 100%;
+  justify-content: flex-end;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  padding: 4px 2px 0;
+  transition: var(--transition);
+}
+.lg-trend-col:hover { background: var(--bg-soft); }
+.lg-trend-col.is-cur { background: var(--primary-light); }
+.lg-trend-bars {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
+  height: 132px;
+}
+.lg-trend-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  height: 100%;
+  width: 20px;
+}
+.lg-trend-val {
+  font-size: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  margin-bottom: 3px;
+}
+.lg-trend-bar {
+  width: 100%;
+  border-radius: 5px 5px 2px 2px;
+  min-height: 3px;
+  transition: height 0.25s ease;
+}
+.lg-trend-bar.rev { background: var(--primary); }
+.lg-trend-bar.prf-pos { background: var(--green); }
+.lg-trend-bar.prf-neg { background: var(--red); opacity: 0.85; }
+.lg-trend-x {
+  margin-top: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.lg-trend-margin {
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  margin-top: 1px;
+}
+@media (max-width: 640px) {
+  .lg-trend-chart { gap: 4px; }
+  .lg-trend-bar-wrap { width: 14px; }
+}
+
+/* 账龄 4 档概览条 + 展开子表 */
+.lg-aging-buckets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.lg-aging-bucket {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 13px;
+}
+.lg-aging-bucket.is-warn {
+  border-color: rgba(217, 119, 6, 0.35);
+  background: rgba(217, 119, 6, 0.05);
+}
+.lg-aging-bucket.is-danger {
+  border-color: rgba(220, 38, 38, 0.35);
+  background: rgba(220, 38, 38, 0.05);
+}
+.lg-aging-b-lbl { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+.lg-aging-b-val {
+  font-size: 17px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  margin-top: 3px;
+  color: var(--text);
+}
+.lg-aging-b-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.lg-aging-row { cursor: pointer; transition: background 0.12s ease; }
+.lg-aging-row:hover td { background: var(--bg-soft); }
+.lg-aging-sub-row > td {
+  padding: 4px 12px 12px 28px !important;
+  background: var(--bg-soft);
+}
+.lg-aging-subtable {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.lg-aging-subtable th { font-size: 11.5px; padding: 6px 10px; background: var(--bg-soft); }
+.lg-aging-subtable td { font-size: 12px; padding: 6px 10px; }
+@media (max-width: 720px) {
+  .lg-aging-buckets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.lg-wh-row { cursor: pointer; }
+.lg-wh-row:hover td { background: var(--bg-soft); }
+.lg-wh-row.is-active td { background: var(--primary-light); }
+
+/* 报表不完整警告（danger alert 兜底样式） */
+.alert.danger {
+  background: var(--red-light, #fef2f2);
+  border: 1px solid rgba(220, 38, 38, 0.32);
+  color: var(--red, #dc2626);
+}

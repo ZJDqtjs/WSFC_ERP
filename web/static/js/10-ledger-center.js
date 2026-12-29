@@ -1,8 +1,19 @@
 /* ==================== 管理账中心（轻量管理账 + AI 随手记 + 利润表 + 快递回冲 + 盘点结转 + 本地广告） ==================== */
 let LG_META = null;
 let LG_PRODUCTS = null; // 跨分仓可同步成本的商品列表缓存
-let LG_TAB = "ai"; // ai | profit | entries | reconcile | ads
+let LG_TAB = "ai"; // ai | overview | profit | entries | reconcile | ads | otherexp
 let LG_PROFIT_MODE = "decoupled"; // decoupled | reconciled
+let LG_PROFIT_SEQ = 0;
+let LG_OV_SEQ = 0;
+let LG_AGING_SEQ = 0;
+let LG_ENTRY_SEQ = 0;
+let LG_EXP_SEQ = 0;
+let LG_AD_SEQ = 0;
+let LG_OV_DATA = null;
+let LG_HEALTH_OPEN = false;
+let LG_AGING_DIR = "payable"; // payable | receivable
+let LG_AGING_DATA = null;
+let LG_AGING_EXPANDED = new Set();
 let LG_AI_DRAFT = null;
 let LG_AI_ATTACHMENT = "";
 let LG_AI_PASTED_FILE = null;
@@ -17,6 +28,7 @@ let LG_EXP_SORT = "abs_diff";
 let LG_AD_DATA = null;
 let LG_AD_CH_FILTER = "";
 let LG_EVENTS_BOUND = false;
+let LG_MODAL_EDIT_META = { attachments: [], source: "manual" };
 
 const LG_NATURE_UI = {
   goods_purchase: { text: "货款/包材/代发实付", cls: "lg-b-goods",   impact: "直接扣减财务净利 · 解耦库存" },
@@ -89,6 +101,98 @@ function lgShiftYm(ym, delta) {
   const m = String(ym || "").match(/^(\d{4})-(\d{2})$/);
   const d = m ? new Date(Number(m[1]), Number(m[2]) - 1 + delta, 1) : new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function lgMonthLastDay(ym) {
+  const m = String(ym || "").match(/^(\d{4})-(\d{2})$/);
+  if (!m) {
+    const now = new Date();
+    const last = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(last).padStart(2, "0")}`;
+  }
+  const lastDay = new Date(Number(m[1]), Number(m[2]), 0).getDate();
+  return `${m[1]}-${m[2]}-${String(lastDay).padStart(2, "0")}`;
+}
+
+function lgCompactMoney(v) {
+  const n = Number(v || 0);
+  const abs = Math.abs(n);
+  const sign = n < -0.004 ? "-" : "";
+  if (abs >= 10000) return `${sign}¥${(abs / 10000).toFixed(1)}w`;
+  if (abs >= 1000) return `${sign}¥${(abs / 1000).toFixed(1)}k`;
+  return `${sign}¥${Math.round(abs)}`;
+}
+
+function lgRenderMetaBanner(meta) {
+  if (!meta) return "";
+  const parts = [];
+  const comp = meta.completeness;
+  if (comp && comp.is_complete === false) {
+    const failedList = (comp.failed_warehouses || []).map((w) => {
+      if (typeof w === "string") return w;
+      return (w && (w.name || w.warehouse_name || w.key || w.warehouse_key)) + (w && w.error ? `(${w.error})` : "");
+    }).filter(Boolean);
+    const expCnt = comp.expected_warehouses != null ? comp.expected_warehouses : "?";
+    const loadCnt = comp.loaded_warehouses != null ? comp.loaded_warehouses : "?";
+    parts.push(`<div class="lg-banner err">🚨 <div><strong>分仓数据不完整（当前报表仅供参考）：</strong>应读取 ${esc(String(expCnt))} 个分仓，实际成功 ${esc(String(loadCnt))} 个${failedList.length ? `；失败分仓：<strong>${esc(failedList.join("、"))}</strong>` : ""}。请稍后刷新重试或检查对应分仓数据库。</div></div>`);
+  }
+  const warns = Array.isArray(meta.warnings) ? meta.warnings : [];
+  warns.forEach((w) => {
+    const msg = typeof w === "string" ? w : (w && (w.message || w.title || w.detail));
+    if (!msg) return;
+    const sev = (w && w.severity) || "warning";
+    const cls = (sev === "critical" || sev === "error") ? "err" : (sev === "info" ? "info" : "warn");
+    const ico = cls === "err" ? "🚨" : (cls === "info" ? "ℹ" : "⚠");
+    parts.push(`<div class="lg-banner ${cls}">${ico} <span>${esc(msg)}</span></div>`);
+  });
+  return parts.join("");
+}
+
+async function lgExportFinanceExcel(month, wh) {
+  const ym = month
+    || (LG_TAB === "overview" && $("lgOvMonth") && $("lgOvMonth").value)
+    || (LG_TAB === "profit" && $("lgProfitMonth") && $("lgProfitMonth").value)
+    || ($("lgOvMonth") && $("lgOvMonth").value)
+    || ($("lgProfitMonth") && $("lgProfitMonth").value)
+    || lgDefaultMonth();
+  const whKey = wh
+    || (LG_TAB === "overview" && $("lgOvWh") && $("lgOvWh").value)
+    || (LG_TAB === "profit" && $("lgProfitWh") && $("lgProfitWh").value)
+    || ($("lgOvWh") && $("lgOvWh").value)
+    || ($("lgProfitWh") && $("lgProfitWh").value)
+    || "all";
+  const btn = LG_TAB === "overview" ? ($("lgOvExportBtn") || $("lgHeroExportBtn")) : $("lgHeroExportBtn");
+  return ActionGuard.run("lgExportFinanceExcel", async () => {
+    try {
+      const url = routePath(`/api/report/export.xlsx?month=${encodeURIComponent(ym)}&wh=${encodeURIComponent(whKey)}`);
+      const res = await fetch(url);
+      if (res.status === 401) { if (typeof showLogin === "function") showLogin(); return; }
+      if (!res.ok) {
+        let msg = `导出失败 (${res.status})`;
+        try { const j = await res.json(); msg = j.detail || msg; } catch (_) {}
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get("content-disposition") || "";
+      let filename = `财务经营报表_${ym}_${whKey}.xlsx`;
+      const mStar = cd.match(/filename\*=UTF-8''([^;]+)/i);
+      const mPlain = cd.match(/filename="?([^";]+)"?/i);
+      if (mStar) {
+        try { filename = decodeURIComponent(mStar[1]); } catch (_) {}
+      } else if (mPlain && mPlain[1]) {
+        filename = mPlain[1];
+      }
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 250);
+      toast(`已导出 ${filename}`);
+    } catch (e) {
+      toast(e.message || "导出 Excel 失败");
+    }
+  }, { btn, loadingText: "导出中…" });
 }
 
 function lgStepMonth(inputId, delta, reloadFn) {
@@ -281,12 +385,19 @@ async function loadLedgerCenterPage() {
   lgBindEventsOnce();
 
   const ym = lgDefaultMonth();
+  if ($("lgOvMonth") && !$("lgOvMonth").value) $("lgOvMonth").value = ym;
   if ($("lgProfitMonth") && !$("lgProfitMonth").value) $("lgProfitMonth").value = ym;
   if ($("lgEntryMonth") && !$("lgEntryMonth").value) $("lgEntryMonth").value = ym;
   if ($("lgExpMonth") && !$("lgExpMonth").value) $("lgExpMonth").value = ym;
   if ($("lgLossMonth") && !$("lgLossMonth").value) $("lgLossMonth").value = ym;
   if ($("lgAdMonth") && !$("lgAdMonth").value) $("lgAdMonth").value = ym;
 
+  if ($("lgOvWh") && !$("lgOvWh").options.length) {
+    const whs = (LG_META.scopes || []).filter((s) => s.key !== "hq");
+    $("lgOvWh").innerHTML = `<option value="all">全公司合并（含总部）</option>` +
+      whs.map((w) => `<option value="${esc(w.key)}">${esc(w.name)}</option>`).join("");
+    lgRenderOvWhPills("all");
+  }
   if ($("lgProfitWh") && !$("lgProfitWh").options.length) {
     const whs = (LG_META.scopes || []).filter((s) => s.key !== "hq");
     $("lgProfitWh").innerHTML = `<option value="all">全公司合并（含总部）</option>` +
@@ -320,11 +431,19 @@ function lgUpdateOtherExpWhBadge() {
   el.textContent = `只读 · 当前分仓：${whName}（切右上角仓库看其他仓）`;
 }
 
-function lgOpenEntriesForMonth(ym, nature = "") {
+function lgOpenEntriesForMonth(ym, nature = "", wh = "") {
   LG_ENTRY_ALL_MONTH = false;
   lgSyncAllMonthBtn();
   if (ym && $("lgEntryMonth")) $("lgEntryMonth").value = ym;
   if ($("lgEntryNature")) $("lgEntryNature").value = nature || "";
+  if ($("lgEntryScope")) {
+    if (wh && wh !== "all") {
+      const hasOpt = Array.from($("lgEntryScope").options || []).some((o) => o.value === wh);
+      if (hasOpt) $("lgEntryScope").value = wh;
+    } else if (wh === "all") {
+      $("lgEntryScope").value = "";
+    }
+  }
   lgSwitchTab("entries");
 }
 
@@ -339,6 +458,7 @@ function lgSwitchTab(tab) {
     p.style.display = p.dataset.panel === LG_TAB ? "" : "none";
   });
   if (LG_TAB === "ai") lgLoadRecentEntries();
+  if (LG_TAB === "overview") lgLoadOverview();
   if (LG_TAB === "profit") lgLoadProfitStatement();
   if (LG_TAB === "entries") lgLoadEntries();
   if (LG_TAB === "otherexp") {
@@ -703,6 +823,538 @@ async function lgLoadRecentEntries() {
   }
 }
 
+/* ==================== Tab 1.5: 经营总览（企业驾驶舱 + 财务体检 + 趋势 + 往来账龄） ==================== */
+function lgRenderOvWhPills(activeKey) {
+  const box = $("lgOvWhPills");
+  if (!box || !LG_META) return;
+  const whs = (LG_META.scopes || []).filter((s) => s.key !== "hq");
+  const list = [{ key: "all", name: "全公司合并（含总部）" }, ...whs];
+  box.innerHTML = list.map((w) =>
+    `<button type="button" class="lg-pill${w.key === activeKey ? " active" : ""}" onclick="lgSelectOvWh('${esc(w.key)}')">${esc(w.name)}</button>`
+  ).join("");
+}
+
+function lgSelectOvWh(key) {
+  if ($("lgOvWh")) $("lgOvWh").value = key || "all";
+  lgRenderOvWhPills(key || "all");
+  lgLoadOverview();
+}
+
+function lgSelectOvMonth(ym) {
+  if (!ym) return;
+  if ($("lgOvMonth")) $("lgOvMonth").value = ym;
+  lgLoadOverview();
+}
+
+function lgToggleHealthList() {
+  LG_HEALTH_OPEN = !LG_HEALTH_OPEN;
+  if (LG_OV_DATA) {
+    lgRenderOvHealth(LG_OV_DATA.health, LG_OV_DATA.month, ($("lgOvWh") && $("lgOvWh").value) || "all");
+  }
+}
+
+function lgHandleHealthAction(idx) {
+  const ym = ($("lgOvMonth") && $("lgOvMonth").value) || lgDefaultMonth();
+  const wh = ($("lgOvWh") && $("lgOvWh").value) || "all";
+  const h = (LG_OV_DATA && LG_OV_DATA.health) || {};
+  const list = Array.isArray(h.items) ? h.items : (Array.isArray(h.top_items) ? h.top_items : []);
+  const it = list[idx] || {};
+  const act = it.action;
+  const targetMonth = (act && typeof act === "object" && act.month) ? act.month : ym;
+
+  if (act && typeof act === "object") {
+    const page = String(act.page || "").toLowerCase();
+    const tab = String(act.tab || "").toLowerCase();
+    if (tab === "ads" || tab === "ad") {
+      if ($("lgAdMonth")) $("lgAdMonth").value = targetMonth;
+      lgSwitchTab("ads");
+      return;
+    }
+    if (tab === "reconcile" || tab === "express") {
+      if ($("lgExpMonth")) $("lgExpMonth").value = targetMonth;
+      lgSwitchTab("reconcile");
+      return;
+    }
+    if (tab === "entries" || tab === "ledger") {
+      lgOpenEntriesForMonth(targetMonth, "", wh);
+      return;
+    }
+    if (tab === "profit" || tab === "profit-statement") {
+      if ($("lgProfitMonth")) $("lgProfitMonth").value = targetMonth;
+      if ($("lgProfitWh")) $("lgProfitWh").value = wh;
+      lgSwitchTab("profit");
+      return;
+    }
+    if (tab === "aging") {
+      const el = $("lgOvAgingCard");
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+    if (page === "payables" || page === "stock" || page === "report" || page === "products") {
+      if (typeof goPage === "function") goPage(page);
+      return;
+    }
+  }
+
+  const key = `${typeof act === "string" ? act : ""} ${String(it.code || "")}`.toLowerCase();
+  if (key.includes("ad") || key.includes("jdfenxi")) {
+    if ($("lgAdMonth")) $("lgAdMonth").value = targetMonth;
+    lgSwitchTab("ads");
+    return;
+  }
+  if (key.includes("express") || key.includes("reconcile") || key.includes("logistics")) {
+    if ($("lgExpMonth")) $("lgExpMonth").value = targetMonth;
+    lgSwitchTab("reconcile");
+    return;
+  }
+  if (key.includes("aging") || key.includes("overdue")) {
+    const el = $("lgOvAgingCard");
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  if (key.includes("payable") || key.includes("dropship")) {
+    if (typeof goPage === "function") goPage("payables");
+    return;
+  }
+  if (key.includes("stock") || key.includes("inventory") || key.includes("negative")) {
+    if (typeof goPage === "function") goPage("stock");
+    return;
+  }
+  if (key.includes("entry") || key.includes("entries") || key.includes("ledger") || key.includes("unpaid")) {
+    lgOpenEntriesForMonth(targetMonth, "", wh);
+    return;
+  }
+  if (key.includes("report") || key.includes("balance")) {
+    if (typeof goPage === "function") goPage("report");
+    return;
+  }
+  if ($("lgProfitMonth")) $("lgProfitMonth").value = targetMonth;
+  if ($("lgProfitWh")) $("lgProfitWh").value = wh;
+  lgSwitchTab("profit");
+}
+
+function lgRenderOvHealth(health, ym, wh) {
+  const box = $("lgOvHealthBox");
+  if (!box) return;
+  if (!health) { box.innerHTML = ""; return; }
+  const score = Number(health.score != null ? health.score : 100);
+  const sum = health.summary || {};
+  const crit = Number(sum.critical || 0);
+  const warn = Number(sum.warning || 0);
+  const info = Number(sum.info || 0);
+  const items = Array.isArray(health.items)
+    ? health.items
+    : (Array.isArray(health.top_items) ? health.top_items : []);
+  const totalItems = Number(health.total_items != null ? health.total_items : items.length);
+  const rawSt = String(health.status || "").toLowerCase();
+  const stCls = (rawSt === "critical" || crit > 0 || score < 60)
+    ? "st-critical"
+    : ((rawSt === "warning" || warn > 0 || score < 85) ? "st-warning" : "st-good");
+  const stLabel = stCls === "st-critical" ? "需立即处理" : (stCls === "st-warning" ? "建议核查" : "状态健康");
+
+  const itemsHtml = items.length ? `<div class="lg-health-list" style="display:${LG_HEALTH_OPEN ? "flex" : "none"};">${items.map((it, idx) => {
+    const sev = String(it.severity || "info").toLowerCase();
+    const sevCls = (sev === "critical" || sev === "error") ? "sev-critical" : (sev === "warning" || sev === "warn" ? "sev-warning" : "");
+    const bCls = sevCls === "sev-critical" ? "lg-b-err" : (sevCls === "sev-warning" ? "lg-b-warn" : "lg-b-hq");
+    const bTxt = sevCls === "sev-critical" ? "严重" : (sevCls === "sev-warning" ? "提醒" : "提示");
+    const metaParts = [];
+    if (Number(it.affected_count || 0) > 0) metaParts.push(`${it.affected_count} 项`);
+    if (Math.abs(Number(it.affected_amount || 0)) >= 0.01) metaParts.push(lgMoney(it.affected_amount));
+    return `<div class="lg-health-item ${sevCls}">
+      <div class="lg-health-item-main">
+        <div class="lg-health-item-top">
+          <span class="lg-badge ${bCls}">${bTxt}</span>
+          <span>${esc(it.title || it.code || "财务体检项")}</span>
+          ${metaParts.length ? `<span class="hint lg-num">(${esc(metaParts.join(" · "))})</span>` : ""}
+        </div>
+        ${it.detail ? `<div class="lg-health-item-detail">${esc(it.detail)}</div>` : ""}
+      </div>
+      <div class="lg-health-item-meta">
+        <button type="button" class="btn sm secondary" onclick="lgHandleHealthAction(${idx})">去处理 →</button>
+      </div>
+    </div>`;
+  }).join("")}</div>` : "";
+
+  box.innerHTML = `<div class="lg-health-card ${stCls}">
+    <div class="lg-health-head">
+      <div class="lg-health-left">
+        <span class="lg-health-score ${stCls}">${Math.round(score)} <small>分 · ${stLabel}</small></span>
+        <div class="lg-health-counts">
+          <span style="font-size:12.5px;font-weight:600;color:var(--text);">财务体检</span>
+          ${crit > 0 ? `<span class="lg-badge lg-b-err">严重 ${crit}</span>` : ""}
+          ${warn > 0 ? `<span class="lg-badge lg-b-warn">提醒 ${warn}</span>` : ""}
+          ${info > 0 ? `<span class="lg-badge lg-b-hq">提示 ${info}</span>` : ""}
+          ${items.length === 0 ? `<span class="hint">本月核心账目、广告同步与往来均未发现异常</span>` : ""}
+        </div>
+      </div>
+      ${items.length ? `<button type="button" class="btn sm ghost" onclick="lgToggleHealthList()">${LG_HEALTH_OPEN ? "收起异常明细 ▴" : `展开体检项 (${totalItems}) ▾`}</button>` : ""}
+    </div>
+    ${itemsHtml}
+  </div>`;
+}
+
+function lgRenderOvKpis(kpis, prevMonth) {
+  const box = $("lgOvKpis");
+  if (!box) return;
+  const k = kpis || {};
+  const unpack = (raw) => {
+    if (raw && typeof raw === "object") {
+      return {
+        value: Number(raw.value || 0),
+        prev: raw.previous_value != null ? Number(raw.previous_value) : null,
+        diff: raw.change_amount != null ? Number(raw.change_amount) : null,
+        rate: raw.change_rate != null ? Number(raw.change_rate) : null,
+        dropship: raw.dropship_amount != null ? Number(raw.dropship_amount) : null,
+      };
+    }
+    return { value: Number(raw || 0), prev: null, diff: null, rate: null, dropship: null };
+  };
+  const defs = [
+    { key: "revenue",                label: "主营业务收入",       accent: "accent-blue",   higherGood: true },
+    { key: "operating_gross_profit", label: "经营毛利",           accent: "accent-indigo", higherGood: true },
+    { key: "management_profit",      label: "管理净利润",         accent: "hero",          higherGood: true },
+    { key: "goods_purchase",         label: "采货 / 包材实付",    accent: "accent-amber",  higherGood: false },
+    { key: "ad_spend",               label: "广告实际消耗",       accent: "accent-amber",  higherGood: false },
+    { key: "operating_expense",      label: "期间费用与摊销",     accent: "accent-slate",  higherGood: false },
+    { key: "receivables_total",      label: "应收未收余额",       accent: "accent-blue",   higherGood: null },
+    { key: "payables_total",         label: "应付未付（含代发）", accent: "accent-red",    higherGood: false },
+    { key: "inventory_value",        label: "当前库存资产",       accent: "accent-green",  higherGood: null },
+  ];
+  const prevLbl = prevMonth ? `较 ${prevMonth}` : "较上月";
+  box.innerHTML = `<div class="lg-kpis lg-ov-kpis">${defs.map((d) => {
+    const m = unpack(k[d.key]);
+    const isHero = d.accent === "hero";
+    const cardCls = isHero ? (m.value >= 0 ? "hero-pos" : "hero-neg") : d.accent;
+    const valCls = isHero ? (m.value >= 0 ? "pos" : "neg") : "";
+    let deltaPill = `<span class="lg-delta-pill flat">持平</span>`;
+    let subTxt = `${prevLbl} —`;
+    if (m.diff != null) {
+      const up = m.diff > 0.005;
+      const down = m.diff < -0.005;
+      const arrow = up ? "↑" : (down ? "↓" : "→");
+      let tone = "flat";
+      if (d.higherGood === true) tone = up ? "good" : (down ? "bad" : "flat");
+      else if (d.higherGood === false) tone = down ? "good" : (up ? "bad" : "flat");
+      const rateTxt = m.rate != null && Number.isFinite(m.rate)
+        ? `${m.rate > 0 ? "+" : ""}${m.rate.toFixed(1)}%`
+        : (up || down ? lgCompactMoney(m.diff) : "0.0%");
+      deltaPill = `<span class="lg-delta-pill ${tone}">${arrow} ${esc(rateTxt)}</span>`;
+      subTxt = `${prevLbl} ${lgSignedMoney(m.diff)}${m.prev != null ? `（上月 ${lgMoney(m.prev)}）` : ""}`;
+    } else if (m.prev != null) {
+      subTxt = `上月 ${lgMoney(m.prev)}`;
+    } else {
+      deltaPill = `<span class="lg-delta-pill flat">时点余额</span>`;
+      subTxt = m.dropship != null
+        ? `含代发应付 ${lgMoney(m.dropship)} · 实时未结清`
+        : "当前实时结存口径";
+    }
+    return `<div class="lg-kpi ${cardCls}">
+      <div class="lg-kpi-top">
+        <span class="lg-kpi-label">${esc(d.label)}</span>
+        ${deltaPill}
+      </div>
+      <div class="lg-kpi-val ${valCls}">${lgMoney(m.value)}</div>
+      <div class="lg-kpi-sub"><span>${subTxt}</span></div>
+    </div>`;
+  }).join("")}</div>`;
+}
+
+function lgRenderOvTrend(trend, curMonth) {
+  const box = $("lgOvTrendBox");
+  if (!box) return;
+  const list = Array.isArray(trend) ? trend.slice(-6) : [];
+  if (!list.length) {
+    box.innerHTML = `<div class="lg-empty" style="padding:26px 14px;"><div class="lg-empty-sub">暂无近 6 个月趋势数据</div></div>`;
+    return;
+  }
+  const maxVal = Math.max(1, ...list.flatMap((t) => [
+    Math.abs(Number(t.revenue || 0)),
+    Math.abs(Number(t.management_profit || 0)),
+  ]));
+  const barH = (v) => Math.max(4, Math.round((Math.abs(Number(v || 0)) / maxVal) * 108));
+  box.innerHTML = `<div class="lg-trend-wrap">
+    <div class="lg-trend-chart" style="grid-template-columns:repeat(${list.length}, minmax(0, 1fr));">
+      ${list.map((t) => {
+        const rev = Number(t.revenue || 0);
+        const prf = Number(t.management_profit || 0);
+        const gp = Number(t.operating_gross_profit || 0);
+        const mg = t.margin != null ? Number(t.margin).toFixed(1) : (rev > 0 ? ((prf / rev) * 100).toFixed(1) : "0.0");
+        const isCur = t.month === curMonth;
+        const tip = `${t.month}\n主营收入：${lgMoney(rev)}\n经营毛利：${lgMoney(gp)}\n管理净利：${lgMoney(prf)} (${mg}%)\n点击切换到该月`;
+        return `<div class="lg-trend-col${isCur ? " is-cur" : ""}" onclick="lgSelectOvMonth('${esc(t.month)}')" title="${esc(tip)}">
+          <div class="lg-trend-bars">
+            <div class="lg-trend-bar-wrap">
+              <span class="lg-trend-val">${lgCompactMoney(rev)}</span>
+              <div class="lg-trend-bar rev" style="height:${barH(rev)}px;"></div>
+            </div>
+            <div class="lg-trend-bar-wrap">
+              <span class="lg-trend-val" style="color:${prf >= 0 ? "var(--green)" : "var(--red)"};">${lgCompactMoney(prf)}</span>
+              <div class="lg-trend-bar ${prf >= 0 ? "prf-pos" : "prf-neg"}" style="height:${barH(prf)}px;"></div>
+            </div>
+          </div>
+          <div class="lg-trend-x">${esc((t.month || "").slice(2))}</div>
+          <div class="lg-trend-margin" style="color:${prf >= 0 ? "var(--green)" : "var(--red)"};">${mg}%</div>
+        </div>`;
+      }).join("")}
+    </div>
+    <div class="hint" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+      <span>点击任意月份柱状区即可切换到该月总览</span>
+      <span>下方百分比为管理净利率（负值净利标红）</span>
+    </div>
+  </div>`;
+}
+
+function lgRenderOvWhContrib(rows, activeWh) {
+  const box = $("lgOvWhContribBox");
+  const hint = $("lgOvWhContribHint");
+  if (!box) return;
+  const list = Array.isArray(rows) ? rows : [];
+  if (hint) {
+    hint.innerHTML = activeWh && activeWh !== "all"
+      ? `<button type="button" class="btn-link" onclick="lgSelectOvWh('all')">返回全公司合并 →</button>`
+      : "点击分仓行下钻查看单仓";
+  }
+  if (!list.length) {
+    box.innerHTML = `<div class="lg-empty" style="padding:26px 14px;"><div class="lg-empty-sub">本月暂无分仓贡献明细</div></div>`;
+    return;
+  }
+  const sum = list.reduce((a, r) => {
+    a.rev += Number(r.revenue || 0);
+    a.gp += Number(r.operating_gross_profit != null ? r.operating_gross_profit : (r.gross_profit || 0));
+    a.pur += Number(r.goods_purchase || 0);
+    a.exp += Number(r.operating_expense || 0);
+    a.prf += Number(r.management_profit != null ? r.management_profit : (r.profit_contrib || 0));
+    return a;
+  }, { rev: 0, gp: 0, pur: 0, exp: 0, prf: 0 });
+  box.innerHTML = `<div class="table-wrap"><table class="table">
+    <thead><tr>
+      <th>分仓</th>
+      <th class="num">收入</th>
+      <th class="num">经营毛利</th>
+      <th class="num">采货实付</th>
+      <th class="num">期间费用</th>
+      <th class="num">利润贡献</th>
+    </tr></thead>
+    <tbody>${list.map((w) => {
+      const gp = Number(w.operating_gross_profit != null ? w.operating_gross_profit : (w.gross_profit || 0));
+      const prf = Number(w.management_profit != null ? w.management_profit : (w.profit_contrib || 0));
+      const isAct = w.warehouse_key === activeWh;
+      const canDrill = w.warehouse_key && w.warehouse_key !== "hq";
+      return `<tr class="${canDrill ? "lg-wh-row" : ""}${isAct ? " is-active" : ""}" ${canDrill ? `onclick="lgSelectOvWh('${esc(w.warehouse_key)}')" title="点击查看 ${esc(w.warehouse_name)} 单仓总览"` : ""}>
+        <td><strong>${esc(w.warehouse_name || w.warehouse_key)}</strong></td>
+        <td class="num lg-num">${lgMoney(w.revenue)}</td>
+        <td class="num lg-num">${lgMoney(gp)}</td>
+        <td class="num lg-num">${lgMoney(w.goods_purchase)}</td>
+        <td class="num lg-num">${lgMoney(w.operating_expense)}</td>
+        <td class="num lg-num" style="font-weight:700;color:${prf >= 0 ? "var(--green)" : "var(--red)"};">${lgMoney(prf)}</td>
+      </tr>`;
+    }).join("")}</tbody>
+    <tfoot><tr>
+      <td><strong>合计</strong></td>
+      <td class="num lg-num"><strong>${lgMoney(sum.rev)}</strong></td>
+      <td class="num lg-num"><strong>${lgMoney(sum.gp)}</strong></td>
+      <td class="num lg-num"><strong>${lgMoney(sum.pur)}</strong></td>
+      <td class="num lg-num"><strong>${lgMoney(sum.exp)}</strong></td>
+      <td class="num lg-num" style="color:${sum.prf >= 0 ? "var(--green)" : "var(--red)"};"><strong>${lgMoney(sum.prf)}</strong></td>
+    </tr></tfoot>
+  </table></div>`;
+}
+
+async function lgLoadOverview() {
+  const ym = ($("lgOvMonth") && $("lgOvMonth").value) || lgDefaultMonth();
+  const wh = ($("lgOvWh") && $("lgOvWh").value) || "all";
+  lgRenderOvWhPills(wh);
+  const seq = ++LG_OV_SEQ;
+
+  if ($("lgOvKpis")) {
+    $("lgOvKpis").innerHTML = `<div class="card" style="text-align:center;padding:30px 16px;color:var(--muted);">正在汇总 <strong>${esc(ym)}</strong> 经营总览…</div>`;
+  }
+  lgLoadAging();
+
+  try {
+    const d = await api(`/api/report/overview?month=${encodeURIComponent(ym)}&wh=${encodeURIComponent(wh)}`);
+    if (seq !== LG_OV_SEQ) return;
+    LG_OV_DATA = d;
+    const hSum = (d.health && d.health.summary) || {};
+    LG_HEALTH_OPEN = Number(hSum.critical || 0) > 0;
+    if ($("lgOvMetaBox")) $("lgOvMetaBox").innerHTML = lgRenderMetaBanner(d.meta);
+    lgRenderOvHealth(d.health, d.month || ym, wh);
+    lgRenderOvKpis(d.kpis, d.previous_month || d.prev_month);
+    lgRenderOvTrend(d.trend, d.month || ym);
+    lgRenderOvWhContrib(d.warehouse_contributions, wh);
+  } catch (e) {
+    if (seq !== LG_OV_SEQ) return;
+    if ($("lgOvMetaBox")) $("lgOvMetaBox").innerHTML = "";
+    if ($("lgOvHealthBox")) $("lgOvHealthBox").innerHTML = "";
+    if ($("lgOvKpis")) $("lgOvKpis").innerHTML = `<div class="lg-banner warn">经营总览加载失败：${esc(e.message)}</div>`;
+    if ($("lgOvTrendBox")) $("lgOvTrendBox").innerHTML = `<div class="hint">暂无数据</div>`;
+    if ($("lgOvWhContribBox")) $("lgOvWhContribBox").innerHTML = `<div class="hint">暂无数据</div>`;
+  }
+}
+
+function lgSetAgingDir(dir) {
+  LG_AGING_DIR = dir === "receivable" ? "receivable" : "payable";
+  LG_AGING_EXPANDED.clear();
+  document.querySelectorAll("#lgAgingDirSeg .lg-mode-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.dir === LG_AGING_DIR);
+  });
+  lgLoadAging();
+}
+
+function lgToggleAgingRow(idx) {
+  if (LG_AGING_EXPANDED.has(idx)) LG_AGING_EXPANDED.delete(idx);
+  else LG_AGING_EXPANDED.add(idx);
+  lgRenderAgingTable();
+}
+
+async function lgLoadAging() {
+  const ym = ($("lgOvMonth") && $("lgOvMonth").value) || lgDefaultMonth();
+  const wh = ($("lgOvWh") && $("lgOvWh").value) || "all";
+  const curYm = lgDefaultMonth();
+  const asOf = ym >= curYm ? new Date().toISOString().slice(0, 10) : lgMonthLastDay(ym);
+  const seq = ++LG_AGING_SEQ;
+  const tblBox = $("lgAgingTableBox");
+  if (tblBox) tblBox.innerHTML = `<div class="hint" style="padding:14px 0;">正在计算账龄分布…</div>`;
+  try {
+    const d = await api(`/api/report/aging?as_of=${encodeURIComponent(asOf)}&wh=${encodeURIComponent(wh)}&direction=${encodeURIComponent(LG_AGING_DIR)}&include_dropship=1`);
+    if (seq !== LG_AGING_SEQ) return;
+    // 兼容两种返回结构：{ buckets, rows:[{items}] } 或 { summary, counterparties, items }
+    const sumObj = d.summary || {};
+    const buckets = d.buckets || sumObj;
+    const total = d.total != null ? Number(d.total) : Number(sumObj.total || 0);
+    const count = d.count != null ? Number(d.count) : Number(sumObj.count || 0);
+    let rows = [];
+    if (Array.isArray(d.rows)) {
+      rows = d.rows;
+    } else if (Array.isArray(d.counterparties)) {
+      const itemsByCp = new Map();
+      (d.items || []).forEach((it) => {
+        const cp = it.counterparty || "未填往来方";
+        if (!itemsByCp.has(cp)) itemsByCp.set(cp, []);
+        itemsByCp.get(cp).push(it);
+      });
+      rows = d.counterparties.map((c) => ({
+        ...c,
+        items: Array.isArray(c.items) ? c.items : (itemsByCp.get(c.counterparty || "未填往来方") || []),
+      }));
+    }
+    LG_AGING_DATA = { ...d, buckets, total, count, rows };
+    LG_AGING_EXPANDED.clear();
+    const hint = $("lgAgingAsOfHint");
+    if (hint) {
+      hint.textContent = `截至 ${d.as_of || asOf} · 共 ${count} 笔 · 合计 ${lgMoney(total)}`;
+      if (d.days_basis_note) hint.title = d.days_basis_note;
+    }
+    lgRenderAgingBuckets();
+    lgRenderAgingTable();
+  } catch (e) {
+    if (seq !== LG_AGING_SEQ) return;
+    LG_AGING_DATA = null;
+    if ($("lgAgingBuckets")) $("lgAgingBuckets").innerHTML = "";
+    if (tblBox) tblBox.innerHTML = `<div class="lg-banner warn">账龄数据加载失败：${esc(e.message)}</div>`;
+  }
+}
+
+function lgRenderAgingBuckets() {
+  const box = $("lgAgingBuckets");
+  if (!box || !LG_AGING_DATA) return;
+  const b = LG_AGING_DATA.buckets || {};
+  const tot = Math.max(Number(LG_AGING_DATA.total || 0), 0);
+  const pct = (v) => tot > 0 ? `${((Number(v || 0) / tot) * 100).toFixed(1)}%` : "0.0%";
+  const d07 = Number(b.d0_7 || 0);
+  const d830 = Number(b.d8_30 || 0);
+  const d3160 = Number(b.d31_60 || 0);
+  const d60p = Number(b.d60_plus || 0);
+  box.innerHTML = `<div class="lg-aging-buckets">
+    <div class="lg-aging-bucket">
+      <div class="lg-aging-b-lbl">0–7 天（近期）</div>
+      <div class="lg-aging-b-val">${lgMoney(d07)}</div>
+      <div class="lg-aging-b-sub">占比 ${pct(d07)}</div>
+    </div>
+    <div class="lg-aging-bucket">
+      <div class="lg-aging-b-lbl">8–30 天（月内）</div>
+      <div class="lg-aging-b-val">${lgMoney(d830)}</div>
+      <div class="lg-aging-b-sub">占比 ${pct(d830)}</div>
+    </div>
+    <div class="lg-aging-bucket${d3160 > 0.01 ? " is-warn" : ""}">
+      <div class="lg-aging-b-lbl">31–60 天（关注）</div>
+      <div class="lg-aging-b-val" style="color:${d3160 > 0.01 ? "var(--amber)" : ""};">${lgMoney(d3160)}</div>
+      <div class="lg-aging-b-sub">占比 ${pct(d3160)}</div>
+    </div>
+    <div class="lg-aging-bucket${d60p > 0.01 ? " is-danger" : ""}">
+      <div class="lg-aging-b-lbl">60 天以上（超期重点）</div>
+      <div class="lg-aging-b-val" style="color:${d60p > 0.01 ? "var(--red)" : ""};">${lgMoney(d60p)}</div>
+      <div class="lg-aging-b-sub">占比 ${pct(d60p)}</div>
+    </div>
+  </div>`;
+}
+
+function lgRenderAgingTable() {
+  const box = $("lgAgingTableBox");
+  if (!box || !LG_AGING_DATA) return;
+  const kw = (($("lgAgingSearch") && $("lgAgingSearch").value) || "").trim().toLowerCase();
+  const allRows = LG_AGING_DATA.rows || [];
+  const rows = kw
+    ? allRows.filter((r) => String(r.counterparty || "").toLowerCase().includes(kw))
+    : allRows;
+  if (!rows.length) {
+    box.innerHTML = `<div class="lg-empty" style="padding:24px;">
+      <div class="lg-empty-sub">${allRows.length ? "没有匹配的往来方" : `当前无未结清的${LG_AGING_DIR === "payable" ? "应付（含代发）" : "应收"}款项`}</div>
+    </div>`;
+    return;
+  }
+  const kindLabel = {
+    inbound: "采购入库", outbound: "销售出库", warehouse_in: "入仓送货",
+    dropship: "代发账单", dropship_item: "代发账单", other_expense: "其他收支",
+    otherexp: "其他收支", finance: "手工记账", ledger: "管理账",
+  };
+  let tbody = "";
+  rows.forEach((r, idx) => {
+    const isExp = LG_AGING_EXPANDED.has(idx);
+    const items = r.items || [];
+    tbody += `<tr class="lg-aging-row" onclick="lgToggleAgingRow(${idx})" title="点击${isExp ? "收起" : "展开"}原始单据明细">
+      <td><strong>${esc(r.counterparty || "未填往来方")}</strong> <span class="hint" style="margin-left:4px;">${isExp ? "▾" : "▸"}</span></td>
+      <td class="num lg-num">${r.count || items.length}</td>
+      <td class="num lg-num">${Number(r.d0_7 || 0) ? lgMoney(r.d0_7) : "—"}</td>
+      <td class="num lg-num">${Number(r.d8_30 || 0) ? lgMoney(r.d8_30) : "—"}</td>
+      <td class="num lg-num" style="color:${Number(r.d31_60 || 0) > 0.01 ? "var(--amber)" : ""};">${Number(r.d31_60 || 0) ? lgMoney(r.d31_60) : "—"}</td>
+      <td class="num lg-num" style="color:${Number(r.d60_plus || 0) > 0.01 ? "var(--red)" : ""};font-weight:${Number(r.d60_plus || 0) > 0.01 ? "700" : "400"};">${Number(r.d60_plus || 0) ? lgMoney(r.d60_plus) : "—"}</td>
+      <td class="num lg-num" style="font-weight:700;">${lgMoney(r.total)}</td>
+    </tr>`;
+    if (isExp) {
+      tbody += `<tr class="lg-aging-sub-row"><td colspan="7">
+        <div class="lg-aging-subtable"><table class="table">
+          <thead><tr><th>分仓</th><th>类型</th><th>单号</th><th>单据日期</th><th class="num">挂账天数</th><th class="num">未结金额</th></tr></thead>
+          <tbody>${items.length ? items.map((it) => {
+            const days = Number(it.days || 0);
+            const dCls = days > 60 ? "lg-b-err" : (days > 30 ? "lg-b-warn" : "lg-b-muted");
+            return `<tr>
+              <td>${esc(it.warehouse_name || "—")}</td>
+              <td><span class="lg-badge lg-b-muted">${esc(kindLabel[it.kind] || it.kind || "单据")}</span></td>
+              <td class="lg-num">${esc(it.code || "—")}</td>
+              <td class="lg-num">${esc(it.date || "—")}</td>
+              <td class="num"><span class="lg-badge ${dCls}">${days} 天</span></td>
+              <td class="num lg-num" style="font-weight:600;">${lgMoney(it.amount)}</td>
+            </tr>`;
+          }).join("") : `<tr><td colspan="6" class="empty">无原始单据明细</td></tr>`}</tbody>
+        </table></div>
+      </td></tr>`;
+    }
+  });
+  box.innerHTML = `<div class="table-wrap"><table class="table">
+    <thead><tr>
+      <th>往来方（点击展开明细）</th>
+      <th class="num">笔数</th>
+      <th class="num">0–7 天</th>
+      <th class="num">8–30 天</th>
+      <th class="num">31–60 天</th>
+      <th class="num">60 天+</th>
+      <th class="num">合计未结</th>
+    </tr></thead>
+    <tbody>${tbody}</tbody>
+  </table></div>`;
+}
+
 /* ==================== Tab 2: 新版月度管理利润表 ==================== */
 function lgRenderProfitWhPills(activeKey) {
   const box = $("lgProfitWhPills");
@@ -752,9 +1404,12 @@ async function lgLoadProfitStatement() {
   if ($("lgProfitModeSel")) $("lgProfitModeSel").value = LG_PROFIT_MODE;
   const box = $("lgProfitBox");
   if (!box) return;
+  const seq = ++LG_PROFIT_SEQ;
   box.innerHTML = `<div class="card" style="text-align:center;padding:36px 20px;color:var(--muted);">正在核算 <strong>${esc(ym)}</strong> 管理利润表…</div>`;
   try {
     const d = await api(`/api/report/profit-statement?month=${encodeURIComponent(ym)}&wh=${encodeURIComponent(wh)}&include_ads=1&mode=${encodeURIComponent(LG_PROFIT_MODE)}`);
+    if (seq !== LG_PROFIT_SEQ) return;
+    const metaBannerHtml = lgRenderMetaBanner(d.meta);
     const op = d.operating || {};
     const fin = d.finance || {};
     const cmp = d.comparison || {};
@@ -774,7 +1429,7 @@ async function lgLoadProfitStatement() {
     const periodDetailHtml = (exp.period_items || []).length
       ? `<details class="lg-pl-details"><summary>分仓 ${lgMoney(exp.period_wh)} + 总部 ${lgMoney(exp.period_hq)}（共 ${exp.period_items.length} 笔，点击展开）</summary><div class="lg-pl-details-body">${exp.period_items.slice(0, 40).map((it) =>
           `<div class="lg-pl-mini-row"><span>${esc(it.date)} · <strong>${esc(it.category)}</strong> <span class="hint">(${esc(it.warehouse_name)})</span>${it.remark ? " · " + esc(it.remark.slice(0, 24)) : ""}</span><span class="lg-num">${lgMoney(it.amount)}</span></div>`
-        ).join("")}${exp.period_items.length > 40 ? `<div class="hint" style="text-align:center;">其余 ${exp.period_items.length - 40} 笔可 <button type="button" class="btn-link" onclick="lgOpenEntriesForMonth('${esc(ym)}','period_expense')">在公司台账明细查看 →</button></div>` : ""}</div></details>`
+        ).join("")}${exp.period_items.length > 40 ? `<div class="hint" style="text-align:center;">其余 ${exp.period_items.length - 40} 笔可 <button type="button" class="btn-link" onclick="lgOpenEntriesForMonth('${esc(ym)}','period_expense','${esc(wh)}')">在公司台账明细查看 →</button></div>` : ""}</div></details>`
       : `<span class="hint">本月无当期期间费用</span>`;
 
     const amortDetailHtml = (exp.amortized_items || []).length
@@ -837,7 +1492,7 @@ async function lgLoadProfitStatement() {
       const gpDetailHtml = (fin.goods_purchase_items || []).length
         ? `<details class="lg-pl-details"><summary>共 ${fin.goods_purchase_items.length} 笔实付 · 点击展开（与入库单完全解耦）</summary><div class="lg-pl-details-body">${fin.goods_purchase_items.slice(0, 40).map((it) =>
             `<div class="lg-pl-mini-row"><span>${esc(it.date)} · <strong>${esc(it.category)}</strong> <span class="hint">(${esc(it.warehouse_name)})</span>${it.counterparty ? " · " + esc(it.counterparty) : ""}${it.remark ? " · " + esc(it.remark.slice(0, 20)) : ""}</span><span class="lg-num">${lgMoney(it.amount)}</span></div>`
-          ).join("")}${fin.goods_purchase_items.length > 40 ? `<div class="hint" style="text-align:center;">其余 ${fin.goods_purchase_items.length - 40} 笔可 <button type="button" class="btn-link" onclick="lgOpenEntriesForMonth('${esc(ym)}','goods_purchase')">在公司台账明细查看 →</button></div>` : ""}</div></details>`
+          ).join("")}${fin.goods_purchase_items.length > 40 ? `<div class="hint" style="text-align:center;">其余 ${fin.goods_purchase_items.length - 40} 笔可 <button type="button" class="btn-link" onclick="lgOpenEntriesForMonth('${esc(ym)}','goods_purchase','${esc(wh)}')">在公司台账明细查看 →</button></div>` : ""}</div></details>`
         : `<span class="hint">尚未录入货款/包材/代发实付 · <button class="btn-link" onclick="lgSwitchTab('ai')">去随手记 →</button></span>`;
 
       const labDetailHtml = (fin.labor_items || []).length
@@ -883,6 +1538,7 @@ async function lgLoadProfitStatement() {
       const otherPack = Number(cmp.other_pack_cogs || 0);
 
       box.innerHTML = `
+        ${metaBannerHtml}
         ${warnHtml}
 
         <div class="lg-kpis">
@@ -1106,6 +1762,7 @@ async function lgLoadProfitStatement() {
       ).join("")}</div></details>` : "");
 
     box.innerHTML = `
+      ${metaBannerHtml}
       <div class="lg-banner warn" style="margin-bottom:12px;">
         ⚠ <span>当前处于「<strong>旧版库存对冲口径</strong>」（依赖完整入库单、FIFO 结转及月末盘点结转），仅供历史对比参考。日常财务核算请切回「解耦财务口径（推荐）」。</span>
       </div>
@@ -1246,6 +1903,7 @@ async function lgLoadProfitStatement() {
         </div>
       </div>`;
   } catch (e) {
+    if (seq !== LG_PROFIT_SEQ) return;
     box.innerHTML = `<div class="lg-banner warn">加载失败：${esc(e.message)}</div>`;
   }
 }
@@ -1283,8 +1941,10 @@ async function lgLoadEntries() {
   const qs = new URLSearchParams({ month: ym, warehouse_key: wh, source: src, nature: nat, keyword: kw });
   const box = $("lgEntryTable");
   if (!box) return;
+  const seq = ++LG_ENTRY_SEQ;
   try {
     const d = await api("/api/ledger?" + qs.toString());
+    if (seq !== LG_ENTRY_SEQ) return;
     const items = d.items || [];
     const sum = d.summary || {};
     items.forEach((r) => { LG_ENTRY_CACHE[r.id] = r; });
@@ -1298,17 +1958,37 @@ async function lgLoadEntries() {
         byNat.map((n) => `<button type="button" class="lg-pill${nat === n.key ? " active" : ""}" onclick="lgSelectEntryNature('${esc(n.key)}')">${esc(n.label)} <span class="lg-pill-meta">${n.count} · ${lgMoney(n.amount)}</span></button>`).join("");
     }
 
-    // 渲染顶部汇总 KPI
+    // 渲染顶部汇总 KPI（严格区分 asset_transfer 支出与收入，避免收入方向押金退回被错误从经营支出减去）
     const kpiBox = $("lgEntryKpis");
     if (kpiBox) {
       const assetObj = (sum.by_nature || []).find((x) => x.key === "asset_transfer");
-      const assetAmt = assetObj ? Number(assetObj.amount || 0) : 0;
-      const effExpense = Math.max(0, Number(sum.expense_total || 0) - assetAmt);
+      let assetExpense = 0;
+      let assetIncome = 0;
+      if (sum.asset_expense_total != null || sum.asset_income_total != null) {
+        assetExpense = Number(sum.asset_expense_total || 0);
+        assetIncome = Number(sum.asset_income_total || 0);
+      } else if (assetObj && (assetObj.expense_amount != null || assetObj.income_amount != null)) {
+        assetExpense = Number(assetObj.expense_amount || 0);
+        assetIncome = Number(assetObj.income_amount || 0);
+      } else {
+        items.forEach((r) => {
+          if (r.nature === "asset_transfer") {
+            const a = Number(r.amount || 0);
+            if (r.direction === "income") assetIncome += a;
+            else assetExpense += a;
+          }
+        });
+      }
+      const effExpense = Math.max(0, Number(sum.expense_total || 0) - assetExpense);
+      const effIncome = Math.max(0, Number(sum.income_total || 0) - assetIncome);
+      const assetSub = assetIncome > 0
+        ? `<span>支出 ${lgMoney(assetExpense)} · 收回 ${lgMoney(assetIncome)}</span>`
+        : `<span>手续费合计 ${lgMoney(sum.fee_total || 0)}</span>`;
       kpiBox.innerHTML = `<div class="lg-kpis" style="margin-bottom:12px;">
         <div class="lg-kpi accent-blue"><div class="lg-kpi-label">筛选记录数</div><div class="lg-kpi-val">${d.total_count || 0} <span style="font-size:13px;font-weight:500;color:var(--muted);">笔</span></div><div class="lg-kpi-sub"><span>${ym ? esc(ym) : "全部月份"}</span></div></div>
         <div class="lg-kpi accent-indigo"><div class="lg-kpi-label">采购 / 人工 / 物流 / 费用支出</div><div class="lg-kpi-val">${lgMoney(effExpense)}</div><div class="lg-kpi-sub"><span>含货款/工资/物流/期间，不含押金与充值</span></div></div>
-        <div class="lg-kpi accent-green"><div class="lg-kpi-label">残次品 / 其他收入</div><div class="lg-kpi-val pos">${lgSignedMoney(sum.income_total || 0)}</div><div class="lg-kpi-sub"><span>免填重量 · 直接增利</span></div></div>
-        <div class="lg-kpi accent-slate"><div class="lg-kpi-label">已排除资产 / 预付划转</div><div class="lg-kpi-val">${lgMoney(assetAmt)}</div><div class="lg-kpi-sub"><span>手续费合计 ${lgMoney(sum.fee_total || 0)}</span></div></div>
+        <div class="lg-kpi accent-green"><div class="lg-kpi-label">残次品 / 其他收入</div><div class="lg-kpi-val pos">${lgSignedMoney(effIncome)}</div><div class="lg-kpi-sub"><span>免填重量 · 直接增利${assetIncome > 0 ? `（已剔除划转收回 ${lgMoney(assetIncome)}）` : ""}</span></div></div>
+        <div class="lg-kpi accent-slate"><div class="lg-kpi-label">已排除资产 / 预付划转</div><div class="lg-kpi-val">${lgMoney(assetExpense + assetIncome)}</div><div class="lg-kpi-sub">${assetSub}</div></div>
       </div>`;
     }
 
@@ -1335,10 +2015,13 @@ async function lgLoadEntries() {
         const srcHtml = r.source === "auto_sync"
           ? `<span class="lg-badge lg-b-sync" style="font-size:10.5px;padding:1px 6px;">业务单同步</span>`
           : esc(srcTxt);
+        const unpaidBadge = r.pay_status === "unpaid"
+          ? ` <span class="lg-badge lg-b-warn" style="font-size:10.5px;padding:1px 6px;">待付款</span>`
+          : "";
         return `<tr>
           <td class="lg-num" style="white-space:nowrap;">${esc(r.date)}</td>
           <td>${lgNatureBadge(r.nature, r.nature_label)}</td>
-          <td><strong>${esc(r.category)}</strong>${r.counterparty ? `<div class="hint">${esc(r.counterparty)}</div>` : ""}</td>
+          <td><strong>${esc(r.category)}</strong>${unpaidBadge}${r.counterparty ? `<div class="hint">${esc(r.counterparty)}</div>` : ""}</td>
           <td>${lgScopeBadge(r.scope_type, r.warehouse_name)}</td>
           <td class="lg-num" style="text-align:right;font-weight:700;white-space:nowrap;color:${r.direction === "income" ? "var(--green)" : "var(--text)"};">
             ${r.direction === "income" ? "+" : "-"}${lgMoney(r.amount)}
@@ -1356,6 +2039,7 @@ async function lgLoadEntries() {
         </tr>`;
       }).join("")}</tbody></table></div>`;
   } catch (e) {
+    if (seq !== LG_ENTRY_SEQ) return;
     box.innerHTML = `<div class="lg-banner warn">加载失败：${esc(e.message)}</div>`;
   }
 }
@@ -1369,6 +2053,7 @@ async function lgOpenEntryModal(entry) {
     date: new Date().toISOString().slice(0, 10),
     nature: "period_expense",
     direction: "expense",
+    pay_status: "paid",
     category: "",
     amount: "",
     fee: 0,
@@ -1385,8 +2070,27 @@ async function lgOpenEntryModal(entry) {
     sync_product_cost: false,
     counterparty: "",
     remark: "",
+    attachments: [],
+    source: "manual",
+  };
+  let origAttachments = [];
+  if (Array.isArray(e.attachments)) {
+    origAttachments = e.attachments.slice();
+  } else if (typeof e.attachments === "string" && e.attachments.trim()) {
+    try {
+      const parsed = JSON.parse(e.attachments);
+      origAttachments = Array.isArray(parsed) ? parsed : [e.attachments];
+    } catch (_) {
+      origAttachments = [e.attachments];
+    }
+  }
+  LG_MODAL_EDIT_META = {
+    attachments: origAttachments,
+    source: isEdit && e.source ? e.source : "manual",
   };
   LG_MODAL_LINK = { last: null, syncTouched: isEdit };
+  const payStatusVal = e.pay_status || "paid";
+  const dirVal = e.direction || (e.nature === "defect_recovery" ? "income" : "expense");
 
   const initProd = lgFindProduct(e.warehouse_key, e.ref_product_id, e.ref_product_name);
   const isAutoSync = isEdit && e.source === "auto_sync";
@@ -1412,6 +2116,20 @@ async function lgOpenEntryModal(entry) {
       <div class="lg-f">
         <label>金额（元，填正数）</label>
         <input id="lgmAmount" type="number" step="0.01" value="${e.amount !== "" && e.amount != null ? Number(e.amount) : ""}" placeholder="0.00" style="font-weight:700;" oninput="lgModalLinkInput('amount')" />
+      </div>
+      <div class="lg-f">
+        <label>付款状态</label>
+        <select id="lgmPayStatus">
+          <option value="paid"${payStatusVal === "paid" ? " selected" : ""}>已付款</option>
+          <option value="unpaid"${payStatusVal === "unpaid" ? " selected" : ""}>待付款</option>
+        </select>
+      </div>
+      <div class="lg-f" id="lgmDirectionWrap" style="display:none;">
+        <label>资金方向（押金支付 / 押金退回）</label>
+        <select id="lgmDirection">
+          <option value="expense"${dirVal !== "income" ? " selected" : ""}>支出（付押金 / 充值 / 转出）</option>
+          <option value="income"${dirVal === "income" ? " selected" : ""}>收入（押金退回 / 划转收回）</option>
+        </select>
       </div>
       <div class="lg-f full">
         <label>类目名称</label>
@@ -1478,6 +2196,9 @@ async function lgOpenEntryModal(entry) {
         <label>备注说明</label>
         <input id="lgmRemark" type="text" value="${esc(e.remark || "")}" placeholder="补充事由说明" />
       </div>
+      ${origAttachments.length ? `<div class="lg-f full">
+        <div class="hint">📎 已保留原附件（${origAttachments.length} 个），保存修改不会丢失凭证</div>
+      </div>` : ""}
     </div>
     <div id="lgmNatureHint" class="lg-banner info" style="margin-top:12px;margin-bottom:0;"></div>
     <div class="modal-foot">
@@ -1574,11 +2295,13 @@ function lgSyncEntryModalFields() {
   const isAmort = nat === "amortize";
   const isSettle = nat === "labor_settle" || nat === "express_settle";
   const isDefect = nat === "defect_recovery";
+  const isAsset = nat === "asset_transfer";
   if ($("lgmGoodsCostWrap")) $("lgmGoodsCostWrap").style.display = isGoods ? "" : "none";
   if ($("lgmAmortStartWrap")) $("lgmAmortStartWrap").style.display = isAmort ? "" : "none";
   if ($("lgmAmortEndWrap")) $("lgmAmortEndWrap").style.display = isAmort ? "" : "none";
   if ($("lgmSettleWrap")) $("lgmSettleWrap").style.display = isSettle ? "" : "none";
   if ($("lgmProdWrap")) $("lgmProdWrap").style.display = isDefect ? "" : "none";
+  if ($("lgmDirectionWrap")) $("lgmDirectionWrap").style.display = isAsset ? "" : "none";
   if (nat === "express_settle" && $("lgmScope")) $("lgmScope").value = "hq";
 
   const metaItem = ((LG_META && LG_META.natures) || []).find((n) => n.key === nat);
@@ -1614,9 +2337,16 @@ async function lgSaveEntryModal(entryId) {
   if (!category) return toast("请填写类目名称");
   if (!(effAmt > 0)) return toast("请填写大于 0 的金额（或数量与单价）");
 
+  const payStatus = ($("lgmPayStatus") && $("lgmPayStatus").value) || "paid";
+  const direction = nature === "defect_recovery"
+    ? "income"
+    : (nature === "asset_transfer"
+      ? (($("lgmDirection") && $("lgmDirection").value) || "expense")
+      : "expense");
   const payload = {
     date,
-    direction: nature === "defect_recovery" ? "income" : "expense",
+    direction,
+    pay_status: payStatus,
     nature,
     category,
     amount: effAmt,
@@ -1636,7 +2366,8 @@ async function lgSaveEntryModal(entryId) {
     sync_product_cost: syncCost,
     counterparty: ($("lgmParty").value || "").trim(),
     remark: ($("lgmRemark").value || "").trim(),
-    source: "manual",
+    attachments: entryId ? (LG_MODAL_EDIT_META.attachments || []).slice() : [],
+    source: entryId && LG_MODAL_EDIT_META.source ? LG_MODAL_EDIT_META.source : "manual",
   };
   const btn = $("lgmSaveBtn");
   return ActionGuard.run(`lgSaveEntry:${entryId || 0}`, async () => {
@@ -1654,6 +2385,7 @@ async function lgSaveEntryModal(entryId) {
           if (res.cost_update && res.cost_update.updated) lgEnsureProducts(true);
           if (LG_TAB === "entries") lgLoadEntries();
           if (LG_TAB === "ai") lgLoadRecentEntries();
+          if (LG_TAB === "overview") lgLoadOverview();
           if (LG_TAB === "profit") lgLoadProfitStatement();
         },
       });
@@ -1845,8 +2577,10 @@ async function lgLoadExpressReconcile() {
   const ym = ($("lgExpMonth") && $("lgExpMonth").value) || lgDefaultMonth();
   const box = $("lgExpBox");
   if (!box) return;
+  const seq = ++LG_EXP_SEQ;
   try {
     const d = await api(`/api/express-reconcile/sku-summary?month=${encodeURIComponent(ym)}`);
+    if (seq !== LG_EXP_SEQ) return;
     LG_EXP_DATA = d;
     LG_EXP_WH_FILTER = "";
     LG_EXP_KW = "";
@@ -1868,12 +2602,17 @@ async function lgLoadExpressReconcile() {
     const matchPct = actualTot > 0 ? ((matchedAmt / actualTot) * 100).toFixed(1) : "0.0";
     const unmSenders = (d.unmatched_by_sender || []).slice(0, 8)
       .map((x) => `<strong>${esc(x.sender)}</strong> ${lgMoney(x.amount)} (${x.count}单)`).join(" · ");
+    const mismatchBatches = batches.filter((b) => b.recon_status === "mismatch");
+    const reconBannerHtml = mismatchBatches.length
+      ? `<div class="lg-banner err">⚠ <div><strong>发现 ${mismatchBatches.length} 份物流账单明细合计与京东汇总页不一致：</strong>${mismatchBatches.map((b) => `${esc(b.customer_name || b.filename)}（差 ${lgSignedMoney(b.recon_diff)}）`).join("、")}。请核对原账单是否含增减项或漏导页签。</div></div>`
+      : "";
 
     const whMap = {};
     (d.skus || []).forEach((s) => { whMap[s.warehouse_key] = s.warehouse_name; });
     const whEntries = Object.entries(whMap);
 
     box.innerHTML = `
+      ${reconBannerHtml}
       <div class="lg-kpis">
         <div class="lg-kpi accent-blue">
           <div class="lg-kpi-top"><span class="lg-kpi-label">账单实付合计</span><span class="lg-badge lg-b-hq">${batches.length} 份并存</span></div>
@@ -1920,6 +2659,13 @@ async function lgLoadExpressReconcile() {
         <thead><tr><th>账单主体</th><th>费用科目</th><th>结算单号</th><th style="text-align:right;">明细数</th><th>匹配率</th><th style="text-align:right;">账单实付</th><th style="text-align:right;">已归属实付</th><th style="text-align:right;">未归属余量</th><th style="text-align:right;">操作</th></tr></thead>
         <tbody>${batches.map((b) => {
           const rCls = b.match_rate >= 85 ? "" : (b.match_rate >= 40 ? "mid" : "low");
+          const reconBadge = b.recon_status === "mismatch"
+            ? `<div style="margin-top:3px;"><span class="lg-badge lg-b-err" title="京东汇总页合计 ${lgMoney(b.summary_total)}">与汇总页差 ${lgSignedMoney(b.recon_diff)}</span></div>`
+            : (b.recon_status === "matched"
+              ? `<div style="margin-top:3px;"><span class="lg-badge lg-b-ok" style="font-size:10.5px;padding:1px 6px;">汇总核对一致</span></div>`
+              : (b.recon_status === "no_summary"
+                ? `<div style="margin-top:3px;"><span class="lg-badge lg-b-muted" style="font-size:10.5px;padding:1px 6px;">无汇总页</span></div>`
+                : ""));
           return `<tr>
             <td><strong>${esc(b.customer_name || b.filename)}</strong></td>
             <td><span class="lg-badge lg-b-express">${esc(b.subject_name || b.bill_type_label)}</span></td>
@@ -1931,7 +2677,7 @@ async function lgLoadExpressReconcile() {
                 <strong class="lg-num" style="font-size:12px;">${b.match_rate}%</strong>
               </div>
             </td>
-            <td class="lg-num" style="text-align:right;font-weight:700;">${lgMoney(b.total_actual)}</td>
+            <td class="lg-num" style="text-align:right;font-weight:700;">${lgMoney(b.total_actual)}${reconBadge}</td>
             <td class="lg-num" style="text-align:right;color:var(--green);">${lgMoney(b.matched_actual)}</td>
             <td class="lg-num" style="text-align:right;color:var(--muted);">${lgMoney(b.unmatched_actual)}</td>
             <td style="text-align:right;"><button class="btn sm ghost" style="color:var(--red);" onclick="lgDeleteExpressBatch(${b.id})">删除</button></td>
@@ -1957,6 +2703,7 @@ async function lgLoadExpressReconcile() {
       <div id="lgExpSkuWrap"></div>`;
     lgRenderExpressSkuTable();
   } catch (e) {
+    if (seq !== LG_EXP_SEQ) return;
     box.innerHTML = `<div class="lg-banner warn">加载失败：${esc(e.message)}</div>`;
   }
 }
@@ -2076,11 +2823,13 @@ function lgSetAdChannel(ch) {
 
 async function lgLoadAdsPanel() {
   const ym = ($("lgAdMonth") && $("lgAdMonth").value) || lgDefaultMonth();
+  const seq = ++LG_AD_SEQ;
   try {
     const [accs, sp] = await Promise.all([
       api("/api/ads/accounts"),
       api(`/api/ads/spends?month=${encodeURIComponent(ym)}`),
     ]);
+    if (seq !== LG_AD_SEQ) return;
     LG_AD_DATA = sp;
     const sum = sp.summary || {};
     const byCh = sum.by_channel || {};
@@ -2089,16 +2838,41 @@ async function lgLoadAdsPanel() {
     const cps = Number(byCh.cps || 0);
     const off = Number(byCh.offline || 0) + Number(byCh.other || 0);
     const pct = (v) => tot > 0 ? `${((v / tot) * 100).toFixed(1)}%` : "0%";
+    const covRate = sp.coverage_rate != null
+      ? Number(sp.coverage_rate)
+      : (sum.coverage_rate != null ? Number(sum.coverage_rate) : (sp.coverage && sp.coverage.coverage_rate != null ? Number(sp.coverage.coverage_rate) : null));
+    const missingDays = Array.isArray(sp.missing_days)
+      ? sp.missing_days
+      : (Array.isArray(sum.missing_days) ? sum.missing_days : (sp.coverage && Array.isArray(sp.coverage.missing_days) ? sp.coverage.missing_days : []));
 
     // 4 KPI 卡
     const kpiBox = $("lgAdKpis");
     if (kpiBox) {
+      const covPctTxt = covRate != null ? `${(covRate <= 1 ? covRate * 100 : covRate).toFixed(1)}%` : "";
       kpiBox.innerHTML = `<div class="lg-kpis">
-        <div class="lg-kpi accent-blue"><div class="lg-kpi-top"><span class="lg-kpi-label">${esc(ym)} 本地广告总消耗</span><span class="lg-badge lg-b-hq">${sum.row_count || 0} 条</span></div><div class="lg-kpi-val">${lgMoney(tot)}</div><div class="lg-kpi-sub"><span>直接计入月度管理利润表</span></div></div>
+        <div class="lg-kpi accent-blue"><div class="lg-kpi-top"><span class="lg-kpi-label">${esc(ym)} 本地广告总消耗</span><span class="lg-badge lg-b-hq">${sum.row_count || 0} 条</span></div><div class="lg-kpi-val">${lgMoney(tot)}</div><div class="lg-kpi-sub"><span>直接计入月度管理利润表</span>${covPctTxt ? `<span class="lg-badge ${missingDays.length ? "lg-b-warn" : "lg-b-ok"}">日表覆盖 ${covPctTxt}</span>` : ""}</div></div>
         <div class="lg-kpi accent-indigo"><div class="lg-kpi-top"><span class="lg-kpi-label">京准通消耗</span><span class="lg-badge lg-b-period">${pct(jzt)}</span></div><div class="lg-kpi-val">${lgMoney(jzt)}</div><div class="lg-kpi-sub"><span>来自 jdfenxi 财务每日消耗</span></div></div>
         <div class="lg-kpi accent-amber"><div class="lg-kpi-top"><span class="lg-kpi-label">团长 CPS 佣金</span><span class="lg-badge lg-b-amort">${pct(cps)}</span></div><div class="lg-kpi-val">${lgMoney(cps)}</div><div class="lg-kpi-sub"><span>按活动完成日口径同步</span></div></div>
         <div class="lg-kpi accent-green"><div class="lg-kpi-top"><span class="lg-kpi-label">线下 / 其他推广</span><span class="lg-badge lg-b-ok">${pct(off)}</span></div><div class="lg-kpi-val">${lgMoney(off)}</div><div class="lg-kpi-sub"><span>手工补录统一归口</span></div></div>
       </div>`;
+    }
+
+    // 日表覆盖率 / 缺失日期提示
+    const covBox = $("lgAdCoverageBox");
+    if (covBox) {
+      if (missingDays.length) {
+        const covPctTxt = covRate != null ? `（覆盖率 ${(covRate <= 1 ? covRate * 100 : covRate).toFixed(1)}%）` : "";
+        const shownDays = missingDays.slice(0, 10).map((d) => esc(String(d))).join("、");
+        const moreTxt = missingDays.length > 10 ? ` 等共 ${missingDays.length} 天` : `（共 ${missingDays.length} 天）`;
+        covBox.innerHTML = `<div class="lg-banner warn">⚠ <div style="flex:1;"><strong>${esc(ym)} 本地广告日表存在缺口${covPctTxt}：</strong>缺失日期 ${shownDays}${moreTxt}。建议点上方「一键从 jdfenxi 同步本月」补全。</div></div>`;
+      } else if (covRate != null) {
+        const rateNum = covRate <= 1 ? covRate * 100 : covRate;
+        covBox.innerHTML = rateNum >= 99.9
+          ? `<div class="lg-banner ok">✓ <span>${esc(ym)} 本地广告日表日期覆盖率 <strong>${rateNum.toFixed(1)}%</strong>，无缺失日期。</span></div>`
+          : `<div class="lg-banner info">ℹ <span>${esc(ym)} 本地广告日表日期覆盖率 <strong>${rateNum.toFixed(1)}%</strong>。</span></div>`;
+      } else {
+        covBox.innerHTML = "";
+      }
     }
 
     // 店铺消耗横向堆叠条
@@ -2200,10 +2974,11 @@ async function lgDeleteAdAcc(id) {
 
 async function lgSyncJdfenxi() {
   const ym = ($("lgAdMonth") && $("lgAdMonth").value) || lgDefaultMonth();
+  const dateTo = lgMonthLastDay(ym);
   const btn = $("lgAdSyncBtn");
   return ActionGuard.run("lgSyncJdfenxi", async () => {
     try {
-      const d = await api("/api/ads/sync-jdfenxi", "POST", { date_from: `${ym}-01`, date_to: `${ym}-31`, async_queue: true });
+      const d = await api("/api/ads/sync-jdfenxi", "POST", { date_from: `${ym}-01`, date_to: dateTo, async_queue: true });
       toast(d.message || "已加入广告花费同步队列", 4000);
       if (window.TaskQueue) TaskQueue.poll(true);
     } catch (e) {
