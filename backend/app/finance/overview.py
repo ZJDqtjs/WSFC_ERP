@@ -26,6 +26,7 @@ from ..models import (
     OtherExpense,
     Outbound,
     Product,
+    StockLossClosure,
     WarehouseIn,
 )
 from ..routers.ledger import HQ_KEY, amortized_amount_in_range
@@ -33,6 +34,13 @@ from .cache import get_finance_version
 from .calendar import clamp_iso_date, month_bounds_exact, parse_month, recent_months, shift_month
 from .contracts import build_report_meta
 from .health import compute_finance_health
+from .operating import compute_monthly_operating_totals
+from .profit import (
+    compute_operating_net_profit,
+    compute_purchase_coverage,
+    is_purchase_refund_entry,
+    split_express_ledger_against_batches,
+)
 
 _PENDING_STATUSES = ("unpaid", "partial")
 
@@ -454,7 +462,7 @@ def compute_finance_trends(
     *,
     central_db: Session | None = None,
 ) -> dict[str, Any]:
-    """近 N 个月（默认 6，最多 12）月度财务经营趋势：单仓一次 SQL 按月分组聚合，毫秒级响应。"""
+    """近 N 个月（默认 6，最多 12）月度财务经营趋势（默认以经营核算净利为主口径，保留实付结余核对）。"""
     end_ym = (end_month or "").strip() or _date.today().strftime("%Y-%m")
     if not parse_month(end_ym):
         raise ValueError(f"无效月份格式：{end_month!r}，应为 YYYY-MM")
@@ -464,86 +472,33 @@ def compute_finance_trends(
     span_to = month_bounds_exact(month_keys[-1])[1]
     is_all, wh_scope, target_whs = _target_warehouses(wh)
 
-    # 每月累计桶
-    m_ob_rev = {m: 0.0 for m in month_keys}
-    m_ob_cogs = {m: 0.0 for m in month_keys}
-    m_brush = {m: 0.0 for m in month_keys}
-    m_wi_rev = {m: 0.0 for m in month_keys}
-    m_wi_cogs = {m: 0.0 for m in month_keys}
-
-    failed_warehouses: list[dict[str, Any]] = []
-    loaded_whs = 0
-
-    for w in target_whs:
-        wk = w["key"]
-        wname = w["name"] or wk
-        sess = None
-        try:
-            sess = get_sessionmaker(wk)()
-            ob_ym = func.substr(Outbound.date, 1, 7)
-            for ym, rev, cogs, brush in sess.execute(
-                select(
-                    ob_ym,
-                    func.coalesce(func.sum(Outbound.total_amount + func.coalesce(Outbound.settle_income, 0.0)), 0.0),
-                    func.coalesce(func.sum(Outbound.total_cogs), 0.0),
-                    func.coalesce(func.sum(brush_adjust_sql(Outbound)), 0.0),
-                )
-                .where(
-                    Outbound.date >= span_from,
-                    Outbound.date <= span_to,
-                    func.coalesce(Outbound.pay_status, "paid") != "unpaid",
-                )
-                .group_by(ob_ym)
-            ).all():
-                if ym in m_ob_rev:
-                    m_ob_rev[ym] += float(rev or 0.0)
-                    m_ob_cogs[ym] += float(cogs or 0.0)
-                    m_brush[ym] += float(brush or 0.0)
-
-            wi_ym = func.substr(WarehouseIn.date, 1, 7)
-            for ym, rev, cogs in sess.execute(
-                select(
-                    wi_ym,
-                    func.coalesce(func.sum(WarehouseIn.amount), 0.0),
-                    func.coalesce(
-                        func.sum(
-                            func.coalesce(WarehouseIn.cogs, 0.0)
-                            + func.coalesce(WarehouseIn.freight_total, 0.0)
-                            + func.coalesce(WarehouseIn.pack_cost, 0.0)
-                            + func.coalesce(WarehouseIn.fixed_total, 0.0)
-                        ),
-                        0.0,
-                    ),
-                )
-                .where(
-                    WarehouseIn.date >= span_from,
-                    WarehouseIn.date <= span_to,
-                    func.coalesce(WarehouseIn.pay_status, "paid") != "unpaid",
-                )
-                .group_by(wi_ym)
-            ).all():
-                if ym in m_wi_rev:
-                    m_wi_rev[ym] += float(rev or 0.0)
-                    m_wi_cogs[ym] += float(cogs or 0.0)
-
-            loaded_whs += 1
-        except Exception as exc:
-            failed_warehouses.append({"key": wk, "name": wname, "error": str(exc)})
-        finally:
-            if sess is not None:
-                sess.close()
+    # 通过统一经营聚合（支持 op_day 快照加速）一次获取多月营收/结转成本/刷单/打包与快递估算
+    op_monthly = compute_monthly_operating_totals(
+        span_from,
+        span_to,
+        wh=wh_scope,
+        exclude_other=True,
+        get_warehouses_fn=get_warehouses,
+        get_sessionmaker_fn=get_sessionmaker,
+    )
+    op_by_m = op_monthly.get("months") or {}
+    loaded_whs = int(op_monthly.get("loaded_warehouses") or 0)
+    failed_warehouses = list(op_monthly.get("failed_warehouses") or [])
 
     # 中央库聚合
     m_gp = {m: 0.0 for m in month_keys}
     m_labor = {m: 0.0 for m in month_keys}
+    m_has_labor = {m: False for m in month_keys}
     m_period = {m: 0.0 for m in month_keys}
     m_amort = {m: 0.0 for m in month_keys}
-    m_defect = {m: 0.0 for m in month_keys}
-    m_exp_ledger = {m: 0.0 for m in month_keys}
+    m_defect_all = {m: 0.0 for m in month_keys}
+    m_defect_valid = {m: 0.0 for m in month_keys}
+    m_exp_entries: dict[str, list[LedgerEntry]] = {m: [] for m in month_keys}
     m_exp_bill = {m: 0.0 for m in month_keys}
     m_has_bill = {m: False for m in month_keys}
     m_ad = {m: 0.0 for m in month_keys}
     m_adj = {m: 0.0 for m in month_keys}
+    m_loss_closed = {m: 0.0 for m in month_keys}
 
     own_cdb = central_db is None
     cdb = central_db or get_sessionmaker(DEFAULT_WAREHOUSE_KEY)()
@@ -560,12 +515,15 @@ def compute_finance_trends(
                 m_gp[ym_date] += amt
             elif e.nature == "labor_settle" and ym_settle in m_labor:
                 m_labor[ym_settle] += amt
+                m_has_labor[ym_settle] = True
             elif e.nature == "period_expense" and ym_date in m_period:
                 m_period[ym_date] += amt
-            elif e.nature == "defect_recovery" and ym_date in m_defect:
-                m_defect[ym_date] += amt
-            elif e.nature == "express_settle" and ym_settle in m_exp_ledger:
-                m_exp_ledger[ym_settle] += amt
+            elif e.nature == "defect_recovery" and ym_date in m_defect_all:
+                m_defect_all[ym_date] += amt
+                if not is_purchase_refund_entry(e):
+                    m_defect_valid[ym_date] += amt
+            elif e.nature == "express_settle" and ym_settle in m_exp_entries:
+                m_exp_entries[ym_settle].append(e)
             elif e.nature == "amortize":
                 for ym in month_keys:
                     mf, mt = month_bounds_exact(ym)
@@ -573,7 +531,7 @@ def compute_finance_trends(
                     if share > 0:
                         m_amort[ym] += share
 
-        # 2) ExpressBillBatch（优先于 ledger express_settle 防重复）
+        # 2) ExpressBillBatch（按承运商粒度与顺丰等非京东台账共存）
         if is_all:
             for ym, cnt, tot in cdb.execute(
                 select(
@@ -605,7 +563,7 @@ def compute_finance_trends(
                 )
                 .group_by(ExpressBillBatch.settle_month)
             ).all():
-                if ym in m_exp_bill and float(tot or 0.0) > 0:
+                if ym in m_exp_bill and abs(float(tot or 0.0)) > 1e-9:
                     m_has_bill[ym] = True
                     m_exp_bill[ym] = float(tot or 0.0)
 
@@ -622,41 +580,85 @@ def compute_finance_trends(
             if ym in m_ad:
                 m_ad[ym] = float(spend_v or 0.0)
 
-        # 4) FinanceMonthAdjust
-        adj_wh = "all" if is_all else wh_scope
-        for ym, adj_v in cdb.execute(
-            select(FinanceMonthAdjust.month, func.coalesce(func.sum(FinanceMonthAdjust.amount), 0.0))
-            .where(
-                FinanceMonthAdjust.month.in_(month_keys),
-                FinanceMonthAdjust.warehouse_key == adj_wh,
+        # 4) StockLossClosure 已结转盘点净损（经营核算口径扣减真实盘亏）
+        cl_q = select(StockLossClosure.month, func.coalesce(func.sum(StockLossClosure.loss_value), 0.0)).where(
+            StockLossClosure.month.in_(month_keys),
+            StockLossClosure.status == "closed",
+        )
+        if not is_all:
+            cl_q = cl_q.where(StockLossClosure.warehouse_key == wh_scope)
+        for ym, lv in cdb.execute(cl_q.group_by(StockLossClosure.month)).all():
+            if ym in m_loss_closed:
+                m_loss_closed[ym] = float(lv or 0.0)
+
+        # 5) FinanceMonthAdjust（仅用于辅助实付结余，不污染经营核算净利）
+        adj_wh_rows: dict[str, dict[str, float]] = {}
+        for ym, wk, adj_v in cdb.execute(
+            select(FinanceMonthAdjust.month, FinanceMonthAdjust.warehouse_key, FinanceMonthAdjust.amount).where(
+                FinanceMonthAdjust.month.in_(month_keys)
             )
-            .group_by(FinanceMonthAdjust.month)
         ).all():
             if ym in m_adj:
-                m_adj[ym] = float(adj_v or 0.0)
+                adj_wh_rows.setdefault(ym, {})[str(wk or "")] = float(adj_v or 0.0)
+        for ym in month_keys:
+            row_d = adj_wh_rows.get(ym, {})
+            if is_all:
+                m_adj[ym] = row_d["all"] if "all" in row_d and abs(row_d["all"]) > 1e-6 else sum(
+                    v for k, v in row_d.items() if k != "all"
+                )
+            else:
+                m_adj[ym] = row_d.get(wh_scope, 0.0)
     finally:
         if own_cdb:
             cdb.close()
 
     series: list[dict[str, Any]] = []
     for ym in month_keys:
-        revenue = round(m_ob_rev[ym] + m_wi_rev[ym], 2)
-        cogs = round(m_ob_cogs[ym] + m_wi_cogs[ym], 2)
-        brush = round(m_brush[ym], 2)
-        operating_gross_profit = round(revenue - cogs - brush, 2)
+        op_m = op_by_m.get(ym) or {}
+        revenue = round(float(op_m.get("revenue") or 0.0), 2)
+        cogs = round(float(op_m.get("cogs") or 0.0), 2)
+        brush = round(float(op_m.get("brush_cost") or 0.0), 2)
+        packs = op_m.get("pack_costs") or {}
+        est_labor = round(float(packs.get("人工打包费") or 0.0), 2)
+        est_express = round(float(packs.get("快递运费") or 0.0) + float(op_m.get("warehouse_in_freight") or 0.0), 2)
+        goods_cogs = round(float(op_m.get("goods_cogs") or 0.0), 2)
+
         goods_purchase = round(m_gp[ym], 2)
+        kept_exp, _skipped_exp = split_express_ledger_against_batches(m_exp_entries[ym], m_has_bill[ym])
+        non_jd_exp = sum(float(e.amount or 0.0) for e in kept_exp)
+        has_express_settle = m_has_bill[ym] or (len(kept_exp) > 0 and is_all)
         if m_has_bill[ym]:
-            logistics_actual = round(m_exp_bill[ym], 2)
+            logistics_actual = round(m_exp_bill[ym] + (non_jd_exp if is_all else 0.0), 2)
         else:
-            logistics_actual = round(m_exp_ledger[ym], 2) if is_all else 0.0
+            logistics_actual = round(non_jd_exp, 2) if is_all else 0.0
+
         labor_actual = round(m_labor[ym], 2)
         ad_spend = round(m_ad[ym], 2)
         operating_expense = round(m_period[ym] + m_amort[ym], 2)
-        defect_recovery = round(m_defect[ym], 2)
+        defect_all = round(m_defect_all[ym], 2)
+        defect_valid = round(m_defect_valid[ym], 2)
         inventory_adjust = round(m_adj[ym], 2)
+
+        op_profit = compute_operating_net_profit(
+            revenue=revenue,
+            cogs=cogs,
+            brush_cost=brush,
+            ad_spend=ad_spend,
+            operating_expense=operating_expense,
+            valid_defect_recovery=defect_valid,
+            estimated_labor=est_labor,
+            actual_labor=labor_actual if m_has_labor[ym] else None,
+            has_labor_settlement=m_has_labor[ym],
+            estimated_express=est_express,
+            actual_express=logistics_actual if has_express_settle else None,
+            has_express_settlement=has_express_settle,
+            stock_loss_closed=m_loss_closed[ym],
+        )
+
+        # 辅助保留：管理账实付结余（仅当台账采货齐全时有参考意义）
         management_profit = round(
             revenue
-            + defect_recovery
+            + defect_all
             - goods_purchase
             - logistics_actual
             - labor_actual
@@ -666,25 +668,46 @@ def compute_finance_trends(
             + inventory_adjust,
             2,
         )
-        margin = round(management_profit / revenue * 100, 2) if abs(revenue) > 1e-9 else 0.0
+        mgmt_margin = round(management_profit / revenue * 100, 2) if abs(revenue) > 1e-9 else 0.0
+        pur_to_cogs = round(goods_purchase / goods_cogs * 100, 2) if goods_cogs > 0.01 else None
+        pay_quality = "incomplete" if (goods_cogs > 0.01 and goods_purchase <= 0.01) else (
+            "warning" if (pur_to_cogs is not None and pur_to_cogs < 50.0) else (
+                "na" if (goods_cogs <= 0.01 and goods_purchase <= 0.01) else "estimated"
+            )
+        )
+
         series.append({
             "month": ym,
             "revenue": revenue,
+            "cogs": cogs,
+            "goods_cogs": goods_cogs,
+            "operating_gross_profit": op_profit["operating_gross_profit"],
+            "gross_margin": op_profit["gross_margin"],
+            "operating_net_profit": op_profit["operating_net_profit"],
+            "operating_margin": op_profit["operating_margin"],
+            "recon_diff": op_profit["recon_diff"],
+            "labor_diff": op_profit["labor_diff"],
+            "express_diff": op_profit["express_diff"],
+            "stock_loss_closed": op_profit["stock_loss_closed"],
+            "profit_quality": op_profit["profit_quality"],
             "goods_purchase": goods_purchase,
             "logistics_actual": logistics_actual,
             "labor_actual": labor_actual,
             "ad_spend": ad_spend,
             "operating_expense": operating_expense,
-            "defect_recovery": defect_recovery,
+            "defect_recovery": defect_valid,
+            "defect_recovery_raw": defect_all,
             "brush_cost": brush,
             "inventory_adjust": inventory_adjust,
             "management_profit": management_profit,
-            "operating_gross_profit": operating_gross_profit,
-            "margin": margin,
+            "management_margin": mgmt_margin,
+            "purchase_to_cogs_ratio": pur_to_cogs,
+            "payment_quality": pay_quality,
+            "margin": op_profit["operating_margin"],
         })
 
     meta = build_report_meta(
-        basis="management_decoupled_trends",
+        basis="operating_reconciled_trends",
         date_basis="business_date",
         warehouse_scope=wh_scope,
         includes_hq=is_all,
@@ -725,104 +748,87 @@ def _compute_warehouse_contributions(
     is_all: bool,
     target_whs: list[dict[str, str]],
     cdb: Session,
+    *,
+    company_cur: dict[str, Any] | None = None,
+    coverage_by_wh: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], float, int, list[dict[str, Any]]]:
-    """计算当月各分仓（及总部）的营收、运营参考毛利、采购、费用、管理利润与库存货值。"""
+    """计算当月各分仓（及总部/未归属调差行）的经营核算净利，严格保证合计等于全公司经营核算净利。"""
+    from .operating import compute_operating_totals_one
+
     d_from, d_to = month_bounds_exact(ym)
     rows_map: dict[str, dict[str, Any]] = {}
     failed_whs: list[dict[str, Any]] = []
     loaded_whs = 0
     total_inv = 0.0
+    cov_map = coverage_by_wh or {}
 
-    for w in target_whs:
-        wk = w["key"]
-        wname = w["name"] or wk
-        row = {
+    def _blank(wk: str, wname: str) -> dict[str, Any]:
+        return {
             "warehouse_key": wk,
             "warehouse_name": wname,
             "revenue": 0.0,
+            "cogs": 0.0,
             "operating_gross_profit": 0.0,
+            "gross_profit": 0.0,
+            "gross_margin": 0.0,
+            "est_labor": 0.0,
+            "est_express": 0.0,
             "goods_purchase": 0.0,
             "logistics_actual": 0.0,
             "labor_actual": 0.0,
+            "has_labor": False,
+            "has_express": False,
             "brush_cost": 0.0,
             "ad_spend": 0.0,
             "operating_expense": 0.0,
             "defect_recovery": 0.0,
+            "defect_recovery_raw": 0.0,
+            "stock_loss_closed": 0.0,
+            "recon_diff": 0.0,
+            "operating_net_profit": 0.0,
+            "net_margin": 0.0,
             "management_profit": 0.0,
             "margin": 0.0,
+            "purchase_coverage_rate": None,
+            "quality_status": "na",
             "inventory_value": 0.0,
         }
+
+    for w in target_whs:
+        wk = w["key"]
+        wname = w["name"] or wk
+        row = _blank(wk, wname)
         sess = None
         try:
             sess = get_sessionmaker(wk)()
-            ob_rev, ob_cogs, ob_brush = sess.execute(
-                select(
-                    func.coalesce(func.sum(Outbound.total_amount + func.coalesce(Outbound.settle_income, 0.0)), 0.0),
-                    func.coalesce(func.sum(Outbound.total_cogs), 0.0),
-                    func.coalesce(func.sum(brush_adjust_sql(Outbound)), 0.0),
-                ).where(
-                    Outbound.date >= d_from,
-                    Outbound.date <= d_to,
-                    func.coalesce(Outbound.pay_status, "paid") != "unpaid",
-                )
-            ).one()
-            wi_rev, wi_cogs = sess.execute(
-                select(
-                    func.coalesce(func.sum(WarehouseIn.amount), 0.0),
-                    func.coalesce(
-                        func.sum(
-                            func.coalesce(WarehouseIn.cogs, 0.0)
-                            + func.coalesce(WarehouseIn.freight_total, 0.0)
-                            + func.coalesce(WarehouseIn.pack_cost, 0.0)
-                            + func.coalesce(WarehouseIn.fixed_total, 0.0)
-                        ),
-                        0.0,
-                    ),
-                ).where(
-                    WarehouseIn.date >= d_from,
-                    WarehouseIn.date <= d_to,
-                    func.coalesce(WarehouseIn.pay_status, "paid") != "unpaid",
-                )
-            ).one()
+            op_w = compute_operating_totals_one(sess, d_from, d_to, wk, exclude_other=True)
             inv_val = float(
                 sess.execute(select(func.coalesce(func.sum(Product.stock_value), 0.0))).scalar() or 0.0
             )
-            rev = round(float(ob_rev or 0.0) + float(wi_rev or 0.0), 2)
-            cogs = round(float(ob_cogs or 0.0) + float(wi_cogs or 0.0), 2)
-            brush = round(float(ob_brush or 0.0), 2)
-            row["revenue"] = rev
-            row["brush_cost"] = brush
-            row["operating_gross_profit"] = round(rev - cogs - brush, 2)
+            packs = op_w.get("pack_costs") or {}
+            row["revenue"] = round(float(op_w.get("revenue") or 0.0), 2)
+            row["cogs"] = round(float(op_w.get("cogs") or 0.0), 2)
+            row["brush_cost"] = round(float(op_w.get("brush_cost") or 0.0), 2)
+            row["operating_gross_profit"] = round(float(op_w.get("gross_profit") or 0.0), 2)
+            row["gross_profit"] = row["operating_gross_profit"]
+            row["gross_margin"] = round(row["operating_gross_profit"] / row["revenue"] * 100, 2) if abs(row["revenue"]) > 1e-9 else 0.0
+            row["est_labor"] = round(float(packs.get("人工打包费") or 0.0), 2)
+            row["est_express"] = round(float(packs.get("快递运费") or 0.0) + float(op_w.get("warehouse_in_freight") or 0.0), 2)
             row["inventory_value"] = round(inv_val, 2)
             total_inv = round(total_inv + row["inventory_value"], 2)
             loaded_whs += 1
         except Exception as exc:
             failed_whs.append({"key": wk, "name": wname, "error": str(exc)})
             row["error"] = str(exc)
+            row["quality_status"] = "failed"
         finally:
             if sess is not None:
                 sess.close()
         rows_map[wk] = row
 
     if is_all:
-        rows_map[HQ_KEY] = {
-            "warehouse_key": HQ_KEY,
-            "warehouse_name": "公司总部",
-            "revenue": 0.0,
-            "operating_gross_profit": 0.0,
-            "goods_purchase": 0.0,
-            "logistics_actual": 0.0,
-            "labor_actual": 0.0,
-            "brush_cost": 0.0,
-            "ad_spend": 0.0,
-            "operating_expense": 0.0,
-            "defect_recovery": 0.0,
-            "management_profit": 0.0,
-            "margin": 0.0,
-            "inventory_value": 0.0,
-        }
+        rows_map[HQ_KEY] = _blank(HQ_KEY, "公司总部")
 
-    # 中央管理账按归属分仓汇总
     has_active_bills = (
         int(
             cdb.execute(
@@ -838,6 +844,7 @@ def _compute_warehouse_contributions(
     lq = select(LedgerEntry).where(func.coalesce(LedgerEntry.pay_status, "paid") != "unpaid")
     if not is_all:
         lq = lq.where(LedgerEntry.warehouse_key == wh_scope)
+    exp_entries_by_wh: dict[str, list[LedgerEntry]] = {}
     for e in cdb.execute(lq).scalars():
         wk = e.warehouse_key or HQ_KEY
         if wk not in rows_map:
@@ -852,6 +859,7 @@ def _compute_warehouse_contributions(
             rows_map[wk]["goods_purchase"] = round(rows_map[wk]["goods_purchase"] + amt, 2)
         elif e.nature == "labor_settle" and eff_ym == ym:
             rows_map[wk]["labor_actual"] = round(rows_map[wk]["labor_actual"] + amt, 2)
+            rows_map[wk]["has_labor"] = True
         elif e.nature == "period_expense" and in_date:
             rows_map[wk]["operating_expense"] = round(rows_map[wk]["operating_expense"] + amt, 2)
         elif e.nature == "amortize":
@@ -859,11 +867,20 @@ def _compute_warehouse_contributions(
             if share > 0:
                 rows_map[wk]["operating_expense"] = round(rows_map[wk]["operating_expense"] + share, 2)
         elif e.nature == "defect_recovery" and in_date:
-            rows_map[wk]["defect_recovery"] = round(rows_map[wk]["defect_recovery"] + amt, 2)
-        elif e.nature == "express_settle" and eff_ym == ym and not has_active_bills and is_all:
-            rows_map[wk]["logistics_actual"] = round(rows_map[wk]["logistics_actual"] + amt, 2)
+            rows_map[wk]["defect_recovery_raw"] = round(rows_map[wk]["defect_recovery_raw"] + amt, 2)
+            if not is_purchase_refund_entry(e):
+                rows_map[wk]["defect_recovery"] = round(rows_map[wk]["defect_recovery"] + amt, 2)
+        elif e.nature == "express_settle" and eff_ym == ym:
+            exp_entries_by_wh.setdefault(wk, []).append(e)
 
-    # 京东物流账单按 ExpressBillItem.warehouse_key 归属
+    for wk, elist in exp_entries_by_wh.items():
+        kept, _ = split_express_ledger_against_batches(elist, has_active_bills)
+        if kept and is_all:
+            rows_map[wk]["logistics_actual"] = round(
+                rows_map[wk]["logistics_actual"] + sum(float(x.amount or 0.0) for x in kept), 2
+            )
+            rows_map[wk]["has_express"] = True
+
     if has_active_bills:
         eq = (
             select(ExpressBillItem.warehouse_key, func.coalesce(func.sum(ExpressBillItem.actual_fee), 0.0))
@@ -880,8 +897,8 @@ def _compute_warehouse_contributions(
                 rows_map[target_k]["logistics_actual"] = round(
                     rows_map[target_k]["logistics_actual"] + float(fee or 0.0), 2
                 )
+                rows_map[target_k]["has_express"] = True
 
-    # 本地广告消耗按归属分仓汇总
     ad_q = (
         select(AdDailySpend.warehouse_key, func.coalesce(func.sum(AdDailySpend.spend), 0.0))
         .where(AdDailySpend.date >= d_from, AdDailySpend.date <= d_to)
@@ -894,25 +911,78 @@ def _compute_warehouse_contributions(
         if target_k:
             rows_map[target_k]["ad_spend"] = round(rows_map[target_k]["ad_spend"] + float(sp or 0.0), 2)
 
+    cl_q = select(StockLossClosure.warehouse_key, func.coalesce(func.sum(StockLossClosure.loss_value), 0.0)).where(
+        StockLossClosure.month == ym, StockLossClosure.status == "closed"
+    )
+    if not is_all:
+        cl_q = cl_q.where(StockLossClosure.warehouse_key == wh_scope)
+    for wk, lv in cdb.execute(cl_q.group_by(StockLossClosure.warehouse_key)).all():
+        target_k = wk if wk in rows_map else (HQ_KEY if is_all else "")
+        if target_k:
+            rows_map[target_k]["stock_loss_closed"] = round(
+                rows_map[target_k]["stock_loss_closed"] + float(lv or 0.0), 2
+            )
+
     contributions: list[dict[str, Any]] = []
-    for row in rows_map.values():
-        mp = round(
-            row["revenue"]
-            + row["defect_recovery"]
-            - row["goods_purchase"]
-            - row["logistics_actual"]
-            - row["labor_actual"]
-            - row["brush_cost"]
-            - row["ad_spend"]
-            - row["operating_expense"],
-            2,
-        )
-        row["management_profit"] = mp
-        row["margin"] = round(mp / row["revenue"] * 100, 2) if abs(row["revenue"]) > 1e-9 else 0.0
+    for wk, row in rows_map.items():
+        # 分仓行使用统一经营核算净利（严禁再用 revenue - goods_purchase）
+        if row.get("quality_status") != "failed":
+            op_p = compute_operating_net_profit(
+                revenue=row["revenue"],
+                cogs=row["cogs"],
+                brush_cost=row["brush_cost"],
+                ad_spend=row["ad_spend"],
+                operating_expense=row["operating_expense"],
+                valid_defect_recovery=row["defect_recovery"],
+                estimated_labor=row["est_labor"],
+                actual_labor=row["labor_actual"] if row["has_labor"] else None,
+                has_labor_settlement=row["has_labor"],
+                estimated_express=row["est_express"],
+                actual_express=row["logistics_actual"] if row["has_express"] else None,
+                has_express_settlement=row["has_express"],
+                stock_loss_closed=row["stock_loss_closed"],
+            )
+            row["recon_diff"] = op_p["recon_diff"]
+            row["operating_net_profit"] = op_p["operating_net_profit"]
+            row["net_margin"] = op_p["operating_margin"]
+            row["margin"] = op_p["operating_margin"]
+            row["quality_status"] = op_p["profit_quality"]
+            # 辅助保留管理实付结余
+            row["management_profit"] = round(
+                row["revenue"]
+                + row["defect_recovery_raw"]
+                - row["goods_purchase"]
+                - row["logistics_actual"]
+                - row["labor_actual"]
+                - row["brush_cost"]
+                - row["ad_spend"]
+                - row["operating_expense"],
+                2,
+            )
+            cw = cov_map.get(wk)
+            if cw:
+                row["purchase_coverage_rate"] = cw.get("coverage_rate")
         contributions.append(row)
 
-    # 业务仓按营收倒序，公司总部放最后便于审阅
-    contributions.sort(key=lambda r: (1 if r["warehouse_key"] == HQ_KEY else 0, -r["revenue"], r["warehouse_key"]))
+    # 全公司勾稽：若账单头与明细之和或分仓估实调差汇总与公司级存在差额，显式增加「未归属调差」行
+    if is_all and company_cur is not None:
+        comp_net = float(company_cur.get("operating_net_profit") or 0.0)
+        sum_net = round(sum(float(r.get("operating_net_profit") or 0.0) for r in contributions), 2)
+        unalloc_diff = round(comp_net - sum_net, 2)
+        if abs(unalloc_diff) >= 0.01:
+            u_row = _blank("unallocated", "未归属物流 / 估实调差")
+            u_row["recon_diff"] = -unalloc_diff
+            u_row["operating_net_profit"] = unalloc_diff
+            u_row["quality_status"] = "estimated"
+            contributions.append(u_row)
+
+    contributions.sort(
+        key=lambda r: (
+            2 if r["warehouse_key"] == "unallocated" else (1 if r["warehouse_key"] == HQ_KEY else 0),
+            -r["revenue"],
+            r["warehouse_key"],
+        )
+    )
     return contributions, total_inv, loaded_whs, failed_whs
 
 
@@ -922,7 +992,7 @@ def compute_executive_overview(
     *,
     central_db: Session | None = None,
 ) -> dict[str, Any]:
-    """企业级经营总览：整合当月/上月环比 KPI、分仓经营贡献、财务体检摘要与近 6 月趋势。"""
+    """企业级经营总览：默认以经营核算净利为主口径，独立输出采货实付覆盖率与实付结余核对。"""
     ym = (month or "").strip() or _date.today().strftime("%Y-%m")
     if not parse_month(ym):
         raise ValueError(f"无效月份格式：{month!r}，应为 YYYY-MM")
@@ -946,8 +1016,15 @@ def compute_executive_overview(
         receivables_aging = compute_aging_analysis(
             as_of=as_of_iso, wh=wh_scope, direction="receivable", include_dropship=False, central_db=cdb
         )
+        cov = compute_purchase_coverage(
+            [w["key"] for w in target_whs], d_from, d_to, cdb,
+            goods_cogs=float(cur_m.get("goods_cogs") or 0.0),
+            get_sessionmaker_fn=get_sessionmaker,
+        )
         contributions, inventory_value, loaded_whs, failed_whs = _compute_warehouse_contributions(
-            ym, wh_scope, is_all, target_whs, cdb
+            ym, wh_scope, is_all, target_whs, cdb,
+            company_cur=cur_m,
+            coverage_by_wh=cov.get("by_warehouse"),
         )
         health_res = compute_finance_health(ym, wh=wh_scope, central_db=cdb)
     finally:
@@ -956,34 +1033,71 @@ def compute_executive_overview(
 
     kpis = {
         "revenue": _kpi_mom(cur_m.get("revenue", 0.0), prev_m.get("revenue", 0.0)),
-        "operating_gross_profit": _kpi_mom(
-            cur_m.get("operating_gross_profit", 0.0), prev_m.get("operating_gross_profit", 0.0)
-        ),
-        "management_profit": _kpi_mom(
-            cur_m.get("management_profit", 0.0), prev_m.get("management_profit", 0.0)
-        ),
-        "goods_purchase": _kpi_mom(
-            cur_m.get("goods_purchase", 0.0), prev_m.get("goods_purchase", 0.0)
+        "operating_gross_profit": {
+            **_kpi_mom(cur_m.get("operating_gross_profit", 0.0), prev_m.get("operating_gross_profit", 0.0)),
+            "margin": cur_m.get("gross_margin", 0.0),
+        },
+        "operating_net_profit": {
+            **_kpi_mom(cur_m.get("operating_net_profit", 0.0), prev_m.get("operating_net_profit", 0.0)),
+            "margin": cur_m.get("operating_margin", 0.0),
+            "quality": cur_m.get("profit_quality", "estimated"),
+        },
+        "total_cogs": _kpi_mom(
+            round(float(cur_m.get("cogs", 0.0)) + float(cur_m.get("brush_cost", 0.0)), 2),
+            round(float(prev_m.get("cogs", 0.0)) + float(prev_m.get("brush_cost", 0.0)), 2),
         ),
         "ad_spend": _kpi_mom(cur_m.get("ad_spend", 0.0), prev_m.get("ad_spend", 0.0)),
-        "operating_expense": _kpi_mom(
-            cur_m.get("operating_expense", 0.0), prev_m.get("operating_expense", 0.0)
-        ),
+        "operating_expense": _kpi_mom(cur_m.get("operating_expense", 0.0), prev_m.get("operating_expense", 0.0)),
         "receivables_total": _kpi_mom(receivables_aging["summary"]["total"], None),
         "payables_total": {
             **_kpi_mom(payables_aging["summary"]["total"], None),
             "dropship_amount": round(float(payables_aging["summary"]["by_kind"].get("dropship", 0.0)), 2),
         },
         "inventory_value": _kpi_mom(inventory_value, None),
+        # 兼容字段（供资金与实付核对条及旧断言使用）
+        "management_profit": _kpi_mom(cur_m.get("management_profit", 0.0), prev_m.get("management_profit", 0.0)),
+        "goods_purchase": _kpi_mom(cur_m.get("goods_purchase", 0.0), prev_m.get("goods_purchase", 0.0)),
+    }
+
+    pay_warn = ""
+    if cov["payment_quality"] == "incomplete":
+        pay_warn = "管理账采货实付登记不全，实付结余严重偏高，请勿当作真实净利润"
+    elif cov["payment_quality"] == "warning":
+        pay_warn = "管理账采货实付登记覆盖率不足 95%，建议核对漏同步入库/代发单"
+
+    cash_check = {
+        "goods_purchase": cov["ledger_goods_purchase"],
+        "expected_paid_purchase": cov["expected_paid_purchase"],
+        "synced_matched": cov["synced_matched"],
+        "manual_unlinked": cov["manual_unlinked"],
+        "purchase_coverage_rate": cov["purchase_coverage_rate"],
+        "purchase_to_cogs_ratio": cov["purchase_to_cogs_ratio"],
+        "management_profit": round(float(cur_m.get("management_profit") or 0.0), 2),
+        "management_margin": round(float(cur_m.get("management_margin") or 0.0), 2),
+        "payment_quality": cov["payment_quality"],
+        "warning": pay_warn,
     }
 
     health_block = {
         "score": health_res["score"],
         "status": health_res["status"],
+        "profit_quality": health_res.get("profit_quality", "estimated"),
+        "payment_quality": health_res.get("payment_quality", cov["payment_quality"]),
+        "can_show_cash_surplus": health_res.get("can_show_cash_surplus", cov["payment_quality"] != "incomplete"),
+        "blocking_codes": health_res.get("blocking_codes", []),
         "summary": health_res["summary"],
         "top_items": health_res["items"][:8],
         "total_items": len(health_res["items"]),
     }
+
+    # 合并所有子查询的失败分仓，保证完整性诚实透传
+    seen_fail = {str(x.get("key") or ""): x for x in failed_whs}
+    for src in (trends_res.get("meta") or {}, payables_aging.get("meta") or {}, health_res.get("meta") or {}):
+        for fw in ((src.get("completeness") or {}).get("failed_warehouses") or []):
+            k = str(fw.get("key") or "")
+            if k and k not in seen_fail:
+                seen_fail[k] = fw
+    all_failed = list(seen_fail.values())
 
     meta = build_report_meta(
         basis="executive_overview",
@@ -993,7 +1107,7 @@ def compute_executive_overview(
         data_version=get_finance_version(wh_scope),
         expected_warehouses=len(target_whs),
         loaded_warehouses=loaded_whs,
-        failed_warehouses=failed_whs,
+        failed_warehouses=all_failed,
         extra={"month": ym, "previous_month": prev_ym, "as_of": as_of_iso},
     )
 
@@ -1005,6 +1119,7 @@ def compute_executive_overview(
         "as_of": as_of_iso,
         "warehouse": {"key": wh_scope, "name": _wh_label(wh_scope)},
         "kpis": kpis,
+        "cash_check": cash_check,
         "warehouse_contributions": contributions,
         "health": health_block,
         "trend": series,

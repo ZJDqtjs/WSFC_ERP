@@ -186,9 +186,25 @@ async def lifespan(app: FastAPI):
         open_api.start_snapshot_sync()
     except Exception as e:  # noqa: BLE001
         print("[对外快照] 同步线程启动失败:", e)
-    yield
-    stop_task_queue_workers()
-    task.cancel()
+    # 9) 财务日粒度独立快照库（op_day / basis_day / cash_day）：
+    #    消除打开「财务报表」与「经营总览」时的多仓重复全表扫描，写后按分仓脏标记秒级同步。
+    try:
+        from .finance import snapshot as finance_snapshot
+
+        finance_snapshot.start_snapshot_sync()
+    except Exception as e:  # noqa: BLE001
+        print("[财务快照] 同步线程启动失败:", e)
+    try:
+        yield
+    finally:
+        try:
+            from .finance import snapshot as finance_snapshot
+
+            finance_snapshot.stop_snapshot_sync()
+        except Exception:
+            pass
+        stop_task_queue_workers()
+        task.cancel()
 
 
 app = FastAPI(title="企业台账系统", lifespan=lifespan)

@@ -483,6 +483,178 @@ let REP_CASH_REQ_SEQ = 0;   // 现金流量表请求序号保护
 let REP_BAL_REQ_SEQ = 0;    // 余额表请求序号保护
 let REP_CASH = null;        // 现金流量表缓存（按区间+分仓 key）
 let REP_CASH_KEY = "";
+let REP_TAB_LOADED = new Set();        // 当前查询上下文已加载过的分区（切换 tab 按需懒加载）
+let REP_FULL_SUMMARY_LOADED = false;   // 当前查询上下文是否已加载 full summary（by_product / 费用明细）
+let REP_FULL_SUMMARY_PROMISE = null;
+let REP_COMPACT_DATA = null;
+let REP_CTX_KEY = "";
+
+function repCurrentCtx() {
+  const from = $("repDateFrom") ? $("repDateFrom").value : "";
+  const to = $("repDateTo") ? $("repDateTo").value : "";
+  const all = REP_SCOPE === "all";
+  const whQs = all ? "&wh=all" : (REP_WH ? `&wh=${encodeURIComponent(REP_WH)}` : "");
+  const key = `${from}|${to}|${whQs}|${excludeOtherQs()}`;
+  return { from, to, all, whQs, key };
+}
+
+function repActivePanelId() {
+  const btn = document.querySelector("#page-report .seg .seg-item.active[data-panel]");
+  return (btn && btn.dataset && btn.dataset.panel) || "rep-panel-basis";
+}
+
+function repRenderSummaryHeader(rep, ctx) {
+  const { from, to, all } = ctx;
+  repRenderMetaAlert("repSummaryMetaWarn", rep && rep.meta);
+  const rh = $("repRangeHint");
+  if (rh) {
+    const caliber = rep.exclude_other_expense
+      ? `已排除其他收支 ${fmtMoney(rep.excluded_other_expense)}`
+      : `含其他收支 ${fmtMoney(rep.excluded_other_expense)}`;
+    rh.textContent = `统计区间 ${from || "最早"} ~ ${to || "最新"}`
+      + (all
+        ? ` · 全仓合计${rep.warehouse_count ? `（${rep.warehouse_count} 个分仓）` : ""}`
+        : (rep.warehouse ? ` · ${rep.warehouse.name}${rep.is_current ? "（当前分仓）" : ""}` : ""))
+      + ` · ${caliber}`;
+  }
+  if (!all) {
+    const whHint = $("repWhHint");
+    if (whHint) {
+      whHint.textContent = rep.warehouse && !rep.is_current
+        ? `正在查看「${rep.warehouse.name}」的数据（仅查看，不会改变你的工作分仓）`
+        : "默认是你当前所在分仓；换一个只是换看谁的数据，不会改变你的工作分仓";
+    }
+  }
+  const packTotal = rep.pack_cost_total || 0;
+  const pre = all ? "全仓" : "";
+  const wiRev = rep.warehouse_in_revenue || 0;
+  const wiCogs = rep.warehouse_in_cogs || 0;
+  const wiCnt = rep.warehouse_in_count || 0;
+  const wiParts = [
+    wiCnt ? `入仓送货 ${wiCnt} 条` : "",
+    wiRev ? fmtMoney(wiRev) : "",
+  ].filter(Boolean).join(" ");
+  if ($("repStats")) {
+    $("repStats").innerHTML = `
+    <div class="stat blue" title="销售收入 = 已付款出库单实收（出库销售：库存出库 / 代发 / 货款回收 / 刷单）+ 已付款入仓送货记录金额（入仓送货口径，备货台账）。不含京东实际成交（入仓销售口径，见广告利润）。"><div class="label">${pre}经营汇总收入 · 含送货</div><div class="value">${fmtMoney(rep.revenue)}</div><div class="sub">出库 ${rep.order_count} 单${wiParts ? ` · ${wiParts}` : ""}${all ? ` · ${rep.warehouse_count || 0} 个分仓` : ""}</div></div>
+    <div class="stat amber" title="结转成本 = 出库商品成本 + 出库关联结算（包材/人工/快递）+ 入仓送货成本（入仓货品成本 + 入仓运费 + 随货包材 + 固定成本）。刷单成本单列，不进本行。"><div class="label">${pre}结转成本</div><div class="value">${fmtMoney(rep.cogs)}</div><div class="sub">含出库关联结算 ${fmtMoney(packTotal)}${wiCogs ? ` · 含入仓送货成本 ${fmtMoney(wiCogs)}` : ""}</div></div>
+    ${rep.brush_cost ? `<div class="stat red"><div class="label">${pre}刷单成本</div><div class="value">${fmtMoney(rep.brush_cost)}</div><div class="sub">芳谊放单仓 · 已从毛利扣减</div></div>` : ""}
+    <div class="stat green"><div class="label">${pre}毛利</div><div class="value">${fmtMoney(rep.gross_profit)}</div><div class="sub">${rep.revenue ? ((rep.gross_profit / rep.revenue) * 100).toFixed(1) + "%" : "—"}</div></div>
+    <div class="stat red"><div class="label">${pre}期间费用</div><div class="value">${fmtMoney(rep.expense)}</div><div class="sub">其他收支 ${fmtMoney(rep.other_expense)} · 手工记账 ${fmtMoney(rep.manual_expense)}${adPrepayNote(rep)}</div></div>
+    <div class="stat ${rep.net_profit >= 0 ? "green" : "red"}"><div class="label">${pre}净利润</div><div class="value">${fmtMoney(rep.net_profit)}</div></div>
+    <div class="stat"><div class="label">${pre}本期进货</div><div class="value">${fmtMoney(rep.purchase)}</div></div>
+    <div class="stat red"><div class="label">${pre}本期总支出</div><div class="value">${fmtMoney(rep.total_expense)}</div><div class="sub">含采购 ${fmtMoney(rep.purchase)} · 期间费用 ${fmtMoney(rep.expense)}</div></div>
+    <div class="stat blue"><div class="label">${pre}当前库存总值</div><div class="value">${fmtMoney(rep.stock_value)}</div></div>`;
+  }
+  renderReportBridge(rep);
+  renderCostBreakdown(rep);
+}
+
+async function _repEnsureCompact(ctx, seq) {
+  if (REP_COMPACT_DATA && REP_CTX_KEY === ctx.key) return REP_COMPACT_DATA;
+  const rep = await api(`/api/report/summary?date_from=${ctx.from || ""}&date_to=${ctx.to || ""}${ctx.whQs}${excludeOtherQs()}&view=compact`);
+  if (seq !== REP_REQ_SEQ || ctx.key !== REP_CTX_KEY) return null;
+  REP_COMPACT_DATA = rep;
+  repRenderSummaryHeader(rep, ctx);
+  return rep;
+}
+
+async function _repEnsureFullSummary(ctx, seq) {
+  if (REP_FULL_SUMMARY_LOADED && REP_CTX_KEY === ctx.key) return true;
+  if (REP_FULL_SUMMARY_PROMISE && REP_CTX_KEY === ctx.key) return REP_FULL_SUMMARY_PROMISE;
+  const p = (async () => {
+    const rep = await api(`/api/report/summary?date_from=${ctx.from || ""}&date_to=${ctx.to || ""}${ctx.whQs}${excludeOtherQs()}`);
+    if (seq !== REP_REQ_SEQ || ctx.key !== REP_CTX_KEY) return false;
+    REP_FULL_SUMMARY_LOADED = true;
+    repRenderSummaryHeader(rep, ctx);
+    renderRevenueBreakdown(rep);
+    renderExpenseSummary(rep);
+    renderFeeBreakdown(rep);
+    renderExpenseTables(rep);
+    renderExpenseItems(rep);
+    REP_PROD_ROWS = rep.by_product || [];
+    REP_BRUSH_EXCLUDED = rep.brush_excluded || null;
+    renderReportGoods();
+    return true;
+  })();
+  REP_FULL_SUMMARY_PROMISE = p;
+  try {
+    return await p;
+  } finally {
+    if (REP_FULL_SUMMARY_PROMISE === p) REP_FULL_SUMMARY_PROMISE = null;
+  }
+}
+
+async function _repLoadPanel(panelId, seq, force) {
+  const ctx = repCurrentCtx();
+  if (!force && REP_TAB_LOADED.has(panelId) && REP_CTX_KEY === ctx.key) return;
+  if (panelId === "rep-panel-basis") {
+    await Promise.all([
+      loadFinancialBasis(),
+      _repEnsureCompact(ctx, seq).catch((e) => { console.warn("轻量汇总加载失败", e); }),
+    ]);
+    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId);
+    return;
+  }
+  if (panelId === "rep-panel-summary") {
+    await _repEnsureCompact(ctx, seq);
+    if (seq !== REP_REQ_SEQ || ctx.key !== REP_CTX_KEY) return;
+    if (ctx.all) loadAllWarehouses(ctx.from, ctx.to, seq);
+    if (!REP_FULL_SUMMARY_LOADED && $("repRevBreak")) {
+      $("repRevBreak").innerHTML = `<div class="muted" style="padding:14px 0;">正在计算渠道与商品构成…</div>`;
+    }
+    _repEnsureFullSummary(ctx, seq)
+      .then((ok) => { if (ok && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId); })
+      .catch((e) => {
+        if (seq === REP_REQ_SEQ && $("repRevBreak")) {
+          $("repRevBreak").innerHTML = `<div class="alert warn">收入构成加载失败：${esc(e.message)}</div>`;
+        }
+      });
+    REP_TAB_LOADED.add(panelId);
+    return;
+  }
+  if (panelId === "rep-panel-cash") {
+    await loadCashflow(force);
+    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId);
+    return;
+  }
+  if (panelId === "rep-panel-bal") {
+    const balSeq = ++REP_BAL_REQ_SEQ;
+    try {
+      const bal = await api(`/api/report/balances?date_from=${ctx.from || ""}&date_to=${ctx.to || ""}${ctx.whQs}`);
+      if (seq !== REP_REQ_SEQ || balSeq !== REP_BAL_REQ_SEQ) return;
+      renderBalances(bal, ctx.all);
+      REP_TAB_LOADED.add(panelId);
+    } catch (e) {
+      if (seq === REP_REQ_SEQ) console.warn("余额表加载失败", e);
+    }
+    return;
+  }
+  if (panelId === "rep-panel-expense") {
+    await _repEnsureFullSummary(ctx, seq);
+    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId);
+    return;
+  }
+  if (panelId === "rep-panel-goods") {
+    await Promise.all([
+      _repEnsureFullSummary(ctx, seq),
+      renderSalesBySpec(ctx.from, ctx.to, ctx.whQs),
+    ]);
+    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId);
+    return;
+  }
+  if (panelId === "rep-panel-flow") {
+    const finance = await api(`/api/finance?date_from=${ctx.from || ""}&date_to=${ctx.to || ""}${ctx.whQs}&limit=${FIN_PAGE}&offset=0`);
+    if (seq !== REP_REQ_SEQ || ctx.key !== REP_CTX_KEY) return;
+    FIN.rows = finance.rows || finance;
+    FIN.total = finance.total != null ? finance.total : FIN.rows.length;
+    FIN.wh = !!ctx.all;
+    FIN.qs = `date_from=${ctx.from || ""}&date_to=${ctx.to || ""}${ctx.whQs}`;
+    FIN.limit = FIN_PAGE;
+    renderFinanceTable();
+    REP_TAB_LOADED.add(panelId);
+  }
+}
 
 /** 报表加载遮罩：不禁用筛选与切换按钮，避免用户切换条件时最新查询被吞掉 */
 function repShowLoading(on) {
@@ -506,8 +678,7 @@ async function loadReport() {
 }
 
 async function _loadReportInner(seq) {
-  REP_CASH = null;   // 区间/分仓变了，现金流缓存作废（切到现金流页时再按需加载）
-  // 本次会话首次进入沿用上次查过的区间（存 sessionStorage，其他收支页会跟着它）；新会话默认昨天
+  REP_CASH = null;   // 区间/分仓变了，现金流缓存作废
   if (!reportInited) {
     reportInited = true;
     const saved = savedReportRange();
@@ -516,104 +687,21 @@ async function _loadReportInner(seq) {
     await repEnsureWhOptions();
     if (seq !== REP_REQ_SEQ) return;
   }
-  const from = $("repDateFrom").value, to = $("repDateTo").value;
-  saveReportRange(from, to);
-  const all = REP_SCOPE === "all";
-  // 全仓总览：wh=all 让后端把各分仓（各自独立账套）的结果合并；单仓总览：可切换查看指定分仓
-  const whQs = all ? "&wh=all" : (REP_WH ? `&wh=${encodeURIComponent(REP_WH)}` : "");
-  if ($("rep-panel-basis")?.style.display !== "none") loadFinancialBasis();
-  let rep, finance, bal = null;
-  // 余额表：全仓（wh=all）由后端逐仓汇总；单仓用所选分仓。失败只影响这张卡，不影响损益。
-  const balQs = all ? "&wh=all" : (REP_WH ? `&wh=${encodeURIComponent(REP_WH)}` : "");
-  const balSeq = ++REP_BAL_REQ_SEQ;
+  const ctx = repCurrentCtx();
+  saveReportRange(ctx.from, ctx.to);
+  REP_CTX_KEY = ctx.key;
+  REP_TAB_LOADED.clear();
+  REP_FULL_SUMMARY_LOADED = false;
+  REP_FULL_SUMMARY_PROMISE = null;
+  REP_COMPACT_DATA = null;
+
+  const activePanel = repActivePanelId();
   try {
-    [rep, finance, bal] = await Promise.all([
-      api(`/api/report/summary?date_from=${from || ""}&date_to=${to || ""}${whQs}${excludeOtherQs()}`),
-      // 流水先只拿一屏（300 条）：整月 5~6 万条一次性序列化 + gzip + 传输要 3 秒左右，
-      // 剩下的按 offset 由「加载更多 / 加载全部」续拉（后端计算结果已进 60 秒缓存，续拉很快）
-      api(`/api/finance?date_from=${from || ""}&date_to=${to || ""}${whQs}&limit=${FIN_PAGE}&offset=0`),
-      api(`/api/report/balances?date_from=${from || ""}&date_to=${to || ""}${balQs}`)
-          .catch((e) => { console.warn("余额表加载失败", e); return null; }),
-    ]);
+    await _repLoadPanel(activePanel, seq, true);
   } catch (e) {
     if (seq !== REP_REQ_SEQ) return;
     toast("加载报表失败：" + e.message);
-    return;
   }
-  if (seq !== REP_REQ_SEQ) return;
-  repRenderMetaAlert("repSummaryMetaWarn", rep && rep.meta);
-  const rh = $("repRangeHint");
-  if (rh) {
-    // 口径：明确「其他收支」算没算进来，避免和「其他收支」页的数字对不上
-    const caliber = rep.exclude_other_expense
-      ? `已排除其他收支 ${fmtMoney(rep.excluded_other_expense)}`
-      : `含其他收支 ${fmtMoney(rep.excluded_other_expense)}`;
-    rh.textContent = `统计区间 ${from || "最早"} ~ ${to || "最新"}`
-      + (all
-        ? ` · 全仓合计${rep.warehouse_count ? `（${rep.warehouse_count} 个分仓）` : ""}`
-        : (rep.warehouse ? ` · ${rep.warehouse.name}${rep.is_current ? "（当前分仓）" : ""}` : ""))
-      + ` · ${caliber}`;
-  }
-  if (!all) {
-    const whHint = $("repWhHint");
-    if (whHint) {
-      whHint.textContent = rep.warehouse && !rep.is_current
-        ? `正在查看「${rep.warehouse.name}」的数据（仅查看，不会改变你的工作分仓）`
-        : "默认是你当前所在分仓；换一个只是换看谁的数据，不会改变你的工作分仓";
-    }
-  }
-  const packTotal = rep.pack_cost_total || 0;
-  const pre = all ? "全仓" : "";   // 全仓总览给统计卡加前缀，避免和单仓混淆
-  // 入仓（入仓送货口径 / 备货台账）：收入/成本已并入上面的口径，这里把拆分显示出来便于核对。
-  // 注意：本页的「入仓」全部指「入仓送货」——货送到京东仓时按采购价×袋数×(1−扣点%)确认，
-  // 不是京东实际成交（入仓销售口径，见「广告利润 → 成交口径 / SKU 明细」）。
-  const wiRev = rep.warehouse_in_revenue || 0;
-  const wiCogs = rep.warehouse_in_cogs || 0;
-  const wiCnt = rep.warehouse_in_count || 0;
-  const wiParts = [
-    wiCnt ? `入仓送货 ${wiCnt} 条` : "",
-    wiRev ? fmtMoney(wiRev) : "",
-  ].filter(Boolean).join(" ");
-  $("repStats").innerHTML = `
-    <div class="stat blue" title="销售收入 = 已付款出库单实收（出库销售：库存出库 / 代发 / 货款回收 / 刷单）+ 已付款入仓送货记录金额（入仓送货口径，备货台账）。不含京东实际成交（入仓销售口径，见广告利润）。"><div class="label">${pre}经营汇总收入 · 含送货</div><div class="value">${fmtMoney(rep.revenue)}</div><div class="sub">出库 ${rep.order_count} 单${wiParts ? ` · ${wiParts}` : ""}${all ? ` · ${rep.warehouse_count || 0} 个分仓` : ""}</div></div>
-    <div class="stat amber" title="结转成本 = 出库商品成本 + 出库关联结算（包材/人工/快递）+ 入仓送货成本（入仓货品成本 + 入仓运费 + 随货包材 + 固定成本）。刷单成本单列，不进本行。"><div class="label">${pre}结转成本</div><div class="value">${fmtMoney(rep.cogs)}</div><div class="sub">含出库关联结算 ${fmtMoney(packTotal)}${wiCogs ? ` · 含入仓送货成本 ${fmtMoney(wiCogs)}` : ""}</div></div>
-    ${rep.brush_cost ? `<div class="stat red"><div class="label">${pre}刷单成本</div><div class="value">${fmtMoney(rep.brush_cost)}</div><div class="sub">芳谊放单仓 · 已从毛利扣减</div></div>` : ""}
-    <div class="stat green"><div class="label">${pre}毛利</div><div class="value">${fmtMoney(rep.gross_profit)}</div><div class="sub">${rep.revenue ? ((rep.gross_profit / rep.revenue) * 100).toFixed(1) + "%" : "—"}</div></div>
-    <div class="stat red"><div class="label">${pre}期间费用</div><div class="value">${fmtMoney(rep.expense)}</div><div class="sub">其他收支 ${fmtMoney(rep.other_expense)} · 手工记账 ${fmtMoney(rep.manual_expense)}${adPrepayNote(rep)}</div></div>
-    <div class="stat ${rep.net_profit >= 0 ? "green" : "red"}"><div class="label">${pre}净利润</div><div class="value">${fmtMoney(rep.net_profit)}</div></div>
-    <div class="stat"><div class="label">${pre}本期进货</div><div class="value">${fmtMoney(rep.purchase)}</div></div>
-    <div class="stat red"><div class="label">${pre}本期总支出</div><div class="value">${fmtMoney(rep.total_expense)}</div><div class="sub">含采购 ${fmtMoney(rep.purchase)} · 期间费用 ${fmtMoney(rep.expense)}</div></div>
-    <div class="stat blue"><div class="label">${pre}当前库存总值</div><div class="value">${fmtMoney(rep.stock_value)}</div></div>`;
-
-  renderReportBridge(rep);
-  if (balSeq === REP_BAL_REQ_SEQ) renderBalances(bal, all);
-  renderRevenueBreakdown(rep);
-  renderCostBreakdown(rep);
-  renderExpenseSummary(rep);
-  renderFeeBreakdown(rep);
-  renderExpenseTables(rep);
-  renderExpenseItems(rep);
-
-  // 商品销售明细：先缓存原始行，再由 renderReportGoods() 按「商品名称筛选」渲染（输入即过滤）
-  REP_PROD_ROWS = rep.by_product || [];
-  REP_BRUSH_EXCLUDED = rep.brush_excluded || null;   // 被排除的刷单单汇总（商品明细口径提示）
-  renderReportGoods();
-  renderSalesBySpec(from, to, whQs);   // 出库明细：每天 × 每种规格卖了多少单（含代发数量/代发成本）
-
-  // 流水表：数据留在内存（FIN.rows），渲染按窗口分批，见 renderFinanceTable 的注释
-  FIN.rows = finance.rows || finance;          // 兼容后端未分页时返回的数组
-  FIN.total = finance.total != null ? finance.total : FIN.rows.length;
-  FIN.wh = !!rep.is_all;   // 全仓总览：流水来自多个分仓，需要标出来源
-  FIN.qs = `date_from=${from || ""}&date_to=${to || ""}${whQs}`;
-  FIN.limit = FIN_PAGE;
-  renderFinanceTable();
-
-  // 全仓总览：额外加载「各分仓收入 / 支出 / 利润」明细表（汇总分区里）
-  if (all) await loadAllWarehouses(from, to, seq);
-  if (seq !== REP_REQ_SEQ) return;
-  // 当前正停在「现金流」分区：报表重查后顺带刷新它
-  const cashPanel = $("rep-panel-cash");
-  if (cashPanel && cashPanel.style.display !== "none") await loadCashflow();
 }
 
 /* ---------------- 现金流量表（实收实付） ---------------- */
@@ -1929,8 +2017,11 @@ function repTab(btn) {
   btn.closest(".seg").querySelectorAll(".seg-item").forEach((x) => x.classList.toggle("active", x === btn));
   const p = btn.dataset.panel;
   REP_PANELS.forEach((id) => { const el = $(id); if (el) el.style.display = id === p ? "" : "none"; });
-  if (p === "rep-panel-basis") loadFinancialBasis();
-  if (p === "rep-panel-cash") loadCashflow();   // 现金流按需加载，不拖慢默认的汇总页
+  if (reportInited) {
+    _repLoadPanel(p, REP_REQ_SEQ, false).catch((e) => {
+      toast("加载分区失败：" + e.message);
+    });
+  }
 }
 /* 支出下钻（二级页面）：点「按日/按月」表里的日期或金额，展开该时段该来源的逐笔构成。
    数据直接用当前区间已加载的 REP_EXP_ITEMS，不再请求接口；key 为空表示整个查询区间（合计行）。 */

@@ -951,6 +951,18 @@ function lgRenderOvHealth(health, ym, wh) {
     ? "st-critical"
     : ((rawSt === "warning" || warn > 0 || score < 85) ? "st-warning" : "st-good");
   const stLabel = stCls === "st-critical" ? "需立即处理" : (stCls === "st-warning" ? "建议核查" : "状态健康");
+  const pq = String(health.profit_quality || "");
+  const payQ = String(health.payment_quality || "");
+  const qMap = {
+    confirmed: ["已核实", "q-confirmed"],
+    estimated: ["暂估口径", "q-estimated"],
+    incomplete: ["关键缺数", "q-incomplete"],
+  };
+  const pqBadge = qMap[pq] && pq !== "confirmed"
+    ? `<span class="lg-q-badge ${qMap[pq][1]}">经营净利 · ${qMap[pq][0]}</span>` : "";
+  const payBadge = payQ === "incomplete"
+    ? `<span class="lg-q-badge q-incomplete">采货实付登记不全</span>`
+    : (payQ === "warning" ? `<span class="lg-q-badge q-estimated">采货覆盖不足 95%</span>` : "");
 
   const itemsHtml = items.length ? `<div class="lg-health-list" style="display:${LG_HEALTH_OPEN ? "flex" : "none"};">${items.map((it, idx) => {
     const sev = String(it.severity || "info").toLowerCase();
@@ -984,6 +996,8 @@ function lgRenderOvHealth(health, ym, wh) {
           ${crit > 0 ? `<span class="lg-badge lg-b-err">严重 ${crit}</span>` : ""}
           ${warn > 0 ? `<span class="lg-badge lg-b-warn">提醒 ${warn}</span>` : ""}
           ${info > 0 ? `<span class="lg-badge lg-b-hq">提示 ${info}</span>` : ""}
+          ${pqBadge}
+          ${payBadge}
           ${items.length === 0 ? `<span class="hint">本月核心账目、广告同步与往来均未发现异常</span>` : ""}
         </div>
       </div>
@@ -999,36 +1013,54 @@ function lgRenderOvKpis(kpis, prevMonth) {
   const k = kpis || {};
   const unpack = (raw) => {
     if (raw && typeof raw === "object") {
+      const valRaw = raw.current != null ? raw.current : raw.value;
+      const prevRaw = raw.previous != null ? raw.previous : raw.previous_value;
+      const diffRaw = raw.delta != null ? raw.delta : raw.change_amount;
+      const rateRaw = raw.growth_rate != null ? raw.growth_rate : raw.change_rate;
       return {
-        value: Number(raw.value || 0),
-        prev: raw.previous_value != null ? Number(raw.previous_value) : null,
-        diff: raw.change_amount != null ? Number(raw.change_amount) : null,
-        rate: raw.change_rate != null ? Number(raw.change_rate) : null,
+        missing: valRaw == null || !Number.isFinite(Number(valRaw)),
+        value: valRaw != null ? Number(valRaw) : 0,
+        prev: prevRaw != null && Number.isFinite(Number(prevRaw)) ? Number(prevRaw) : null,
+        diff: diffRaw != null && Number.isFinite(Number(diffRaw)) ? Number(diffRaw) : null,
+        rate: rateRaw != null && Number.isFinite(Number(rateRaw)) ? Number(rateRaw) : null,
+        margin: raw.margin != null && Number.isFinite(Number(raw.margin)) ? Number(raw.margin) : null,
+        quality: raw.quality || "",
         dropship: raw.dropship_amount != null ? Number(raw.dropship_amount) : null,
       };
     }
-    return { value: Number(raw || 0), prev: null, diff: null, rate: null, dropship: null };
+    const isMiss = raw == null || !Number.isFinite(Number(raw));
+    return { missing: isMiss, value: isMiss ? 0 : Number(raw), prev: null, diff: null, rate: null, margin: null, quality: "", dropship: null };
   };
+  const qText = { confirmed: "已核实", estimated: "暂估", incomplete: "缺数", na: "" };
   const defs = [
-    { key: "revenue",                label: "主营业务收入",       accent: "accent-blue",   higherGood: true },
-    { key: "operating_gross_profit", label: "经营毛利",           accent: "accent-indigo", higherGood: true },
-    { key: "management_profit",      label: "管理净利润",         accent: "hero",          higherGood: true },
-    { key: "goods_purchase",         label: "采货 / 包材实付",    accent: "accent-amber",  higherGood: false },
-    { key: "ad_spend",               label: "广告实际消耗",       accent: "accent-amber",  higherGood: false },
-    { key: "operating_expense",      label: "期间费用与摊销",     accent: "accent-slate",  higherGood: false },
-    { key: "receivables_total",      label: "应收未收余额",       accent: "accent-blue",   higherGood: null },
-    { key: "payables_total",         label: "应付未付（含代发）", accent: "accent-red",    higherGood: false },
-    { key: "inventory_value",        label: "当前库存资产",       accent: "accent-green",  higherGood: null },
+    { key: "revenue",                label: "主营业务收入",       accent: "accent-blue",   higherGood: true,  isBalance: false },
+    { key: "operating_gross_profit", label: "经营毛利",           accent: "accent-indigo", higherGood: true,  isBalance: false, marginLbl: "毛利率" },
+    { key: "operating_net_profit",   label: "经营核算净利",       accent: "hero",          higherGood: true,  isBalance: false, marginLbl: "净利率" },
+    { key: "total_cogs",             label: "结转成本",           accent: "accent-amber",  higherGood: false, isBalance: false },
+    { key: "ad_spend",               label: "广告实际消耗",       accent: "accent-amber",  higherGood: false, isBalance: false },
+    { key: "operating_expense",      label: "期间费用与摊销",     accent: "accent-slate",  higherGood: false, isBalance: false },
+    { key: "receivables_total",      label: "应收未收余额",       accent: "accent-blue",   higherGood: null,  isBalance: true },
+    { key: "payables_total",         label: "应付未付（含代发）", accent: "accent-red",    higherGood: false, isBalance: true },
+    { key: "inventory_value",        label: "当前库存货值",       accent: "accent-green",  higherGood: null,  isBalance: true },
   ];
   const prevLbl = prevMonth ? `较 ${prevMonth}` : "较上月";
   box.innerHTML = `<div class="lg-kpis lg-ov-kpis">${defs.map((d) => {
     const m = unpack(k[d.key]);
     const isHero = d.accent === "hero";
     const cardCls = isHero ? (m.value >= 0 ? "hero-pos" : "hero-neg") : d.accent;
-    const valCls = isHero ? (m.value >= 0 ? "pos" : "neg") : "";
-    let deltaPill = `<span class="lg-delta-pill flat">持平</span>`;
-    let subTxt = `${prevLbl} —`;
-    if (m.diff != null) {
+    const valCls = isHero ? (m.missing ? "" : (m.value >= 0 ? "pos" : "neg")) : "";
+    const valTxt = m.missing ? "—" : lgMoney(m.value);
+    let deltaPill = "";
+    let subParts = [];
+    if (d.isBalance) {
+      deltaPill = `<span class="lg-delta-pill flat">时点余额</span>`;
+      subParts.push(m.dropship != null
+        ? `含代发应付 ${lgMoney(m.dropship)} · 实时未结清`
+        : "当前实时结存口径");
+    } else if (m.missing) {
+      deltaPill = `<span class="lg-delta-pill flat">暂无数据</span>`;
+      subParts.push("接口未返回该指标");
+    } else if (m.diff != null) {
       const up = m.diff > 0.005;
       const down = m.diff < -0.005;
       const arrow = up ? "↑" : (down ? "↓" : "→");
@@ -1039,24 +1071,47 @@ function lgRenderOvKpis(kpis, prevMonth) {
         ? `${m.rate > 0 ? "+" : ""}${m.rate.toFixed(1)}%`
         : (up || down ? lgCompactMoney(m.diff) : "0.0%");
       deltaPill = `<span class="lg-delta-pill ${tone}">${arrow} ${esc(rateTxt)}</span>`;
-      subTxt = `${prevLbl} ${lgSignedMoney(m.diff)}${m.prev != null ? `（上月 ${lgMoney(m.prev)}）` : ""}`;
-    } else if (m.prev != null) {
-      subTxt = `上月 ${lgMoney(m.prev)}`;
+      if (d.marginLbl && m.margin != null) subParts.push(`${d.marginLbl} ${m.margin.toFixed(1)}%`);
+      if (m.quality && qText[m.quality]) subParts.push(qText[m.quality]);
+      subParts.push(`${prevLbl} ${lgSignedMoney(m.diff)}`);
     } else {
-      deltaPill = `<span class="lg-delta-pill flat">时点余额</span>`;
-      subTxt = m.dropship != null
-        ? `含代发应付 ${lgMoney(m.dropship)} · 实时未结清`
-        : "当前实时结存口径";
+      deltaPill = `<span class="lg-delta-pill flat">暂无环比</span>`;
+      if (d.marginLbl && m.margin != null) subParts.push(`${d.marginLbl} ${m.margin.toFixed(1)}%`);
+      subParts.push(m.prev != null ? `上月 ${lgMoney(m.prev)}` : "无上月基数");
     }
     return `<div class="lg-kpi ${cardCls}">
       <div class="lg-kpi-top">
         <span class="lg-kpi-label">${esc(d.label)}</span>
         ${deltaPill}
       </div>
-      <div class="lg-kpi-val ${valCls}">${lgMoney(m.value)}</div>
-      <div class="lg-kpi-sub"><span>${subTxt}</span></div>
+      <div class="lg-kpi-val ${valCls}">${valTxt}</div>
+      <div class="lg-kpi-sub"><span>${esc(subParts.join(" · "))}</span></div>
     </div>`;
   }).join("")}</div>`;
+}
+
+function lgRenderOvCashCheck(cc) {
+  const box = $("lgOvCashCheck");
+  if (!box) return;
+  if (!cc) { box.innerHTML = ""; return; }
+  const payQ = String(cc.payment_quality || "na");
+  const qCls = payQ === "incomplete" ? "q-incomplete" : (payQ === "warning" ? "q-warning" : (payQ === "confirmed" ? "q-confirmed" : ""));
+  const covRate = cc.purchase_coverage_rate != null ? Number(cc.purchase_coverage_rate) : null;
+  const covTxt = covRate != null ? `${covRate.toFixed(1)}%` : "—";
+  const covBadgeCls = covRate == null ? "q-na" : (covRate < 80 ? "q-incomplete" : (covRate < 95 ? "q-estimated" : "q-confirmed"));
+  const p2c = cc.purchase_to_cogs_ratio != null ? `${Number(cc.purchase_to_cogs_ratio).toFixed(1)}%` : "—";
+  const mp = cc.management_profit != null ? Number(cc.management_profit) : null;
+  const mpIncomplete = payQ === "incomplete";
+  box.innerHTML = `<div class="lg-cash-check ${qCls}">
+    <div class="lg-cc-items">
+      <span style="font-weight:700;color:var(--text);">资金与采货实付核对</span>
+      <span class="lg-cc-item">采货/包材实付 <strong>${lgMoney(cc.goods_purchase || 0)}</strong></span>
+      <span class="lg-cc-item">采货登记覆盖率 <span class="lg-q-badge ${covBadgeCls}">${esc(covTxt)}</span></span>
+      <span class="lg-cc-item">采货/商品成本比 <strong>${esc(p2c)}</strong></span>
+      <span class="lg-cc-item">管理账实付结余 <strong class="${mpIncomplete ? "is-muted" : ""}">${mp != null ? lgMoney(mp) : "—"}</strong>${mpIncomplete ? ` <span class="hint">（仅核对，非净利润）</span>` : ""}</span>
+    </div>
+    ${cc.warning ? `<span class="lg-cc-warn">⚠ ${esc(cc.warning)}</span>` : ""}
+  </div>`;
 }
 
 function lgRenderOvTrend(trend, curMonth) {
@@ -1067,39 +1122,69 @@ function lgRenderOvTrend(trend, curMonth) {
     box.innerHTML = `<div class="lg-empty" style="padding:26px 14px;"><div class="lg-empty-sub">暂无近 6 个月趋势数据</div></div>`;
     return;
   }
-  const maxVal = Math.max(1, ...list.flatMap((t) => [
-    Math.abs(Number(t.revenue || 0)),
-    Math.abs(Number(t.management_profit || 0)),
-  ]));
-  const barH = (v) => Math.max(4, Math.round((Math.abs(Number(v || 0)) / maxVal) * 108));
+  const getNet = (t) => Number(t.operating_net_profit != null ? t.operating_net_profit : (t.management_profit || 0));
+  const posVals = list.flatMap((t) => [
+    Math.max(0, Number(t.revenue || 0)),
+    Math.max(0, Number(t.operating_gross_profit || 0)),
+    Math.max(0, getNet(t)),
+  ]);
+  const negVals = list.flatMap((t) => [
+    Math.max(0, -Number(t.operating_gross_profit || 0)),
+    Math.max(0, -getNet(t)),
+  ]);
+  const maxPos = Math.max(1, ...posVals);
+  const maxNeg = Math.max(0, ...negVals);
+  const hasNeg = maxNeg > 0.005;
+  const totalPx = 120;
+  const posPx = hasNeg ? Math.max(76, Math.round(totalPx * (maxPos / (maxPos + maxNeg)))) : totalPx;
+  const negPx = hasNeg ? Math.max(24, totalPx - posPx) : 0;
+  const scalePos = (v) => (v <= 0.005 ? 0 : Math.max(2, Math.round((v / maxPos) * (posPx - 14))));
+  const scaleNeg = (v) => (v <= 0.005 || !hasNeg ? 0 : Math.max(2, Math.round((v / maxNeg) * (negPx - 14))));
+
+  const barSlot = (v, cls, isNegSlot, titleVal) => {
+    const absV = Math.abs(v);
+    const h = isNegSlot ? scaleNeg(absV) : scalePos(absV);
+    const showTxt = absV > 0.005 ? lgCompactMoney(isNegSlot ? -absV : absV) : "";
+    return `<div class="lg-trend-bar-wrap${isNegSlot ? " neg" : ""}">
+      ${!isNegSlot ? `<span class="lg-trend-val"${cls === "prf-pos" ? ' style="color:var(--green);"' : ""}>${showTxt}</span>` : ""}
+      <div class="lg-trend-bar ${cls}" style="height:${h}px;" title="${esc(titleVal)}"></div>
+      ${isNegSlot ? `<span class="lg-trend-val" style="color:var(--red);">${showTxt}</span>` : ""}
+    </div>`;
+  };
+
   box.innerHTML = `<div class="lg-trend-wrap">
     <div class="lg-trend-chart" style="grid-template-columns:repeat(${list.length}, minmax(0, 1fr));">
       ${list.map((t) => {
         const rev = Number(t.revenue || 0);
-        const prf = Number(t.management_profit || 0);
         const gp = Number(t.operating_gross_profit || 0);
-        const mg = t.margin != null ? Number(t.margin).toFixed(1) : (rev > 0 ? ((prf / rev) * 100).toFixed(1) : "0.0");
+        const net = getNet(t);
+        const mg = Math.abs(rev) > 0.005
+          ? `${(t.operating_margin != null ? Number(t.operating_margin) : (net / rev) * 100).toFixed(1)}%`
+          : "—";
         const isCur = t.month === curMonth;
-        const tip = `${t.month}\n主营收入：${lgMoney(rev)}\n经营毛利：${lgMoney(gp)}\n管理净利：${lgMoney(prf)} (${mg}%)\n点击切换到该月`;
+        const tip = `${t.month}\n主营收入：${lgMoney(rev)}\n经营毛利：${lgMoney(gp)}\n经营核算净利：${lgMoney(net)} (${mg})\n点击切换到该月`;
         return `<div class="lg-trend-col${isCur ? " is-cur" : ""}" onclick="lgSelectOvMonth('${esc(t.month)}')" title="${esc(tip)}">
-          <div class="lg-trend-bars">
-            <div class="lg-trend-bar-wrap">
-              <span class="lg-trend-val">${lgCompactMoney(rev)}</span>
-              <div class="lg-trend-bar rev" style="height:${barH(rev)}px;"></div>
+          <div class="lg-trend-plot">
+            <div class="lg-trend-pos-zone" style="height:${posPx}px;">
+              ${barSlot(Math.max(0, rev), "rev", false, `主营收入 ${lgMoney(rev)}`)}
+              ${barSlot(Math.max(0, gp), "gp", false, `经营毛利 ${lgMoney(gp)}`)}
+              ${barSlot(Math.max(0, net), "prf-pos", false, `经营核算净利 ${lgMoney(net)}`)}
             </div>
-            <div class="lg-trend-bar-wrap">
-              <span class="lg-trend-val" style="color:${prf >= 0 ? "var(--green)" : "var(--red)"};">${lgCompactMoney(prf)}</span>
-              <div class="lg-trend-bar ${prf >= 0 ? "prf-pos" : "prf-neg"}" style="height:${barH(prf)}px;"></div>
-            </div>
+            <div class="lg-trend-axis"></div>
+            ${hasNeg ? `<div class="lg-trend-neg-zone" style="height:${negPx}px;">
+              ${barSlot(0, "rev", true, "")}
+              ${barSlot(Math.max(0, -gp), "prf-neg", true, `经营毛利 ${lgMoney(gp)}`)}
+              ${barSlot(Math.max(0, -net), "prf-neg", true, `经营核算净利 ${lgMoney(net)}`)}
+            </div>` : ""}
           </div>
           <div class="lg-trend-x">${esc((t.month || "").slice(2))}</div>
-          <div class="lg-trend-margin" style="color:${prf >= 0 ? "var(--green)" : "var(--red)"};">${mg}%</div>
+          <div class="lg-trend-margin" style="color:${Math.abs(rev) <= 0.005 ? "var(--muted)" : (net >= 0 ? "var(--green)" : "var(--red)")};">${mg}</div>
         </div>`;
       }).join("")}
     </div>
     <div class="hint" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
-      <span>点击任意月份柱状区即可切换到该月总览</span>
-      <span>下方百分比为管理净利率（负值净利标红）</span>
+      <span>点击任意月份柱状区即可切换到该月总览（真实零轴比例，0 值不画柱）</span>
+      <span>下方百分比为经营核算净利率（无营收显示 —）</span>
     </div>
   </div>`;
 }
@@ -1118,44 +1203,64 @@ function lgRenderOvWhContrib(rows, activeWh) {
     box.innerHTML = `<div class="lg-empty" style="padding:26px 14px;"><div class="lg-empty-sub">本月暂无分仓贡献明细</div></div>`;
     return;
   }
+  const qLbl = { confirmed: ["已核实", "q-confirmed"], estimated: ["暂估", "q-estimated"], incomplete: ["缺数", "q-incomplete"], failed: ["异常", "q-failed"], na: ["—", "q-na"] };
   const sum = list.reduce((a, r) => {
     a.rev += Number(r.revenue || 0);
     a.gp += Number(r.operating_gross_profit != null ? r.operating_gross_profit : (r.gross_profit || 0));
-    a.pur += Number(r.goods_purchase || 0);
+    a.ad += Number(r.ad_spend || 0);
     a.exp += Number(r.operating_expense || 0);
-    a.prf += Number(r.management_profit != null ? r.management_profit : (r.profit_contrib || 0));
+    a.rd += Number(r.recon_diff || 0);
+    a.net += Number(r.operating_net_profit != null ? r.operating_net_profit : (r.management_profit || 0));
     return a;
-  }, { rev: 0, gp: 0, pur: 0, exp: 0, prf: 0 });
+  }, { rev: 0, gp: 0, ad: 0, exp: 0, rd: 0, net: 0 });
+  const pct = (v, b) => Math.abs(b) > 0.005 ? `${((v / b) * 100).toFixed(1)}%` : "—";
   box.innerHTML = `<div class="table-wrap"><table class="table">
     <thead><tr>
       <th>分仓</th>
       <th class="num">收入</th>
+      <th class="num">毛利率</th>
       <th class="num">经营毛利</th>
-      <th class="num">采货实付</th>
+      <th class="num">广告</th>
       <th class="num">期间费用</th>
-      <th class="num">利润贡献</th>
+      <th class="num">估实调差</th>
+      <th class="num">经营核算净利</th>
+      <th class="num">净利率</th>
+      <th>状态</th>
     </tr></thead>
     <tbody>${list.map((w) => {
+      const rev = Number(w.revenue || 0);
       const gp = Number(w.operating_gross_profit != null ? w.operating_gross_profit : (w.gross_profit || 0));
-      const prf = Number(w.management_profit != null ? w.management_profit : (w.profit_contrib || 0));
+      const rd = Number(w.recon_diff || 0);
+      const net = Number(w.operating_net_profit != null ? w.operating_net_profit : (w.management_profit || 0));
+      const gmTxt = w.gross_margin != null && Math.abs(rev) > 0.005 ? `${Number(w.gross_margin).toFixed(1)}%` : pct(gp, rev);
+      const nmTxt = w.net_margin != null && Math.abs(rev) > 0.005 ? `${Number(w.net_margin).toFixed(1)}%` : pct(net, rev);
+      const qs = qLbl[String(w.quality_status || "na")] || qLbl.na;
       const isAct = w.warehouse_key === activeWh;
-      const canDrill = w.warehouse_key && w.warehouse_key !== "hq";
+      const canDrill = w.warehouse_key && w.warehouse_key !== "hq" && w.warehouse_key !== "unallocated";
       return `<tr class="${canDrill ? "lg-wh-row" : ""}${isAct ? " is-active" : ""}" ${canDrill ? `onclick="lgSelectOvWh('${esc(w.warehouse_key)}')" title="点击查看 ${esc(w.warehouse_name)} 单仓总览"` : ""}>
         <td><strong>${esc(w.warehouse_name || w.warehouse_key)}</strong></td>
-        <td class="num lg-num">${lgMoney(w.revenue)}</td>
+        <td class="num lg-num">${lgMoney(rev)}</td>
+        <td class="num lg-num muted">${gmTxt}</td>
         <td class="num lg-num">${lgMoney(gp)}</td>
-        <td class="num lg-num">${lgMoney(w.goods_purchase)}</td>
-        <td class="num lg-num">${lgMoney(w.operating_expense)}</td>
-        <td class="num lg-num" style="font-weight:700;color:${prf >= 0 ? "var(--green)" : "var(--red)"};">${lgMoney(prf)}</td>
+        <td class="num lg-num">${lgMoney(w.ad_spend || 0)}</td>
+        <td class="num lg-num">${lgMoney(w.operating_expense || 0)}</td>
+        <td class="num lg-num" style="color:${Math.abs(rd) < 0.005 ? "var(--muted)" : (rd > 0 ? "var(--red)" : "var(--green)")};">${Math.abs(rd) < 0.005 ? "—" : lgSignedMoney(rd)}</td>
+        <td class="num lg-num" style="font-weight:700;color:${net >= 0 ? "var(--green)" : "var(--red)"};">${lgMoney(net)}</td>
+        <td class="num lg-num" style="color:${Math.abs(rev) <= 0.005 ? "var(--muted)" : (net >= 0 ? "var(--green)" : "var(--red)")};">${nmTxt}</td>
+        <td><span class="lg-q-badge ${qs[1]}">${qs[0]}</span></td>
       </tr>`;
     }).join("")}</tbody>
     <tfoot><tr>
       <td><strong>合计</strong></td>
       <td class="num lg-num"><strong>${lgMoney(sum.rev)}</strong></td>
+      <td class="num lg-num muted"><strong>${pct(sum.gp, sum.rev)}</strong></td>
       <td class="num lg-num"><strong>${lgMoney(sum.gp)}</strong></td>
-      <td class="num lg-num"><strong>${lgMoney(sum.pur)}</strong></td>
+      <td class="num lg-num"><strong>${lgMoney(sum.ad)}</strong></td>
       <td class="num lg-num"><strong>${lgMoney(sum.exp)}</strong></td>
-      <td class="num lg-num" style="color:${sum.prf >= 0 ? "var(--green)" : "var(--red)"};"><strong>${lgMoney(sum.prf)}</strong></td>
+      <td class="num lg-num"><strong>${Math.abs(sum.rd) < 0.005 ? "—" : lgSignedMoney(sum.rd)}</strong></td>
+      <td class="num lg-num" style="color:${sum.net >= 0 ? "var(--green)" : "var(--red)"};"><strong>${lgMoney(sum.net)}</strong></td>
+      <td class="num lg-num" style="color:${Math.abs(sum.rev) <= 0.005 ? "var(--muted)" : (sum.net >= 0 ? "var(--green)" : "var(--red)")};"><strong>${pct(sum.net, sum.rev)}</strong></td>
+      <td></td>
     </tr></tfoot>
   </table></div>`;
 }
@@ -1180,6 +1285,7 @@ async function lgLoadOverview() {
     if ($("lgOvMetaBox")) $("lgOvMetaBox").innerHTML = lgRenderMetaBanner(d.meta);
     lgRenderOvHealth(d.health, d.month || ym, wh);
     lgRenderOvKpis(d.kpis, d.previous_month || d.prev_month);
+    lgRenderOvCashCheck(d.cash_check);
     lgRenderOvTrend(d.trend, d.month || ym);
     lgRenderOvWhContrib(d.warehouse_contributions, wh);
   } catch (e) {
@@ -1187,6 +1293,7 @@ async function lgLoadOverview() {
     if ($("lgOvMetaBox")) $("lgOvMetaBox").innerHTML = "";
     if ($("lgOvHealthBox")) $("lgOvHealthBox").innerHTML = "";
     if ($("lgOvKpis")) $("lgOvKpis").innerHTML = `<div class="lg-banner warn">经营总览加载失败：${esc(e.message)}</div>`;
+    if ($("lgOvCashCheck")) $("lgOvCashCheck").innerHTML = "";
     if ($("lgOvTrendBox")) $("lgOvTrendBox").innerHTML = `<div class="hint">暂无数据</div>`;
     if ($("lgOvWhContribBox")) $("lgOvWhContribBox").innerHTML = `<div class="hint">暂无数据</div>`;
   }

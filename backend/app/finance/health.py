@@ -31,6 +31,8 @@ from ..routers.express_reconcile import parse_batch_recon
 from .cache import get_finance_version
 from .calendar import month_bounds_exact, parse_month
 from .contracts import build_report_meta
+from .operating import compute_monthly_operating_totals
+from .profit import compute_purchase_coverage, is_purchase_refund_entry
 
 _SEV_ORDER = {"critical": 0, "warning": 1, "info": 2}
 _SEV_PENALTY = {"critical": 25, "warning": 10, "info": 2}
@@ -105,6 +107,7 @@ def compute_finance_health(
     loaded_whs = 0
 
     total_revenue = 0.0
+    rev_by_wh: dict[str, float] = {}
     neg_stock_rows: list[dict[str, Any]] = []
     zero_cost_count = 0
     zero_cost_amount = 0.0
@@ -141,7 +144,9 @@ def compute_finance_health(
                 ).scalar()
                 or 0.0
             )
-            total_revenue += ob_rev + wi_rev
+            wh_rev = ob_rev + wi_rev
+            rev_by_wh[wk] = round(wh_rev, 2)
+            total_revenue += wh_rev
 
             # 1b) FIN008 负库存商品
             negs = sess.execute(
@@ -266,7 +271,7 @@ def compute_finance_health(
                     code="FIN002",
                     severity="critical",
                     title="当月已有营收但管理账采购实付为 0",
-                    detail=f"{ym} 已实现营收 ¥{total_revenue:,.2f}，但中央管理账未查到任何已付款「货款/包材/代发实付(goods_purchase)」，解耦财务净利将严重虚高。",
+                    detail=f"{ym} 已实现营收 ¥{total_revenue:,.2f}，但中央管理账未查到任何已付款「货款/包材/代发实付(goods_purchase)」，管理账实付结余将严重虚高（请勿当作真实净利润）。",
                     warehouse_key=wh_scope,
                     affected_count=1,
                     affected_amount=total_revenue,
@@ -275,6 +280,115 @@ def compute_finance_health(
                     month=ym,
                 )
             )
+
+        # 计算经营毛利与采购实付覆盖率，支撑 FIN015/FIN016/FIN017/FIN018
+        op_m_res = compute_monthly_operating_totals(
+            d_from,
+            d_to,
+            wh=wh_scope,
+            exclude_other=True,
+            get_warehouses_fn=get_warehouses,
+            get_sessionmaker_fn=get_sessionmaker,
+        )
+        op_m = (op_m_res.get("months") or {}).get(ym) or {}
+        op_gross_profit = round(float(op_m.get("gross_profit") or 0.0), 2)
+        goods_cogs = round(float(op_m.get("goods_cogs") or 0.0), 2)
+        brush_cost = round(float(op_m.get("brush_cost") or 0.0), 2)
+
+        cov = compute_purchase_coverage(
+            [w["key"] for w in target_whs],
+            d_from,
+            d_to,
+            cdb,
+            goods_cogs=goods_cogs,
+            get_sessionmaker_fn=get_sessionmaker,
+        )
+        by_wh_cov = cov.get("by_warehouse") or {}
+        for w in target_whs:
+            wk = w["key"]
+            wname = w["name"] or wk
+            wh_rev = rev_by_wh.get(wk, 0.0)
+            cw = by_wh_cov.get(wk) or {}
+            exp_w = float(cw.get("expected_paid") or 0.0)
+            led_w = float(cw.get("ledger_total") or 0.0)
+            rate_w = cw.get("coverage_rate")
+            if wh_rev > 0.01 and exp_w > 0.01 and led_w <= 0.01:
+                items.append(
+                    _make_item(
+                        code="FIN015",
+                        severity="critical",
+                        title=f"分仓「{wname}」采货实付未同步至管理账",
+                        detail=f"{ym} {wname} 已有营收 ¥{wh_rev:,.2f} 且业务侧应同步已付采购/代发 ¥{exp_w:,.2f}，但管理账 goods_purchase 为 ¥0.00，实付结余严重失真。",
+                        warehouse_key=wk,
+                        affected_count=1,
+                        affected_amount=exp_w,
+                        page="ledger",
+                        tab="entries",
+                        month=ym,
+                    )
+                )
+            elif exp_w > 0.01 and rate_w is not None and rate_w < 80.0:
+                items.append(
+                    _make_item(
+                        code="FIN016",
+                        severity="critical",
+                        title=f"分仓「{wname}」采货登记覆盖率偏低（{rate_w:.1f}%）",
+                        detail=f"{ym} {wname} 业务已付采购/代发 ¥{exp_w:,.2f}，管理账仅登记 ¥{led_w:,.2f}（缺口 ¥{max(exp_w - led_w, 0.0):,.2f}），管理账实付结余不可直接参考。",
+                        warehouse_key=wk,
+                        affected_count=1,
+                        affected_amount=round(max(exp_w - led_w, 0.0), 2),
+                        page="ledger",
+                        tab="entries",
+                        month=ym,
+                    )
+                )
+            elif exp_w > 0.01 and rate_w is not None and rate_w < 95.0:
+                items.append(
+                    _make_item(
+                        code="FIN017",
+                        severity="warning",
+                        title=f"分仓「{wname}」采货登记覆盖率不足 95%（{rate_w:.1f}%）",
+                        detail=f"{ym} {wname} 业务已付采购/代发 ¥{exp_w:,.2f}，管理账已登记 ¥{led_w:,.2f}（差额 ¥{max(exp_w - led_w, 0.0):,.2f}），建议核对漏同步单据。",
+                        warehouse_key=wk,
+                        affected_count=1,
+                        affected_amount=round(max(exp_w - led_w, 0.0), 2),
+                        page="ledger",
+                        tab="entries",
+                        month=ym,
+                    )
+                )
+
+        # FIN018: 管理账实付结余明显高于经营毛利（且非有效残次变现所致），阻断把假结余当净利
+        def_q = select(LedgerEntry).where(
+            LedgerEntry.nature == "defect_recovery",
+            func.coalesce(LedgerEntry.pay_status, "paid") != "unpaid",
+            LedgerEntry.date >= d_from,
+            LedgerEntry.date <= d_to,
+        )
+        lab_q = select(func.coalesce(func.sum(LedgerEntry.amount), 0.0)).where(
+            LedgerEntry.nature == "labor_settle",
+            func.coalesce(LedgerEntry.pay_status, "paid") != "unpaid",
+            func.coalesce(func.nullif(LedgerEntry.settle_month, ""), func.substr(LedgerEntry.date, 1, 7)) == ym,
+        )
+        per_q = select(func.coalesce(func.sum(LedgerEntry.amount), 0.0)).where(
+            LedgerEntry.nature == "period_expense",
+            func.coalesce(LedgerEntry.pay_status, "paid") != "unpaid",
+            LedgerEntry.date >= d_from,
+            LedgerEntry.date <= d_to,
+        )
+        if not is_all:
+            def_q = def_q.where(LedgerEntry.warehouse_key == wh_scope)
+            lab_q = lab_q.where(LedgerEntry.warehouse_key == wh_scope)
+            per_q = per_q.where(LedgerEntry.warehouse_key == wh_scope)
+        defect_all = 0.0
+        defect_valid = 0.0
+        for de in cdb.execute(def_q).scalars():
+            da = float(de.amount or 0.0)
+            defect_all += da
+            if not is_purchase_refund_entry(de):
+                defect_valid += da
+        labor_sum = float(cdb.execute(lab_q).scalar() or 0.0)
+        period_sum = float(cdb.execute(per_q).scalar() or 0.0)
 
         # FIN005: 本地广告消耗日期覆盖缺失 / 尚未同步
         today = _date.today()
@@ -410,6 +524,58 @@ def compute_finance_health(
                 )
             )
 
+        # FIN020: 0 成本非刷单销售额占比超过营收 1%（实质性毛利失真提醒）
+        if total_revenue > 0.01 and zero_cost_amount > total_revenue * 0.01:
+            zc_ratio = zero_cost_amount / total_revenue * 100.0
+            items.append(
+                _make_item(
+                    code="FIN020",
+                    severity="critical" if zc_ratio >= 5.0 else "warning",
+                    title=f"0 成本销售占比达 {zc_ratio:.1f}%（影响毛利可信度）",
+                    detail=f"{ym} 0 成本非刷单销售额 ¥{zero_cost_amount:,.2f}，占总营收 {zc_ratio:.1f}%（超过 1% 阈值），请优先补全商品成本或入库单价。",
+                    warehouse_key=wh_scope,
+                    affected_count=zero_cost_count,
+                    affected_amount=zero_cost_amount,
+                    page="outbound",
+                    tab="list",
+                    month=ym,
+                )
+            )
+
+        # 完成 FIN018 计算（使用已查询的广告消耗与有效账单，避免管理实付结余被误当真实净利）
+        exp_bill_total = sum(float(b.total_actual or 0.0) for b in active_batches) if is_all else 0.0
+        mgmt_surplus_est = round(
+            total_revenue
+            + defect_all
+            - goods_purchase
+            - exp_bill_total
+            - labor_sum
+            - brush_cost
+            - float(ad_info.get("total") or 0.0)
+            - period_sum,
+            2,
+        )
+        if total_revenue > 0.01 and (mgmt_surplus_est - defect_valid) > (op_gross_profit + 1000.0):
+            gap_v = round(mgmt_surplus_est - op_gross_profit, 2)
+            items.append(
+                _make_item(
+                    code="FIN018",
+                    severity="critical",
+                    title="管理账实付结余异常高于经营毛利",
+                    detail=(
+                        f"{ym} 估算实付结余 ¥{mgmt_surplus_est:,.2f} 高于经营毛利 ¥{op_gross_profit:,.2f}"
+                        f"（高出 ¥{gap_v:,.2f}，且超出有效残次变现 ¥{defect_valid:,.2f}），"
+                        "说明采货/物流/人工实付可能大量漏登，切勿将实付结余当作真实净利润。"
+                    ),
+                    warehouse_key=wh_scope,
+                    affected_count=1,
+                    affected_amount=gap_v,
+                    page="ledger",
+                    tab="entries",
+                    month=ym,
+                )
+            )
+
         # FIN011: 当月盘点结转与旧「库存损耗」其他收支存在重复风险
         cl_q = select(StockLossClosure).where(
             StockLossClosure.month == ym,
@@ -513,12 +679,36 @@ def compute_finance_health(
             cdb.close()
 
     items.sort(key=lambda x: (_SEV_ORDER.get(x["severity"], 9), x["code"], x["warehouse_key"]))
+    present_codes = {x["code"] for x in items}
     crit_n = sum(1 for x in items if x["severity"] == "critical")
     warn_n = sum(1 for x in items if x["severity"] == "warning")
     info_n = sum(1 for x in items if x["severity"] == "info")
     penalty = sum(_SEV_PENALTY.get(x["severity"], 0) for x in items)
     score = max(0, min(100, 100 - penalty))
+
+    # 硬性评分封顶：存在读库失败或账单金额不平最高 49 分；采货缺登/假结余风险最高 59 分
+    if failed_warehouses or "FIN001" in present_codes or "FIN006" in present_codes:
+        score = min(score, 49)
+    if present_codes & {"FIN015", "FIN016", "FIN018", "FIN002"}:
+        score = min(score, 59)
+
     status = "critical" if crit_n > 0 else ("warning" if warn_n > 0 else "healthy")
+    blocking_codes = sorted(
+        present_codes & {"FIN001", "FIN002", "FIN006", "FIN015", "FIN016", "FIN018", "FIN020"}
+    )
+    payment_quality = str(cov.get("payment_quality") or "na")
+    if failed_warehouses or any(x["code"] == "FIN020" and x["severity"] == "critical" for x in items):
+        profit_quality = "incomplete"
+    elif total_revenue <= 0.01:
+        profit_quality = "na"
+    elif not (present_codes & {"FIN005", "FIN006", "FIN009", "FIN020"}):
+        profit_quality = "confirmed"
+    else:
+        profit_quality = "estimated"
+    can_show_cash_surplus = (
+        payment_quality != "incomplete"
+        and not bool(present_codes & {"FIN015", "FIN016", "FIN018", "FIN002"})
+    )
 
     meta = build_report_meta(
         basis="finance_health_audit",
@@ -536,6 +726,16 @@ def compute_finance_health(
         "wh": wh_scope,
         "score": score,
         "status": status,
+        "profit_quality": profit_quality,
+        "payment_quality": payment_quality,
+        "can_show_cash_surplus": can_show_cash_surplus,
+        "blocking_codes": blocking_codes,
+        "purchase_coverage": {
+            "purchase_coverage_rate": cov.get("purchase_coverage_rate"),
+            "expected_paid_purchase": cov.get("expected_paid_purchase", 0.0),
+            "ledger_goods_purchase": cov.get("ledger_goods_purchase", 0.0),
+            "payment_quality": payment_quality,
+        },
         "summary": {
             "critical": crit_n,
             "warning": warn_n,

@@ -195,16 +195,19 @@ def build_finance_workbook_bytes(
     ws1.freeze_panes = "A2"
 
     kpis = overview["kpis"]
+    cash_check = overview.get("cash_check") or {}
     kpi_rows = [
-        ("营业收入", kpis["revenue"], "出库销售实收 + 京东入仓收入（已付款）"),
-        ("运营单品参考毛利", kpis["operating_gross_profit"], "营业收入 - FIFO/BOM成本 - 刷单结算"),
-        ("财务管理净利润", kpis["management_profit"], "解耦管理账实付口径净利润"),
-        ("货款/包材/代发实付", kpis["goods_purchase"], "中央管理账 goods_purchase 已付实付"),
+        ("主营业务收入", kpis["revenue"], "出库销售实收 + 京东入仓收入（已付款）"),
+        ("经营毛利", kpis["operating_gross_profit"], "主营收入 - FIFO/BOM成本 - 刷单结算"),
+        ("经营核算净利（主口径）", kpis["operating_net_profit"], "经营毛利 - 广告 - 期间费用 + 有效残次变现 - 估实调差 - 盘点净损（不重复扣采货）"),
+        ("结转成本（含刷单）", kpis["total_cogs"], "商品成本 + 包材/人工/快递估单 + 入仓送货成本 + 刷单成本"),
         ("广告实际消耗", kpis["ad_spend"], "本地 ad_daily_spends（不含充值）"),
         ("期间及待摊费用", kpis["operating_expense"], "当期期间费用 + 跨期本月摊销"),
-        ("应收往来余额", kpis["receivables_total"], f"截至 {as_of_iso} 未回款出库/入仓/手工收入"),
-        ("应付往来余额（含代发）", kpis["payables_total"], f"截至 {as_of_iso} 入库/代发/未付费用（其中代发 ¥{kpis['payables_total'].get('dropship_amount', 0.0):,.2f}）"),
-        ("当前库存结存货值", kpis["inventory_value"], "各分仓账面库存货值汇总"),
+        ("应收往来余额", kpis["receivables_total"], f"截至 {as_of_iso} 未回款出库/入仓/手工收入（时点余额）"),
+        ("应付往来余额（含代发）", kpis["payables_total"], f"截至 {as_of_iso} 入库/代发/未付费用（时点余额，其中代发 ¥{kpis['payables_total'].get('dropship_amount', 0.0):,.2f}）"),
+        ("当前库存结存货值", kpis["inventory_value"], "各分仓账面库存货值汇总（时点余额）"),
+        ("货款/包材/代发实付（核对）", kpis["goods_purchase"], f"管理账登记口径；覆盖率 {cash_check.get('purchase_coverage_rate') if cash_check.get('purchase_coverage_rate') is not None else '—'}%"),
+        ("管理账实付结余（核对参考）", kpis["management_profit"], cash_check.get("warning") or "解耦管理账实付口径结余（非主口径净利润）"),
     ]
     for label, k, note in kpi_rows:
         cur_v = float(k["current"])
@@ -221,10 +224,14 @@ def build_finance_workbook_bytes(
             ws1.cell(row=r, column=5).number_format = _FMT_PCT
 
     comp = (overview.get("meta") or {}).get("completeness") or {}
+    cov_rate = cash_check.get("purchase_coverage_rate")
+    cov_txt = f"{cov_rate:.1f}%" if cov_rate is not None else "—"
     ws1.append([])
     info_rows = [
         ("报表范围", wh_label),
         ("统计期间", f"{d_from} ~ {d_to}"),
+        ("主口径净利质量", health.get("profit_quality", "estimated")),
+        ("采货实付登记状态", f"{cash_check.get('payment_quality', 'na')}（覆盖率 {cov_txt}，应同步 ¥{float(cash_check.get('expected_paid_purchase') or 0.0):,.2f}）"),
         ("数据完整性状态", f"{comp.get('status', 'complete')}（已加载 {comp.get('loaded_warehouses', 0)}/{comp.get('expected_warehouses', 0)} 个分仓）"),
         ("财务体检评分", f"{health['score']} 分（{health['status']}；严重 {health['summary']['critical']} / 警告 {health['summary']['warning']} / 提示 {health['summary']['info']}）"),
         ("数据版本指纹", (overview.get("meta") or {}).get("data_version", "")),
@@ -263,7 +270,8 @@ def build_finance_workbook_bytes(
         ("减：当期期间费用", -float(fin.get("period_expense") or 0.0), "管理账 period_expense", False),
         ("减：跨期待摊本月摊销", -float(fin.get("amortized_expense") or 0.0), "管理账 amortize 按月均摊", False),
         ("加/减：月度存货人工估调", float(fin.get("inventory_adjust") or 0.0), fin.get("inventory_adjust_remark") or "可选人工估调", False),
-        ("二、财务管理净利润（解耦口径）", float(fin.get("net_profit") or 0.0), "上述各项实付净额汇总", True),
+        ("二、经营核算净利（总览主口径）", float(kpis["operating_net_profit"]["current"]), f"经营毛利 - 广告 - 期间费用 + 有效残次变现 - 估实调差 - 盘点净损（质量：{kpis['operating_net_profit'].get('quality', 'estimated')}）", True),
+        ("附：管理账实付结余（解耦核对口径）", float(fin.get("net_profit") or 0.0), cash_check.get("warning") or "上述各项实付净额汇总（仅当采货覆盖率≥95%具参考性）", False),
         ("附：运营单品参考毛利", float(op.get("gross_profit_estimated") or 0.0), "营业收入 - FIFO/BOM商品与包材快递估单成本 - 刷单", False),
         ("附：运营单品参考净利", float(cmp.get("operating_ref_net") or 0.0), "运营参考毛利 - 广告消耗 - 期间与摊销费用", False),
         ("附：财务净利 vs 运营净利差异", float(cmp.get("gap_vs_operating") or 0.0), "货差+物流差+人工差+其他包材差", False),
@@ -281,39 +289,49 @@ def build_finance_workbook_bytes(
     # ---------------- Sheet 3: 03_分仓经营贡献 ----------------
     ws3 = wb.create_sheet("03_分仓经营贡献")
     h3 = [
-        "分仓/主体", "营业收入(元)", "运营参考毛利(元)", "货款/包材实付(元)",
-        "物流实付(元)", "人工实发(元)", "广告消耗(元)", "期间及摊销费用(元)",
-        "残次变现(元)", "管理净利润(元)", "净利率", "当前库存货值(元)",
+        "分仓/主体", "营业收入(元)", "毛利率", "经营毛利(元)",
+        "广告消耗(元)", "期间及摊销费用(元)", "估实调差(元)", "经营核算净利(元)",
+        "净利率", "采货实付(核对)(元)", "采货覆盖率", "管理实付结余(参考)(元)",
+        "数据状态", "当前库存货值(元)",
     ]
     ws3.append(h3)
     _style_header(ws3, 1, len(h3))
     ws3.freeze_panes = "A2"
 
+    q_cn = {"confirmed": "已核实", "estimated": "暂估", "incomplete": "缺数", "failed": "异常", "na": "—"}
     contribs = overview.get("warehouse_contributions") or []
     s_row = 2
     for c in contribs:
         rev = float(c["revenue"])
-        mp = float(c["management_profit"])
-        margin_ratio = round(mp / rev, 6) if abs(rev) > 1e-9 else 0.0
+        gp = float(c["operating_gross_profit"])
+        onp = float(c.get("operating_net_profit", c.get("management_profit", 0.0)))
+        gm_ratio = round(gp / rev, 6) if abs(rev) > 1e-9 else 0.0
+        nm_ratio = round(onp / rev, 6) if abs(rev) > 1e-9 else 0.0
+        cov_w = c.get("purchase_coverage_rate")
+        cov_cell = round(float(cov_w) / 100.0, 4) if cov_w is not None else None
         ws3.append([
             c["warehouse_name"],
             rev,
-            float(c["operating_gross_profit"]),
-            float(c["goods_purchase"]),
-            float(c["logistics_actual"]),
-            float(c["labor_actual"]),
+            gm_ratio,
+            gp,
             float(c["ad_spend"]),
             float(c["operating_expense"]),
-            float(c["defect_recovery"]),
-            mp,
-            margin_ratio,
+            float(c.get("recon_diff") or 0.0),
+            onp,
+            nm_ratio,
+            float(c["goods_purchase"]),
+            cov_cell,
+            float(c["management_profit"]),
+            q_cn.get(str(c.get("quality_status") or "na"), str(c.get("quality_status") or "—")),
             float(c["inventory_value"]),
         ])
         r = ws3.max_row
         _style_body_row(ws3, r, len(h3))
-        for col in (2, 3, 4, 5, 6, 7, 8, 9, 10, 12):
+        for col in (2, 4, 5, 6, 7, 8, 10, 12, 14):
             ws3.cell(row=r, column=col).number_format = _FMT_MONEY
-        ws3.cell(row=r, column=11).number_format = _FMT_PCT
+        for col in (3, 9, 11):
+            if ws3.cell(row=r, column=col).value is not None:
+                ws3.cell(row=r, column=col).number_format = _FMT_PCT
 
     e_row = ws3.max_row
     if contribs:
@@ -321,21 +339,25 @@ def build_finance_workbook_bytes(
         ws3.append([
             "合计",
             f"=SUM(B{s_row}:B{e_row})",
-            f"=SUM(C{s_row}:C{e_row})",
+            f"=IF(B{tot_r}=0,0,D{tot_r}/B{tot_r})",
             f"=SUM(D{s_row}:D{e_row})",
             f"=SUM(E{s_row}:E{e_row})",
             f"=SUM(F{s_row}:F{e_row})",
             f"=SUM(G{s_row}:G{e_row})",
             f"=SUM(H{s_row}:H{e_row})",
-            f"=SUM(I{s_row}:I{e_row})",
+            f"=IF(B{tot_r}=0,0,H{tot_r}/B{tot_r})",
             f"=SUM(J{s_row}:J{e_row})",
-            f"=IF(B{tot_r}=0,0,J{tot_r}/B{tot_r})",
+            round(float(cov_rate) / 100.0, 4) if cov_rate is not None else None,
             f"=SUM(L{s_row}:L{e_row})",
+            "",
+            f"=SUM(N{s_row}:N{e_row})",
         ])
         _style_body_row(ws3, tot_r, len(h3), is_total=True)
-        for col in (2, 3, 4, 5, 6, 7, 8, 9, 10, 12):
+        for col in (2, 4, 5, 6, 7, 8, 10, 12, 14):
             ws3.cell(row=tot_r, column=col).number_format = _FMT_MONEY
-        ws3.cell(row=tot_r, column=11).number_format = _FMT_PCT
+        for col in (3, 9, 11):
+            if ws3.cell(row=tot_r, column=col).value is not None:
+                ws3.cell(row=tot_r, column=col).number_format = _FMT_PCT
     _autofit_columns(ws3)
 
     # ---------------- Sheet 4: 04_应付账龄明细 ----------------

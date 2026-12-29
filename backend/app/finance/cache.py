@@ -70,7 +70,18 @@ def invalidate_finance(
             drop = [k for k in _CACHE if (wk in k or "all" in k)]
             for k in drop:
                 _CACHE.pop(k, None)
-        return _GLOBAL_VERSION
+        ver = _GLOBAL_VERSION
+    _mark_snapshot_dirty_safe(wk)
+    return ver
+
+
+def _mark_snapshot_dirty_safe(warehouse_key: str) -> None:
+    try:
+        from .snapshot import mark_warehouse_dirty
+
+        mark_warehouse_dirty(warehouse_key)
+    except Exception:
+        pass
 
 
 def clear_all_finance_caches() -> None:

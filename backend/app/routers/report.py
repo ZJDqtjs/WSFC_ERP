@@ -491,6 +491,203 @@ def dashboard(db: Session = Depends(get_db), user: User = Depends(get_current_us
     }
 
 
+def _compact_summary_one(db: Session, wh_key: str, date_from: str, date_to: str,
+                         exclude_other: bool = True) -> dict:
+    """轻量经营汇总（view=compact）：优先走 op_day 快照 + 实时库存/待付款，跳过商品与费用全量明细。"""
+    from ..finance.operating import compute_operating_totals_one
+
+    op = compute_operating_totals_one(db, date_from, date_to, wh_key, exclude_other=exclude_other)
+    stock_value = round(float(db.execute(select(func.coalesce(func.sum(Product.stock_value), 0.0))).scalar() or 0.0), 2)
+    purchase = op.get("purchase")
+    if purchase is None:
+        in_status = func.coalesce(Inbound.pay_status, PAID)
+        landed = (func.coalesce(Inbound.total_amount, 0.0) + func.coalesce(Inbound.freight, 0.0)
+                  + func.coalesce(Inbound.handling, 0.0) + func.coalesce(Inbound.fee, 0.0))
+        pur_expr = case(
+            (in_status == "partial", func.max(0.0, func.min(func.coalesce(Inbound.paid_amount, 0.0), landed))),
+            else_=landed,
+        )
+        in_conds = _date_filter(select(func.coalesce(func.sum(pur_expr), 0.0)).where(
+            in_status != "unpaid",
+            or_(func.abs(func.coalesce(Inbound.quantity_base, 0.0)) > 1e-9, Inbound.fee_in_cost == True),  # noqa: E712
+        ), date_from, date_to)
+        purchase = round(float(db.execute(in_conds).scalar() or 0.0), 2)
+    else:
+        purchase = round(float(purchase), 2)
+
+    ad_prepay = op.get("ad_prepay")
+    if ad_prepay is None:
+        ad_q = select(func.coalesce(func.sum(OtherExpense.amount), 0.0)).where(
+            func.coalesce(OtherExpense.pay_status, PAID) != "unpaid",
+            OtherExpense.category.like(f"{AD_PREPAID_CATEGORY}%"),
+        )
+        if date_from:
+            ad_q = ad_q.where(OtherExpense.date >= date_from)
+        if date_to:
+            ad_q = ad_q.where(OtherExpense.date <= date_to)
+        ad_prepay = round(float(db.execute(ad_q).scalar() or 0.0), 2)
+    else:
+        ad_prepay = round(float(ad_prepay), 2)
+
+    # 轻量待付款/待收款汇总
+    in_pending = list(db.execute(_date_filter(
+        select(Inbound).where(Inbound.pay_status.in_(("unpaid", "partial"))), date_from, date_to
+    )).scalars())
+    ob_pending = list(db.execute(_date_filter(
+        select(*OUTBOUND_COLS).where(Outbound.pay_status == "unpaid"), date_from, date_to
+    )).all())
+    oe_pending = list(db.execute(_date_filter(
+        select(OtherExpense).where(OtherExpense.pay_status == "unpaid"), date_from, date_to
+    )).scalars())
+    fin_pending = list(db.execute(_date_filter(
+        select(FinanceRecord).where(FinanceRecord.pay_status == "unpaid"), date_from, date_to
+    )).scalars())
+    wi_pending = list(db.execute(_date_filter(
+        select(WarehouseIn).where(WarehouseIn.pay_status == "unpaid"), date_from, date_to
+    )).scalars())
+    pending = _pending_stats(in_pending, ob_pending, oe_pending, fin_pending, wi_pending)
+
+    packs = op.get("pack_costs") or {}
+    wi_freight = float(op.get("warehouse_in_freight") or 0.0)
+    wi_pack = float(op.get("warehouse_in_pack") or 0.0)
+    wi_fixed = float(op.get("warehouse_in_fixed") or 0.0)
+    wi_goods = round(max(0.0, float(op.get("warehouse_in_cogs") or 0.0) - wi_freight - wi_pack - wi_fixed), 2)
+    cost_breakdown = dict(packs)
+    if wi_freight:
+        cost_breakdown["入仓运费"] = round(wi_freight, 2)
+    if wi_pack:
+        cost_breakdown["入仓随货包材"] = round(wi_pack, 2)
+    if wi_fixed:
+        cost_breakdown["入仓固定成本"] = round(wi_fixed, 2)
+
+    return {
+        "view": "compact",
+        "date_from": date_from,
+        "date_to": date_to,
+        "warehouse": op["warehouse"],
+        "is_all": False,
+        "revenue": op["revenue"],
+        "settle_income": op["settle_income"],
+        "cogs": op["cogs"],
+        "goods_cogs": op["goods_cogs"],
+        "brush_cost": op["brush_cost"],
+        "gross_profit": op["gross_profit"],
+        "expense": op["expense"],
+        "other_expense": op["other_expense"],
+        "excluded_other_expense": op["excluded_other_expense"],
+        "exclude_other_expense": op["exclude_other_expense"],
+        "manual_expense": op["manual_expense"],
+        "ad_prepay": ad_prepay,
+        "ad_prepay_expense": ad_prepay,
+        "net_profit": op["net_profit"],
+        "purchase": purchase,
+        "total_expense": round(purchase + op["expense"], 2),
+        "stock_value": stock_value,
+        "order_count": op["order_count"],
+        "return_count": op["return_count"],
+        "pack_costs": packs,
+        "pack_cost_total": op["pack_cost_total"],
+        "warehouse_in_revenue": op["warehouse_in_revenue"],
+        "warehouse_in_cogs": op["warehouse_in_cogs"],
+        "warehouse_in_goods_cogs": wi_goods,
+        "warehouse_in_freight": wi_freight,
+        "warehouse_in_pack": wi_pack,
+        "warehouse_in_fixed": wi_fixed,
+        "warehouse_in_count": op["warehouse_in_count"],
+        "cost_breakdown": cost_breakdown,
+        "pending": pending,
+        "meta": build_report_meta(
+            basis="operating_summary_compact",
+            date_basis="business_date",
+            warehouse_scope=wh_key,
+            includes_hq=False,
+            data_version=get_finance_version(wh_key),
+            expected_warehouses=1,
+            loaded_warehouses=1,
+            failed_warehouses=[],
+            warnings=[],
+        ),
+    }
+
+
+def _compact_summary_all(date_from: str, date_to: str, exclude_other: bool = True) -> dict:
+    parts, failed = _each_warehouse(
+        lambda db, key, name: _compact_summary_one(db, key, date_from, date_to, exclude_other)
+    )
+
+    def _s(field: str) -> float:
+        return round(sum(float(p.get(field) or 0.0) for p in parts), 2)
+
+    def _i(field: str) -> int:
+        return int(sum(int(p.get(field) or 0) for p in parts))
+
+    pack_costs: dict[str, float] = {}
+    cost_breakdown: dict[str, float] = {}
+    for p in parts:
+        for k, v in (p.get("pack_costs") or {}).items():
+            pack_costs[k] = round(pack_costs.get(k, 0.0) + float(v or 0.0), 2)
+        for k, v in (p.get("cost_breakdown") or {}).items():
+            cost_breakdown[k] = round(cost_breakdown.get(k, 0.0) + float(v or 0.0), 2)
+
+    pending = {
+        "payables_count": sum(int((p.get("pending") or {}).get("payables_count") or 0) for p in parts),
+        "payables_amount": round(sum(float((p.get("pending") or {}).get("payables_amount") or 0.0) for p in parts), 2),
+        "receivables_count": sum(int((p.get("pending") or {}).get("receivables_count") or 0) for p in parts),
+        "receivables_amount": round(sum(float((p.get("pending") or {}).get("receivables_amount") or 0.0) for p in parts), 2),
+    }
+    return {
+        "view": "compact",
+        "date_from": date_from,
+        "date_to": date_to,
+        "warehouse": {"key": ALL_WH, "name": "全仓合计"},
+        "is_all": True,
+        "warehouse_count": len(parts),
+        "failed": failed,
+        "failed_warehouses": failed,
+        "revenue": _s("revenue"),
+        "settle_income": _s("settle_income"),
+        "cogs": _s("cogs"),
+        "goods_cogs": _s("goods_cogs"),
+        "brush_cost": _s("brush_cost"),
+        "gross_profit": _s("gross_profit"),
+        "expense": _s("expense"),
+        "other_expense": _s("other_expense"),
+        "excluded_other_expense": _s("excluded_other_expense"),
+        "exclude_other_expense": bool(exclude_other),
+        "manual_expense": _s("manual_expense"),
+        "ad_prepay": _s("ad_prepay"),
+        "ad_prepay_expense": _s("ad_prepay_expense"),
+        "net_profit": _s("net_profit"),
+        "purchase": _s("purchase"),
+        "total_expense": _s("total_expense"),
+        "stock_value": _s("stock_value"),
+        "order_count": _i("order_count"),
+        "return_count": _i("return_count"),
+        "pack_costs": pack_costs,
+        "pack_cost_total": round(sum(pack_costs.values()), 2),
+        "warehouse_in_revenue": _s("warehouse_in_revenue"),
+        "warehouse_in_cogs": _s("warehouse_in_cogs"),
+        "warehouse_in_goods_cogs": _s("warehouse_in_goods_cogs"),
+        "warehouse_in_freight": _s("warehouse_in_freight"),
+        "warehouse_in_pack": _s("warehouse_in_pack"),
+        "warehouse_in_fixed": _s("warehouse_in_fixed"),
+        "warehouse_in_count": _i("warehouse_in_count"),
+        "cost_breakdown": cost_breakdown,
+        "pending": pending,
+        "meta": build_report_meta(
+            basis="operating_summary_compact",
+            date_basis="business_date",
+            warehouse_scope=ALL_WH,
+            includes_hq=False,
+            data_version=get_finance_version(ALL_WH),
+            expected_warehouses=len(parts) + len(failed),
+            loaded_warehouses=len(parts),
+            failed_warehouses=failed,
+            warnings=[],
+        ),
+    }
+
+
 @router.get("/report/summary")
 def summary(
     date_from: str = "",
@@ -498,13 +695,16 @@ def summary(
     wh: str = "",   # 可选：指定查看哪个分仓（单仓总览手动切换用），缺省=本登录会话的分仓；wh=all = 全仓合计
     exclude_other: int = 1,   # 1 = 排除「其他收支」（与前端默认开关、/adprofit 一致）
     exclude_brush: int = 0,   # 0 = 商品销售明细单独以「刷单」标签列示（不混入正常库存/代发行）；1 = 排除刷单单
+    view: str = "full",       # full=完整明细（兼容旧端） | compact=轻量首屏汇总（快照加速，毫秒级）
     db: Session = Depends(get_db_wh),
     user: User = Depends(get_current_user),
 ):
     """经营汇总：默认本登录会话的分仓；wh=all 时合并所有分仓（各自是独立账套）。"""
     wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
+    view_mode = "compact" if (view or "").strip().lower() == "compact" else "full"
     key = (
         "summary",
+        view_mode,
         wh_key,
         date_from,
         date_to,
@@ -513,6 +713,10 @@ def summary(
     )
 
     def _compute():
+        if view_mode == "compact":
+            if wh_key == ALL_WH:
+                return _compact_summary_all(date_from, date_to, bool(exclude_other))
+            return _compact_summary_one(db, wh_key, date_from, date_to, bool(exclude_other))
         if wh_key == ALL_WH:
             return _summary_all(date_from, date_to, bool(exclude_other), bool(exclude_brush))
         return _summary_of(db, date_from, date_to, wh_key, bool(exclude_other),
@@ -1263,11 +1467,28 @@ def _cashflow_one(db: Session, wh_key: str, date_from: str, date_to: str) -> dic
     from datetime import date as _date, timedelta
 
     end = date_to or _date.today().isoformat()
-    period = _cash_summary(_cash_components(db, date_from, end))
+    bind_url = str(getattr(db.get_bind(), "url", "") or "")
+    can_snap = bind_url.startswith("sqlite:///") and ":memory:" not in bind_url
+    period_comp = None
+    opening_comp = None
+    if can_snap:
+        try:
+            from ..finance.snapshot import read_cash_range
+
+            period_comp = read_cash_range(wh_key, date_from, end)
+            if date_from and period_comp is not None:
+                before = (_date.fromisoformat(date_from) - timedelta(days=1)).isoformat()
+                opening_comp = read_cash_range(wh_key, "", before)
+        except Exception:
+            period_comp = None
+            opening_comp = None
+    if period_comp is None:
+        period_comp = _cash_components(db, date_from, end)
+    period = _cash_summary(period_comp)
     opening = 0.0
     if date_from:
         before = (_date.fromisoformat(date_from) - timedelta(days=1)).isoformat()
-        opening = _cash_summary(_cash_components(db, "", before))["net"]
+        opening = _cash_summary(opening_comp if opening_comp is not None else _cash_components(db, "", before))["net"]
     return {
         "ok": True,
         "warehouse": {"key": wh_key, "name": current_warehouse_name(wh_key)},
@@ -3059,7 +3280,17 @@ _CONSUME_KIND_ORDER = {"包材": 0, "快递费": 1, "商品库存": 2, "人工":
 
 
 def _financial_basis_of(db: Session, date_from: str, date_to: str, key: str) -> dict:
-    """按单据来源分别汇总。销售金额、商品成本、库存流水各自保留原始口径。"""
+    """按单据来源分别汇总。优先读取 basis_day 日粒度快照，未就绪或内存库无缝回退实时 SQL。"""
+    bind_url = str(getattr(db.get_bind(), "url", "") or "")
+    if bind_url.startswith("sqlite:///") and ":memory:" not in bind_url:
+        try:
+            from ..finance.snapshot import read_basis_range
+
+            snap = read_basis_range(key, date_from, date_to)
+            if snap is not None:
+                return {"warehouse": {"key": key, "name": current_warehouse_name(key)}, **snap}
+        except Exception:
+            pass
     brush = or_(brush_adjust_sql(Outbound) != 0,
                 *[func.coalesce(Outbound.remark, "").like(f"%{w}%") for w in BRUSH_WAREHOUSES])
     recovery = func.coalesce(Outbound.remark, "").like("货款回收%")

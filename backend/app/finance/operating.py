@@ -90,9 +90,27 @@ def compute_operating_totals_one(
     exclude_other: bool = True,
     *,
     warehouse_name_fn: Callable[[str], str] | None = None,
+    use_snapshot: bool = True,
 ) -> dict[str, Any]:
-    """单仓轻量经营汇总：纯聚合 SQL 计算核心收入/成本/费用/单数，与 `_summary_of` 口径完全一致。"""
+    """单仓轻量经营汇总：优先读取 op_day 日粒度快照，未就绪或传入内存库时无缝走聚合 SQL。"""
     name_fn = warehouse_name_fn or current_warehouse_name
+    if use_snapshot:
+        try:
+            bind = db.get_bind() if db is not None else None
+            url_s = str(getattr(bind, "url", "") or "")
+            if url_s.startswith("sqlite:///") and ":memory:" not in url_s:
+                from .snapshot import read_op_range
+
+                snap = read_op_range(key, date_from, date_to, exclude_other=exclude_other)
+                if snap is not None:
+                    return {
+                        "date_from": date_from,
+                        "date_to": date_to,
+                        "warehouse": {"key": key, "name": name_fn(key)},
+                        **snap,
+                    }
+        except Exception:
+            pass
     ob_conds = _date_conds(Outbound, date_from, date_to)
     paid_ob = _paid_cond(Outbound)
 
@@ -500,12 +518,21 @@ def compute_monthly_operating_totals(
     maker_fn = get_sessionmaker_fn or get_sessionmaker
 
     if wh_key != ALL_WH:
-        sess = db or maker_fn(wh_key)()
-        try:
-            months_map = _monthly_totals_one(sess, date_from, date_to, exclude_other=exclude_other)
-        finally:
-            if db is None:
-                sess.close()
+        months_map = None
+        if db is None and get_sessionmaker_fn is None:
+            try:
+                from .snapshot import read_op_monthly
+
+                months_map = read_op_monthly(wh_key, date_from, date_to, exclude_other=exclude_other)
+            except Exception:
+                months_map = None
+        if months_map is None:
+            sess = db or maker_fn(wh_key)()
+            try:
+                months_map = _monthly_totals_one(sess, date_from, date_to, exclude_other=exclude_other)
+            finally:
+                if db is None:
+                    sess.close()
         return {
             "date_from": date_from,
             "date_to": date_to,
@@ -537,8 +564,17 @@ def compute_monthly_operating_totals(
             continue
         sess = None
         try:
-            sess = maker_fn(key)()
-            part = _monthly_totals_one(sess, date_from, date_to, exclude_other=exclude_other)
+            part = None
+            if get_sessionmaker_fn is None:
+                try:
+                    from .snapshot import read_op_monthly
+
+                    part = read_op_monthly(key, date_from, date_to, exclude_other=exclude_other)
+                except Exception:
+                    part = None
+            if part is None:
+                sess = maker_fn(key)()
+                part = _monthly_totals_one(sess, date_from, date_to, exclude_other=exclude_other)
             loaded += 1
         except Exception as exc:  # noqa: BLE001
             failed.append({"key": key, "name": name, "error": f"读取失败：{exc}"})

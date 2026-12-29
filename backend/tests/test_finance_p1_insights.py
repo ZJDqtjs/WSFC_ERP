@@ -520,7 +520,11 @@ class TestFinanceP1Insights(unittest.TestCase):
             self.assertEqual(by_m["2026-10"]["operating_gross_profit"], 900.0)
             self.assertEqual(by_m["2026-10"]["operating_expense"], 350.0)
             self.assertEqual(by_m["2026-10"]["management_profit"], 580.0)
-            self.assertEqual(by_m["2026-10"]["margin"], 29.0)
+            self.assertEqual(by_m["2026-10"]["management_margin"], 29.0)
+            # 经营核算净利：毛利 900 - 广告 90 - 期间与摊销 350 + 有效残次 40 - 人工差(100-0) - 物流差(120-0) = 280.0
+            self.assertEqual(by_m["2026-10"]["operating_net_profit"], 280.0)
+            self.assertEqual(by_m["2026-10"]["operating_margin"], 14.0)
+            self.assertEqual(by_m["2026-10"]["margin"], 14.0)
 
             # 2) 经营总览校验
             ov = compute_executive_overview(month="2026-10", wh="all")
@@ -554,14 +558,15 @@ class TestFinanceP1Insights(unittest.TestCase):
             self.assertEqual(wb.sheetnames, expected_sheets)
             # 验证 Sheet 1 KPI 单元格为合法数值（非字符串）
             ws1 = wb["01_经营总览"]
-            self.assertEqual(ws1["A2"].value, "营业收入")
+            self.assertEqual(ws1["A2"].value, "主营业务收入")
             self.assertIsInstance(ws1["B2"].value, (int, float))
             self.assertEqual(ws1["B2"].value, 2000.0)
             # 验证 Sheet 2 利润表数值与合计一致
             ws2 = wb["02_月度管理利润表"]
             pl_map = {ws2.cell(r, 1).value: ws2.cell(r, 2).value for r in range(2, ws2.max_row + 1)}
             self.assertEqual(pl_map["一、营业收入"], 2000.0)
-            self.assertEqual(pl_map["二、财务管理净利润（解耦口径）"], 580.0)
+            self.assertEqual(pl_map["二、经营核算净利（总览主口径）"], 280.0)
+            self.assertEqual(pl_map["附：管理账实付结余（解耦核对口径）"], 580.0)
             # 验证 Sheet 3 包含合计公式
             ws3 = wb["03_分仓经营贡献"]
             self.assertEqual(ws3.cell(ws3.max_row, 1).value, "合计")
