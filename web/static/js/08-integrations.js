@@ -1016,8 +1016,9 @@ async function evaPushOther(tid) {
       把这条待办涉及的单推到别的分仓建出库单：用那个仓<b>自己的</b>商品资料与关联结算重新解析，
       本仓的数据不动。<br>
       · 只推「含有<b>勾选商品</b>」的单（默认全选；不属于目标仓的商品请取消勾选）<br>
+      · <b>拆单规则</b>：同一张单里，本仓有启用商品的商品行留在本仓（已记的不动）；本仓没有/已停用的商品行才分给目标仓，目标仓只补建属于它的行，金额记「整行实收 − 本仓已记」<br>
       · 目标仓已经建过的单按出库单号自动跳过，重复点不会建两份。<br>
-      · 目标仓<b>也没有关联</b>的商品：那一行不会建（整张单一行都建不了就不建单）。先「试算」，下面会列出来让你现场选对应商品。
+      · 目标仓<b>也没有建档</b>的商品行不会建：先「试算」，下面会列出来让你现场选对应商品。
     </div>
     <div class="form-grid">
       <div class="field"><label>推到哪个分仓出库</label>
@@ -1073,11 +1074,11 @@ async function evaPushOtherRun(tid, dryRun) {
         if ((pre.already_in_source || []).length) {
           const codesTxt = (pre.already_in_source || []).slice(0, 8).join("、");
           const ok = window.confirm(
-            `注意：这 ${pre.already_in_source.length} 张单在本仓已经建过（当时只结算了已关联的商品）：\n${codesTxt}\n\n`
-            + `推到目标仓会把整张单（含本仓已结算的行）再记一次成本和收入。\n`
-            + `正确做法：先在本仓补关联把整单补齐，或先删掉本仓那张单再推。\n\n确定仍要推送吗？`);
+            `其中 ${pre.already_in_source.length} 张单在本仓已有部分单（本仓商品行已记账）：\n${codesTxt}\n\n`
+            + `按拆单规则，推送只会把属于目标仓的商品行补建到目标仓，`
+            + `金额记「整行实收 − 本仓已记」；本仓已记的部分不动，不会重复计收入。\n\n确定仍要推送吗？`);
           if (!ok) {
-            if (out) out.innerHTML = evaPushResultHtml(pre) + `<div class="alert err">已取消推送（本仓已建过这些单，推送会重复计成本）</div>`;
+            if (out) out.innerHTML = evaPushResultHtml(pre) + `<div class="alert err">已取消推送</div>`;
             return;
           }
         }
@@ -1191,7 +1192,7 @@ function evaPushResultHtml(r) {
       : ""}
     ${(r.failed || []).length ? line("解析失败", `${r.failed.length} 条：${fails}`, "red") : ""}
     ${(r.already_in_source || []).length
-      ? line("本仓已建过的单", `${r.already_in_source.length} 张（多是只结算了已关联商品的部分单，建议核对后再决定是否红冲）`, "red")
+      ? line("本仓已有部分单", `${r.already_in_source.length} 张（本仓商品行已记账；按拆单规则只补目标仓商品行，金额 = 整行实收 − 本仓已记）`, "amber")
       : ""}
     ${(r.skipped_files || []).length ? line("跳过的文件", esc(r.skipped_files.join("；"))) : ""}
     <div class="muted" style="margin-top:6px;font-size:12px;">${r.dry_run

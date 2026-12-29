@@ -22,10 +22,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from ..database import DATA_DIR, get_current_key, get_sessionmaker, get_warehouses
-from ..models import Outbound, User
+from ..models import CodeMapping, Outbound, OutboundLine, User
 from . import settings as st
 from .client import BASE_URL, JstSession, NotLoggedIn
 from .config import JstConfig, parse_datetime, parse_schedule, resolve_window
@@ -274,12 +274,15 @@ def imported_doc_nos(db, dates: set[str]) -> set[str]:
 
 def import_file(key: str, path: Path, operator: str = "", skip_imported: bool = True,
                 only_docs: set[str] | None = None, dry_run: bool = False,
-                mappings: dict[str, int] | None = None) -> dict[str, Any]:
+                mappings: dict[str, int] | None = None,
+                item_filter: dict[tuple[str, str], set[str]] | None = None,
+                amount_override: dict[tuple[str, str], float] | None = None) -> dict[str, Any]:
     """把一个聚水潭导出的 xlsx 导入指定分仓（复用现有导入链路）。
 
     only_docs：只建这些聚水潭出库单号（推送其他仓时用：同一个文件里只推待办涉及的那几张单）；
     dry_run：只解析不建单（试算，不写库）；
     mappings：临时的「聚水潭商品名 → 商品 id」关联覆盖（推送弹窗补选的关联，试算也按它算）。
+    item_filter / amount_override：推其他仓拆单用 —— 只保留属于目标仓的商品行，行金额用分给目标仓的份额。
     """
     from ..routers.imports import _confirm_orders, parse_jushuitan_draft
 
@@ -289,7 +292,8 @@ def import_file(key: str, path: Path, operator: str = "", skip_imported: bool = 
         user = _operator_user(db, operator)
         (drafts, failed, skip, unmapped_codes, unmapped_list,
          unmatched_multi, _meta) = parse_jushuitan_draft(
-            _UploadShim(path), db, user, only_docs=only_docs, mapping_override=mappings
+            _UploadShim(path), db, user, only_docs=only_docs, mapping_override=mappings,
+            item_filter=item_filter, amount_override=amount_override,
         )
         in_file = len(drafts)
         if only_docs is not None:
@@ -882,6 +886,28 @@ def _enrich_unmapped(target_key: str, detail: list[dict[str, Any]]) -> None:
         db.close()
 
 
+def _src_settled_gross(db, doc_no: str, date: str) -> float | None:
+    """本仓已为这张聚水潭单记的销售金额（扣点前 gross_sales 合计）；没建过返回 None。"""
+    rows = db.execute(
+        select(Outbound.id, Outbound.remark).where(
+            Outbound.date == date, Outbound.remark.like(f"%单{doc_no}%")
+        )
+    ).all()
+    ids = []
+    for oid, rm in rows:
+        mm = _DOC_NO_RE.search(rm or "")
+        if mm and mm.group(1) == doc_no:
+            ids.append(oid)
+    if not ids:
+        return None
+    v = db.scalar(
+        select(func.coalesce(func.sum(OutboundLine.gross_sales), 0.0)).where(
+            OutboundLine.outbound_id.in_(ids), OutboundLine.line_type == "sale"
+        )
+    )
+    return float(v or 0.0)
+
+
 def push_to_warehouse(
     src_key: str,
     target_key: str,
@@ -1022,21 +1048,91 @@ def push_to_warehouse(
                 res["skipped_files"].append(f"{f.name}（文件里没有涉及待办的未关联商品）")
                 continue
             res["affected"] += len(affected)
-            # 这些单在本仓是不是已经建过（部分单只建了「已关联」的那几行）—— 只提示，不影响推送
+            # —— 拆单规则（与手动导入的跨仓分流同一套口径）——
+            # 每行商品先看本仓：本仓有启用商品 → 留本仓（货从本仓发）；其余（本仓没建档/已停用）
+            # 交给目标仓解析（目标仓也没建档的仍显示为「目标仓缺关联」）。
+            # 目标仓只补建属于它的商品行；金额 = 这一行实收 − 本仓已记的扣点前销售金额，
+            # 本仓已记的那部分不动，两边合计不会把同一笔实收记两遍。
+            item_filter: dict[tuple[str, str], set[str]] = {}
+            amount_override: dict[tuple[str, str], float] = {}
+            target_docs: set[str] = set()
+            blocked_docs: set[str] = set()
+            from ..routers.imports import _resolve_jst_product
+
             src_db = get_sessionmaker(src_key)()
+            tgt_db = get_sessionmaker(target_key)()
             try:
-                dates = {str(r.get("date")) for r in jrows
-                         if str(r.get("doc_no")) in affected and r.get("date")}
-                already_src |= (imported_doc_nos(src_db, dates) & affected)
-            except Exception as e:  # noqa: BLE001 - 只是提示信息，取不到就算了
-                log.info("推送前查本仓已建单失败：%s", e)
+                try:
+                    dates = {str(r.get("date")) for r in jrows
+                             if str(r.get("doc_no")) in affected and r.get("date")}
+                    already_src |= (imported_doc_nos(src_db, dates) & affected)
+                except Exception as e:  # noqa: BLE001 - 只是提示信息，取不到就算了
+                    log.info("推送前查本仓已建单失败：%s", e)
+                src_map = {str(m.external_code): m for m in src_db.execute(select(CodeMapping)).scalars()}
+                tgt_map = {str(m.external_code): m for m in tgt_db.execute(select(CodeMapping)).scalars()}
+                for _c, _pid in override.items():
+                    tgt_map[_c] = CodeMapping(source="jushuitan", external_code=_c, product_id=int(_pid))
+                row_counts: dict[str, int] = {}
+                for r in jrows:
+                    _dn = str(r.get("doc_no") or "")
+                    if _dn in affected:
+                        row_counts[_dn] = row_counts.get(_dn, 0) + 1
+                for r in jrows:
+                    dn = str(r.get("doc_no") or "")
+                    if dn not in affected:
+                        continue
+                    wh_field = r.get("warehouse")
+                    full_items = parse_jushuitan_name(r.get("name"))
+                    if not full_items:
+                        continue
+                    src_names: set[str] = set()
+                    all_names = {nm for nm, _q in full_items}
+                    for nm in all_names:
+                        p_src = _resolve_jst_product(src_db, src_map, nm, wh_field)
+                        if p_src is not None and getattr(p_src, "is_active", True) is not False:
+                            src_names.add(nm)
+                    other_names = all_names - src_names
+                    if not other_names:
+                        # 这行商品按规则全留在本仓，没有要推去目标仓的行
+                        continue
+                    rk = (dn, str(r.get("name") or ""))
+                    if src_names:
+                        if row_counts.get(dn, 0) > 1:
+                            blocked_docs.add(dn)
+                            failed.append({"doc": dn, "reason": "这张聚水潭单有多行商品，暂不支持拆单推送"})
+                            continue
+                        gross = _src_settled_gross(src_db, dn, str(r.get("date") or ""))
+                        if gross is None:
+                            blocked_docs.add(dn)
+                            failed.append({"doc": dn, "reason": (
+                                f"本仓还有属于本仓的商品行（{'、'.join(sorted(src_names))}）没建过单，"
+                                f"请先在待办里补本仓关联并重导，再推目标仓部分")})
+                            continue
+                        row_amount = float(r.get("amount") or 0)
+                        target_amt = round(row_amount - gross, 2)
+                        if target_amt < 0:
+                            warns.append(
+                                f"单{dn}：本仓已记 {gross:.2f} 大于整行实收 {row_amount:.2f}，目标仓金额按 0 记")
+                            target_amt = 0.0
+                        amount_override[rk] = target_amt
+                    item_filter[rk] = other_names
+                    target_docs.add(dn)
             finally:
                 src_db.close()
+                tgt_db.close()
+            if blocked_docs:
+                target_docs -= blocked_docs
+                item_filter = {k: v for k, v in item_filter.items() if k[0] not in blocked_docs}
+                amount_override = {k: v for k, v in amount_override.items() if k[0] not in blocked_docs}
+            if not target_docs:
+                res["skipped_files"].append(f"{f.name}（没有属于「{_wh_name(target_key)}」的商品行可建）")
+                continue
 
             _set_state(step=f"正在用「{_wh_name(target_key)}」的商品资料导入 {f.name} …")
             try:
                 stt = import_file(target_key, f, operator=operator, skip_imported=skip_imported,
-                                  only_docs=affected, dry_run=dry_run, mappings=override or None)
+                                  only_docs=target_docs, dry_run=dry_run, mappings=override or None,
+                                  item_filter=item_filter, amount_override=amount_override)
             except Exception as e:  # noqa: BLE001 - 单个文件失败不影响其它文件
                 failed.append({"doc": f.name, "reason": f"{type(e).__name__}: {e}"})
                 continue

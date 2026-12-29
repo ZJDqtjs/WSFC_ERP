@@ -1146,6 +1146,8 @@ def parse_jushuitan_draft(file: UploadFile, db: Session, user: User, statuses: t
                           mapping_override: dict[str, int] | None = None,
                           block_inactive: bool = False,
                           wh_choices: dict[str, str] | None = None,
+                          item_filter: dict[tuple[str, str], set[str]] | None = None,
+                          amount_override: dict[tuple[str, str], float] | None = None,
                           ) -> tuple[list[DraftOrder], list[dict], dict, set, list, list, dict]:
     """解析聚水潭出库单 → 草稿单（不建单）。
 
@@ -1157,6 +1159,9 @@ def parse_jushuitan_draft(file: UploadFile, db: Session, user: User, statuses: t
         而是去别的分仓找「已启用」的同名商品，并把这张单建到那个仓（见 _route_to_warehouse）。
         自动出库保持 False，口径不变。
     wh_choices：用户在上一次预览里选好的「商品名 → 分仓 key」，重新解析时按它定仓。
+    item_filter / amount_override：推其他仓「拆单」用（键 = (出库单号, 商品名称) 即聚水潭原始行）：
+        只保留 item_filter 里列出的商品行（属于目标仓的那几行），并把这一行的金额改成
+        amount_override 给出的份额（= 整行实收 − 本仓已记的扣点前销售金额）。
 
     返回 (drafts, failed, skip, unmapped_codes, unmapped_list, unmatched_multi, meta)；
     meta 里带跨仓信息（候选仓 / 需要选仓的商品 / 被拦下的单 / 分仓清单），供预览弹窗渲染。
@@ -1202,8 +1207,19 @@ def parse_jushuitan_draft(file: UploadFile, db: Session, user: User, statuses: t
                     "items": [(it["name"], it["qty"]) for it in gitems],
                 })
     else:
-        tasks = [{"order": o, "key": cur_key, "split": False,
-                  "items": parse_jushuitan_name(o["name"])} for o in orders]
+        tasks = []
+        for o in orders:
+            rk = (str(o.get("doc_no") or ""), str(o.get("name") or ""))
+            items = parse_jushuitan_name(o["name"])
+            if item_filter is not None and rk in item_filter:
+                allow = item_filter[rk]
+                items = [(n, q) for n, q in items if n in allow]
+            if not items:
+                continue
+            part = dict(o)
+            if amount_override and rk in amount_override:
+                part["amount"] = float(amount_override[rk] or 0)
+            tasks.append({"order": part, "key": cur_key, "split": False, "items": items})
 
     rule_map = _load_pack_rule_map(db)
     batch_unit_price = _collect_batch_unit_price(db, orders, mapping_by_code)
