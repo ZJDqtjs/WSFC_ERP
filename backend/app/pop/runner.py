@@ -220,6 +220,12 @@ def _build_payload(db, order: dict, cfg: dict, customer: str, operator: str,
         if not p:
             unmapped.append({"sku": r["skuId"], "name": r["name"], "qty": r["qty"]})
             continue
+        # 匹配后再次读取状态，防止导入期间商品被停用。
+        p = db.get(Product, p.id, populate_existing=True)
+        if p is None or p.is_active is False:
+            unmapped.append({"sku": r["skuId"], "name": r["name"], "qty": r["qty"],
+                             "reason": "商品已停用或不存在，未建单"})
+            continue
         pct, note = _deduction_pct(db, p, customer)
         net = round(r["gross"] * (1 - pct / 100.0), 2) if pct > 0 else r["gross"]
         if note and note not in notes:
@@ -421,6 +427,12 @@ def _route_order(order: dict, index: dict[str, dict[str, Product]],
             bad.append({"sku": sku, "name": name,
                         "reason": f"没有「仓储方含 {marker or '店铺标识'}」的商品（缺建档或没填仓储方）"})
             continue
+        # 保留停用记录用于说明原因，但只允许启用商品参与出库路由。
+        active = {key: p for key, p in cands.items() if p.is_active is not False}
+        if not active:
+            bad.append({"sku": sku, "name": name, "reason": "匹配的商品已停用，未建单"})
+            continue
+        cands = active
         if len(cands) > 1:
             bad.append({"sku": sku, "name": name,
                         "reason": "多个仓都有这个商品（" + "、".join(sorted(cands)) + "），请只保留一个仓的标识"})
@@ -606,7 +618,8 @@ def _run_warehouse(key: str, *, start=None, end=None, dry_run=False,
                         if bad2:
                             for b in bad2:
                                 d = unmapped.setdefault(b["sku"] or b["name"], {
-                                    "sku": b["sku"], "name": b["name"], "count": 0, "orders": []})
+                                    "sku": b["sku"], "name": b["name"], "count": 0, "orders": [],
+                                    "reason": b.get("reason", "")})
                                 d["count"] += 1
                                 if ext and ext not in d["orders"]:
                                     d["orders"].append(ext)

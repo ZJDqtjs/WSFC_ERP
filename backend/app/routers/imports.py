@@ -608,7 +608,7 @@ def _log_manual_jst_import(source: str, res: dict, orders=None, note: str = "") 
         pass
 
 
-def _confirm_batch(db: Session, user: User, orders: list[DraftOrder], strict_active: bool = False) -> dict:
+def _confirm_batch(db: Session, user: User, orders: list[DraftOrder], strict_active: bool = True) -> dict:
     """用同一个会话把这批草稿建成出库单（同仓批量，共用一个批次号）。"""
     group = f"imp{uuid.uuid4().hex[:10]}"
     created, warnings, failed = 0, [], []
@@ -620,8 +620,8 @@ def _confirm_batch(db: Session, user: User, orders: list[DraftOrder], strict_act
             # 商品可能在这之后被停用：已停用的商品不再出库（预览那边已拦过一次，这里是兜底）
             dead = []
             for l in o.lines:
-                p = db.get(Product, l.product_id)
-                if p is not None and p.is_active is False:
+                p = db.get(Product, l.product_id, populate_existing=True)
+                if p is None or p.is_active is False:
                     dead.append(l.product_name or str(l.product_id))
             if dead:
                 failed.append({"doc": o.doc_no, "reason": f"商品已停用，不能出库：{'、'.join(dead)}"})
@@ -665,7 +665,7 @@ def _confirm_batch(db: Session, user: User, orders: list[DraftOrder], strict_act
 
 
 def _confirm_orders(db: Session, user: User, orders: list[DraftOrder], current_key: str | None = None,
-                    strict_active: bool = False) -> dict:
+                    strict_active: bool = True) -> dict:
     """按用户确认后的草稿创建出库单（自动结转成本与关联商品）。
 
     草稿带 warehouse_key（商品在本仓停用/未建档时改用别的仓的启用商品，单据建在那个仓）：
@@ -1238,6 +1238,18 @@ def parse_jushuitan_draft(file: UploadFile, db: Session, user: User, statuses: t
             target_key = t["key"]
             tdb, tmap, trule, tprice = _ctx(target_key)
             order_items = t["items"]
+            # 停用的订单商品进入未关联待办，整单不建单，避免混合单只结算一部分。
+            inactive = []
+            for ext_name, _qty in order_items:
+                product = _resolve_jst_product(tdb, tmap, ext_name, o.get("warehouse"))
+                if product is not None and product.is_active is False:
+                    inactive.append(ext_name)
+                    unmapped_codes.add(ext_name)
+                    detail = unmapped_detail.setdefault(ext_name, {"external_code": ext_name, "count": 0})
+                    detail["count"] += 1
+                    detail["reason"] = "商品已停用，请核对资料和关联结算后重试"
+            if inactive:
+                continue
             shop_rule = shop_deductions.get(o["shop"])
             rule = trule.get(_jst_combo_key(order_items))
             if t["split"]:
@@ -1944,7 +1956,7 @@ def _suggest_candidates(db: Session, ext_name: str, top: int = 8) -> list[dict]:
     base = _strip_spec(ext_name)
     cands = [
         p for p in db.execute(select(Product)).scalars()
-        if p.category not in _NO_AUTO_STOCK_CATS
+        if p.category not in _NO_AUTO_STOCK_CATS and p.is_active is not False
     ]
     scored: list[tuple[float, int]] = []
     seen: set[int] = set()
