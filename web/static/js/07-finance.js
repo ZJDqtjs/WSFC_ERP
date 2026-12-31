@@ -74,7 +74,7 @@ async function repEnsureWhOptions() {
   const sel = $("repWhSel");
   if (!sel) return;
   try {
-    const d = await api("/api/warehouses");
+    const d = await repFetch("/api/warehouses", 8000);
     const list = d.warehouses || [];
     REP_WH = REP_WH || d.current || "";
     sel.innerHTML = list.map((w) =>
@@ -550,9 +550,21 @@ function repRenderSummaryHeader(rep, ctx) {
   renderCostBreakdown(rep);
 }
 
+async function repFetch(path, timeoutMs = 30000, controller = new AbortController()) {
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await api(path, "GET", undefined, { signal: controller.signal });
+  } catch (e) {
+    if (controller.signal.aborted) throw new Error("请求超时，请重新查询");
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function _repEnsureCompact(ctx, seq) {
   if (REP_COMPACT_DATA && REP_CTX_KEY === ctx.key) return REP_COMPACT_DATA;
-  const rep = await api(`/api/report/summary?date_from=${ctx.from || ""}&date_to=${ctx.to || ""}${ctx.whQs}${excludeOtherQs()}&view=compact`);
+  const rep = await repFetch(`/api/report/summary?date_from=${ctx.from || ""}&date_to=${ctx.to || ""}${ctx.whQs}${excludeOtherQs()}&view=compact`);
   if (seq !== REP_REQ_SEQ || ctx.key !== REP_CTX_KEY) return null;
   REP_COMPACT_DATA = rep;
   repRenderSummaryHeader(rep, ctx);
@@ -589,11 +601,9 @@ async function _repLoadPanel(panelId, seq, force) {
   const ctx = repCurrentCtx();
   if (!force && REP_TAB_LOADED.has(panelId) && REP_CTX_KEY === ctx.key) return;
   if (panelId === "rep-panel-basis") {
-    await Promise.all([
-      loadFinancialBasis(),
-      _repEnsureCompact(ctx, seq).catch((e) => { console.warn("轻量汇总加载失败", e); }),
-    ]);
-    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId);
+    // 总览只依赖 basis 快照。经营汇总切换到对应页签时再加载。
+    const ok = await loadFinancialBasis(ctx, seq);
+    if (ok && seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId);
     return;
   }
   if (panelId === "rep-panel-summary") {
@@ -659,7 +669,7 @@ async function _repLoadPanel(panelId, seq, force) {
 /** 报表加载遮罩：不禁用筛选与切换按钮，避免用户切换条件时最新查询被吞掉 */
 function repShowLoading(on) {
   const el = $("repLoading");
-  if (el) el.style.display = on ? "flex" : "none";
+  if (el) el.style.display = on && repActivePanelId() !== "rep-panel-basis" ? "flex" : "none";
   document.querySelectorAll("#page-report .toolbar .btn").forEach((b) => {
     if ((b.getAttribute("onclick") || "").indexOf("loadReport()") >= 0) {
       b.textContent = on ? "查询中…" : "查询";
@@ -669,6 +679,7 @@ function repShowLoading(on) {
 
 async function loadReport() {
   const seq = ++REP_REQ_SEQ;
+  REP_BASIS_CONTROLLER?.abort();
   repShowLoading(true);
   try {
     await _loadReportInner(seq);
@@ -684,10 +695,11 @@ async function _loadReportInner(seq) {
     const saved = savedReportRange();
     if (!$("repDateFrom").value) $("repDateFrom").value = saved ? saved[0] : yesterday();
     if (!$("repDateTo").value) $("repDateTo").value = saved ? saved[1] : yesterday();
-    await repEnsureWhOptions();
-    if (seq !== REP_REQ_SEQ) return;
   }
+  if (!repWhLoaded) await repEnsureWhOptions();
+  if (seq !== REP_REQ_SEQ) return;
   const ctx = repCurrentCtx();
+  if ($("repRangeHint")) $("repRangeHint").textContent = "";
   saveReportRange(ctx.from, ctx.to);
   REP_CTX_KEY = ctx.key;
   REP_TAB_LOADED.clear();
@@ -1909,16 +1921,24 @@ function renderSpecView() {
 
 /* 报表分区 tab：利润表 / 现金流量表 / 余额表 / 支出 / 商品 / 流水（日期条件常驻，作用于所有分区） */
 let REP_BASIS_REQUEST = 0;
-async function loadFinancialBasis() {
+let REP_BASIS_CONTROLLER = null;
+async function loadFinancialBasis(ctx, seq) {
   const el = $("repBasisContent");
   if (!el) return;
   const request = ++REP_BASIS_REQUEST;
-  const { from, to, whQs } = specQueryParts();
+  REP_BASIS_CONTROLLER?.abort();
+  const controller = REP_BASIS_CONTROLLER = new AbortController();
+  const { from, to, whQs } = ctx;
   el.innerHTML = '<p class="muted">正在核对业务金额…</p>';
   try {
-    const data = await api(`/api/report/basis?date_from=${from}&date_to=${to}${whQs}`);
-    if (request !== REP_BASIS_REQUEST) return;
+    const data = await repFetch(`/api/report/basis?date_from=${from}&date_to=${to}${whQs}`, 20000, controller);
+    if (request !== REP_BASIS_REQUEST || seq !== REP_REQ_SEQ || ctx.key !== REP_CTX_KEY) return false;
     const rows = data.warehouses || [];
+    const range = $("repRangeHint");
+    if (range && !REP_COMPACT_DATA && !REP_FULL_SUMMARY_LOADED) {
+      const scope = ctx.all ? `全仓合计（${rows.length} 个分仓）` : rows[0]?.warehouse?.name || "单仓";
+      range.textContent = `统计区间 ${from || "最早"} ~ ${to || "最新"} · ${scope}`;
+    }
     const labels = { stock: "正常库存出库", dropship: "正常代发", brush: "刷单", recovery: "货款回收" };
     const sales = rows.flatMap(w => (w.sales || []).map(r => ({ ...r, warehouse: w.warehouse.name })));
     const included = sales.filter(r => r.payment === "included");
@@ -1962,8 +1982,12 @@ async function loadFinancialBasis() {
       <div class="table-wrap"><table class="basis-table"><thead><tr><th>分仓</th><th>流水来源</th><th class="num">流水数</th><th class="num">流水金额</th></tr></thead><tbody>${ledgerRows || '<tr><td colspan="4" class="empty">本期无商品扣减流水</td></tr>'}</tbody></table></div>
       <p class="muted">销售行成本按分取整，库存流水可保留更多小数。入仓单保存送货成本快照，库存流水按库存成本计算。日期、关联情况也可能造成差额。完整包材、人工和快递排行见“商品 → 库存消耗排行”。</p>`;
     el.insertAdjacentHTML("beforeend", '<section id="repPurchaseSection"><h3>采购货款拆分</h3><p class="muted">按可追溯的 FIFO 批次拆出采购货款与计入成本的运卸手续费。锁价、转仓来源不明、未回补负库存等无法核实的部分保留为未拆分。</p><button class="btn sm ghost" onclick="loadPurchaseComponents()">计算正常库存出库货款构成</button><div id="repPurchaseComponents"></div></section>');
+    return true;
   } catch (e) {
-    if (request === REP_BASIS_REQUEST) el.innerHTML = `<p class="empty">口径加载失败：${esc(e.message)}</p>`;
+    if (request === REP_BASIS_REQUEST && seq === REP_REQ_SEQ) el.innerHTML = `<p class="empty">口径加载失败：${esc(e.message)} <button class="btn sm ghost" onclick="loadReport()">重试</button></p>`;
+    return false;
+  } finally {
+    if (REP_BASIS_CONTROLLER === controller) REP_BASIS_CONTROLLER = null;
   }
 }
 

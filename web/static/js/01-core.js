@@ -442,6 +442,7 @@ async function api(path, method = "GET", body, opts = {}) {
   const headers = { "Content-Type": "application/json" };
   const bodyStr = body !== undefined ? JSON.stringify(body) : undefined;
   const opt = { method: m, headers };
+  if (opts.signal) opt.signal = opts.signal;
   if (bodyStr !== undefined) opt.body = bodyStr;
 
   const guard = _shouldGuardMutation(path, m, opts);
