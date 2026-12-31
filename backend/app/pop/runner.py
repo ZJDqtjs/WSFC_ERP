@@ -229,7 +229,8 @@ def _build_payload(db, order: dict, cfg: dict, customer: str, operator: str,
             "product_id": p.id, "unit": unit, "quantity": r["qty"],
             "price": round(net / r["qty"], 4) if r["qty"] else 0,
             "gross_sales": r["gross"],
-            "spec": (p.spec or "").strip(),
+            # 规格：商品维护了「规格说明」就用它，没填用商品名兜底（否则出库行 spec 为空，报表全落「未标规格」）
+            "spec": (p.spec or p.name or "").strip(),
         })
     if unmapped:
         return None, unmapped

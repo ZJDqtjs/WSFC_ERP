@@ -40,7 +40,35 @@ DEFAULT_AUTO_REVIEW_CFG: dict[str, Any] = {
     "max_auto_amount": 50000.0,  # 单次自动入库金额上限（元，0 表示不限）
     "allow_zero_price": False,   # 是否允许单价为 0 自动入库（默认否，防漏价进库存）
     "sync_to_ledger": True,      # 自动入库后同步写入中央管理账
+    # 评审黑名单：命中的微信群只生成「待处理」待办，跳过多轮复核 + 专家团会审 + 自动入库，
+    # 由人工审核确认入库。填群名或群名关键词（包含匹配，忽略空格与大小写）。
+    "blacklist_groups": [],
 }
+
+
+def normalize_blacklist_groups(value: Any) -> list[str]:
+    """把黑名单统一成去重后的字符串列表（兼容数组 / 换行 / 逗号分隔字符串）。"""
+    if isinstance(value, str):
+        raw = re.split(r"[\n\r,，、;；]+", value)
+    elif isinstance(value, (list, tuple, set)):
+        raw = list(value)
+    else:
+        raw = []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        s = s[:100]
+        key = re.sub(r"\s+", "", s).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(s)
+        if len(out) >= 100:
+            break
+    return out
 
 
 def get_auto_review_config() -> dict[str, Any]:
@@ -69,7 +97,32 @@ def get_auto_review_config() -> dict[str, Any]:
         out["max_auto_amount"] = 50000.0
     out["allow_zero_price"] = bool(out.get("allow_zero_price", False))
     out["sync_to_ledger"] = bool(out.get("sync_to_ledger", True))
+    out["blacklist_groups"] = normalize_blacklist_groups(out.get("blacklist_groups"))
     return out
+
+
+def matched_blacklist_group(group_name: str = "", group_id: str = "", cfg: dict[str, Any] | None = None) -> str:
+    """判断微信群是否命中评审黑名单：命中返回命中的黑名单词条，否则返回空串。
+
+    匹配规则：忽略空白与大小写后，词条与群名/群ID 完全相等，或词条是群名的子串
+    （例如黑名单写「云南好物清芹采购」可命中群名「云南好物清芹采购群」）。
+    """
+    cfg = cfg or get_auto_review_config()
+    entries = normalize_blacklist_groups(cfg.get("blacklist_groups"))
+
+    def _norm(s: Any) -> str:
+        return re.sub(r"\s+", "", str(s or "")).casefold()
+
+    names = [x for x in (_norm(group_name), _norm(group_id)) if x]
+    if not names:
+        return ""
+    for entry in entries:
+        kw = _norm(entry)
+        if not kw:
+            continue
+        if any(kw == nm or kw in nm for nm in names):
+            return entry
+    return ""
 
 
 def save_auto_review_config(patch: dict[str, Any]) -> dict[str, Any]:
@@ -78,6 +131,7 @@ def save_auto_review_config(patch: dict[str, Any]) -> dict[str, Any]:
     for k in DEFAULT_AUTO_REVIEW_CFG:
         if k in patch:
             cur[k] = patch[k]
+    cur["blacklist_groups"] = normalize_blacklist_groups(cur.get("blacklist_groups"))
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     tmp = _CFG_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -669,7 +723,7 @@ def build_review_record_payload(
         "experts": list((panel_res or {}).get("experts") or []),
         "expert_unanimous": bool((panel_res or {}).get("unanimous")),
         "expert_summary": str((panel_res or {}).get("summary") or ""),
-        "verdict": verdict,  # auto_approved / need_review / rejected / disabled
+        "verdict": verdict,  # auto_approved / need_review / rejected / disabled / blacklisted
         "verdict_summary": verdict_summary,
         "auto_inbound_ids": list(auto_inbound_ids or []),
         "auto_inbound_codes": list(auto_inbound_codes or []),

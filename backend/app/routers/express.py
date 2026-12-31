@@ -45,8 +45,8 @@ def _validate_carrier(c: dict):
     if not name:
         raise HTTPException(400, "快递公司名称不能为空")
     mode = (c.get("mode") or "tiered").strip()
-    if mode not in ("tiered", "steps", "flat"):
-        raise HTTPException(400, f"「{name}」的计费方式需为 tiered、steps 或 flat")
+    if mode not in ("tiered", "steps", "flat", "zone"):
+        raise HTTPException(400, f"「{name}」的计费方式需为 tiered、steps、flat 或 zone")
     for k, label in (("first_kg", "首重重量"), ("extra_step_kg", "续重步长")):
         if c.get(k) is None or c.get(k) == "":
             continue
@@ -57,7 +57,7 @@ def _validate_carrier(c: dict):
         if v <= 0 or v > 10000:
             raise HTTPException(400, f"「{name}」的{label}需在 0 ~ 10000 kg 之间（且大于 0）")
     for k, label in (("first_kg_fee", "首重费用"), ("per_extra_kg", "续重加收"),
-                     ("rate_per_kg", "每 1kg 单价")):
+                     ("rate_per_kg", "每 1kg 单价"), ("label_fee", "每单面单费")):
         if c.get(k) is None or c.get(k) == "":
             continue      # 不填 = 用默认值
         try:
@@ -66,6 +66,66 @@ def _validate_carrier(c: dict):
             raise HTTPException(400, f"「{name}」的{label}需为数字")
         if v < 0 or v > 10000:
             raise HTTPException(400, f"「{name}」的{label}需在 0 ~ 10000 之间")
+    if c.get("vol_divisor") not in (None, ""):
+        try:
+            v = float(c.get("vol_divisor"))
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"「{name}」的计泡系数需为数字")
+        if v < 0 or v > 100000:
+            raise HTTPException(400, f"「{name}」的计泡系数需在 0 ~ 100000 之间（0 = 不计泡）")
+    if mode == "zone":
+        zones = c.get("zones")
+        if not isinstance(zones, list) or not zones:
+            raise HTTPException(400, f"「{name}」选择了区域阶梯模式，至少需要配置一个目的区域")
+        names = set()
+        for idx, z in enumerate(zones, 1):
+            if not isinstance(z, dict):
+                raise HTTPException(400, f"「{name}」第 {idx} 个区域格式不正确")
+            zn = str(z.get("name") or "").strip()
+            if not zn:
+                raise HTTPException(400, f"「{name}」第 {idx} 个区域名称不能为空")
+            if zn in names:
+                raise HTTPException(400, f"「{name}」区域名称「{zn}」重复")
+            names.add(zn)
+            raw_tiers = z.get("tiers") or []
+            if not isinstance(raw_tiers, list):
+                raise HTTPException(400, f"「{name}」区域「{zn}」的重量分段格式不正确")
+            for tidx, t in enumerate(raw_tiers, 1):
+                if not isinstance(t, dict):
+                    raise HTTPException(400, f"「{name}」区域「{zn}」第 {tidx} 段格式不正确")
+                try:
+                    mk = float(t.get("max_kg"))
+                    fee = float(t.get("fee"))
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"「{name}」区域「{zn}」第 {tidx} 段的重量与费用需为数字")
+                if mk <= 0 or mk > 10000:
+                    raise HTTPException(400, f"「{name}」区域「{zn}」第 {tidx} 段重量上限需大于 0 且不超过 10000 kg")
+                if fee < 0 or fee > 10000:
+                    raise HTTPException(400, f"「{name}」区域「{zn}」第 {tidx} 段费用需在 0 ~ 10000 元之间")
+            over_mode = str(z.get("over_mode") or "per_kg").strip()
+            if over_mode not in ("per_kg", "step"):
+                raise HTTPException(400, f"「{name}」区域「{zn}」的超重方式需为 per_kg 或 step")
+            if z.get("over_price") not in (None, ""):
+                try:
+                    ovp = float(z.get("over_price"))
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"「{name}」区域「{zn}」的超重单价需为数字")
+                if ovp < 0 or ovp > 10000:
+                    raise HTTPException(400, f"「{name}」区域「{zn}」的超重单价需在 0 ~ 10000 之间")
+            if over_mode == "step" and z.get("over_step_kg") not in (None, ""):
+                try:
+                    ovs = float(z.get("over_step_kg"))
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"「{name}」区域「{zn}」的续重步长需为数字")
+                if ovs <= 0 or ovs > 10000:
+                    raise HTTPException(400, f"「{name}」区域「{zn}」的续重步长需在 0 ~ 10000 kg 之间（且大于 0）")
+            if not raw_tiers:
+                try:
+                    ovp2 = float(z.get("over_price") or 0)
+                except (TypeError, ValueError):
+                    ovp2 = 0.0
+                if ovp2 <= 0:
+                    raise HTTPException(400, f"「{name}」区域「{zn}」没有重量分段时，必须填写大于 0 的超重单价")
     if mode == "steps":
         raw_tiers = c.get("tiers")
         if not isinstance(raw_tiers, list) or not raw_tiers:

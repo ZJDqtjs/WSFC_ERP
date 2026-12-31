@@ -20,7 +20,7 @@ from .database import (
 from .idempotency import IdempotencyMiddleware
 from .initdb import ensure_schema, init_warehouse
 from .maintenance import on_service_start, record_request, should_record, start_activity_store
-from .routers import ad_local, adprofit, ai, auth, backup, brush_out, deductions, express, express_reconcile, fresh, imports, inbound, inventory, jst_auto, ledger, maintenance, open_api, others, outbound, pack_rules, payables, pop_auto, product_data, products, reconcile, report, task_queue, todos, uploads, warehouse_in, warehouses, wechat_ingest
+from .routers import ad_local, adprofit, ai, auth, backup, brush_out, deductions, express, express_reconcile, finance_insights, fresh, imports, inbound, inventory, jst_auto, ledger, maintenance, open_api, others, outbound, pack_rules, payables, pop_auto, product_data, products, reconcile, report, task_queue, todos, uploads, warehouse_in, warehouses, wechat_ingest
 from .task_queue import start_task_queue_workers, stop_task_queue_workers
 from .routers.backup import create_backup_file, create_json_backup_file, load_config
 
@@ -186,9 +186,25 @@ async def lifespan(app: FastAPI):
         open_api.start_snapshot_sync()
     except Exception as e:  # noqa: BLE001
         print("[对外快照] 同步线程启动失败:", e)
-    yield
-    stop_task_queue_workers()
-    task.cancel()
+    # 9) 财务日粒度独立快照库（op_day / basis_day / cash_day）：
+    #    消除打开「财务报表」与「经营总览」时的多仓重复全表扫描，写后按分仓脏标记秒级同步。
+    try:
+        from .finance import snapshot as finance_snapshot
+
+        finance_snapshot.start_snapshot_sync()
+    except Exception as e:  # noqa: BLE001
+        print("[财务快照] 同步线程启动失败:", e)
+    try:
+        yield
+    finally:
+        try:
+            from .finance import snapshot as finance_snapshot
+
+            finance_snapshot.stop_snapshot_sync()
+        except Exception:
+            pass
+        stop_task_queue_workers()
+        task.cancel()
 
 
 app = FastAPI(title="企业台账系统", lifespan=lifespan)
@@ -280,6 +296,7 @@ app.include_router(pack_rules.router)
 app.include_router(deductions.router)
 app.include_router(express.router)
 app.include_router(report.router)
+app.include_router(finance_insights.router)  # 企业经营总览、财务体检、应收应付账龄、月度趋势、标准多 Sheet Excel 导出
 app.include_router(adprofit.router)      # 广告利润（报表口径 + 挂载服务 CPS/京准通花费）
 app.include_router(imports.router)
 app.include_router(brush_out.router)   # 刷单出库（放单仓刷单；推错仓时先回冲原出库单）

@@ -25,6 +25,8 @@ from ..database import (
     get_sessionmaker,
     key_exists,
 )
+from ..finance.cache import invalidate_finance
+from ..finance.calendar import clamp_iso_date, month_bounds_exact, parse_month
 from ..models import AdAccountConfig, AdDailySpend, AdWalletSnapshot, User
 from .ledger import DATE_RE, HQ_KEY, MONTH_RE
 
@@ -120,18 +122,31 @@ def db_account_warehouses() -> dict[str, str]:
         return {}
 
 
+def _safe_clamp_date(day_str: str) -> str:
+    """容错收口 YYYY-MM-DD（将 2026-11-31 / 2026-02-31 收口到月末真实日期）；空串原样返回。"""
+    s = (day_str or "").strip()
+    if not s:
+        return ""
+    return clamp_iso_date(s)
+
+
 def local_ad_spend_for_range(
     central_db: Session,
     date_from: str,
     date_to: str,
     warehouse_key: str = "",
 ) -> dict:
-    """从本地 ad_daily_spends 直接聚合指定区间的广告实际消耗（不含充值）。"""
+    """从本地 ad_daily_spends 直接聚合指定区间的广告实际消耗（不含充值），并计算日期覆盖度指标。"""
+    eff_from = _safe_clamp_date(date_from) if DATE_RE.match((date_from or "").strip()[:10]) else (date_from or "").strip()
+    eff_to = _safe_clamp_date(date_to) if DATE_RE.match((date_to or "").strip()[:10]) else (date_to or "").strip()
+    if eff_from and eff_to and eff_from > eff_to:
+        eff_from, eff_to = eff_to, eff_from
+
     q = select(AdDailySpend)
-    if date_from:
-        q = q.where(AdDailySpend.date >= date_from)
-    if date_to:
-        q = q.where(AdDailySpend.date <= date_to)
+    if eff_from:
+        q = q.where(AdDailySpend.date >= eff_from)
+    if eff_to:
+        q = q.where(AdDailySpend.date <= eff_to)
     if warehouse_key and warehouse_key != "all":
         q = q.where(AdDailySpend.warehouse_key == warehouse_key)
 
@@ -139,10 +154,13 @@ def local_ad_spend_for_range(
     by_channel: dict[str, float] = {}
     by_account: dict[str, dict] = {}
     by_warehouse: dict[str, float] = {}
+    covered_dates: set[str] = set()
     total = 0.0
     for r in rows:
         amt = float(r.spend or 0.0)
         total += amt
+        if r.date:
+            covered_dates.add(str(r.date)[:10])
         ch = r.channel or "other"
         by_channel[ch] = round(by_channel.get(ch, 0.0) + amt, 2)
         wk = r.warehouse_key or HQ_KEY
@@ -161,10 +179,42 @@ def local_ad_spend_for_range(
             b["other"] = round(b["other"] + amt, 2)
         b["total"] = round(b["total"] + amt, 2)
 
+    expected_days = 0
+    missing_dates: list[str] = []
+    if eff_from and eff_to and DATE_RE.match(eff_from) and DATE_RE.match(eff_to):
+        d_start = _date.fromisoformat(eff_from)
+        d_end = _date.fromisoformat(eff_to)
+        expected_days = (d_end - d_start).days + 1
+        if 0 < expected_days <= 93:
+            cur = d_start
+            while cur <= d_end:
+                ds = cur.isoformat()
+                if ds not in covered_dates:
+                    missing_dates.append(ds)
+                cur += timedelta(days=1)
+
+    covered_days = len(covered_dates)
+    if expected_days > 0:
+        missing_days = max(0, expected_days - covered_days)
+        coverage_rate = round(min(covered_days, expected_days) / expected_days, 4)
+        is_complete_coverage = covered_days >= expected_days
+    else:
+        missing_days = 0
+        coverage_rate = 1.0 if covered_days > 0 else 0.0
+        is_complete_coverage = False
+
     return {
         "has_data": len(rows) > 0,
         "row_count": len(rows),
         "total": round(total, 2),
+        "date_from": eff_from,
+        "date_to": eff_to,
+        "expected_days": expected_days,
+        "covered_days": covered_days,
+        "missing_days": missing_days,
+        "missing_dates": missing_dates,
+        "coverage_rate": coverage_rate,
+        "is_complete_coverage": is_complete_coverage,
         "by_channel": by_channel,
         "by_warehouse": by_warehouse,
         "by_account": sorted(by_account.values(), key=lambda x: -x["total"]),
@@ -247,6 +297,7 @@ def upsert_ad_account(
 
     db.commit()
     db.refresh(acc)
+    invalidate_finance(domains={"ads", "profit", "report"}, warehouse_key="all")
     return {"ok": True, "item": _acc_dict(acc)}
 
 
@@ -261,6 +312,7 @@ def delete_ad_account(
         raise HTTPException(404, "广告账号配置不存在")
     db.delete(acc)
     db.commit()
+    invalidate_finance(domains={"ads", "profit", "report"}, warehouse_key="all")
     return {"ok": True}
 
 
@@ -278,9 +330,22 @@ def list_ad_spends(
     db: Session = Depends(get_db_central),
     user: User = Depends(get_current_user),
 ):
-    if month and MONTH_RE.match(month):
-        date_from = date_from or f"{month}-01"
-        date_to = date_to or f"{month}-31"
+    if month:
+        if not parse_month(month):
+            raise HTTPException(400, f"无效月份格式：{month}，应为 YYYY-MM")
+        m_from, m_to = month_bounds_exact(month)
+        date_from = date_from or m_from
+        date_to = date_to or m_to
+    try:
+        if date_from:
+            date_from = clamp_iso_date(date_from)
+        if date_to:
+            date_to = clamp_iso_date(date_to)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if date_from and date_to and date_from > date_to:
+        date_from, date_to = date_to, date_from
+
     q = select(AdDailySpend).order_by(AdDailySpend.date.desc(), AdDailySpend.id.desc())
     if date_from:
         q = q.where(AdDailySpend.date >= date_from)
@@ -310,8 +375,9 @@ def create_ad_spend(
     user: User = Depends(get_current_user),
 ):
     """手工/AI 录入一笔广告花费（支持线下推广、淘宝/抖音投放或补录单日广告消耗）。"""
-    day = (data.date or "").strip()
-    if not DATE_RE.match(day):
+    try:
+        day = clamp_iso_date(data.date)
+    except ValueError:
         raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
     amt = round(float(data.spend or 0.0), 2)
     if amt <= 0:
@@ -343,6 +409,7 @@ def create_ad_spend(
     db.add(row)
     db.commit()
     db.refresh(row)
+    invalidate_finance(domains={"ads", "profit", "report"}, warehouse_key="all")
     return {"ok": True, "item": _spend_dict(row)}
 
 
@@ -357,6 +424,7 @@ def delete_ad_spend(
         raise HTTPException(404, "广告花费记录不存在")
     db.delete(row)
     db.commit()
+    invalidate_finance(domains={"ads", "profit", "report"}, warehouse_key="all")
     return {"ok": True}
 
 
@@ -370,13 +438,18 @@ def sync_from_jdfenxi_impl(
 ) -> dict:
     """从挂载服务 jdfenxi 拉取账号清单、每日 CPS 佣金、每日京准通花费与钱包余额落入本地表。
 
-    幂等：同一 (date, account_key, channel, sku_code, source='jdfenxi_sync') 自动覆盖更新，不重复叠加。
+    安全策略（P0-08）：
+    1. 使用 clamp_iso_date 容错收口月末非法日期（如 2026-11-31 -> 2026-11-30、2026-02-31 -> 2026-02-28）；
+    2. 按 (account_key, channel, date) 精细覆盖：仅删除本次上游成功返回的对应键，
+       绝不在上游返回空或部分日期 good=False 时删除已有完整历史日期！
     """
     from .adprofit import _load_accounts, _load_cps_days, ad_cashflow_snapshot
 
     today = _date.today()
-    d_to = _date.fromisoformat(date_to) if DATE_RE.match(date_to or "") else (today - timedelta(days=1))
-    d_from = _date.fromisoformat(date_from) if DATE_RE.match(date_from or "") else d_to.replace(day=1)
+    raw_to = (date_to or "").strip()
+    raw_from = (date_from or "").strip()
+    d_to = _date.fromisoformat(clamp_iso_date(raw_to)) if DATE_RE.match(raw_to[:10]) else (today - timedelta(days=1))
+    d_from = _date.fromisoformat(clamp_iso_date(raw_from)) if DATE_RE.match(raw_from[:10]) else d_to.replace(day=1)
     if d_from > d_to:
         d_from, d_to = d_to, d_from
     s_iso, e_iso = d_from.isoformat(), d_to.isoformat()
@@ -413,90 +486,139 @@ def sync_from_jdfenxi_impl(
     except Exception as exc:
         warnings.append(f"读取 jdfenxi 店铺账号列表失败：{exc}")
 
-    # 2) 同步按天 CPS 佣金（团长活动完成日口径）
+    # 2) 同步按天 CPS 佣金（团长活动完成日口径）— 仅替换本次上游成功返回的 (account_key, date)
     try:
         cps_rows = _load_cps_days(d_from, d_to, refresh=True)
-        # 先清掉该区间旧的 jdfenxi_sync 店级 CPS 行，再写入最新
-        db.execute(
-            delete(AdDailySpend).where(
-                AdDailySpend.source == "jdfenxi_sync",
-                AdDailySpend.channel == "cps",
-                AdDailySpend.sku_code == "",
-                AdDailySpend.date >= s_iso,
-                AdDailySpend.date <= e_iso,
-            )
-        )
-        for r in cps_rows:
-            day = str(r.get("start") or "")[:10]
+        valid_cps: dict[tuple[str, str], dict] = {}
+        for r in (cps_rows or []):
+            if r.get("good") is False:
+                continue
+            raw_day = str(r.get("start") or r.get("date") or "")[:10]
+            if not DATE_RE.match(raw_day):
+                continue
+            try:
+                day = clamp_iso_date(raw_day)
+            except ValueError:
+                continue
             if not (s_iso <= day <= e_iso):
                 continue
             ak = str(r.get("account") or "").strip()
+            if not ak:
+                continue
             lbl = str(r.get("accountLabel") or ak).strip()
             amt = round(float(r.get("total") or 0.0), 2)
-            wh_key = acc_map[ak].warehouse_key if ak in acc_map else HQ_KEY
-            db.add(AdDailySpend(
-                date=day, account_key=ak, account_label=lbl,
-                platform="jd", channel="cps", warehouse_key=wh_key,
-                sku_code="", sku_name="", spend=amt,
-                source="jdfenxi_sync", operator=operator,
-            ))
-            synced_cps += 1
+            valid_cps[(ak, day)] = {"account_key": ak, "label": lbl, "date": day, "spend": amt}
+
+        if valid_cps:
+            # 仅删除本次成功返回覆盖到的 (account_key, channel='cps', date)
+            for ak, day in valid_cps.keys():
+                db.execute(
+                    delete(AdDailySpend).where(
+                        AdDailySpend.source == "jdfenxi_sync",
+                        AdDailySpend.channel == "cps",
+                        AdDailySpend.sku_code == "",
+                        AdDailySpend.account_key == ak,
+                        AdDailySpend.date == day,
+                    )
+                )
+            for item in valid_cps.values():
+                ak = item["account_key"]
+                wh_key = acc_map[ak].warehouse_key if ak in acc_map else HQ_KEY
+                db.add(AdDailySpend(
+                    date=item["date"], account_key=ak, account_label=item["label"],
+                    platform="jd", channel="cps", warehouse_key=wh_key,
+                    sku_code="", sku_name="", spend=item["spend"],
+                    source="jdfenxi_sync", operator=operator,
+                ))
+                synced_cps += 1
     except Exception as exc:
         warnings.append(f"同步按天 CPS 花费失败：{exc}")
 
-    # 3) 同步京准通每日花费与账户余额快照（来自 jdfenxi 财务记录）
+    # 3) 同步京准通每日花费与账户余额快照 — 仅替换本次上游成功返回的 (account_key, date)
     try:
         snap = ad_cashflow_snapshot(refresh=True)
         if snap.get("ok"):
-            db.execute(
-                delete(AdDailySpend).where(
-                    AdDailySpend.source == "jdfenxi_sync",
-                    AdDailySpend.channel == "jzt",
-                    AdDailySpend.sku_code == "",
-                    AdDailySpend.date >= s_iso,
-                    AdDailySpend.date <= e_iso,
-                )
-            )
+            valid_jzt: dict[tuple[str, str], dict] = {}
+            wallet_updates: list[dict] = []
             for label, days in (snap.get("daily") or {}).items():
                 ak = label_to_key.get(label, label)
                 wh_key = acc_map[ak].warehouse_key if ak in acc_map else HQ_KEY
-                for d in days:
-                    day = str(d.get("date") or "")[:10]
-                    if not day:
+                for d in (days or []):
+                    if d.get("good") is False:
                         continue
-                    spend_v = round(float(d.get("spend") or 0.0), 2)
-                    rech_v = round(float(d.get("recharge") or 0.0), 2)
-                    bal_v = float(d["balance"]) if d.get("balance") is not None else None
-                    if s_iso <= day <= e_iso:
-                        db.add(AdDailySpend(
-                            date=day, account_key=ak, account_label=label,
-                            platform="jd", channel="jzt", warehouse_key=wh_key,
-                            sku_code="", sku_name="", spend=spend_v,
-                            source="jdfenxi_sync", operator=operator,
-                        ))
-                        synced_jzt += 1
-                    if bal_v is not None and (s_iso <= day <= e_iso):
-                        old_ws = db.scalar(
-                            select(AdWalletSnapshot).where(
-                                AdWalletSnapshot.account_key == ak, AdWalletSnapshot.date == day
-                            )
+                    raw_day = str(d.get("date") or "")[:10]
+                    if not DATE_RE.match(raw_day):
+                        continue
+                    try:
+                        day = clamp_iso_date(raw_day)
+                    except ValueError:
+                        continue
+                    if not (s_iso <= day <= e_iso):
+                        continue
+                    if d.get("spend") is not None:
+                        spend_v = round(float(d.get("spend") or 0.0), 2)
+                        valid_jzt[(ak, day)] = {
+                            "account_key": ak,
+                            "label": label,
+                            "warehouse_key": wh_key,
+                            "date": day,
+                            "spend": spend_v,
+                        }
+                    if d.get("balance") is not None:
+                        wallet_updates.append({
+                            "account_key": ak,
+                            "label": label,
+                            "warehouse_key": wh_key,
+                            "date": day,
+                            "recharge": round(float(d.get("recharge") or 0.0), 2),
+                            "spend": round(float(d.get("spend") or 0.0), 2),
+                            "balance": round(float(d["balance"]), 2),
+                        })
+
+            if valid_jzt:
+                for ak, day in valid_jzt.keys():
+                    db.execute(
+                        delete(AdDailySpend).where(
+                            AdDailySpend.source == "jdfenxi_sync",
+                            AdDailySpend.channel == "jzt",
+                            AdDailySpend.sku_code == "",
+                            AdDailySpend.account_key == ak,
+                            AdDailySpend.date == day,
                         )
-                        if old_ws is None:
-                            old_ws = AdWalletSnapshot(account_key=ak, date=day)
-                            db.add(old_ws)
-                        old_ws.account_label = label
-                        old_ws.warehouse_key = wh_key
-                        old_ws.recharge = rech_v
-                        old_ws.spend = spend_v
-                        old_ws.balance = round(bal_v, 2)
-                        old_ws.updated_at = datetime.now()
-                        synced_wallets += 1
+                    )
+                for item in valid_jzt.values():
+                    db.add(AdDailySpend(
+                        date=item["date"], account_key=item["account_key"], account_label=item["label"],
+                        platform="jd", channel="jzt", warehouse_key=item["warehouse_key"],
+                        sku_code="", sku_name="", spend=item["spend"],
+                        source="jdfenxi_sync", operator=operator,
+                    ))
+                    synced_jzt += 1
+
+            for wu in wallet_updates:
+                old_ws = db.scalar(
+                    select(AdWalletSnapshot).where(
+                        AdWalletSnapshot.account_key == wu["account_key"],
+                        AdWalletSnapshot.date == wu["date"],
+                    )
+                )
+                if old_ws is None:
+                    old_ws = AdWalletSnapshot(account_key=wu["account_key"], date=wu["date"])
+                    db.add(old_ws)
+                old_ws.account_label = wu["label"]
+                old_ws.warehouse_key = wu["warehouse_key"]
+                old_ws.recharge = wu["recharge"]
+                old_ws.spend = wu["spend"]
+                old_ws.balance = wu["balance"]
+                old_ws.updated_at = datetime.now()
+                synced_wallets += 1
         else:
             warnings.append(str(snap.get("error") or "jdfenxi 广告费流水读取失败"))
     except Exception as exc:
         warnings.append(f"同步京准通每日花费/余额失败：{exc}")
 
     db.commit()
+    invalidate_finance(domains={"ads", "profit", "report"}, warehouse_key="all")
     return {
         "ok": True,
         "range": {"date_from": s_iso, "date_to": e_iso},
@@ -515,13 +637,17 @@ def sync_from_jdfenxi(
     user: User = Depends(get_current_user),
 ):
     """手动触发从 jdfenxi 同步广告消耗与钱包余额到本地表。"""
+    try:
+        s_val = clamp_iso_date(data.date_from) if (data.date_from or "").strip() else ""
+        e_val = clamp_iso_date(data.date_to) if (data.date_to or "").strip() else ""
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
     if data.async_queue:
         from ..database import get_current_key
         from ..task_queue import enqueue_task
 
         wh_key = get_current_key()
-        s_val = (data.date_from or "").strip()
-        e_val = (data.date_to or "").strip()
         qtask, is_dup, pos = enqueue_task(
             "sync",
             "ads_sync_jdfenxi",
@@ -546,4 +672,4 @@ def sync_from_jdfenxi(
             "queue_position": pos,
             "message": msg,
         }
-    return sync_from_jdfenxi_impl(db, data.date_from, data.date_to, operator=user.name)
+    return sync_from_jdfenxi_impl(db, s_val, e_val, operator=user.name)

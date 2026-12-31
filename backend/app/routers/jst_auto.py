@@ -98,6 +98,8 @@ class PushWhIn(BaseModel):
     target_key: str              # 推到哪个 ERP 分仓出库（如 wh01）
     dry_run: bool = False        # True = 只试算给预览，不写库
     only_affected: bool = True   # 只推涉及待办未关联商品的单（默认）；False = 整个文件都推
+    # 本次只推待办里的这几种商品（不传 = 待办全部；传了就只推包含这些勾选商品的单）
+    codes: list[str] | None = None
     # 弹窗里给「目标仓也缺关联」的商品补选的关联（external_code=聚水潭商品名 → 目标仓商品 id）
     mappings: list[MappingItemIn] = []
 
@@ -279,6 +281,7 @@ def _public_task(t: dict) -> dict:
         "items": t.get("items") or [],
         "has_verify_code": bool(t.get("verify_code")),
         "status": t.get("status", "open"),
+        "note": t.get("note", ""),
     }
 
 
@@ -430,6 +433,16 @@ def pending_push_warehouse(task_id: str, data: PushWhIn, user: User = Depends(ge
     if target not in {w.get("key") for w in get_warehouses()}:
         raise HTTPException(404, f"分仓不存在：{target}")
 
+    # 推送范围：没传 codes = 待办全部商品；传了就只推勾选的（必须是待办里有的）
+    all_codes = [str(it.get("external_code")) for it in (task.get("items") or []) if it.get("external_code")]
+    if data.codes is None:
+        codes = all_codes
+    else:
+        picked = {str(c).strip() for c in data.codes if str(c).strip()}
+        codes = [c for c in all_codes if c in picked]
+        if not codes:
+            raise HTTPException(400, "请至少勾选一种要推送的商品")
+
     if not data.dry_run:
         target_name = _wh_label(target)
         qtask, is_dup, pos = enqueue_task(
@@ -439,10 +452,11 @@ def pending_push_warehouse(task_id: str, data: PushWhIn, user: User = Depends(ge
             {
                 "task_id": task_id,
                 "target_key": target,
+                "codes": codes,
                 "mappings": [m.model_dump() for m in (data.mappings or [])],
                 "only_affected": bool(data.only_affected),
             },
-            summary=f"补选关联 {len(data.mappings or [])} 条 · 待办 {task_id}",
+            summary=f"推送 {len(codes)} 种 · 补选关联 {len(data.mappings or [])} 条 · 待办 {task_id}",
             warehouse_key=key,
             operator=user.name or user.username or "",
             user_id=int(user.id or 0),
@@ -468,7 +482,7 @@ def pending_push_warehouse(task_id: str, data: PushWhIn, user: User = Depends(ge
     return runner.push_to_warehouse(
         key, target,
         files=[str(p) for p in (task.get("file_paths") or []) if p],
-        codes=[str(it.get("external_code")) for it in (task.get("items") or []) if it.get("external_code")],
+        codes=codes,
         mappings=[m.model_dump() for m in (data.mappings or [])],
         operator=wh.get("operator") or "",
         user_name=user.name,

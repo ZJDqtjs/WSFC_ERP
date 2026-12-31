@@ -3528,6 +3528,7 @@ class AutoReviewConfigIn(BaseModel):
     max_auto_amount: float | None = None
     allow_zero_price: bool | None = None
     sync_to_ledger: bool | None = None
+    blacklist_groups: list[str] | None = None
 
 
 @router.get("/auto-review-config")

@@ -1114,8 +1114,8 @@ def _parse_profit_xlsx(data: bytes) -> list[dict]:
 
 
 def _profit_month(month_start: date, month_end: date, refresh: bool) -> tuple[dict[str, dict], list[str], dict]:
-    """某个月各 SKU 的成交件数/毛利（各账号取本地利润缓存，同 SKU 取成交件数大的一份）。"""
-    key = ("profit", month_start.isoformat())
+    """读取月内指定区间的成交件数/毛利，同 SKU 取成交件数较大的一份。"""
+    key = ("profit", month_start.isoformat(), month_end.isoformat())
     now = time.time()
     hit = _PROFIT_CACHE.get(key)
     if not refresh and hit and now - hit[0] < _PROFIT_TTL:
@@ -1129,6 +1129,7 @@ def _profit_month(month_start: date, month_end: date, refresh: bool) -> tuple[di
         accounts = ["main", "b"]
     rows: dict[str, dict] = {}
     warnings: list[str] = []
+    conflicting_skus: set[str] = set()
     used_ranges: list[str] = []
     rng: tuple[date, date] | None = None
     for acc in accounts:
@@ -1143,32 +1144,45 @@ def _profit_month(month_start: date, month_end: date, refresh: bool) -> tuple[di
             raw, headers = _ad_get_with_headers("/api/profit/export?" + qs)
         except Exception as exc:  # noqa: BLE001 - 挂载服务不可用/无缓存
             print(f"[广告利润] 读取 {acc} 月度利润缓存失败：{exc}")
+            warnings.append(f"{acc} 的 {month_start.isoformat()}~{month_end.isoformat()} 成交缓存读取失败")
             continue
         got = _xlsx_response_range(headers.get("content-disposition", ""))
         if not got:
+            warnings.append(f"{acc} 缺少可核对日期的成交缓存")
             continue
         if rng is None:
             # export 找不到该月缓存时会回落「最新一份」：只接受落在本月内的区间，避免拿错月份的数
             if got[0] < month_start or got[1] > month_end:
+                warnings.append(f"{acc} 的成交缓存区间超出所选范围，未计入")
                 continue
             rng = got
         elif got != rng:
+            warnings.append(f"{acc} 的成交缓存区间不一致，未计入")
             continue          # 读到的不是同一份缓存（该账号没有这张表）
         used_ranges.append(f"{got[0].isoformat()}~{got[1].isoformat()}")
         try:
             part = _parse_profit_xlsx(raw)
         except Exception as exc:  # noqa: BLE001
             print(f"[广告利润] 解析 {acc} 月度利润失败：{exc}")
+            warnings.append(f"{acc} 的成交缓存解析失败，未计入")
             continue
+        if not part:
+            warnings.append(f"{acc} 的成交缓存没有可识别的 SKU 行，请核对导出表")
         for r in part:
             cur = rows.get(r["sku"])
+            if cur is not None and any(abs(float(cur[k]) - float(r[k])) > 0.005 for k in ("qty", "gross", "arrival")):
+                conflicting_skus.add(r["sku"])
             # 同一 SKU 两个账号都有成交时不要相加（会重复计），取成交件数大的那份
             if cur is None or r["qty"] > cur["qty"]:
                 rows[r["sku"]] = r
 
+    if conflicting_skus:
+        warnings.append(f"{len(conflicting_skus)} 个 SKU 在多个账号的成交数据不同，当前取成交件数较大的一份；"
+                        f"请核对账号归属（{', '.join(sorted(conflicting_skus)[:10])}）")
+
     if not used_ranges:
         warnings.append(
-            f"{month_start.strftime('%Y-%m')} 没有月度利润缓存，入仓品的成交件数/毛利未补全"
+            f"{month_start.isoformat()}~{month_end.isoformat()} 没有匹配的利润缓存，入仓品成交未计入"
             "（到 jdfenxi「月度利润」页算一次即可）"
         )
     else:
@@ -1177,7 +1191,7 @@ def _profit_month(month_start: date, month_end: date, refresh: bool) -> tuple[di
         if r_s != month_start.isoformat() or r_e != month_end.isoformat():
             warnings.append(
                 f"入仓品的成交件数/毛利取自月度利润缓存 {r_s}~{r_e}"
-                f"（{month_start.strftime('%Y-%m')} 未覆盖到最后一天）"
+                f"（未完整覆盖 {month_start.isoformat()}~{month_end.isoformat()}）"
             )
 
     meta = {"label": "、".join(sorted(set(used_ranges)))}
@@ -1195,7 +1209,7 @@ def _profit_for_range(start: date, end: date, refresh: bool) -> tuple[dict[str, 
     while cur <= end:
         nxt = (cur.replace(day=1) + timedelta(days=32)).replace(day=1)
         m_end = nxt - timedelta(days=1)
-        m_rows, m_warn, meta = _profit_month(cur, m_end, refresh)
+        m_rows, m_warn, meta = _profit_month(max(start, cur), min(end, m_end), refresh)
         for sku, r in m_rows.items():
             cur_row = rows.get(sku)
             if cur_row is None:
@@ -1530,6 +1544,49 @@ def ad_profit_summary(
     return result
 
 
+def _deal_basis_bridge(base: dict, rows: list[dict]) -> dict:
+    """经营送货汇总与成交 SKU 合计的差额，保留未解释项。"""
+    delivery_revenue = float(base.get("warehouse_in_revenue") or 0)
+    delivery_cost = float(base.get("warehouse_in_cogs") or 0)
+    actual_rows = [r for r in rows if r.get("is_warehouse_in") and r.get("source") == "profit"]
+    actual_revenue = sum(float(r.get("revenue") or 0) for r in actual_rows)
+    actual_gross = sum(float(r.get("gross_before") or 0) for r in actual_rows)
+    revenue = sum(float(r.get("revenue") or 0) for r in rows)
+    gross = sum(float(r.get("gross_before") or 0) for r in rows)
+    base_revenue = float(base.get("revenue") or 0)
+    base_gross = float(base.get("gross_profit") or 0)
+    delivery_gross = delivery_revenue - delivery_cost
+    return {k: round(v, 2) for k, v in {
+        "operating_revenue": base_revenue, "delivery_revenue": delivery_revenue,
+        "actual_warehouse_revenue": actual_revenue, "deal_revenue": revenue,
+        "revenue_residual": revenue - (base_revenue - delivery_revenue + actual_revenue),
+        "operating_gross": base_gross, "delivery_gross": delivery_gross,
+        "actual_warehouse_gross": actual_gross, "deal_gross": gross,
+        "gross_residual": gross - (base_gross - delivery_gross + actual_gross),
+    }.items()}
+
+
+def _profit_catalog_audit(profit_rows, warehouse_skus, erp_products, erp_codes):
+    """仅用于全仓匹配核对，未建档成交不自动归入入仓或 ERP。"""
+    keys = set(profit_rows)
+    wh = set(warehouse_skus)
+    erp = set(erp_products)
+    groups = {
+        "warehouse_included": (keys & wh) - set(erp_codes),
+        "warehouse_overlap": keys & wh & set(erp_codes),
+        "erp_catalog_only": (keys & erp) - wh,
+        "no_catalog": keys - wh - erp,
+    }
+    totals = {k: {"count": len(v), "revenue": round(sum(float(profit_rows[s].get("arrival") or 0) for s in v), 2),
+                  "gross": round(sum(float(profit_rows[s].get("gross") or 0) for s in v), 2)}
+              for k, v in groups.items()}
+    details = [{"sku": s, "reason": "overlap" if s in groups["warehouse_overlap"] else "no_catalog",
+                "name": profit_rows[s].get("name") or "", "revenue": profit_rows[s].get("arrival") or 0,
+                "gross": profit_rows[s].get("gross") or 0} for s in groups["no_catalog"] | groups["warehouse_overlap"]]
+    details.sort(key=lambda r: (-abs(r["gross"]), -abs(r["revenue"]), r["sku"]))
+    return {"totals": totals, "review_rows": details[:50], "review_count": len(details)}
+
+
 def _bucket_add(buckets: dict, code: str, p: dict) -> dict:
     """把报表的一条商品行累进「按编码」的桶（没填编码的按商品名单列）。
 
@@ -1785,6 +1842,14 @@ def ad_profit_skus(
             "但所选区间内没有销售记录，已按「有资料 · 无成交」单列（收入记 0），不是建档缺失"
         )
 
+    base = _heavy_cached(key, lambda: _summary_all(s_iso, e_iso, bool(exclude_other))
+                         if wh_key == ALL_WH else _summary_of(db, s_iso, e_iso, wh_key, bool(exclude_other)))
+    basis_bridge = _deal_basis_bridge(base, rows)
+    basis_bridge["profit_cache_warnings"] = profit_warn
+    basis_bridge["overlap_warehouse_skus"] = len(set(profit_rows) & set(wh_skus) & erp_codes)
+    basis_bridge["catalog_audit"] = (_profit_catalog_audit(profit_rows, wh_skus, erp_products, erp_codes)
+                                     if wh_key == ALL_WH else None)
+
     return {
         "ok": True,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1794,6 +1859,7 @@ def ad_profit_skus(
         "split_code": bool(split_code),
         "profit_ranges": profit_ranges,
         "rows": rows,
+        "basis_bridge": basis_bridge,
         "totals": {
             "sku_count": len(rows),
             "erp_revenue": erp_revenue,

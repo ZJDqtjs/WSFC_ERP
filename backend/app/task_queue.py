@@ -1145,13 +1145,23 @@ def _execute_task(item_id: int, snapshot: dict[str, Any]) -> tuple[dict[str, Any
             task = next((t for t in jst_st.pending_open(wh_key) if t.get("id") == jst_task_id), None)
             if not task:
                 raise RuntimeError("待办不存在或已被处理")
+            items0 = task.get("items") or []
+            all_codes = [str(it.get("external_code")) for it in items0 if it.get("external_code")]
+            picked = payload.get("codes")
+            if picked is None:
+                codes = all_codes
+            else:
+                pset = {str(x).strip() for x in picked if str(x).strip()}
+                codes = [c for c in all_codes if c in pset]
+                if not codes:
+                    raise RuntimeError("推送范围为空：所选商品已不在待办里（请刷新待办后重试）")
             wh_cfg = jst_st.wh_of(jst_st.load(), target_key)
             update_task_progress(item_id, f"正在推送到分仓 {target_key}…", 0, 1)
             res = jst_runner.push_to_warehouse(
                 wh_key,
                 target_key,
                 files=[str(p) for p in (task.get("file_paths") or []) if p],
-                codes=[str(it.get("external_code")) for it in (task.get("items") or []) if it.get("external_code")],
+                codes=codes,
                 mappings=payload.get("mappings") or [],
                 operator=wh_cfg.get("operator") or "",
                 user_name=operator,
@@ -1163,16 +1173,34 @@ def _execute_task(item_id: int, snapshot: dict[str, Any]) -> tuple[dict[str, Any
             )
             left = [str(x) for x in (res.get("unmapped") or [])]
             fails = res.get("failed") or []
+            resolved = [str(x) for x in (res.get("resolved_codes") or [])]
+            remaining = [str(x) for x in (res.get("remaining_codes") or [])]
             note = f"已推送「{res.get('target_name')}」出库，新建 {res.get('created')} 张"
             if res.get("mappings_saved"):
                 note += f"；为目标仓补了 {res['mappings_saved']} 条商品关联"
-            if left:
+            if resolved:
+                note += f"；已从待办划掉 {len(resolved)} 种：{'、'.join(resolved[:5])}"
+            if remaining:
+                note += f"；本次没推成 {len(remaining)} 种：{'、'.join(remaining[:5])}"
+            if left and not remaining:
                 note += f"；目标仓仍缺关联 {len(left)} 种：{'、'.join(left[:5])}"
             if fails:
                 note += f"；建单失败 {len(fails)} 条"
             built = int(res.get("created") or 0)
             dup = int(res.get("duplicate_skipped") or 0)
-            if left or fails or not (built or dup):
+            resolved_set = set(resolved)
+            left_items = [it for it in items0 if str(it.get("external_code") or "") not in resolved_set]
+            if resolved and left_items:
+                # 只推成了勾选的其中几种：划掉已推成的，剩下仍留在待办里继续处理
+                jst_st.patch_pending_item(wh_key, jst_task_id, {
+                    "items": left_items,
+                    "message": (f"有 {len(left_items)} 种聚水潭商品还没关联系统商品；"
+                                f"在待办里补完关联后点「完成并重新导入」即可把剩下的单建出来"),
+                    "note": note,
+                })
+            elif resolved:
+                jst_st.close_pending(wh_key, jst_task_id, status="pushed", note=note)
+            elif left or fails or not (built or dup):
                 jst_st.patch_pending_item(
                     wh_key,
                     jst_task_id,

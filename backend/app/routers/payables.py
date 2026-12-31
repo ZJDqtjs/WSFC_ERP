@@ -21,6 +21,8 @@ from sqlalchemy.orm import Session, selectinload
 
 from ..auth import get_current_user
 from ..database import get_current_key, get_db
+from ..finance.cache import invalidate_finance
+from ..finance.calendar import clamp_iso_date
 from ..models import (
     DropshipBill,
     FinanceRecord,
@@ -111,6 +113,19 @@ class DropshipExportIn(BaseModel):
 PAY_FEE_CATEGORY = "手续费"     # 其他收支里的费用类型
 
 
+def _resolve_pay_date(pay_date: str = "") -> str:
+    """解析付款日期：优先使用合法 YYYY-MM-DD（非法月末自动收口），为空回退今天。"""
+    raw = (pay_date or "").strip()
+    if not raw:
+        return _date.today().isoformat()
+    if not DATE_RE.match(raw):
+        raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+    try:
+        return clamp_iso_date(raw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
 def _record_pay_fee(db: Session, amount: float, day: str, operator: str, remark: str) -> tuple[float, int | None]:
     """把转账手续费记一笔「其他收支」（已付款），返回 (实际入账金额, other_expenses.id)。"""
     try:
@@ -121,9 +136,7 @@ def _record_pay_fee(db: Session, amount: float, day: str, operator: str, remark:
         raise HTTPException(400, "手续费不能为负数")
     if amt < 0.01:
         return 0.0, None
-    day = (day or "").strip() or _date.today().isoformat()
-    if not DATE_RE.match(day):
-        raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
+    day = _resolve_pay_date(day)
     oe = OtherExpense(
         category=PAY_FEE_CATEGORY, amount=amt, date=day, remark=remark,
         operator=operator, pay_status="paid", paid_at=day,
@@ -451,11 +464,20 @@ def _snapshot_bill_for_sync(db: Session, kind: str, rid: int) -> dict | None:
         b = db.get(DropshipBill, rid)
         if not b:
             return None
+        amt = round(float(b.amount or 0.0), 2)
         return {
-            "kind": DROPSHIP_ITEM_KIND, "id": b.id,
-            "amount": round(float(b.amount or 0.0), 2),
+            "kind": DROPSHIP_ITEM_KIND, "id": b.id, "outbound_id": b.outbound_id,
+            "amount": amt,
             "product_name": b.product_name or "", "spec": b.spec or "",
             "date": b.date or "",
+            "bills": [{
+                "bill_id": b.id,
+                "outbound_id": b.outbound_id,
+                "amount": amt,
+                "product_name": b.product_name or "",
+                "spec": b.spec or "",
+                "date": b.date or "",
+            }],
         }
     if kind == DROPSHIP_KIND:
         bills = list(db.execute(select(DropshipBill).where(DropshipBill.outbound_id == rid)).scalars())
@@ -464,9 +486,20 @@ def _snapshot_bill_for_sync(db: Session, kind: str, rid: int) -> dict | None:
         amt = round(sum(float(b.amount or 0.0) for b in bills), 2)
         names = list(dict.fromkeys((b.product_name or "").strip() for b in bills if (b.product_name or "").strip()))
         return {
-            "kind": DROPSHIP_KIND, "id": rid, "amount": amt,
+            "kind": DROPSHIP_KIND, "id": rid, "outbound_id": rid, "amount": amt,
             "count": len(bills), "product_names": names,
             "date": bills[0].date or "",
+            "bills": [
+                {
+                    "bill_id": b.id,
+                    "outbound_id": b.outbound_id,
+                    "amount": round(float(b.amount or 0.0), 2),
+                    "product_name": b.product_name or "",
+                    "spec": b.spec or "",
+                    "date": b.date or "",
+                }
+                for b in bills
+            ],
         }
     if kind == "otherexp":
         e = db.get(OtherExpense, rid)
@@ -496,7 +529,9 @@ def _sync_single_bill_to_ledger(wh_key: str, snap: dict | None, paid: bool, pay_
     if not snap:
         return False
     from ..ledger_sync import (
-        sync_dropship_to_ledger,
+        delete_synced_ledger_entries,
+        rollback_dropship_bills_from_ledger,
+        sync_dropship_bills_to_ledger,
         sync_finance_record_to_ledger,
         sync_inbound_to_ledger,
         sync_other_expense_to_ledger,
@@ -504,26 +539,26 @@ def _sync_single_bill_to_ledger(wh_key: str, snap: dict | None, paid: bool, pay_
 
     k = snap["kind"]
     if k == "inbound":
-        res = sync_inbound_to_ledger(wh_key, snap, operator=operator, pay_date_override=pay_day if paid else "")
-        return bool(res) or (not paid)
-    if k == DROPSHIP_ITEM_KIND:
-        sk = f"dropship_item:{wh_key}:{snap['id']}"
-        rmk = f"代发结清：{snap['product_name']}{(' · ' + snap['spec']) if snap.get('spec') else ''} ({snap.get('date', '')})"
-        res = sync_dropship_to_ledger(wh_key, sk, amount=snap["amount"], date=pay_day, remark=rmk, operator=operator, paid=paid)
-        return bool(res) or (not paid)
-    if k == DROPSHIP_KIND:
-        sk = f"dropship_ob:{wh_key}:{snap['id']}"
-        names = snap.get("product_names") or []
-        summary = f"{names[0]} 等 {len(names)} 款" if len(names) > 1 else (names[0] if names else f"出库#{snap['id']}")
-        rmk = f"代发结清：{summary}（{snap.get('count', 1)} 条）"
-        res = sync_dropship_to_ledger(wh_key, sk, amount=snap["amount"], date=pay_day, remark=rmk, operator=operator, paid=paid)
-        return bool(res) or (not paid)
+        if paid:
+            return bool(sync_inbound_to_ledger(wh_key, snap, operator=operator, pay_date_override=pay_day))
+        return delete_synced_ledger_entries([f"inbound:{wh_key}:{snap['id']}"]) > 0
+    if k in (DROPSHIP_ITEM_KIND, DROPSHIP_KIND):
+        bills = snap.get("bills") or []
+        if paid:
+            return bool(sync_dropship_bills_to_ledger(wh_key, k, bills, date=pay_day, operator=operator))
+        bill_ids = [int(b["bill_id"]) for b in bills if b.get("bill_id")]
+        ob_ids = [int(snap["id"])] if k == DROPSHIP_KIND else []
+        return rollback_dropship_bills_from_ledger(
+            wh_key, bill_ids, kind=k, outbound_ids=ob_ids, raw_ids=[int(snap["id"])],
+        ) > 0
     if k == "otherexp":
-        res = sync_other_expense_to_ledger(wh_key, snap, operator=operator)
-        return bool(res) or (not paid)
+        if paid:
+            return bool(sync_other_expense_to_ledger(wh_key, snap, operator=operator, pay_date_override=pay_day))
+        return delete_synced_ledger_entries(prefix=f"otherexp:{wh_key}:{snap['id']}:") > 0
     if k == "finance":
-        res = sync_finance_record_to_ledger(wh_key, snap, paid=paid, operator=operator, pay_date_override=pay_day if paid else "")
-        return bool(res) or (not paid)
+        if paid:
+            return bool(sync_finance_record_to_ledger(wh_key, snap, paid=True, operator=operator, pay_date_override=pay_day))
+        return delete_synced_ledger_entries([f"finance:{wh_key}:{snap['id']}"]) > 0
     return False
 
 
@@ -533,20 +568,21 @@ def pay_bill(data: PayIn, db: Session = Depends(get_db), user: User = Depends(ge
     kind = (data.kind or "").strip()
     if float(data.fee or 0) < 0:
         raise HTTPException(400, "手续费不能为负数")
-    status, paid_at = _mark_paid(db, kind, data.id, bool(data.paid))
+    req_date = (data.date or "").strip()
+    status, paid_at = _mark_paid(db, kind, data.id, bool(data.paid), pay_date=req_date)
     snap = _snapshot_bill_for_sync(db, kind, data.id) if data.sync_to_ledger else None
     fee, fee_oe_id = 0.0, None
     fee_remark = ""
     if data.paid and float(data.fee or 0) > 0:
         label = SOURCE_NAME.get(kind, kind)
         fee_remark = f"支付{label} {_pay_label(db, kind, data.id)} 转账手续费"
-        fee, fee_oe_id = _record_pay_fee(db, data.fee, data.date, user.name, fee_remark)
+        fee, fee_oe_id = _record_pay_fee(db, data.fee, paid_at or req_date, user.name, fee_remark)
     db.commit()
 
+    wh_key = get_current_key()
     ledger_synced = False
     if data.sync_to_ledger:
-        wh_key = get_current_key()
-        pay_day = (data.date or "").strip() or paid_at or _date.today().isoformat()
+        pay_day = paid_at or req_date or _date.today().isoformat()
         if _sync_single_bill_to_ledger(wh_key, snap, bool(data.paid), pay_day, user.name):
             ledger_synced = True
         if data.paid and fee > 0:
@@ -554,6 +590,11 @@ def pay_bill(data: PayIn, db: Session = Depends(get_db), user: User = Depends(ge
 
             if sync_pay_fee_to_ledger(wh_key, oe_id=fee_oe_id, fee=fee, date=pay_day, remark=fee_remark, operator=user.name):
                 ledger_synced = True
+
+    domains = {"payables", "cashflow", "balances", "report"}
+    if ledger_synced:
+        domains.update({"ledger", "profit"})
+    invalidate_finance(domains=domains, warehouse_key=wh_key)
 
     return {
         "ok": True,
@@ -576,12 +617,14 @@ def pay_bills_batch(data: PayBatchIn, db: Session = Depends(get_db), user: User 
     ids = list(dict.fromkeys(int(i) for i in (data.ids or [])))
     if not ids:
         raise HTTPException(400, "请先勾选要处理的账单")
+    req_date = (data.date or "").strip()
+    batch_pay_day = _resolve_pay_date(req_date) if data.paid else ""
     updated, missing = 0, 0
     updated_ids: list[int] = []
     snaps: list[dict] = []
     for rid in ids:
         try:
-            _mark_paid(db, kind, rid, bool(data.paid))
+            _mark_paid(db, kind, rid, bool(data.paid), pay_date=batch_pay_day)
             updated += 1
             updated_ids.append(rid)
             if data.sync_to_ledger:
@@ -597,42 +640,31 @@ def pay_bills_batch(data: PayBatchIn, db: Session = Depends(get_db), user: User 
     fee_remark = ""
     if data.paid and updated > 0 and float(data.fee or 0) > 0:
         fee_remark = f"批量支付 {updated} 笔{SOURCE_NAME.get(kind, kind)}账单 转账手续费"
-        fee, fee_oe_id = _record_pay_fee(db, data.fee, data.date, user.name, fee_remark)
+        fee, fee_oe_id = _record_pay_fee(db, data.fee, batch_pay_day, user.name, fee_remark)
     db.commit()
 
+    wh_key = get_current_key()
     ledger_synced = False
     if data.sync_to_ledger and updated > 0:
         from ..ledger_sync import (
-            delete_synced_ledger_entries,
-            dropship_batch_sync_key,
-            sync_dropship_to_ledger,
+            rollback_dropship_bills_from_ledger,
+            sync_dropship_bills_to_ledger,
             sync_pay_fee_to_ledger,
         )
 
-        wh_key = get_current_key()
-        pay_day = (data.date or "").strip() or _date.today().isoformat()
+        pay_day = batch_pay_day or _date.today().isoformat()
         if kind in (DROPSHIP_KIND, DROPSHIP_ITEM_KIND):
-            batch_sk = dropship_batch_sync_key(wh_key, kind, updated_ids)
+            all_bills = [b for s in snaps for b in (s.get("bills") or [])]
             if data.paid:
-                total_amt = round(sum(float(s.get("amount") or 0.0) for s in snaps), 2)
-                prods: list[str] = []
-                for s in snaps:
-                    if s.get("product_name"):
-                        prods.append(s["product_name"])
-                    for nm in (s.get("product_names") or []):
-                        prods.append(nm)
-                uniq = list(dict.fromkeys(p for p in prods if p))
-                head = f"{uniq[0]} 等 {len(uniq)} 款" if len(uniq) > 1 else (uniq[0] if uniq else "代发账单")
-                rmk = f"批量代发结清：{head}（共 {len(updated_ids)} 笔）"
-                if sync_dropship_to_ledger(
-                    wh_key, batch_sk, amount=total_amt, date=pay_day, remark=rmk, operator=user.name, paid=True,
-                ):
+                if sync_dropship_bills_to_ledger(wh_key, kind, all_bills, date=pay_day, operator=user.name):
                     ledger_synced = True
             else:
-                single_pref = "dropship_item" if kind == DROPSHIP_ITEM_KIND else "dropship_ob"
-                del_keys = [batch_sk] + [f"{single_pref}:{wh_key}:{rid}" for rid in updated_ids]
-                delete_synced_ledger_entries(del_keys)
-                ledger_synced = True
+                bill_ids = [int(b["bill_id"]) for b in all_bills if b.get("bill_id")]
+                ob_ids = updated_ids if kind == DROPSHIP_KIND else []
+                if rollback_dropship_bills_from_ledger(
+                    wh_key, bill_ids, kind=kind, outbound_ids=ob_ids, raw_ids=updated_ids,
+                ) > 0:
+                    ledger_synced = True
         else:
             for sn in snaps:
                 if _sync_single_bill_to_ledger(wh_key, sn, bool(data.paid), pay_day, user.name):
@@ -641,6 +673,12 @@ def pay_bills_batch(data: PayBatchIn, db: Session = Depends(get_db), user: User 
         if data.paid and fee > 0:
             if sync_pay_fee_to_ledger(wh_key, oe_id=fee_oe_id, fee=fee, date=pay_day, remark=fee_remark, operator=user.name):
                 ledger_synced = True
+
+    if updated > 0:
+        domains = {"payables", "cashflow", "balances", "report"}
+        if ledger_synced:
+            domains.update({"ledger", "profit"})
+        invalidate_finance(domains=domains, warehouse_key=wh_key)
 
     return {"ok": True, "kind": kind, "updated": updated, "missing": missing, "fee": fee, "ledger_synced": ledger_synced}
 
@@ -681,18 +719,28 @@ def list_dropship_bills(
     ).all()
 
     groups: dict[tuple, dict] = {}
+    bill_pending_amount = 0.0
+    bill_paid_amount = 0.0
     for b, customer in rows:
         spec = (b.spec or "").strip()
         unit = (b.unit or "").strip()
         day = (b.date or "").strip()   # 出库日期：并入分组键，按天分行（避免多日单据被合并成日期区间）
         customer = (customer or "").strip()
-        g = groups.setdefault((b.product_id, spec, unit, day, customer), {
+        b_status = "unpaid" if (b.pay_status or "unpaid") == "unpaid" else "paid"
+        b_amt = float(b.amount or 0.0)
+        if b_status == "unpaid":
+            bill_pending_amount += b_amt
+        else:
+            bill_paid_amount += b_amt
+        # 将付款状态纳入分组键，严格分离已付/未付，避免同日同品混合导致待付合计虚高
+        g = groups.setdefault((b.product_id, spec, unit, day, customer, b_status), {
             "product_id": b.product_id,
             "product_name": b.product_name or "",
             "spec": spec,
             "unit": unit,
             "date": day,
             "customer": customer,
+            "pay_status": b_status,
             "base_unit": b.base_unit or "",
             "quantity": 0.0,
             "quantity_base": 0.0,
@@ -708,11 +756,11 @@ def list_dropship_bills(
         })
         g["quantity"] += b.quantity or 0.0
         g["quantity_base"] += b.quantity_base or 0.0
-        g["amount"] = round(g["amount"] + (b.amount or 0.0), 2)
+        g["amount"] = round(g["amount"] + b_amt, 2)
         g["sale_amount"] = round(g["sale_amount"] + (b.sale_amount or 0.0), 2)
         g["order_ids"].add(b.outbound_id)
         g["bill_ids"].append(b.id)
-        if (b.pay_status or "unpaid") == "unpaid":
+        if b_status == "unpaid":
             g["unpaid"] += 1
         else:
             g["paid_at"] = max(g["paid_at"], b.paid_at or b.date or "")
@@ -725,7 +773,7 @@ def list_dropship_bills(
 
     cat_map = product_category_map(db)
     out: list[dict] = []
-    for (pid, spec, unit, day, customer), g in groups.items():
+    for (pid, spec, unit, day, customer, b_status), g in groups.items():
         qty = round(g["quantity"], 4)
         out.append({
             "product_id": pid,
@@ -749,7 +797,7 @@ def list_dropship_bills(
             # 每行只含同一天的单据：起止日期相同，前端直接显示单日，不再出现「09-22 ~ 10-04」区间
             "date_from": day,
             "date_to": day,
-            "pay_status": "unpaid" if g["unpaid"] else "paid",
+            "pay_status": b_status,
             "unpaid_count": g["unpaid"],
             "paid_at": g["paid_at"],
             "operator": g["operator"],
@@ -771,10 +819,10 @@ def list_dropship_bills(
             "groups": len(out),
             "orders": sum(x["order_count"] for x in out),
             "quantity": round(sum(x["quantity"] for x in out), 4),
-            "amount": round(sum(x["amount"] for x in out), 2),
+            "amount": round(bill_pending_amount + bill_paid_amount, 2),
             "pending_groups": len(pend),
-            "pending_amount": round(sum(x["amount"] for x in pend), 2),
-            "paid_amount": round(sum(x["amount"] for x in out if x["pay_status"] != "unpaid"), 2),
+            "pending_amount": round(bill_pending_amount, 2),
+            "paid_amount": round(bill_paid_amount, 2),
         },
     }
 
@@ -937,14 +985,14 @@ def export_dropship_excel(
     )
 
 
-def _mark_paid(db: Session, kind: str, rid: int, paid: bool) -> tuple[str, str]:
+def _mark_paid(db: Session, kind: str, rid: int, paid: bool, pay_date: str = "") -> tuple[str, str]:
     """把一张账单标记为已支付/撤销，返回 (pay_status, paid_at)。
 
     代发（dropship）按出库单批量更新它名下的规格明细；其余 kind 更新单据自身，
     入库/出库还要把自动生成的财务流水与其他收支（金额调整 / 运费装卸）一起跟着走。
     """
     status = "paid" if paid else "unpaid"
-    paid_at = _date.today().isoformat() if paid else ""
+    paid_at = _resolve_pay_date(pay_date) if paid else ""
     if kind == DROPSHIP_ITEM_KIND:
         # 代发页签：按「商品+规格」合并后的行结算，ids 是账单行 id（可能跨多张出库单）
         bill = db.get(DropshipBill, rid)

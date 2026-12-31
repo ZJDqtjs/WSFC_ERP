@@ -61,5 +61,9 @@
     "model": "blian_qwen38_flash"
   },
 
-  "product_overrides": {}
+  "product_overrides": {},
+
+  "ai_auto_review": {
+    "blacklist_groups": ["云南好物清芹采购"]
+  }
 }

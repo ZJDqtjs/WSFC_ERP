@@ -833,7 +833,30 @@ def _process_batch(batch_id: int) -> None:
         # ---- 多轮交叉识别 + 专家团会审 → 无异议直接自动入库（仅限入库待办，且排除已合并/曾驳回单） ----
         auto_cfg = consensus_mod.get_auto_review_config()
         was_rejected = bool(getattr(todo, "rejected_at", None))
-        if (
+        blacklist_hit = consensus_mod.matched_blacklist_group(batch.group_name, batch.group_id, auto_cfg)
+        if todo_kind == "inbound" and blacklist_hit:
+            # 评审黑名单群：不调用多轮复核与专家团会审，只生成待处理待办由人工确认入库
+            prev_hist = []
+            if todo.review_json:
+                try:
+                    prev_hist = list((json.loads(todo.review_json) or {}).get("reject_history") or [])
+                except Exception:
+                    prev_hist = []
+            todo.review_json = json.dumps(
+                consensus_mod.build_review_record_payload(
+                    cmp_res={},
+                    panel_res=None,
+                    verdict="blacklisted",
+                    verdict_summary=(
+                        f"群「{batch.group_name}」命中专家团评审黑名单（{blacklist_hit}）："
+                        "已跳过自动评审与自动入库，请人工审核确认"
+                    ),
+                    prev_reject_history=prev_hist,
+                ),
+                ensure_ascii=False,
+            )
+            todo.updated_at = datetime.now()
+        elif (
             todo_kind == "inbound"
             and auto_cfg.get("enabled")
             and auto_cfg.get("wechat_enabled")
@@ -951,7 +974,12 @@ def _process_batch(batch_id: int) -> None:
             todo.updated_at = datetime.now()
 
         batch.status = "auto_confirmed" if todo.status == "auto_confirmed" else "todo_created"
-        batch.ai_reason = (f"【AI专家团自动入库】{reason}" if todo.status == "auto_confirmed" else reason)[:500]
+        if todo.status == "auto_confirmed":
+            batch.ai_reason = f"【AI专家团自动入库】{reason}"[:500]
+        elif todo_kind == "inbound" and blacklist_hit:
+            batch.ai_reason = f"【评审黑名单·转人工】{reason}"[:500]
+        else:
+            batch.ai_reason = reason[:500]
         db.commit()
         log.info(
             "[wechat_ingest] batch=%d -> todo=%d status=%s wh=%s lines=%d",
