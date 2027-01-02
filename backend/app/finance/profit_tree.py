@@ -340,6 +340,136 @@ def _query_wh_channels(db: Session, date_from: str, date_to: str) -> dict[str, A
     }
 
 
+def _fetch_jdfenxi_channel_spend(kind: str, d_from: _date, d_to: _date) -> dict[str, Any] | None:
+    """只读读取 jdfenxi 本地缓存中指定渠道（jzt / cps）区间消耗；异常静默降级绝不触发爬虫。"""
+    try:
+        from ..routers import adprofit as ap
+
+        res = ap._spend_part(kind, d_from, d_to, refresh=False)
+        if isinstance(res, dict) and res.get("ok"):
+            return res
+    except Exception:
+        pass
+    return None
+
+
+def _merge_ad_info_with_jdfenxi_cache(
+    ad_info: dict[str, Any],
+    df: str,
+    dt: str,
+    wh_clean: str,
+    total_days: int,
+) -> tuple[dict[str, Any], int, int]:
+    """当本地 ad_daily_spends 某渠道（jzt / cps）覆盖不足整段区间时，自动用 jdfenxi 只读缓存补齐。
+
+    只替换覆盖天数严格更长的渠道，绝不重复累加，并完整保留本地 offline / other 手工推广费。
+    """
+    by_ch: dict[str, float] = {k: round(float(v or 0.0), 2) for k, v in (ad_info.get("by_channel") or {}).items()}
+    ch_days_raw = ad_info.get("covered_days_by_channel") or {}
+    ch_days: dict[str, int] = {
+        "jzt": int(ch_days_raw.get("jzt") or 0),
+        "cps": int(ch_days_raw.get("cps") or 0),
+    }
+    acct_map: dict[str, dict[str, Any]] = {}
+    for a in (ad_info.get("by_account") or []):
+        ak = str(a.get("account_key") or "unknown")
+        acct_map[ak] = {
+            "account_key": ak,
+            "label": a.get("label") or ak,
+            "warehouse_key": a.get("warehouse_key") or HQ_KEY,
+            "warehouse_name": a.get("warehouse_name") or ("公司总部" if (a.get("warehouse_key") or HQ_KEY) == HQ_KEY else current_warehouse_name(str(a.get("warehouse_key")))),
+            "jzt": float(a.get("jzt") or 0.0),
+            "cps": float(a.get("cps") or 0.0),
+            "offline": float(a.get("offline") or 0.0),
+            "other": float(a.get("other") or 0.0),
+            "total": float(a.get("total") or 0.0),
+        }
+
+    is_all = not wh_clean or wh_clean == "all"
+    acct_wh: dict[str, str] | None = None
+    d_from_obj = _date.fromisoformat(df)
+    d_to_obj = _date.fromisoformat(dt)
+    changed = False
+
+    for ch in ("jzt", "cps"):
+        local_days = ch_days[ch]
+        if local_days >= total_days:
+            continue
+        part = _fetch_jdfenxi_channel_spend(ch, d_from_obj, d_to_obj)
+        if not part:
+            continue
+        remote_accs = part.get("accounts") or []
+        if not remote_accs:
+            continue
+        if not is_all and acct_wh is None:
+            try:
+                from ..routers import adprofit as ap
+
+                acct_wh = ap.load_account_warehouses()
+            except Exception:
+                acct_wh = {}
+        filtered = []
+        for ra in remote_accs:
+            ak = str(ra.get("key") or "").strip()
+            if not ak:
+                continue
+            wk = acct_map[ak]["warehouse_key"] if ak in acct_map else ((acct_wh or {}).get(ak) or HQ_KEY)
+            if is_all or wk == wh_clean:
+                filtered.append((ak, wk, ra))
+        if not filtered:
+            continue
+        up_days = max(int(ra.get("covered_days") or 0) for _, _, ra in filtered)
+        if up_days <= local_days:
+            continue
+        # 先清零现有账号该渠道旧金额，避免补齐时重复累加
+        for slot in acct_map.values():
+            slot[ch] = 0.0
+        up_total = 0.0
+        for ak, wk, ra in filtered:
+            amt = round(float(ra.get("total") or 0.0), 2)
+            up_total += amt
+            slot = acct_map.setdefault(ak, {
+                "account_key": ak,
+                "label": str(ra.get("label") or ak),
+                "warehouse_key": wk,
+                "warehouse_name": "公司总部" if wk == HQ_KEY else current_warehouse_name(wk),
+                "jzt": 0.0,
+                "cps": 0.0,
+                "offline": 0.0,
+                "other": 0.0,
+                "total": 0.0,
+            })
+            if not slot.get("label") or slot["label"] == ak:
+                slot["label"] = str(ra.get("label") or ak)
+            slot[ch] = amt
+        by_ch[ch] = round(up_total, 2)
+        ch_days[ch] = up_days
+        changed = True
+
+    if changed:
+        new_accounts: list[dict[str, Any]] = []
+        for slot in acct_map.values():
+            slot["jzt"] = round(float(slot["jzt"] or 0.0), 2)
+            slot["cps"] = round(float(slot["cps"] or 0.0), 2)
+            slot["offline"] = round(float(slot["offline"] or 0.0), 2)
+            slot["other"] = round(float(slot["other"] or 0.0), 2)
+            slot["total"] = round(slot["jzt"] + slot["cps"] + slot["offline"] + slot["other"], 2)
+            if abs(slot["total"]) > 0.004:
+                new_accounts.append(slot)
+        new_accounts.sort(key=lambda x: -x["total"])
+        new_total = round(sum(float(v or 0.0) for v in by_ch.values()), 2)
+        ad_info = {
+            **ad_info,
+            "has_data": new_total > 0 or bool(new_accounts),
+            "total": new_total,
+            "by_channel": by_ch,
+            "by_account": new_accounts,
+            "covered_days_by_channel": ch_days,
+        }
+
+    return ad_info, ch_days["jzt"], ch_days["cps"]
+
+
 def _safe_jd_deal_snapshot(date_from: str, date_to: str, wh: str) -> dict[str, Any]:
     """只读读取本地已缓存的京东实际成交摘要（绝不触发外部抓取阻塞首页）。"""
     try:
@@ -569,14 +699,10 @@ def compute_profit_tree(
             cl_q = cl_q.where(StockLossClosure.warehouse_key == wh_clean)
         stock_loss_closed = round(float(cdb.scalar(cl_q) or 0.0), 2)
 
-        # 本地广告实际消耗 + 日期覆盖度
+        # 本地广告实际消耗 + 按渠道独立覆盖度（未覆盖满整段区间时自动用 jdfenxi 只读缓存补齐）
         ad_info = local_ad_spend_for_range(cdb, df, dt, "" if is_all else wh_clean)
-        ad_day_q = select(func.count(func.distinct(AdDailySpend.date))).where(
-            AdDailySpend.date >= df, AdDailySpend.date <= dt
-        )
-        if not is_all:
-            ad_day_q = ad_day_q.where(AdDailySpend.warehouse_key == wh_clean)
-        ad_days_covered = int(cdb.scalar(ad_day_q) or 0)
+        ad_info, ad_jzt_days, ad_cps_days = _merge_ad_info_with_jdfenxi_cache(ad_info, df, dt, wh_clean, total_days)
+        ad_days_covered = int(max(ad_jzt_days, ad_cps_days, int(ad_info.get("covered_days") or 0)))
 
         # 采购实付覆盖率（底部资金健康校验条用，不扣减经营净利）
         goods_cogs_for_cov = round(
@@ -713,7 +839,11 @@ def compute_profit_tree(
     goods_gross_profit = round(rev_total - goods_cogs, 2)
     fulfillment_gross_profit = round(goods_gross_profit - fulfillment_total + special_net, 2)
 
-    ad_spend = round(float(ad_info.get("total") or 0.0), 2)
+    ad_by_ch = ad_info.get("by_channel") or {}
+    ad_jzt = round(float(ad_by_ch.get("jzt") or 0.0), 2)
+    ad_cps = round(float(ad_by_ch.get("cps") or 0.0), 2)
+    ad_offline = round(float(ad_by_ch.get("offline") or 0.0) + float(ad_by_ch.get("other") or 0.0), 2)
+    ad_spend = round(ad_jzt + ad_cps + ad_offline, 2)
     post_ad_profit = round(fulfillment_gross_profit - ad_spend, 2)
 
     opex_total = round(period_total + amort_total + hq_labor_total, 2) if bv != "jd_deal" else 0.0
@@ -797,8 +927,16 @@ def compute_profit_tree(
         gaps.append({"level": "info", "text": "当期分仓打包实发工资未录入，打包人工暂按出库规则预估"})
     if ad_spend <= 0.01:
         gaps.append({"level": "warn", "text": "本地广告日表在所选区间暂无消耗记录，请前往「记账与结算 → 本地广告」一键同步"})
-    elif ad_days_covered < total_days:
-        gaps.append({"level": "info", "text": f"广告消耗已覆盖 {ad_days_covered}/{total_days} 天"})
+    else:
+        ad_gap_parts: list[str] = []
+        if 0 < ad_jzt_days < total_days:
+            ad_gap_parts.append(f"京准通仅覆盖 {ad_jzt_days}/{total_days} 天")
+        if 0 < ad_cps_days < total_days:
+            ad_gap_parts.append(f"CPS仅覆盖 {ad_cps_days}/{total_days} 天")
+        if ad_gap_parts:
+            gaps.append({"level": "warn", "text": f"广告消耗数据不完整：{'、'.join(ad_gap_parts)}，请前往「管理账中心 → 本地广告」同步或补抓缓存"})
+        elif ad_days_covered < total_days:
+            gaps.append({"level": "info", "text": f"广告消耗已覆盖 {ad_days_covered}/{total_days} 天"})
     if not is_full_months and (amort_total > 0 or exp_rec["has_express_settlement"] or has_pack_labor):
         gaps.append({"level": "info", "text": "当前为非完整自然月区间，月结账单与分摊费用按覆盖月份提示，看整月更精准"})
     if bv == "company" and not (jd_deal_info and jd_deal_info.get("available")):
@@ -994,7 +1132,14 @@ def compute_profit_tree(
             "label": f"{a.get('label', '未知店铺')}（{a.get('warehouse_name', '')}）",
             "amount": -round(float(a.get("total") or 0.0), 2),
             "share_pct": pct(-float(a.get("total") or 0.0)),
-            "note": f"京准通 ¥{float(a.get('jzt') or 0):,.2f} · CPS ¥{float(a.get('cps') or 0):,.2f}",
+            "note": (
+                f"京准通 ¥{float(a.get('jzt') or 0):,.2f} · CPS ¥{float(a.get('cps') or 0):,.2f}"
+                + (
+                    f" · 线下 ¥{float(a.get('offline') or 0) + float(a.get('other') or 0):,.2f}"
+                    if (float(a.get("offline") or 0) + float(a.get("other") or 0)) > 0.004
+                    else ""
+                )
+            ),
             "children": [],
         }
         for i, a in enumerate(ad_info.get("by_account") or [])
@@ -1135,7 +1280,12 @@ def compute_profit_tree(
         {
             "id": "ad_spend", "label": "减：广告实际消耗（京准通 + CPS + 线下）", "amount": -ad_spend,
             "share_pct": pct(-ad_spend), "kind": "expense",
-            "note": f"仅计实际消耗（已隔离广告充值/押金 ¥{asset_transfer_total:,.2f}）", "children": ad_children,
+            "note": (
+                f"京准通 ¥{ad_jzt:,.2f} + CPS ¥{ad_cps:,.2f}"
+                + (f" + 线下 ¥{ad_offline:,.2f}" if ad_offline > 0.004 else "")
+                + f"（已隔离充值/押金 ¥{asset_transfer_total:,.2f}）"
+            ),
+            "children": ad_children,
         },
         {
             "id": "post_ad_profit", "label": "＝ 广告后贡献利润", "amount": post_ad_profit,
@@ -1199,6 +1349,11 @@ def compute_profit_tree(
             "fulfillment_gross_profit": fulfillment_gross_profit,
             "fulfillment_gross_margin": pct(fulfillment_gross_profit),
             "ad_spend": ad_spend,
+            "ad_jzt": ad_jzt,
+            "ad_cps": ad_cps,
+            "ad_offline": ad_offline,
+            "ad_jzt_days": ad_jzt_days,
+            "ad_cps_days": ad_cps_days,
             "ad_rate": pct(ad_spend),
             "post_ad_profit": post_ad_profit,
             "post_ad_margin": pct(post_ad_profit),

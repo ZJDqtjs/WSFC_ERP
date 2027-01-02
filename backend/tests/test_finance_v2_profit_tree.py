@@ -279,6 +279,7 @@ class TestFinanceV2ProfitTreeEndToEnd(unittest.TestCase):
             patch("app.finance.profit_tree.get_warehouses", return_value=self.warehouses),
             patch("app.finance.profit_tree.current_warehouse_name", side_effect=self._wh_name),
             patch("app.finance.profit_tree.key_exists", side_effect=lambda k: k in ("wh01", "wh02", "aosidi")),
+            patch("app.finance.profit_tree._fetch_jdfenxi_channel_spend", return_value=None),
             patch("app.routers.ad_local.get_sessionmaker", side_effect=self._maker_for),
             patch("app.routers.report.get_sessionmaker", side_effect=self._maker_for),
             patch("app.routers.report.get_warehouses", return_value=self.warehouses),
@@ -576,6 +577,131 @@ class TestFinanceV2ProfitTreeEndToEnd(unittest.TestCase):
             self.assertIn("sub_category_code", cols)
         finally:
             eng.dispose()
+
+    def test_ad_channel_breakdown_and_jdfenxi_fallback_supplement(self):
+        # 在本地库追加 1 天 CPS (¥40) 与 1 天线下推广 (¥15)；原有 JZT 仅 1/31 天 (¥100)
+        with self.maker1() as db:
+            db.add_all([
+                AdDailySpend(date="2026-10-15", warehouse_key="wh01", account_key="shop1", account_label="旗舰店", channel="cps", spend=40.0),
+                AdDailySpend(date="2026-10-15", warehouse_key="wh01", account_key="offline", account_label="线下", channel="offline", spend=15.0),
+            ])
+            db.commit()
+
+        def fake_fetch(kind, d_from, d_to):
+            if kind == "jzt":
+                return {
+                    "ok": True,
+                    "total": 500.0,
+                    "accounts": [{"key": "shop1", "label": "旗舰店", "total": 500.0, "covered_days": 31}],
+                }
+            return None
+
+        patches = [p for p in self._patch_stack()]
+        for p in patches:
+            p.start()
+        try:
+            with patch("app.finance.profit_tree._fetch_jdfenxi_channel_spend", side_effect=fake_fetch):
+                res = compute_profit_tree("2026-10-01", "2026-10-31", wh="all", business_view="direct")
+            k = res["kpis"]
+            # JZT 被完整 31 天缓存 (500) 替换而非叠加 (100+500)，CPS (40) 与线下 (15) 完整保留
+            self.assertAlmostEqual(k["ad_jzt"], 500.0, places=2)
+            self.assertAlmostEqual(k["ad_cps"], 40.0, places=2)
+            self.assertAlmostEqual(k["ad_offline"], 15.0, places=2)
+            self.assertAlmostEqual(k["ad_spend"], 555.0, places=2)
+            self.assertEqual(k["ad_jzt_days"], 31)
+            self.assertEqual(k["ad_cps_days"], 1)
+            # 缺口条精准指出 CPS 仅覆盖 1/31 天，不被 JZT 的 31/31 掩盖
+            self.assertTrue(any("CPS仅覆盖 1/31 天" in g["text"] for g in res["gaps"]))
+            # 利润树 ad_spend 节点写明京准通 + CPS + 线下
+            ad_node = next(n for n in res["nodes"] if n["id"] == "ad_spend")
+            self.assertIn("京准通 ¥500.00 + CPS ¥40.00 + 线下 ¥15.00", ad_node["note"])
+            self.assertAlmostEqual(ad_node["amount"], -555.0, places=2)
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_ad_profit_summary_combines_profit_tree_and_warehouse_deal_actuals(self):
+        from app.routers import adprofit as ap
+
+        fin_cache.clear_all_finance_caches()
+        patches = list(self._patch_stack())
+        patches.extend([
+            patch("app.routers.adprofit._heavy_cached", side_effect=lambda k, fn, **kw: fn()),
+            patch("app.finance.cache.heavy_cached", side_effect=lambda k, fn, **kw: fn()),
+            patch("app.routers.adprofit._warehouse_skus", return_value={"WH-SKU-1": "测试入仓红椒"}),
+            patch("app.routers.adprofit._code_aliases", return_value={}),
+            patch(
+                "app.routers.adprofit._profit_for_range",
+                return_value=(
+                    {
+                        "WH-SKU-1": {"sku": "WH-SKU-1", "name": "测试入仓红椒", "qty": 120.0, "arrival": 3000.0, "gross": 900.0},
+                        "UNMAPPED-SKU": {"sku": "UNMAPPED-SKU", "name": "未建档品", "qty": 50.0, "arrival": 9999.0, "gross": 5000.0},
+                    },
+                    [],
+                    ["2026-10-01~2026-10-31"],
+                ),
+            ),
+            patch(
+                "app.routers.adprofit._spend_part",
+                side_effect=lambda kind, s, e, r: {
+                    "ok": True,
+                    "error": None,
+                    "total": 40.0 if kind == "cps" else 200.0,
+                    "accounts": [{"key": "shop1", "label": "旗舰店", "total": 40.0 if kind == "cps" else 200.0, "gaps": []}],
+                    "source": "activity_orders" if kind == "cps" else "cache",
+                    "source_label": "团长活动" if kind == "cps" else "花费一览缓存",
+                },
+            ),
+            patch("app.routers.adprofit._load_accounts", return_value=[{"key": "shop1", "label": "旗舰店"}]),
+            patch("app.routers.adprofit._summary_all", return_value={
+                "warehouse": {"key": "all", "name": "全仓合计"},
+                "is_all": True,
+                "revenue": 6700.0,
+                "warehouse_in_revenue": 5000.0,
+                "warehouse_in_cogs": 2880.0,
+                "warehouse_in_count": 1,
+                "warehouse_in_qty": 100.0,
+                "by_product": [{"is_warehouse_in": True, "name": "测试红椒入仓", "qty": 100.0, "unit": "袋", "amount": 5000.0, "total_cogs": 2880.0, "gross_profit": 2120.0}],
+            }),
+        ])
+        for p in patches:
+            p.start()
+        try:
+            with self.maker1() as db:
+                res = ap.ad_profit_summary(
+                    date_from="2026-10-01",
+                    date_to="2026-10-31",
+                    wh="all",
+                    exclude_other=1,
+                    refresh=0,
+                    db=db,
+                    user=None,
+                )
+            bd = res["breakdown"]
+            d_dir = bd["direct"]
+            d_deal = bd["warehouse_deal"]
+            d_comb = bd["combined"]
+
+            # 直发口径绝不含入仓送货 5000
+            self.assertAlmostEqual(d_dir["revenue"], 1700.0, places=2)
+            # 仅汇总已建档入仓 SKU（WH-SKU-1: 120件 / 3000元 / 900毛利），不混入 UNMAPPED-SKU
+            self.assertEqual(d_deal["sku_count"], 1)
+            self.assertAlmostEqual(d_deal["qty"], 120.0, places=2)
+            self.assertAlmostEqual(d_deal["revenue"], 3000.0, places=2)
+            self.assertAlmostEqual(d_deal["gross_profit"], 900.0, places=2)
+
+            # 合并核心口径守恒
+            self.assertAlmostEqual(d_comb["revenue"], 4700.0, places=2)
+            self.assertAlmostEqual(d_comb["total_volume"], d_dir["order_count"] + 120.0, places=2)
+            self.assertAlmostEqual(d_comb["gross_before_ads"], round(d_dir["gross_profit"] + 900.0, 2), places=2)
+            self.assertAlmostEqual(d_comb["ads_total"], 240.0, places=2)
+            self.assertAlmostEqual(d_comb["gross_after_ads"], round(d_dir["gross_profit"] + 900.0 - 240.0, 2), places=2)
+            self.assertAlmostEqual(d_comb["net_after_ads"], round(d_dir["net_before_ads"] + 900.0 - 240.0, 2), places=2)
+            # 备查入仓送货台账完整保留
+            self.assertAlmostEqual(res["warehouse_in"]["revenue"], 5000.0, places=2)
+        finally:
+            for p in patches:
+                p.stop()
 
 
 if __name__ == "__main__":

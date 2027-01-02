@@ -1378,17 +1378,64 @@ def _parse_range(date_from: str, date_to: str, db: Session | None = None, wh_key
     return start, end
 
 
+def _warehouse_deal_actuals(
+    start: date,
+    end: date,
+    wh_key: str,
+    db: Session,
+    base: dict,
+    refresh: bool,
+) -> dict:
+    """汇总当前口径下的入仓品实际成交（jdfenxi 月度利润缓存，与 SKU 明细同套匹配规则防重）。"""
+    wh_skus = _warehouse_skus(wh_key, db)
+    aliases = _code_aliases(wh_key, db)
+    erp_codes: set[str] = set()
+    for p in base.get("by_product") or []:
+        if p.get("is_warehouse_in"):
+            continue
+        code = str(p.get("code") or "").strip()
+        if not code:
+            continue
+        for c in (aliases.get(code) or [code]):
+            erp_codes.add(c)
+
+    profit_rows, profit_warn, profit_ranges = _profit_for_range(start, end, refresh)
+    sku_count = 0
+    qty = 0.0
+    revenue = 0.0
+    gross = 0.0
+    for sku, pr in profit_rows.items():
+        if sku in erp_codes or sku not in wh_skus:
+            continue
+        sku_count += 1
+        qty += float(pr.get("qty") or 0.0)
+        revenue += float(pr.get("arrival") or 0.0)
+        gross += float(pr.get("gross") or 0.0)
+    rev_r = round(revenue, 2)
+    gross_r = round(gross, 2)
+    return {
+        "sku_count": sku_count,
+        "qty": round(qty, 4),
+        "revenue": rev_r,
+        "gross_profit": gross_r,
+        "cogs": round(rev_r - gross_r, 2),
+        "ranges": profit_ranges,
+        "warnings": list(profit_warn or []),
+        "available": bool(sku_count > 0 or profit_ranges),
+    }
+
+
 @router.get("/adprofit/summary")
 def ad_profit_summary(
     date_from: str = "",
     date_to: str = "",
     wh: str = "",                 # 空 = 本登录会话分仓；wh=all = 全仓合计
-    exclude_other: int = 1,       # 与「财务报表」默认口径一致：排除其他收支
+    exclude_other: int = 1,       # 保留参数兼容旧调用（主口径已切至财务报表利润树直发经营）
     refresh: int = 0,             # 1 = 忽略 60 秒缓存，重新读挂载服务
     db: Session = Depends(get_db_wh),
     user: User = Depends(get_current_user),
 ):
-    """含广告费的利润：ERP 财务口径 −（CPS 花费 + 京准通花费）。"""
+    """广告利润：财务报表（直发经营口径）＋ 入仓品实际销售（京东成交），扣减完整广告费。"""
     wh_key = ALL_WH if wh == ALL_WH else resolve_key(wh)
     start, end = _parse_range(date_from, date_to, db=db, wh_key=wh_key)
 
@@ -1402,19 +1449,68 @@ def ad_profit_summary(
 
     base = _heavy_cached(key, _compute)
 
+    # 1) 财务报表（直发经营，复用 profit_tree_v2 统一缓存键，确保与「财务报表 → 利润总览」一分不差）
+    from ..finance.cache import heavy_cached as _fin_heavy_cached
+    from ..finance.profit_tree import compute_profit_tree
+
+    pt = _fin_heavy_cached(
+        ("profit_tree_v2", s_iso, e_iso, wh_key, "direct"),
+        lambda: compute_profit_tree(date_from=s_iso, date_to=e_iso, wh=wh_key, business_view="direct"),
+        warehouse_key=wh_key,
+    )
+    pt_kpis = pt.get("kpis") or {}
+    direct_orders = int(pt_kpis.get("order_count") or 0)
+    direct_gross_rev = round(float(pt_kpis.get("gross_revenue") or 0.0), 2)
+    direct_jst_gross = round(float(pt_kpis.get("jst_gross_revenue") or 0.0), 2)
+    direct_deduction = round(float(pt_kpis.get("platform_deduction") or 0.0), 2)
+    direct_rev = round(float(pt_kpis.get("revenue") or 0.0), 2)
+    direct_gross = round(float(pt_kpis.get("fulfillment_gross_profit") or 0.0), 2)
+    direct_cogs = round(direct_rev - direct_gross, 2)
+    direct_pt_ad = round(float(pt_kpis.get("ad_spend") or 0.0), 2)
+    direct_offline_ad = round(float(pt_kpis.get("ad_offline") or 0.0), 2)
+    direct_net_after_pt = round(float(pt_kpis.get("operating_net_profit") or 0.0), 2)
+    direct_net_before_ads = round(direct_net_after_pt + direct_pt_ad, 2)
+    opex_and_other_net = round(direct_gross - direct_net_before_ads, 2)
+
+    # 2) 入仓品实际销售（jdfenxi 月度利润缓存，排除已在 ERP 直发出库中计入的 SKU）
+    deal = _warehouse_deal_actuals(start, end, wh_key, db, base, bool(refresh))
+
+    # 3) 广告花费（CPS + 京准通 + 本地线下；单仓有店铺映射时按映射过滤）
     cps = _spend_part("cps", start, end, bool(refresh))
     jzt = _spend_part("spend", start, end, bool(refresh))
     service_ok = cps["ok"] and jzt["ok"]
 
-    ads_total = round(cps["total"] + jzt["total"], 2)
-    revenue = round(float(base.get("revenue") or 0), 2)
-    gross = round(float(base.get("gross_profit") or 0), 2)
-    net = round(float(base.get("net_profit") or 0), 2)
+    scoped_to_wh = False
+    cps_total = round(float(cps.get("total") or 0.0), 2)
+    jzt_total = round(float(jzt.get("total") or 0.0), 2)
+    if wh_key != ALL_WH:
+        acct_wh = load_account_warehouses()
+        if acct_wh:
+            scoped_to_wh = True
+            cps_total = round(sum(
+                float(a.get("total") or 0.0)
+                for a in (cps.get("accounts") or [])
+                if acct_wh.get(str(a.get("key") or ""), "") == wh_key
+            ), 2)
+            jzt_total = round(sum(
+                float(a.get("total") or 0.0)
+                for a in (jzt.get("accounts") or [])
+                if acct_wh.get(str(a.get("key") or ""), "") == wh_key
+            ), 2)
+
+    ads_total = round(cps_total + jzt_total + direct_offline_ad, 2)
+
+    # 4) 合并口径：财务报表（直发经营）＋ 入仓品实际销售
+    total_volume = round(direct_orders + deal["qty"], 2)
+    combined_revenue = round(direct_rev + deal["revenue"], 2)
+    combined_cogs = round(direct_cogs + deal["cogs"], 2)
+    combined_gross_before = round(direct_gross + deal["gross_profit"], 2)
+    combined_gross_after = round(combined_gross_before - ads_total, 2)
+    combined_net_before = round(direct_net_before_ads + deal["gross_profit"], 2)
+    combined_net_after = round(combined_net_before - ads_total, 2)
     days = (end - start).days + 1
 
-    # ---- 入仓台账（备货结算）单独成表 ----
-    # 它已包含在财务口径的收入/毛利里，但不是京东实际成交；SKU 明细按成交口径不会重复计入，
-    # 所以必须单独列出来，避免用户拿「财务口径毛利」和「SKU 成交毛利」直接对比。
+    # ---- 入仓台账（备货结算）单独成表（仅在 Tab 2「入仓送货台账」展示，不混入 Tab 1 收入/毛利/利润）----
     wi_rows: list[dict] = []
     for p in base.get("by_product") or []:
         if not p.get("is_warehouse_in"):
@@ -1433,8 +1529,8 @@ def ad_profit_summary(
     wi_revenue = round(float(base.get("warehouse_in_revenue") or 0), 2)
     wi_cogs = round(float(base.get("warehouse_in_cogs") or 0), 2)
 
-    # ---- 覆盖提示：拼不满的日期必须在页面上说清楚，否则广告费会被低估 ----
-    warnings: list[str] = []
+    # ---- 覆盖提示：拼不满的日期及入仓利润缓存异常必须在页面上说清楚 ----
+    warnings: list[str] = list(deal.get("warnings") or [])
     covered_accounts: dict[str, set[str]] = {}
     for part_name, part in (("CPS 花费", cps), ("京准通花费", jzt)):
         for acc in part["accounts"]:
@@ -1454,7 +1550,6 @@ def ad_profit_summary(
                         "请到挂载服务按该区间抓取一次（CPS 看「团长活动 → 订单明细」按天缓存）")
 
     # ---- 账号清单：所有已配置店铺都进列表；该区间没有缓存的单列提醒 ----
-    # 新加的店铺即使一次都没抓过，也要显示出来（0 + 无缓存），否则页面会一直停留在老账号。
     missing_accounts: list[dict] = []
     all_accounts: list[dict] = []
     if service_ok:
@@ -1470,8 +1565,6 @@ def ad_profit_summary(
             if not key_:
                 continue
             label_ = str(acc.get("label") or key_)
-            # 所有已配置店铺都返回：新加的店铺即使一次都没抓过缓存，也要出现在
-            # 「按店铺账号的广告费」列表里（显示 0 + 无缓存提示），否则用户会以为没同步。
             all_accounts.append({
                 "key": key_,
                 "label": label_,
@@ -1491,23 +1584,59 @@ def ad_profit_summary(
         "erp": {
             "warehouse": base.get("warehouse") or {"key": wh_key, "name": ""},
             "is_all": bool(base.get("is_all")),
-            "revenue": revenue,
-            "cogs": round(float(base.get("cogs") or 0), 2),
+            "revenue": combined_revenue,
+            "cogs": combined_cogs,
             "goods_cogs": round(float(base.get("goods_cogs") or 0), 2),
             "brush_cost": round(float(base.get("brush_cost") or 0), 2),
-            "gross_profit": gross,
-            "expense": round(float(base.get("expense") or 0), 2),
+            "gross_profit": combined_gross_before,
+            "expense": opex_and_other_net,
             "manual_expense": round(float(base.get("manual_expense") or 0), 2),
             "other_expense": round(float(base.get("other_expense") or 0), 2),
-            # 广告费充值已从 ERP 期间费用里剔出（广告费只在本页按实际消耗扣一次）
             "ad_prepay_expense": round(float(base.get("ad_prepay_expense") or 0), 2),
             "excluded_other_expense": round(float(base.get("excluded_other_expense") or 0), 2),
             "exclude_other_expense": bool(base.get("exclude_other_expense")),
-            "net_profit": net,
-            "order_count": int(base.get("order_count") or 0),
+            "net_profit": combined_net_before,
+            "order_count": direct_orders,
             "warehouse_in_revenue": round(float(base.get("warehouse_in_revenue") or 0), 2),
             "warehouse_in_cogs": round(float(base.get("warehouse_in_cogs") or 0), 2),
             "warehouse_in_count": int(base.get("warehouse_in_count") or 0),
+        },
+        "breakdown": {
+            "direct": {
+                "order_count": direct_orders,
+                "gross_revenue": direct_gross_rev,
+                "jst_gross_revenue": direct_jst_gross,
+                "platform_deduction": direct_deduction,
+                "revenue": direct_rev,
+                "cogs": direct_cogs,
+                "gross_profit": direct_gross,
+                "opex_and_other_net": opex_and_other_net,
+                "net_before_ads": direct_net_before_ads,
+                "net_after_ads_pt": direct_net_after_pt,
+                "quality": pt_kpis.get("quality", "estimated"),
+            },
+            "warehouse_deal": {
+                "sku_count": deal["sku_count"],
+                "qty": deal["qty"],
+                "revenue": deal["revenue"],
+                "cogs": deal["cogs"],
+                "gross_profit": deal["gross_profit"],
+                "ranges": deal["ranges"],
+                "available": deal["available"],
+            },
+            "combined": {
+                "total_volume": total_volume,
+                "revenue": combined_revenue,
+                "cogs": combined_cogs,
+                "gross_before_ads": combined_gross_before,
+                "gross_after_ads": combined_gross_after,
+                "ads_total": ads_total,
+                "cps_total": cps_total,
+                "jzt_total": jzt_total,
+                "offline_total": direct_offline_ad,
+                "net_before_ads": combined_net_before,
+                "net_after_ads": combined_net_after,
+            },
         },
         "warehouse_in": {
             "revenue": wi_revenue,
@@ -1519,6 +1648,7 @@ def ad_profit_summary(
         },
         "ads": {
             "service_ok": service_ok,
+            "scoped_to_wh": scoped_to_wh,
             "total": ads_total,
             "cps": cps,
             "jzt": jzt,
@@ -1529,15 +1659,16 @@ def ad_profit_summary(
         },
         "profit": {
             "ads_total": ads_total,
-            "cps_total": cps["total"],
-            "jzt_total": jzt["total"],
-            "gross_before_ads": gross,
-            "gross_after_ads": round(gross - ads_total, 2),
-            "net_before_ads": net,
-            "net_after_ads": round(net - ads_total, 2),
-            "ad_rate": round(ads_total / revenue, 4) if revenue else None,
-            "net_margin_before": round(net / revenue, 4) if revenue else None,
-            "net_margin_after": round((net - ads_total) / revenue, 4) if revenue else None,
+            "cps_total": cps_total,
+            "jzt_total": jzt_total,
+            "offline_total": direct_offline_ad,
+            "gross_before_ads": combined_gross_before,
+            "gross_after_ads": combined_gross_after,
+            "net_before_ads": combined_net_before,
+            "net_after_ads": combined_net_after,
+            "ad_rate": round(ads_total / combined_revenue, 4) if combined_revenue else None,
+            "net_margin_before": round(combined_net_before / combined_revenue, 4) if combined_revenue else None,
+            "net_margin_after": round(combined_net_after / combined_revenue, 4) if combined_revenue else None,
         },
         "warnings": warnings,
     }

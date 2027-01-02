@@ -152,6 +152,7 @@ def local_ad_spend_for_range(
 
     rows = list(central_db.execute(q).scalars())
     by_channel: dict[str, float] = {}
+    dates_by_channel: dict[str, set[str]] = {}
     by_account: dict[str, dict] = {}
     by_warehouse: dict[str, float] = {}
     covered_dates: set[str] = set()
@@ -159,9 +160,11 @@ def local_ad_spend_for_range(
     for r in rows:
         amt = float(r.spend or 0.0)
         total += amt
-        if r.date:
-            covered_dates.add(str(r.date)[:10])
         ch = r.channel or "other"
+        if r.date:
+            d_str = str(r.date)[:10]
+            covered_dates.add(d_str)
+            dates_by_channel.setdefault(ch, set()).add(d_str)
         by_channel[ch] = round(by_channel.get(ch, 0.0) + amt, 2)
         wk = r.warehouse_key or HQ_KEY
         by_warehouse[wk] = round(by_warehouse.get(wk, 0.0) + amt, 2)
@@ -215,6 +218,7 @@ def local_ad_spend_for_range(
         "missing_dates": missing_dates,
         "coverage_rate": coverage_rate,
         "is_complete_coverage": is_complete_coverage,
+        "covered_days_by_channel": {ch: len(ds) for ch, ds in dates_by_channel.items()},
         "by_channel": by_channel,
         "by_warehouse": by_warehouse,
         "by_account": sorted(by_account.values(), key=lambda x: -x["total"]),

@@ -1668,12 +1668,12 @@
           <div class="card filter-card">
             <div class="toolbar" style="margin-bottom:10px;">
               <div class="seg" id="adpViewSeg" style="margin-bottom:0;">
-                <button class="seg-item active" data-view="overview" onclick="adpView(this)">经营汇总 · 含送货</button>
+                <button class="seg-item active" data-view="overview" onclick="adpView(this)">经营汇总 · 含入仓销售</button>
                 <button class="seg-item" data-view="whin" onclick="adpView(this)">入仓送货台账</button>
                 <button class="seg-item" data-view="sku" onclick="adpView(this)">实际成交 · SKU</button>
               </div>
               <div class="grow"></div>
-              <label class="rep-switch" title="与财务报表口径一致，排除其他收支">
+              <label class="rep-switch" style="display:none;" title="已统一对齐财务报表「直发经营」口径">
                 <input type="checkbox" id="adpExcludeOtherChk" checked onchange="adpToggleExcludeOther(this)" />
                 <span>排除其他收支</span>
               </label>
@@ -1719,8 +1719,8 @@
             <div class="card" id="adpBridgeCard">
               <div class="card-head">
                 <h3>
-                  利润表 · 财务口径
-                  <button type="button" class="help-btn" data-help="与财务报表同口径，额外扣减广告费；含入仓送货口径（备货台账结算），不含入仓销售口径（京东实际成交）。">?</button>
+                  利润表 · 财务报表 + 入仓销售
+                  <button type="button" class="help-btn" data-help="严格以「财务报表 → 利润总览（直发经营）」为底座，叠加「入仓品实际销售（jdfenxi 京东成交，不含备货送货台账）」，并扣减 CPS + 京准通（及本地线下）广告费。">?</button>
                 </h3>
               </div>
               <div class="table-wrap"><table id="adpBridge"></table></div>

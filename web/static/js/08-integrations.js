@@ -3707,29 +3707,30 @@ function renderAdProfitSku() {
 function renderAdProfit(d) {
   ADP_SUMMARY = d;
   const erp = d.erp || {}, p = d.profit || {}, ads = d.ads || {};
+  const bd = d.breakdown || null;
+  const direct = (bd && bd.direct) || null;
+  const deal = (bd && bd.warehouse_deal) || null;
+  const combined = (bd && bd.combined) || null;
   const rng = d.range || {};
-  const rev = Number(erp.revenue) || 0;
+  const rev = Number((combined && combined.revenue) != null ? combined.revenue : erp.revenue) || 0;
   const pre = erp.is_all ? "全仓" : "";
 
   const rh = $("adpRangeHint");
   if (rh) {
-    const caliber = erp.exclude_other_expense
-      ? `已排除其他收支 ${fmtMoney(erp.excluded_other_expense)}`
-      : `含其他收支 ${fmtMoney(erp.excluded_other_expense)}`;
+    const adScopeTxt = erp.is_all
+      ? ""
+      : (ads.scoped_to_wh ? " · 广告费已按本仓映射店铺过滤" : " · 广告费为店铺合计（店铺未与分仓做映射）");
     rh.textContent = `统计区间 ${rng.start} ~ ${rng.end}（${rng.days} 天）`
-      + (erp.is_all ? " · 全仓合计" : (erp.warehouse && erp.warehouse.name ? ` · ${erp.warehouse.name}` : ""))
-      + ` · ${caliber}`
-      + (erp.is_all ? "" : " · 广告费为店铺合计（店铺未与分仓做映射）");
+      + (erp.is_all ? " · 全仓合并" : (erp.warehouse && erp.warehouse.name ? ` · ${erp.warehouse.name}` : ""))
+      + (bd ? " · 财务报表直发 + 入仓实际销售" : "")
+      + adScopeTxt;
   }
   const gen = $("adpGeneratedAt");
   if (gen) gen.textContent = d.generated_at ? `数据时间 ${d.generated_at}` : "";
   const hint = $("adpStatHint");
   if (hint) hint.textContent = ads.service_ok ? "" : "广告数据读取异常，广告费按 0 计入";
 
-  // ---- 概览统计 ----
   const netAfter = Number(p.net_after_ads) || 0;
-  // 广告缓存拼不满区间时，广告费被低估 → 净利润（广告后）偏高，必须在卡片上直接标出来。
-  // 缺口是「2026-11-25~2026-11-30」/「2026-11-05」这样的段文本，按天数累加，别按段数。
   const gapDayCount = (s) => {
     const m = /^(\d{4}-\d{2}-\d{2})(?:~(\d{4}-\d{2}-\d{2}))?$/.exec(String(s || "").trim());
     if (!m) return 0;
@@ -3740,17 +3741,59 @@ function renderAdProfit(d) {
     a + ((part && part.accounts) || []).reduce((b, x) =>
       b + (x.gaps || []).reduce((c, g) => c + gapDayCount(g), 0), 0), 0);
   const cpsSource = ads.cps_source_label || "付款佣金";
-  $("adpStats").innerHTML = `
-    <div class="stat blue"><div class="label">${pre}销售收入</div><div class="value">${fmtMoney(erp.revenue)}</div><div class="sub">${erp.order_count} 单</div></div>
-    <div class="stat green"><div class="label">${pre}毛利（广告前）</div><div class="value">${fmtMoney(p.gross_before_ads)}</div><div class="sub">毛利率 ${rev ? ((Number(p.gross_before_ads) / rev) * 100).toFixed(1) + "%" : "—"}</div></div>
-    <div class="stat red"><div class="label">CPS 花费</div><div class="value">${fmtMoney(p.cps_total)}</div><div class="sub">${esc(cpsSource)}</div></div>
-    <div class="stat red"><div class="label">京准通花费</div><div class="value">${fmtMoney(p.jzt_total)}</div><div class="sub">投放花费（挂载服务缓存）</div></div>
-    <div class="stat amber"><div class="label">广告费合计</div><div class="value">${fmtMoney(p.ads_total)}</div><div class="sub">占收入 ${adpPct(p.ad_rate)}</div></div>
-    <div class="stat ${Number(p.gross_after_ads) >= 0 ? "green" : "red"}"><div class="label">${pre}毛利（广告后）</div><div class="value">${fmtMoney(p.gross_after_ads)}</div><div class="sub">毛利 − 广告费</div></div>
-    <div class="stat red"><div class="label">${pre}净利润（广告前）</div><div class="value">${fmtMoney(p.net_before_ads)}</div><div class="sub">净利率 ${adpPct(p.net_margin_before)}</div></div>
-    <div class="stat ${netAfter >= 0 ? "green" : "red"}"><div class="label">${pre}净利润（广告后）</div><div class="value">${fmtMoney(netAfter)}</div><div class="sub">净利率 ${adpPct(p.net_margin_after)}${gapDays ? ` · <span style="color:var(--red)">缺 ${gapDays} 天广告数据，本行偏高</span>` : ""}</div></div>`;
+  const offAmt = Number(p.offline_total || (combined && combined.offline_total) || 0);
 
-  // ---- 告警：缺口 / 服务不可用 / 未抓取 ----
+  if (direct && deal && combined) {
+    const dealRngTxt = (deal.ranges || []).length ? `缓存 ${deal.ranges.join("、")}` : "无利润缓存";
+    $("adpStats").innerHTML = `
+      <div class="stat blue">
+        <div class="label">${pre}总收入（直发 + 入仓销售）</div>
+        <div class="value">${fmtMoney(combined.revenue)}</div>
+        <div class="sub">直发 ${fmtNum(direct.order_count)} 单 + 入仓成交 ${fmtNum(deal.qty)} 件<br>直发净额 ${fmtMoney(direct.revenue)} + 入仓成交 ${fmtMoney(deal.revenue)}</div>
+      </div>
+      <div class="stat green">
+        <div class="label">${pre}毛利（广告前）</div>
+        <div class="value">${fmtMoney(p.gross_before_ads)}</div>
+        <div class="sub">毛利率 ${rev ? ((Number(p.gross_before_ads) / rev) * 100).toFixed(1) + "%" : "—"} · 直发 ${fmtMoney(direct.gross_profit)} + 入仓 ${fmtMoney(deal.gross_profit)}</div>
+      </div>
+      <div class="stat red"><div class="label">CPS 花费</div><div class="value">${fmtMoney(p.cps_total)}</div><div class="sub">${esc(cpsSource)}</div></div>
+      <div class="stat red"><div class="label">京准通花费</div><div class="value">${fmtMoney(p.jzt_total)}</div><div class="sub">投放花费（挂载服务缓存）</div></div>
+      <div class="stat amber"><div class="label">广告费合计</div><div class="value">${fmtMoney(p.ads_total)}</div><div class="sub">占总收入 ${adpPct(p.ad_rate)}${offAmt > 0.004 ? ` · 含线下 ${fmtMoney(offAmt)}` : ""}</div></div>
+      <div class="stat ${Number(p.gross_after_ads) >= 0 ? "green" : "red"}"><div class="label">${pre}毛利（广告后）</div><div class="value">${fmtMoney(p.gross_after_ads)}</div><div class="sub">合并毛利 − 广告费</div></div>
+      <div class="stat ${Number(p.net_before_ads) >= 0 ? "blue" : "red"}"><div class="label">${pre}净利润（广告前）</div><div class="value">${fmtMoney(p.net_before_ads)}</div><div class="sub">净利率 ${adpPct(p.net_margin_before)} · 含期间费/待摊/估实调差</div></div>
+      <div class="stat ${netAfter >= 0 ? "green" : "red"}"><div class="label">${pre}净利润（广告后）</div><div class="value">${fmtMoney(netAfter)}</div><div class="sub">净利率 ${adpPct(p.net_margin_after)} · 财务报表净利 + 入仓毛利${gapDays ? `<br><span style="color:var(--red)">缺 ${gapDays} 天广告数据，本行偏高</span>` : ""}</div></div>`;
+
+    const pctOf = (v) => rev ? ((Number(v) || 0) / rev * 100).toFixed(1) + "%" : "—";
+    const rowOf = (name, value, desc) =>
+      `<tr><td>${esc(name)}</td><td class="num mono">${fmtMoney(value)}</td><td class="num muted">${pctOf(value)}</td><td class="muted">${esc(desc)}</td></tr>`;
+    const opexNet = Number(direct.opex_and_other_net || 0);
+    $("adpBridge").innerHTML = `<thead><tr><th>项目</th><th class="num">金额</th><th class="num">占总收入</th><th>说明</th></tr></thead><tbody>` +
+      rowOf("直发经营净收入（财务报表）", direct.revenue, `未扣点 ${fmtMoney(direct.gross_revenue)} − 扣点 ${fmtMoney(direct.platform_deduction)} · ${fmtNum(direct.order_count)} 单`) +
+      rowOf("加：入仓品实际销售收入（京东成交）", deal.revenue, `${fmtNum(deal.sku_count)} 个 SKU · ${fmtNum(deal.qty)} 件 · ${dealRngTxt}`) +
+      `<tr><td><strong>＝ 合并总收入</strong></td><td class="num mono"><strong>${fmtMoney(combined.revenue)}</strong></td><td class="num muted">100.0%</td><td class="muted">直发 ${fmtNum(direct.order_count)} 单 + 入仓成交 ${fmtNum(deal.qty)} 件（不含备货送货）</td></tr>` +
+      rowOf("减：直发结转成本（商品+包材+快递+人工）", -Number(direct.cogs || 0), "财务报表利润树直发经营口径") +
+      rowOf("减：入仓品实际销售成本", -Number(deal.cogs || 0), "入仓成交收入 − 入仓成交毛利") +
+      `<tr><td><strong>＝ 合并毛利（广告前）</strong></td><td class="num mono"><strong>${fmtMoney(p.gross_before_ads)}</strong></td><td class="num muted">${pctOf(p.gross_before_ads)}</td><td class="muted">直发 ${fmtMoney(direct.gross_profit)} + 入仓 ${fmtMoney(deal.gross_profit)}</td></tr>` +
+      rowOf("减：CPS 花费", -(Number(p.cps_total) || 0), cpsSource) +
+      rowOf("减：京准通花费", -(Number(p.jzt_total) || 0), "京东京准通投放") +
+      (offAmt > 0.004 ? rowOf("减：本地线下推广费", -offAmt, "管理账本地广告") : "") +
+      rowOf("广告费合计", -(Number(p.ads_total) || 0), "CPS + 京准通" + (offAmt > 0.004 ? " + 线下" : "")) +
+      `<tr><td><strong>＝ 合并毛利（广告后）</strong></td><td class="num mono"><strong>${fmtMoney(p.gross_after_ads)}</strong></td><td class="num muted">${pctOf(p.gross_after_ads)}</td><td class="muted">合并毛利 − 广告费</td></tr>` +
+      rowOf("减：期间费用、待摊、估实调差与营业外净损益", -opexNet, "与财务报表「利润总览」同一口径") +
+      `<tr><td><strong>＝ 合并净利润（广告后）</strong></td><td class="num mono" style="color:${netAfter >= 0 ? "var(--green)" : "var(--red)"};font-weight:700;">${fmtMoney(netAfter)}</td><td class="num muted">${pctOf(netAfter)}</td><td class="muted">严格等于 财务报表经营核算净利 + 入仓品实际销售毛利</td></tr>` +
+      `</tbody>`;
+  } else {
+    $("adpStats").innerHTML = `
+      <div class="stat blue"><div class="label">${pre}销售收入</div><div class="value">${fmtMoney(erp.revenue)}</div><div class="sub">${erp.order_count} 单</div></div>
+      <div class="stat green"><div class="label">${pre}毛利（广告前）</div><div class="value">${fmtMoney(p.gross_before_ads)}</div><div class="sub">毛利率 ${rev ? ((Number(p.gross_before_ads) / rev) * 100).toFixed(1) + "%" : "—"}</div></div>
+      <div class="stat red"><div class="label">CPS 花费</div><div class="value">${fmtMoney(p.cps_total)}</div><div class="sub">${esc(cpsSource)}</div></div>
+      <div class="stat red"><div class="label">京准通花费</div><div class="value">${fmtMoney(p.jzt_total)}</div><div class="sub">投放花费（挂载服务缓存）</div></div>
+      <div class="stat amber"><div class="label">广告费合计</div><div class="value">${fmtMoney(p.ads_total)}</div><div class="sub">占收入 ${adpPct(p.ad_rate)}</div></div>
+      <div class="stat ${Number(p.gross_after_ads) >= 0 ? "green" : "red"}"><div class="label">${pre}毛利（广告后）</div><div class="value">${fmtMoney(p.gross_after_ads)}</div><div class="sub">毛利 − 广告费</div></div>
+      <div class="stat red"><div class="label">${pre}净利润（广告前）</div><div class="value">${fmtMoney(p.net_before_ads)}</div><div class="sub">净利率 ${adpPct(p.net_margin_before)}</div></div>
+      <div class="stat ${netAfter >= 0 ? "green" : "red"}"><div class="label">${pre}净利润（广告后）</div><div class="value">${fmtMoney(netAfter)}</div><div class="sub">净利率 ${adpPct(p.net_margin_after)}${gapDays ? ` · <span style="color:var(--red)">缺 ${gapDays} 天广告数据，本行偏高</span>` : ""}</div></div>`;
+  }
+
   const warnBox = $("adpWarn");
   const warns = d.warnings || [];
   if (warnBox) {
@@ -3758,26 +3801,7 @@ function renderAdProfit(d) {
     warnBox.innerHTML = warns.map((w) => `⚠ ${esc(w)}`).join("<br>");
   }
 
-  // ---- 利润桥 ----
-  const pctOf = (v) => rev ? ((Number(v) || 0) / rev * 100).toFixed(1) + "%" : "—";
-  const rowOf = (name, value, desc) =>
-    `<tr><td>${esc(name)}</td><td class="num mono">${fmtMoney(value)}</td><td class="num muted">${pctOf(value)}</td><td class="muted">${esc(desc)}</td></tr>`;
-  $("adpBridge").innerHTML = `<thead><tr><th>项目</th><th class="num">金额</th><th class="num">占收入</th><th>说明</th></tr></thead><tbody>` +
-    rowOf("销售收入", erp.revenue, "商品销售 + 客户代收的关联结算") +
-    rowOf("结转成本", -(Number(erp.cogs) || 0), `商品成本 ${fmtMoney(erp.goods_cogs)}` + (erp.brush_cost ? ` · 刷单成本 ${fmtMoney(erp.brush_cost)}` : "")) +
-    rowOf("毛利（广告前）", p.gross_before_ads, "财务报表口径") +
-    rowOf("期间费用", -(Number(erp.expense) || 0), `手工记账 ${fmtMoney(erp.manual_expense)} · 其他收支 ${fmtMoney(erp.other_expense)}${adPrepayNote(erp)}`) +
-    rowOf("净利润（广告前）", p.net_before_ads, "毛利 − 期间费用") +
-    rowOf("CPS 花费", -(Number(p.cps_total) || 0), cpsSource) +
-    rowOf("京准通花费", -(Number(p.jzt_total) || 0), "京东京准通投放") +
-    rowOf("广告费合计", -(Number(p.ads_total) || 0), "CPS + 京准通") +
-    `<tr><td><strong>毛利（广告后）</strong></td><td class="num mono"><strong>${fmtMoney(p.gross_after_ads)}</strong></td><td class="num muted">${pctOf(p.gross_after_ads)}</td><td class="muted">毛利 − 广告费</td></tr>` +
-    `<tr><td><strong>净利润（广告后）</strong></td><td class="num mono" style="color:${netAfter >= 0 ? "var(--green)" : "var(--red)"};font-weight:700;">${fmtMoney(netAfter)}</td><td class="num muted">${pctOf(netAfter)}</td><td class="muted">净利润 − 广告费</td></tr>` +
-    `</tbody>`;
-
-  // ---- 按店铺账号的广告费 ----
   renderAdAccounts(ads, rng.days);
-  // ---- 入仓台账 / 成交口径：只在切换对应视图时展示，但数据随概览一起更新 ----
   renderAdpWhIn();
   renderAdpDealTable();
 }
