@@ -1,13 +1,16 @@
 /**
- * 多关键词与 #分类 搜索工具（与桌面端 04-products.js 口径一致）。
+ * 多关键词、#分类/标签 与 !排除 搜索工具（与桌面端 04-products.js 口径一致）。
  * - 「；」「;」分隔平行 OR 组（例：「牛油果；芒果」）
  * - 「：」「:」、空格、逗号、顿号、竖线分隔递进 AND 条件（例：「牛油果：进口」）
- * - 「#」「＃」开头的词按商品分类筛选（关联结算订单商品自动回退匹配关联库存品的分类）
+ * - 「#」「＃」开头的词按商品分类/标签筛选（关联结算订单商品自动回退匹配关联库存品的分类）
+ * - 「!」「！」开头的词表示排除（纯排除段全局生效，例：「聚水潭出库；！刷单」「！#刷单」）
  */
 
 export function splitSearchKeywords(raw) {
-  const groups = String(raw || '')
+  const normalized = String(raw || '')
     .toLowerCase()
+    .replace(/(^|[；;：:，,、\s|｜])([!！])\s+/g, '$1$2')
+  const groups = normalized
     .split(/[；;]+/)
     .map((g) => g.split(/[：:，,、\s|｜]+/).filter(Boolean))
     .filter((g) => g.length)
@@ -87,6 +90,24 @@ export function prodCatsOf(idOrObj, products = [], extraCat = '') {
   return [...out]
 }
 
+function parseSearchToken(rawToken) {
+  let s = String(rawToken || '').trim()
+  let neg = false
+  let isTag = false
+  while (s) {
+    if (s.startsWith('!') || s.startsWith('！')) {
+      neg = true
+      s = s.slice(1).trim()
+    } else if (s.startsWith('#') || s.startsWith('＃')) {
+      isTag = true
+      s = s.slice(1).trim()
+    } else {
+      break
+    }
+  }
+  return { neg, isTag, target: s }
+}
+
 export function searchHit(hay, kwsOrRaw, cats = []) {
   const kws = Array.isArray(kwsOrRaw) ? kwsOrRaw : splitSearchKeywords(kwsOrRaw)
   const groups = (kws && kws.groups) || (kws && kws.length ? [kws] : [])
@@ -102,14 +123,26 @@ export function searchHit(hay, kwsOrRaw, cats = []) {
       .filter(Boolean)
     return catList
   }
-  return groups.some((g) => g.every((k) => {
-    if (k.startsWith('#') || k.startsWith('＃')) {
-      const target = k.slice(1).trim()
-      if (!target) return true
-      return getCats().some((c) => c.includes(target))
+  const hitAtom = (tok) => {
+    if (!tok.target) return true
+    const matched = tok.isTag
+      ? getCats().some((c) => c.includes(tok.target))
+      : text.includes(tok.target)
+    return tok.neg ? !matched : matched
+  }
+  const posGroups = []
+  const globalExcludes = []
+  for (const g of groups) {
+    const parsed = g.map(parseSearchToken)
+    if (parsed.every((t) => t.neg)) {
+      for (const t of parsed) if (t.target) globalExcludes.push(t)
+    } else {
+      posGroups.push(parsed)
     }
-    return text.includes(k)
-  }))
+  }
+  const posOk = !posGroups.length || posGroups.some((g) => g.every(hitAtom))
+  if (!posOk) return false
+  return globalExcludes.every(hitAtom)
 }
 
 /** 拼接商品可搜索文本（含编码、多端编码/店铺/分档、仓储方、关联库存名）。 */

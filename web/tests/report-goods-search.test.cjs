@@ -85,6 +85,41 @@ test("repGoodsKw matches way tags (刷单 / 代发 / 库存 / 入仓送货 / 货
   assert.equal(elements.repGoodsHint.textContent, "匹配 1 / 5 个商品");
 });
 
+test("exclamation (!) / ！ exclusion syntax works globally, per-group, standalone, and with #tag", () => {
+  const rows = [
+    ...SAMPLE_ROWS,
+    { name: "聚水潭代发番茄", spec: "3斤", is_dropship: true, source: "聚水潭出库", category: "蔬菜", is_goods_category: true, qty: 100, amount: 1200, total_cogs: 900, goods_cogs: 700 },
+  ];
+  const { ctx, elements } = makeHarness(rows);
+  const run = (kw) => {
+    elements.repGoodsKw.value = kw;
+    ctx.renderReportGoods();
+    return elements.repProductTable._rows.map((r) => r.name);
+  };
+
+  // User's exact example: 聚水潭出库；！刷单 === 聚水潭出库：库存出库；聚水潭出库：代发
+  assert.deepEqual(run("聚水潭出库；！刷单"), ["云南芒果3斤", "聚水潭代发番茄"]);
+  assert.deepEqual(run("聚水潭出库;!刷单"), ["云南芒果3斤", "聚水潭代发番茄"]);
+  assert.deepEqual(run("聚水潭出库：！刷单"), ["云南芒果3斤", "聚水潭代发番茄"]);
+  assert.deepEqual(run("聚水潭出库 ！ 刷单"), ["云南芒果3斤", "聚水潭代发番茄"]);
+  assert.deepEqual(run("！刷单；聚水潭出库"), ["云南芒果3斤", "聚水潭代发番茄"]);
+  assert.deepEqual(run("聚水潭出库；！#刷单"), ["云南芒果3斤", "聚水潭代发番茄"]);
+  assert.deepEqual(run("聚水潭出库；#!刷单"), ["云南芒果3斤", "聚水潭代发番茄"]);
+
+  // Multi-OR with global exclusion
+  assert.deepEqual(run("库存出库；代发；！手动出库"), ["云南芒果3斤", "聚水潭代发番茄"]);
+  // Standalone exclusion & multi-exclusion
+  assert.deepEqual(run("！刷单"), ["高山土豆5斤", "云南芒果3斤", "红富士苹果", "货损补款单", "聚水潭代发番茄"]);
+  assert.deepEqual(run("！刷单；！入仓；！货款回收"), ["高山土豆5斤", "云南芒果3斤", "聚水潭代发番茄"]);
+  // Tag-only exclusion does not exclude spec text containing "库存"
+  assert.deepEqual(run("！#库存"), ["葫芦中果2个", "高山土豆5斤", "红富士苹果", "货损补款单", "聚水潭代发番茄"]);
+  // Per-group exclusion: (聚水潭出库 && !刷单) || 手动出库
+  assert.deepEqual(run("聚水潭出库：！刷单；手动出库"), ["高山土豆5斤", "云南芒果3斤", "货损补款单", "聚水潭代发番茄"]);
+  // Incomplete trailing exclamation while typing must not blank out results
+  assert.deepEqual(run("聚水潭出库；！"), ["葫芦中果2个", "云南芒果3斤", "聚水潭代发番茄"]);
+  assert.deepEqual(run("！"), rows.map((r) => r.name));
+});
+
 test("repProductTable tfoot displays pre-deduction revenue, deduction amount/rate, and way counts", () => {
   const rows = [
     { name: "商品A", spec: "3斤", source: "聚水潭出库", qty: 10, weight_kg: 15, amount: 970, gross_sales: 1000, total_cogs: 700, goods_cogs: 500, labor_cogs: 50, material_cogs: 50, express_cogs: 100 },

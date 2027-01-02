@@ -259,11 +259,15 @@ function unitOptions(product, selected) {
 /** 把搜索框内容拆成关键词分组（小写）。
     外层「；」分开的是平行条件：任一命中即显示，每个词都从整张表里找（例：「牛油果；代发」）。
     同一段里用「：」「:」、空格（含全角）、逗号、顿号、竖线分开的是递进条件：全部命中才显示（例：「牛油果：进口」）。
-    以「#」或「＃」开头的词按商品分类/类型筛选（例：「#蔬菜」「#干货；#商品」「#蔬菜：彩椒」）。
+    以「#」或「＃」开头的词按商品分类/大标签筛选（例：「#蔬菜」「#干货；#商品」「#蔬菜：彩椒」）。
+    以「!」或「！」开头的词表示排除（例：「聚水潭出库；！刷单」「库存出库；代发；！手动出库」「！#刷单」）：
+    单独成段时对整条查询全局排除，写在某段内时对该段生效，仅写排除词时从全表排除。
     返回拍平后的全部关键词数组（.length 与旧版一致），分组挂在 .groups 上。 */
 function splitSearchKeywords(raw) {
-  const groups = String(raw || "")
+  const normalized = String(raw || "")
     .toLowerCase()
+    .replace(/(^|[；;：:，,、\s|｜])([!！])\s+/g, "$1$2");
+  const groups = normalized
     .split(/[；;]+/)
     .map((g) => g.split(/[：:，,、\s|｜]+/).filter(Boolean))
     .filter((g) => g.length);
@@ -348,8 +352,26 @@ function prodCatsOf(idOrObj, fallbackName, extraCat) {
   }
   return [...out];
 }
+function _parseSearchToken(rawToken) {
+  let s = String(rawToken || "").trim();
+  let neg = false;
+  let isTag = false;
+  while (s) {
+    if (s.startsWith("!") || s.startsWith("！")) {
+      neg = true;
+      s = s.slice(1).trim();
+    } else if (s.startsWith("#") || s.startsWith("＃")) {
+      isTag = true;
+      s = s.slice(1).trim();
+    } else {
+      break;
+    }
+  }
+  return { neg, isTag, target: s };
+}
 /** 多关键词匹配：组内每个词都要命中（递进），组间任一命中即可（平行）。
- *  以 # / ＃ 开头的词按 cats（分类列表）匹配；关键词为空视为全部命中。 */
+ *  以 # / ＃ 开头的词按 cats（分类/标签列表）匹配；以 ! / ！ 开头的词表示排除
+ *  （纯排除段对整条查询全局生效，如「聚水潭出库；！刷单」= 聚水潭出库且排除刷单）；关键词为空视为全部命中。 */
 function searchHit(hay, kws, cats) {
   const groups = (kws && kws.groups) || (kws && kws.length ? [kws] : []);
   if (!groups.length) return true;
@@ -364,14 +386,26 @@ function searchHit(hay, kws, cats) {
       .filter(Boolean);
     return catList;
   };
-  return groups.some((g) => g.every((k) => {
-    if (k.startsWith("#") || k.startsWith("＃")) {
-      const target = k.slice(1).trim();
-      if (!target) return true;
-      return getCats().some((c) => c.includes(target));
+  const hitAtom = (tok) => {
+    if (!tok.target) return true;
+    const matched = tok.isTag
+      ? getCats().some((c) => c.includes(tok.target))
+      : text.includes(tok.target);
+    return tok.neg ? !matched : matched;
+  };
+  const posGroups = [];
+  const globalExcludes = [];
+  for (const g of groups) {
+    const parsed = g.map(_parseSearchToken);
+    if (parsed.every((t) => t.neg)) {
+      for (const t of parsed) if (t.target) globalExcludes.push(t);
+    } else {
+      posGroups.push(parsed);
     }
-    return text.includes(k);
-  }));
+  }
+  const posOk = !posGroups.length || posGroups.some((g) => g.every(hitAtom));
+  if (!posOk) return false;
+  return globalExcludes.every(hitAtom);
 }
 /** 商品列表「编码」格：主编码 + 多端商品的其它编码（悬停看全部） */
 function codeCellHtml(p) {

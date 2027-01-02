@@ -455,7 +455,7 @@
             <div class="card">
               <div class="toolbar">
                 <select id="stockCategory" onchange="renderStock()"><option value="">全部分类</option></select>
-                <input id="stockSearch" placeholder="搜索商品名称 / 分类…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderStock()" />
+                <input id="stockSearch" placeholder="搜索商品名称 / 分类…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="renderStock()" />
                 <div class="grow"></div>
                 <button class="btn secondary" onclick="openAdjust()"><svg class="ic"><use href="#i-edit"/></svg> 盘点调整</button>
                 <button class="btn ghost" onclick="loadStock()" title="刷新"><svg class="ic"><use href="#i-refresh"/></svg></button>
@@ -467,7 +467,7 @@
           <div id="stock-adjustments" style="display:none;">
             <div class="card">
               <div class="toolbar">
-                <input id="adjSearch" placeholder="搜索商品 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" style="min-width:220px;" oninput="renderAdjustments()" />
+                <input id="adjSearch" placeholder="搜索商品 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" style="min-width:220px;" oninput="renderAdjustments()" />
                 <input id="adjDateFrom" type="date" /><span class="muted">至</span><input id="adjDateTo" type="date" />
                 <button class="btn" onclick="loadAdjustments()">查询</button>
                 <div class="grow"></div>
@@ -482,7 +482,7 @@
               <div class="toolbar">
                 <select id="mvProduct" class="searchable" onchange="mvResetPage(); loadMovements()"><option value="0">全部商品</option></select>
                 <input id="mvDateFrom" type="date" /><span class="muted">至</span><input id="mvDateTo" type="date" />
-                <input id="mvSearch" placeholder="筛选流水…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="onMvSearch()" />
+                <input id="mvSearch" placeholder="筛选流水…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="onMvSearch()" />
                 <button class="btn" onclick="mvResetPage(); loadMovements()">查询</button>
                 <div class="grow"></div>
                 <div class="seg" id="mvViewSeg" style="margin-bottom:0;">
@@ -546,7 +546,7 @@
             </div>
             <div class="toolbar">
               <input id="inDateFrom" type="date" onchange="loadInbounds()" /><span class="muted">至</span><input id="inDateTo" type="date" onchange="loadInbounds()" />
-              <input id="inSearch" placeholder="搜索单号 / 商品 / 供应商…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="loadInbounds()" style="min-width:220px;" />
+              <input id="inSearch" placeholder="搜索单号 / 商品 / 供应商…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="loadInbounds()" style="min-width:220px;" />
               <button class="btn secondary" onclick="loadInbounds()">筛选</button>
             </div>
             <div class="pay-sum" id="inSum"></div>
@@ -627,7 +627,7 @@
               </div>
               <div class="ob-searchbox">
                 <svg class="ic"><use href="#i-search"/></svg>
-                <input id="outSearch" type="text" placeholder="搜索单号 / 客户 / 商品分类…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="outSearchInput()" />
+                <input id="outSearch" type="text" placeholder="搜索单号 / 客户 / 商品分类…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="outSearchInput()" />
                 <button type="button" class="ob-search-clear" id="outSearchClear" title="清空搜索" onclick="outClearSearch()" style="display:none;"><svg class="ic"><use href="#i-x"/></svg></button>
               </div>
               <button class="btn secondary" onclick="loadOutbounds()"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
@@ -768,7 +768,7 @@
               </div>
               <div class="toolbar">
                 <input id="wInDateFrom" type="date" /><span class="muted">至</span><input id="wInDateTo" type="date" />
-                <input id="wInSearch" placeholder="搜索商品 / 采购单号 / 配送中心…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="loadWarehouseIns()" style="min-width:220px;" />
+                <input id="wInSearch" placeholder="搜索商品 / 采购单号 / 配送中心…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="loadWarehouseIns()" style="min-width:220px;" />
                 <button class="btn secondary" onclick="loadWarehouseIns()">筛选</button>
                 <button class="btn ghost" onclick="wInThisMonth()">本月</button>
               </div>
@@ -830,7 +830,7 @@
                 <button class="seg-item" data-panel="og-labor" onclick="switchOgSeg(this)">人工</button>
                 <button class="seg-item" data-panel="og-laborpack" onclick="switchOgSeg(this)">人工+耗材</button>
               </div>
-              <input id="ogSearch" placeholder="搜索商品…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderOutGroup()" />
+              <input id="ogSearch" placeholder="搜索商品…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="renderOutGroup()" />
               <button class="btn sm secondary" onclick="renderOutGroup()">筛选</button>
             </div>
             <div class="table-wrap"><table id="ogTable"></table></div>
@@ -866,7 +866,7 @@
                 <option value="">全部类型</option><option value="stock" selected>库存商品</option><option value="order">订单商品</option>
               </select>
               <select id="prodCategory" class="searchable" onchange="renderProducts()"><option value="">全部分类</option></select>
-              <input id="prodSearch" placeholder="搜索商品 / 分类 / 规格 / 代发…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderProducts()" style="min-width:220px;" />
+              <input id="prodSearch" placeholder="搜索商品 / 分类 / 规格 / 代发…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="renderProducts()" style="min-width:220px;" />
             </div>
             <div class="batch-bar" id="prodBatch" style="display:none;">
               <span class="muted">已选 <b id="prodSelCount">0</b> 项</span>
@@ -893,7 +893,7 @@
               <button class="btn" onclick="openPackRuleModal()"><svg class="ic"><use href="#i-plus"/></svg> 新增规则</button>
             </div>
             <div class="toolbar">
-              <input id="prSearch" placeholder="搜索组合 / 商品 / 纸箱…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderPackRules()" style="min-width:220px;" />
+              <input id="prSearch" placeholder="搜索组合 / 商品 / 纸箱…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="renderPackRules()" style="min-width:220px;" />
               <select id="prBox" class="searchable" onchange="renderPackRules()"><option value="">全部纸箱型号</option></select>
             </div>
             <div class="batch-bar" id="prBatch" style="display:none;">
@@ -1157,7 +1157,7 @@
                 </div>
                 <div class="toolbar">
                   <select id="oeFilterCat" onchange="oeRenderList()"><option value="">全部类型</option></select>
-                  <input id="oeSearch" placeholder="搜索类型 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="oeRenderList()" style="min-width:220px;" />
+                  <input id="oeSearch" placeholder="搜索类型 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="oeRenderList()" style="min-width:220px;" />
                 </div>
                 <div class="table-wrap"><table id="oeTable"></table></div>
               </div>
@@ -1412,7 +1412,7 @@
                   </select>
                   <label class="goods-filter-check"><input id="repGoodsOnly" type="checkbox" onchange="repApplyGoodsFilters()" /> 仅商品本体</label>
                   <label class="goods-filter-check" id="repGoodsNoDeliveryLabel"><input id="repGoodsNoDelivery" type="checkbox" onchange="repApplyGoodsFilters()" /> 排除入仓送货</label>
-                  <input id="repGoodsKw" placeholder="筛选商品 / 规格 / #刷单 / #代发…" title="支持商品名、规格、出库方式（库存出库/自发/代发/入仓送货/刷单/货款回收）、来源及分类（加 # 仅按标签/分类精确筛，如 #代发、#库存、#蔬菜）；多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:250px;" />
+                  <input id="repGoodsKw" placeholder="筛选商品 / 规格 / #代发 / ！刷单…" title="支持商品名、规格、出库方式（库存出库/自发/代发/入仓送货/刷单/货款回收）、来源及分类；「#」按标签/分类筛，「！」排除（如 聚水潭出库；！刷单）；「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:250px;" />
                   <button class="btn sm ghost" onclick="clearRepGoodsKw()">清除</button>
                   <button class="btn sm ghost" onclick="repExportGoodsCsv()" title="导出当前筛选与排序后的表格（CSV，Excel 可直接打开）">导出 CSV</button>
                 </div>
@@ -1532,7 +1532,7 @@
                     <option value="手工记账">手工记账</option>
                     <option value="刷单成本">刷单成本</option>
                   </select>
-                  <input id="repExpItemSearch" placeholder="筛选项目 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderExpenseItemRows()" style="min-width:220px;" />
+                  <input id="repExpItemSearch" placeholder="筛选项目 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="renderExpenseItemRows()" style="min-width:220px;" />
                 </div>
                 <div class="table-wrap"><table id="repExpItemTable"></table></div>
               </div>
@@ -1596,7 +1596,7 @@
                     <button class="seg-item" data-type="manual" onclick="finSetType('manual')">手工记账</button>
                   </div>
                   <div class="grow"></div>
-                  <input id="repSearch" placeholder="筛选分类 / 商品 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="finSearchInput()" style="width:210px;" />
+                  <input id="repSearch" placeholder="筛选分类 / 商品 / 备注 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="finSearchInput()" style="width:210px;" />
                   <button class="btn sm" onclick="openFinanceModal()">＋ 手动记账</button>
                 </div>
                 <div class="pay-sum" id="finSumBar" style="display:none;"></div>
@@ -1775,7 +1775,7 @@
                 <option value="gross_after">按广告后毛利</option>
                 <option value="__col" hidden>按列头排序</option>
               </select>
-              <input id="adpSkuSearch" type="search" placeholder="搜索 SKU / 名称 / 标签…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderAdProfitSku()" style="width:200px;" />
+              <input id="adpSkuSearch" type="search" placeholder="搜索 SKU / 名称 / 标签…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="renderAdProfitSku()" style="width:200px;" />
             </div>
             <div class="table-wrap"><table id="adpSkuTable"></table></div>
           </div>
@@ -1806,7 +1806,7 @@
                   <button class="seg-item active" data-view="unpaid" onclick="paySwitchView(this)">待结清</button>
                   <button class="seg-item" data-view="all" onclick="paySwitchView(this)">含近30天已结清</button>
                 </div>
-                <input id="paySearch" placeholder="搜索款项 / 单据 / 客户 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中" style="flex:1 1 200px;min-width:180px;" oninput="renderPayables()" />
+                <input id="paySearch" placeholder="搜索款项 / 单据 / 客户 / 操作员…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" style="flex:1 1 200px;min-width:180px;" oninput="renderPayables()" />
                 <span class="date-range">
                   <span class="date-pick"><input id="payFrom" type="date" onchange="renderPayables()" /><span class="date-ph">开始</span></span>
                   <span class="muted">至</span>
@@ -1827,7 +1827,7 @@
                   <button class="seg-item active" data-view="unpaid" onclick="dsSwitchView(this)">待结清</button>
                   <button class="seg-item" data-view="all" onclick="dsSwitchView(this)">含已结清</button>
                 </div>
-                <input id="dsSearch" placeholder="搜索店铺 / 商品 / 规格 / 出库单…" title="多词筛选：「；」任一命中，「：」同时命中" style="flex:1 1 200px;min-width:180px;" oninput="renderDropshipBills()" />
+                <input id="dsSearch" placeholder="搜索店铺 / 商品 / 规格 / 出库单…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" style="flex:1 1 200px;min-width:180px;" oninput="renderDropshipBills()" />
                 <span class="date-range">
                   <span class="date-pick"><input id="dsFrom" type="date" onchange="loadDropshipBills()" /><span class="date-ph">开始</span></span>
                   <span class="muted">至</span>
@@ -1979,7 +1979,7 @@
                   </div>
                   <div id="mpMappingStats"></div>
                   <div class="toolbar">
-                    <input id="mpSearch" placeholder="搜索聚水潭商品名 / 系统商品…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderMappings()" style="min-width:220px;" />
+                    <input id="mpSearch" placeholder="搜索聚水潭商品名 / 系统商品…" title="多词筛选：「；」任一命中，「：」同时命中，「！」排除（如 聚水潭出库；！刷单）" oninput="renderMappings()" style="min-width:220px;" />
                     <select id="mpFilter" onchange="renderMappings()">
                       <option value="">全部关联</option>
                       <option value="linked">已关联</option>
