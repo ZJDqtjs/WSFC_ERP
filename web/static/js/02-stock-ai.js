@@ -4422,6 +4422,7 @@ function openSysTodoModal(editId) {
           <option value="finance" ${t && t.category === "finance" ? "selected" : ""}>财务核对</option>
           <option value="stock" ${t && t.category === "stock" ? "selected" : ""}>库存盘点</option>
           <option value="fresh" ${t && t.category === "fresh" ? "selected" : ""}>鲜货现采</option>
+          <option value="data" ${t && t.category === "data" ? "selected" : ""}>数据缺失</option>
           <option value="general" ${!t || t.category === "general" ? "selected" : ""}>日常待办</option>
         </select>
       </div>

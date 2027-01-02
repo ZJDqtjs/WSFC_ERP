@@ -19,6 +19,7 @@ TODO_CATEGORIES = {
     "finance": "财务核对",
     "stock": "库存盘点",
     "fresh": "鲜货现采",
+    "data": "数据缺失",
     "general": "日常待办",
 }
 

@@ -18,14 +18,14 @@ import logging
 import re
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
 
-from ..database import DATA_DIR, get_current_key, get_sessionmaker, get_warehouses
-from ..models import CodeMapping, Outbound, OutboundLine, User
+from ..database import DATA_DIR, DEFAULT_WAREHOUSE_KEY, get_current_key, get_sessionmaker, get_warehouses
+from ..models import CodeMapping, Outbound, OutboundLine, SystemTodo, User
 from . import settings as st
 from .client import BASE_URL, JstSession, NotLoggedIn
 from .config import JstConfig, parse_datetime, parse_schedule, resolve_window
@@ -525,6 +525,11 @@ def run_once(
         _set_state(running=False, step="", warehouse="", trigger="")
         _JOB_LOCK.release()
         log.info("自动出库[%s] %s：%s", trigger, key, result.get("message"))
+        # 跑完顺手核对一遍近期缺数据（后台线程，不阻塞本轮返回）；有缺口会写高优「数据缺失」待办
+        try:
+            threading.Thread(target=_audit_after_run, args=(key,), name=f"jst-audit-{key}", daemon=True).start()
+        except Exception:  # noqa: BLE001
+            pass
     return result
 
 
@@ -1217,9 +1222,203 @@ def push_to_warehouse(
         _JOB_LOCK.release()
 
 
+# ---------------------------------------------------------------- 缺数据巡检（强提醒进待办）
+# 每天核对「聚水潭当天导出文件里的已出库单」与「系统已建出库单」：
+# - 有导出文件但系统少单 → 建高优待办「数据缺失」，明细列出缺单数/金额/商品；
+# - 当天没导出文件且系统也没有任何出库单 → 建高优待办「没找到当天数据」；
+# - 补齐后（缺单=0）下次巡检自动把待办标为已完成。
+AUDIT_LOOKBACK_DAYS = 10
+_AUDIT_LOCK = threading.Lock()
+
+
+def _jst_day_docs(key: str, day: date) -> tuple[list[Path], dict[str, dict[str, Any]]]:
+    """读某天该分仓的聚水潭导出文件，返回 (文件列表, {出仓单号: {amount, goods}})，只取「已出库」。"""
+    import openpyxl
+
+    files = sorted(export_dir(key).glob(f"销售出库单_{day:%Y%m%d}_*.xlsx"))
+    docs: dict[str, dict[str, Any]] = {}
+    for f in files:
+        wb = None
+        try:
+            wb = openpyxl.load_workbook(f, read_only=True, data_only=True)
+            ws = wb[wb.sheetnames[0]]
+            it = ws.iter_rows(values_only=True)
+            try:
+                hdr = list(next(it))
+            except StopIteration:
+                continue
+            idx = {n: hdr.index(n) for n in ("出仓单号", "状态", "实付金额", "商品信息") if n in hdr}
+            if "出仓单号" not in idx or "状态" not in idx:
+                continue
+            i_doc, i_st = idx["出仓单号"], idx["状态"]
+            i_amt, i_goods = idx.get("实付金额"), idx.get("商品信息")
+            for r in it:
+                if r is None or i_doc >= len(r) or i_st >= len(r):
+                    continue
+                doc = str(r[i_doc] or "").strip()
+                if not doc or doc == "None":
+                    continue
+                if doc.endswith(".0"):
+                    doc = doc[:-2]
+                if str(r[i_st] or "").strip() != "已出库" or doc in docs:
+                    continue
+                try:
+                    amt = float(r[i_amt] or 0) if i_amt is not None and i_amt < len(r) else 0.0
+                except Exception:  # noqa: BLE001
+                    amt = 0.0
+                goods = str(r[i_goods] or "") if i_goods is not None and i_goods < len(r) else ""
+                docs[doc] = {"amount": amt, "goods": goods}
+        except Exception as e:  # noqa: BLE001 - 单个文件坏了不影响其它日期
+            log.warning("缺数据巡检读取 %s 失败：%s", f.name, e)
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    return files, docs
+
+
+def _goods_names(goods: str) -> list[str]:
+    names: list[str] = []
+    for i, seg in enumerate(str(goods or "").split(",")):
+        seg = seg.strip()
+        if not seg:
+            continue
+        if i == 0:
+            seg = re.sub(r"^\d+\.", "", seg)
+        m = re.match(r"^(.*?)\*(\d+)$", seg)
+        names.append((m.group(1).strip() if m else seg))
+    return names
+
+
+def _save_missing_todo(key: str, day_str: str, alert: bool, title: str, detail: str, meta: dict) -> None:
+    """写/关一条「数据缺失」系统待办。dedupe_key 按 分仓+日期 幂等。"""
+    from ..routers.todos import SystemTodoCreateIn, upsert_system_todo
+
+    dk = f"jst_missing:{key}:{day_str}"
+    now = datetime.now()
+    cdb = get_sessionmaker(DEFAULT_WAREHOUSE_KEY)()
+    try:
+        existing = cdb.scalar(select(SystemTodo).where(SystemTodo.dedupe_key == dk).limit(1))
+        if alert:
+            row, _created = upsert_system_todo(
+                cdb,
+                SystemTodoCreateIn(
+                    title=title, detail=detail, category="data", priority="high",
+                    warehouse_key=key, due_date=day_str, link_page="report",
+                    meta=meta, source="jst_audit", dedupe_key=dk,
+                ),
+                operator="系统巡检",
+            )
+            if (row.status or "pending") != "pending":
+                row.status = "pending"
+                row.resolved_at = None
+                row.resolved_by = ""
+            row.updated_at = now
+        elif existing is not None and (existing.status or "pending") == "pending":
+            existing.status = "done"
+            existing.resolved_by = "系统巡检：数据已补齐"
+            existing.resolved_at = now
+            existing.updated_at = now
+            existing.detail = ((existing.detail or "") + f"\n【{now:%Y-%m-%d %H:%M} 系统巡检】{detail}").strip()
+        cdb.commit()
+    except Exception:
+        cdb.rollback()
+        raise
+    finally:
+        cdb.close()
+
+
+def audit_missing_days(key: str, days: int = AUDIT_LOOKBACK_DAYS,
+                       start_date: date | None = None, end_date: date | None = None) -> dict[str, Any]:
+    """巡检某分仓近期每天的聚水潭出库数据是否缺失；缺数据就写「数据缺失」高优待办。
+
+    返回 {ok, dates: {date_str: {kind, missing, missing_amount, ...}}, todo_written}。
+    """
+    if not _AUDIT_LOCK.acquire(blocking=False):
+        return {"ok": True, "skipped": "另一个缺数据巡检正在运行"}
+    try:
+        from collections import Counter
+        from ..models import Outbound as Ob
+
+        ed = end_date or (datetime.now().date() - timedelta(days=1))
+        sd = start_date or (ed - timedelta(days=max(1, int(days)) - 1))
+        db = get_sessionmaker(key)()
+        results: dict[str, Any] = {}
+        try:
+            cur = sd
+            while cur <= ed:
+                day_str = cur.isoformat()
+                files, source_docs = _jst_day_docs(key, cur)
+                rows = list(db.execute(select(Ob.remark, Ob.date).where(Ob.date == day_str)).scalars())
+                has_erp = bool(rows)
+                erp_docs: set[str] = set()
+                for rm in rows:
+                    m = _DOC_NO_RE.search(rm or "")
+                    if m:
+                        erp_docs.add(m.group(1))
+                missing = [d for d in source_docs if d not in erp_docs]
+                n = len(missing)
+                missing_amt = round(sum(float(source_docs[d]["amount"] or 0) for d in missing), 2)
+                wh_name = _wh_name(key)
+                if files and n > 0:
+                    top: Counter = Counter()
+                    for d in missing:
+                        for nm in _goods_names(source_docs[d]["goods"]):
+                            top[nm] += 1
+                    top_txt = "；".join(f"{nm} {c}单" for nm, c in top.most_common(4))
+                    title = f"【缺数据】{day_str} {wh_name}：聚水潭出库少 {n} 单（实付 ¥{missing_amt:,.2f}）"
+                    detail = (
+                        f"聚水潭当天已出库 {len(source_docs)} 单，系统已导入 {len(source_docs) - n} 单，缺 {n} 单（实付金额 ¥{missing_amt:,.2f}）。\n"
+                        + (f"缺单商品：{top_txt}。\n" if top_txt else "")
+                        + "常见原因：商品未关联/已停用、一单多货规则未绑定到现用商品，或导入失败。\n"
+                        + f"处理：到「自动出库设置」按 {day_str} 重新导出并导入（或重新导入当天文件）；补齐后本待办会自动关闭。\n"
+                        + f"涉及文件：{'、'.join(f.name for f in files)}"
+                    )
+                    meta = {"kind": "shortfall", "date": day_str, "missing": n, "missing_amount": missing_amt,
+                            "source_done": len(source_docs), "erp_matched": len(source_docs) - n}
+                    _save_missing_todo(key, day_str, True, title, detail, meta)
+                    results[day_str] = {"kind": "shortfall", **meta}
+                elif not files and not has_erp:
+                    title = f"【缺数据】{day_str} {wh_name}：没有找到当天聚水潭出库数据"
+                    detail = (
+                        f"系统里 {day_str} 没有任何出库单，也没有找到当天的聚水潭导出文件（自动导出可能失败或未执行）。\n"
+                        f"处理：到「自动出库设置」按 {day_str} 补导出并导入；补齐后本待办会自动关闭。"
+                    )
+                    meta = {"kind": "no_source", "date": day_str}
+                    _save_missing_todo(key, day_str, True, title, detail, meta)
+                    results[day_str] = {"kind": "no_source", **meta}
+                else:
+                    ok_detail = (f"当天聚水潭已出库 {len(source_docs)} 单已全部在系统内。"
+                                 if files and source_docs
+                                 else (f"当天没有聚水潭已出库单（已导出文件）。" if files else f"系统当天已有 {len(rows)} 张出库单。"))
+                    _save_missing_todo(key, day_str, False, "", ok_detail, {"kind": "ok", "date": day_str})
+                    results[day_str] = {"kind": "ok", "missing": 0, "missing_amount": 0.0,
+                                        "source_done": len(source_docs), "erp_matched": len(source_docs)}
+                cur += timedelta(days=1)
+        finally:
+            db.close()
+        return {"ok": True, "warehouse": key, "start": sd.isoformat(), "end": ed.isoformat(), "dates": results}
+    finally:
+        _AUDIT_LOCK.release()
+
+
+def _audit_after_run(key: str) -> None:
+    """执行完一轮自动出库后异步巡检一次（不影响主流程，失败只记日志）。"""
+    try:
+        res = audit_missing_days(key)
+        bad = {k: v for k, v in (res.get("dates") or {}).items() if v.get("kind") in ("shortfall", "no_source")}
+        if bad:
+            log.warning("缺数据巡检[%s] 发现 %d 天缺数据：%s", key, len(bad), "、".join(sorted(bad)))
+    except Exception as e:  # noqa: BLE001
+        log.warning("缺数据巡检[%s] 失败：%s", key, e)
+
+
 # ---------------------------------------------------------------- 定时调度
 _scheduler_started = False
 _sched_lock = threading.Lock()
+_last_daily_audit = ""
 
 
 def start_scheduler() -> None:
@@ -1240,12 +1439,45 @@ def scheduler_alive() -> bool:
     return any(t.name == "jst-auto-scheduler" and t.is_alive() for t in threading.enumerate())
 
 
+def _maybe_daily_audit(now: datetime) -> None:
+    """每天 06:00 后对已启用分仓跑一次「缺数据巡检」（后台线程，一天只跑一次）。"""
+    global _last_daily_audit
+    if now.hour < 6:
+        return
+    today = f"{now:%Y-%m-%d}"
+    if _last_daily_audit == today:
+        return
+    _last_daily_audit = today
+    d = st.load()
+    keys = []
+    for k in list((d.get("warehouses") or {}).keys()):
+        w = st.wh_of(d, k)
+        if w.get("enabled") and w.get("targets"):
+            keys.append(k)
+    if not keys:
+        return
+
+    def _run():
+        for k in keys:
+            _audit_after_run(k)
+
+    try:
+        threading.Thread(target=_run, name="jst-missing-audit", daemon=True).start()
+    except Exception:  # noqa: BLE001
+        log.warning("缺数据每日巡检线程启动失败")
+
+
 def _loop() -> None:
     while True:
+        now = datetime.now()
         try:
-            _tick(datetime.now())
+            _tick(now)
         except Exception as e:  # noqa: BLE001 - 调度线程不能因单次异常退出
             log.warning("自动出库调度检查出错：%s", e)
+        try:
+            _maybe_daily_audit(now)
+        except Exception as e:  # noqa: BLE001
+            log.warning("缺数据每日巡检检查出错：%s", e)
         time.sleep(20)
 
 
