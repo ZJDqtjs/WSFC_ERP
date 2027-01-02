@@ -3464,33 +3464,51 @@ function adpView(btn) {
   }
 }
 
+let ADP_REQ_SEQ = 0;
+
+function adpShowLoading(on) {
+  const el = $("adpLoading");
+  if (el) el.style.display = on ? "flex" : "none";
+  document.querySelectorAll("#page-adprofit .toolbar .btn").forEach((b) => {
+    if ((b.getAttribute("onclick") || "").indexOf("loadAdProfit()") >= 0) {
+      b.textContent = on ? "查询中…" : "查询";
+    }
+  });
+}
+
 async function loadAdProfit(refresh) {
-  if (!adpInited) {
-    adpInited = true;
-    if (!$("adpDateFrom").value) $("adpDateFrom").value = monthStart();
-    if (!$("adpDateTo").value) $("adpDateTo").value = today();
-    syncExcludeOtherHint();
-    if (ADP_SCOPE === "one") await adpEnsureWhOptions();
-    const sp = $("adpSkuSplit");
-    if (sp) sp.checked = ADP_SPLIT;   // 上次勾的「按京东 SKU 拆行」在刷新后保持
-  }
-  const from = $("adpDateFrom").value, to = $("adpDateTo").value;
-  const whQs = adpWhQs();
-  const hint = $("adpStatHint");
-  if (hint) hint.textContent = "加载中…";
-  // 区间/分仓变了，上一轮的 SKU 合计不能继续显示，等新数据回来再填
-  ADP_SKU = null;
-  ADP_SKU_ERROR = "";
-  let d;
+  const seq = ++ADP_REQ_SEQ;
+  adpShowLoading(true);
   try {
-    d = await api(`/api/adprofit/summary?date_from=${from}&date_to=${to}${whQs}${excludeOtherQs()}${refresh ? "&refresh=1" : ""}`);
+    if (!adpInited) {
+      adpInited = true;
+      if (!$("adpDateFrom").value) $("adpDateFrom").value = monthStart();
+      if (!$("adpDateTo").value) $("adpDateTo").value = today();
+      syncExcludeOtherHint();
+      if (ADP_SCOPE === "one") await adpEnsureWhOptions();
+      const sp = $("adpSkuSplit");
+      if (sp) sp.checked = ADP_SPLIT;   // 上次勾的「按京东 SKU 拆行」在刷新后保持
+    }
+    if (seq !== ADP_REQ_SEQ) return;
+    const from = $("adpDateFrom").value, to = $("adpDateTo").value;
+    const whQs = adpWhQs();
+    const hint = $("adpStatHint");
+    if (hint) hint.textContent = "加载中…";
+    // 区间/分仓变了，上一轮的 SKU 合计不能继续显示，等新数据回来再填
+    ADP_SKU = null;
+    ADP_SKU_ERROR = "";
+    const d = await api(`/api/adprofit/summary?date_from=${from}&date_to=${to}${whQs}${excludeOtherQs()}${refresh ? "&refresh=1" : ""}`);
+    if (seq !== ADP_REQ_SEQ) return;
+    renderAdProfit(d);
+    loadAdProfitSku(from, to, whQs, refresh);
   } catch (e) {
+    if (seq !== ADP_REQ_SEQ) return;
+    const hint = $("adpStatHint");
     if (hint) hint.textContent = "";
     toast("加载广告利润失败：" + e.message);
-    return;
+  } finally {
+    if (seq === ADP_REQ_SEQ) adpShowLoading(false);
   }
-  renderAdProfit(d);
-  loadAdProfitSku(from, to, whQs, refresh);
 }
 
 /* ---------------- 缺失花费自动补抓（调用 jdfenxi 抓取接口） ---------------- */
@@ -3759,14 +3777,12 @@ function renderAdProfit(d) {
       <div class="stat red"><div class="label">CPS 花费</div><div class="value">${fmtMoney(p.cps_total)}</div><div class="sub">${esc(cpsSource)}</div></div>
       <div class="stat red"><div class="label">京准通花费</div><div class="value">${fmtMoney(p.jzt_total)}</div><div class="sub">投放花费（挂载服务缓存）</div></div>
       <div class="stat amber"><div class="label">广告费合计</div><div class="value">${fmtMoney(p.ads_total)}</div><div class="sub">占总收入 ${adpPct(p.ad_rate)}${offAmt > 0.004 ? ` · 含线下 ${fmtMoney(offAmt)}` : ""}</div></div>
-      <div class="stat ${Number(p.gross_after_ads) >= 0 ? "green" : "red"}"><div class="label">${pre}毛利（广告后）</div><div class="value">${fmtMoney(p.gross_after_ads)}</div><div class="sub">合并毛利 − 广告费</div></div>
-      <div class="stat ${Number(p.net_before_ads) >= 0 ? "blue" : "red"}"><div class="label">${pre}净利润（广告前）</div><div class="value">${fmtMoney(p.net_before_ads)}</div><div class="sub">净利率 ${adpPct(p.net_margin_before)} · 含期间费/待摊/估实调差</div></div>
-      <div class="stat ${netAfter >= 0 ? "green" : "red"}"><div class="label">${pre}净利润（广告后）</div><div class="value">${fmtMoney(netAfter)}</div><div class="sub">净利率 ${adpPct(p.net_margin_after)} · 财务报表净利 + 入仓毛利${gapDays ? `<br><span style="color:var(--red)">缺 ${gapDays} 天广告数据，本行偏高</span>` : ""}</div></div>`;
+      <div class="stat ${Number(p.gross_after_ads) >= 0 ? "green" : "red"}"><div class="label">${pre}广告后利润</div><div class="value">${fmtMoney(p.gross_after_ads)}</div><div class="sub">利润率 ${adpPct(p.net_margin_after)} · 财务直发广告后 + 入仓广告后${gapDays ? `<br><span style="color:var(--red)">缺 ${gapDays} 天广告数据，本行偏高</span>` : ""}</div></div>`;
 
     const pctOf = (v) => rev ? ((Number(v) || 0) / rev * 100).toFixed(1) + "%" : "—";
     const rowOf = (name, value, desc) =>
       `<tr><td>${esc(name)}</td><td class="num mono">${fmtMoney(value)}</td><td class="num muted">${pctOf(value)}</td><td class="muted">${esc(desc)}</td></tr>`;
-    const opexNet = Number(direct.opex_and_other_net || 0);
+    const grossAfter = Number(p.gross_after_ads) || 0;
     $("adpBridge").innerHTML = `<thead><tr><th>项目</th><th class="num">金额</th><th class="num">占总收入</th><th>说明</th></tr></thead><tbody>` +
       rowOf("直发经营净收入（财务报表）", direct.revenue, `未扣点 ${fmtMoney(direct.gross_revenue)} − 扣点 ${fmtMoney(direct.platform_deduction)} · ${fmtNum(direct.order_count)} 单`) +
       rowOf("加：入仓品实际销售收入（京东成交）", deal.revenue, `${fmtNum(deal.sku_count)} 个 SKU · ${fmtNum(deal.qty)} 件 · ${dealRngTxt}`) +
@@ -3778,9 +3794,7 @@ function renderAdProfit(d) {
       rowOf("减：京准通花费", -(Number(p.jzt_total) || 0), "京东京准通投放") +
       (offAmt > 0.004 ? rowOf("减：本地线下推广费", -offAmt, "管理账本地广告") : "") +
       rowOf("广告费合计", -(Number(p.ads_total) || 0), "CPS + 京准通" + (offAmt > 0.004 ? " + 线下" : "")) +
-      `<tr><td><strong>＝ 合并毛利（广告后）</strong></td><td class="num mono"><strong>${fmtMoney(p.gross_after_ads)}</strong></td><td class="num muted">${pctOf(p.gross_after_ads)}</td><td class="muted">合并毛利 − 广告费</td></tr>` +
-      rowOf("减：期间费用、待摊、估实调差与营业外净损益", -opexNet, "与财务报表「利润总览」同一口径") +
-      `<tr><td><strong>＝ 合并净利润（广告后）</strong></td><td class="num mono" style="color:${netAfter >= 0 ? "var(--green)" : "var(--red)"};font-weight:700;">${fmtMoney(netAfter)}</td><td class="num muted">${pctOf(netAfter)}</td><td class="muted">严格等于 财务报表经营核算净利 + 入仓品实际销售毛利</td></tr>` +
+      `<tr><td><strong>＝ 合并广告后利润</strong></td><td class="num mono" style="color:${grossAfter >= 0 ? "var(--green)" : "var(--red)"};font-weight:700;">${fmtMoney(grossAfter)}</td><td class="num muted">${pctOf(grossAfter)}</td><td class="muted">＝ 合并毛利 − 广告费；＝ 财务直发广告后贡献 + 入仓广告后毛利（不含期间费与估实调差，管理账净利见「财务报表」）</td></tr>` +
       `</tbody>`;
   } else {
     $("adpStats").innerHTML = `
@@ -3873,6 +3887,7 @@ function renderAdpDealTable() {
   const section = (title) => `<tr><td colspan="3" class="muted" style="background:var(--bg-soft,#f7f8fa);font-weight:600;">${esc(title)}</td></tr>`;
 
   t.innerHTML = `<thead><tr><th>项目</th><th class="num">金额</th><th>说明</th></tr></thead><tbody>` +
+    `<tr><td colspan="3" class="muted" style="background:var(--primary-light,#eff6ff);color:var(--text);">口径说明：本表「实际成交 · SKU」与第一页「经营汇总 · 含入仓销售」均为纯粹的「毛利 − 广告费」口径（不含管理账期间费用与估实调差），两页仅可能相差少量整单抹零调整。</td></tr>` +
     section("一、利润表（成交口径）") +
     line("销售收入", rev, "ERP 出库销售 + 入仓品京东实际成交（入仓销售口径）") +
     line("结转成本", -cogs, "商品成本 + 打包/快递 + 刷单结算") +

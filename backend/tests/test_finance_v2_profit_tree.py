@@ -280,6 +280,7 @@ class TestFinanceV2ProfitTreeEndToEnd(unittest.TestCase):
             patch("app.finance.profit_tree.current_warehouse_name", side_effect=self._wh_name),
             patch("app.finance.profit_tree.key_exists", side_effect=lambda k: k in ("wh01", "wh02", "aosidi")),
             patch("app.finance.profit_tree._fetch_jdfenxi_channel_spend", return_value=None),
+            patch("app.finance.profit_tree._fetch_warehouse_sku_ad_spend", return_value=None),
             patch("app.routers.ad_local.get_sessionmaker", side_effect=self._maker_for),
             patch("app.routers.report.get_sessionmaker", side_effect=self._maker_for),
             patch("app.routers.report.get_warehouses", return_value=self.warehouses),
@@ -696,9 +697,109 @@ class TestFinanceV2ProfitTreeEndToEnd(unittest.TestCase):
             self.assertAlmostEqual(d_comb["gross_before_ads"], round(d_dir["gross_profit"] + 900.0, 2), places=2)
             self.assertAlmostEqual(d_comb["ads_total"], 240.0, places=2)
             self.assertAlmostEqual(d_comb["gross_after_ads"], round(d_dir["gross_profit"] + 900.0 - 240.0, 2), places=2)
-            self.assertAlmostEqual(d_comb["net_after_ads"], round(d_dir["net_before_ads"] + 900.0 - 240.0, 2), places=2)
+            self.assertAlmostEqual(d_comb["net_after_ads"], d_comb["gross_after_ads"], places=2)
+            self.assertAlmostEqual(res["erp"]["expense"], 0.0, places=2)
             # 备查入仓送货台账完整保留
             self.assertAlmostEqual(res["warehouse_in"]["revenue"], 5000.0, places=2)
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_direct_view_excludes_warehouse_sku_ads_and_reconciles_with_adprofit(self):
+        from app.routers import adprofit as ap
+
+        # 清空原广告行，写入全公司总广告 500（JZT 400 + CPS 100），其中入仓 SKU 占 180（JZT 150 + CPS 30）
+        with self.maker1() as db:
+            db.query(AdDailySpend).delete()
+            db.add_all([
+                AdDailySpend(date="2026-10-15", warehouse_key="wh01", account_key="shop1", account_label="旗舰店", channel="jzt", spend=400.0),
+                AdDailySpend(date="2026-10-15", warehouse_key="wh01", account_key="shop1", account_label="旗舰店", channel="cps", spend=100.0),
+            ])
+            db.commit()
+
+        fin_cache.clear_all_finance_caches()
+        patches = list(self._patch_stack())
+        patches.extend([
+            patch("app.routers.adprofit._heavy_cached", side_effect=lambda k, fn, **kw: fn()),
+            patch("app.finance.cache.heavy_cached", side_effect=lambda k, fn, **kw: fn()),
+            patch("app.routers.adprofit._warehouse_skus", return_value={"WH-SKU-1": "测试入仓红椒"}),
+            patch("app.routers.adprofit._code_aliases", return_value={}),
+            patch(
+                "app.routers.adprofit._profit_for_range",
+                return_value=(
+                    {"WH-SKU-1": {"sku": "WH-SKU-1", "name": "测试入仓红椒", "qty": 120.0, "arrival": 3000.0, "gross": 900.0}},
+                    [],
+                    ["2026-10-01~2026-10-31"],
+                ),
+            ),
+            patch(
+                "app.routers.adprofit._spend_part",
+                side_effect=lambda kind, s, e, r: {
+                    "ok": True,
+                    "error": None,
+                    "total": 100.0 if kind == "cps" else 400.0,
+                    "accounts": [{"key": "shop1", "label": "旗舰店", "total": 100.0 if kind == "cps" else 400.0, "gaps": []}],
+                    "source": "activity_orders" if kind == "cps" else "cache",
+                    "source_label": "团长活动" if kind == "cps" else "花费一览缓存",
+                },
+            ),
+            patch("app.routers.adprofit._load_accounts", return_value=[{"key": "shop1", "label": "旗舰店"}]),
+            patch("app.routers.adprofit._summary_all", return_value={
+                "warehouse": {"key": "all", "name": "全仓合计"},
+                "is_all": True,
+                "revenue": 6700.0,
+                "warehouse_in_revenue": 5000.0,
+                "warehouse_in_cogs": 2880.0,
+                "warehouse_in_count": 1,
+                "warehouse_in_qty": 100.0,
+                "by_product": [],
+            }),
+        ])
+        for p in patches:
+            p.start()
+        try:
+            with patch(
+                "app.finance.profit_tree._fetch_warehouse_sku_ad_spend",
+                return_value={"ok": True, "jzt": 150.0, "cps": 30.0, "total": 180.0, "sku_count": 1},
+            ):
+                d_dir = compute_profit_tree("2026-10-01", "2026-10-31", wh="all", business_view="direct")
+                d_jd = compute_profit_tree("2026-10-01", "2026-10-31", wh="all", business_view="jd_deal")
+                d_comp = compute_profit_tree("2026-10-01", "2026-10-31", wh="all", business_view="company")
+                with self.maker1() as db:
+                    ap_res = ap.ad_profit_summary(
+                        date_from="2026-10-01", date_to="2026-10-31", wh="all",
+                        exclude_other=1, refresh=0, db=db, user=None,
+                    )
+
+            # direct 仅扣直发广告 320（剔除入仓广告 180）
+            self.assertAlmostEqual(d_dir["kpis"]["ad_jzt"], 250.0, places=2)
+            self.assertAlmostEqual(d_dir["kpis"]["ad_cps"], 70.0, places=2)
+            self.assertAlmostEqual(d_dir["kpis"]["ad_spend"], 320.0, places=2)
+            self.assertAlmostEqual(d_dir["kpis"]["excluded_wh_ad_spend"], 180.0, places=2)
+            ad_node = next(n for n in d_dir["nodes"] if n["id"] == "ad_spend")
+            self.assertAlmostEqual(sum(c["amount"] for c in ad_node["children"]), ad_node["amount"], places=2)
+
+            # jd_deal 仅扣入仓广告 180；company 扣全量 500
+            self.assertAlmostEqual(d_jd["kpis"]["ad_spend"], 180.0, places=2)
+            self.assertAlmostEqual(d_comp["kpis"]["ad_spend"], 500.0, places=2)
+
+            # 跨页守恒：财务直发广告后贡献 + (入仓毛利 900 - 入仓广告 180) == 广告利润合并广告后利润
+            self.assertAlmostEqual(
+                d_dir["kpis"]["post_ad_profit"] + (900.0 - 180.0),
+                ap_res["breakdown"]["combined"]["gross_after_ads"],
+                places=2,
+            )
+            self.assertAlmostEqual(
+                ap_res["breakdown"]["combined"]["gross_after_ads"],
+                ap_res["breakdown"]["combined"]["net_after_ads"],
+                places=2,
+            )
+            # direct breakdown 仅保留纯粹广告后口径（不含管理账期间费/调差/残次变现）
+            bd_dir = ap_res["breakdown"]["direct"]
+            self.assertAlmostEqual(bd_dir["post_ad_profit"], d_dir["kpis"]["post_ad_profit"], places=2)
+            self.assertNotIn("opex_total", bd_dir)
+            self.assertNotIn("recon_diff", bd_dir)
+            self.assertNotIn("other_net", bd_dir)
         finally:
             for p in patches:
                 p.stop()

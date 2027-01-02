@@ -470,6 +470,76 @@ def _merge_ad_info_with_jdfenxi_cache(
     return ad_info, ch_days["jzt"], ch_days["cps"]
 
 
+def _fetch_warehouse_sku_ad_spend(df: str, dt: str, wh_clean: str) -> dict[str, Any] | None:
+    """只读读取按 SKU 广告明细（jdfenxi 10 分钟缓存），汇总归属入仓品 SKU 的京准通/CPS 花费。"""
+    try:
+        from ..routers import adprofit as ap
+
+        d_from = _date.fromisoformat(df)
+        d_to = _date.fromisoformat(dt)
+        ads, _warns = ap._sku_ads_map(d_from, d_to, refresh=False)
+        if not ads:
+            return None
+        is_all = not wh_clean or wh_clean == "all"
+        wh_keys = (
+            [str(w.get("key") or "") for w in get_warehouses() if w.get("key")]
+            if is_all
+            else [wh_clean]
+        )
+        wh_skus: set[str] = set()
+        direct_codes: set[str] = set()
+        from ..models import WarehouseProduct
+
+        for wk in wh_keys:
+            try:
+                with get_sessionmaker(wk)() as wdb:
+                    for sku_val in wdb.execute(select(WarehouseProduct.sku)).scalars():
+                        sv = str(sku_val or "").strip()
+                        if sv:
+                            wh_skus.add(sv)
+                    for p_code, p_multi, p_codes in wdb.execute(
+                        select(Product.code, Product.multi_code, Product.codes)
+                    ).all():
+                        mc = str(p_code or "").strip()
+                        if mc:
+                            direct_codes.add(mc)
+                        if p_multi and isinstance(p_codes, list):
+                            for it in p_codes:
+                                ec = str((it or {}).get("code") or "").strip() if isinstance(it, dict) else ""
+                                if ec:
+                                    direct_codes.add(ec)
+            except Exception:
+                continue
+
+        target_skus = wh_skus - direct_codes
+        if not target_skus:
+            return {"ok": True, "jzt": 0.0, "cps": 0.0, "total": 0.0, "sku_count": 0}
+        wh_jzt = 0.0
+        wh_cps = 0.0
+        hit_cnt = 0
+        for sku in target_skus:
+            slot = ads.get(sku)
+            if not slot:
+                continue
+            j_v = float(slot.get("jzt") or 0.0)
+            c_v = float(slot.get("cps") or 0.0)
+            if abs(j_v) > 1e-9 or abs(c_v) > 1e-9:
+                wh_jzt += j_v
+                wh_cps += c_v
+                hit_cnt += 1
+        j_r = round(wh_jzt, 2)
+        c_r = round(wh_cps, 2)
+        return {
+            "ok": True,
+            "jzt": j_r,
+            "cps": c_r,
+            "total": round(j_r + c_r, 2),
+            "sku_count": hit_cnt,
+        }
+    except Exception:
+        return None
+
+
 def _safe_jd_deal_snapshot(date_from: str, date_to: str, wh: str) -> dict[str, Any]:
     """只读读取本地已缓存的京东实际成交摘要（绝不触发外部抓取阻塞首页）。"""
     try:
@@ -843,6 +913,28 @@ def compute_profit_tree(
     ad_jzt = round(float(ad_by_ch.get("jzt") or 0.0), 2)
     ad_cps = round(float(ad_by_ch.get("cps") or 0.0), 2)
     ad_offline = round(float(ad_by_ch.get("offline") or 0.0) + float(ad_by_ch.get("other") or 0.0), 2)
+
+    # 按业务视角精准拆分直发 vs 入仓品广告费（direct 剔除入仓品广告；jd_deal 仅取入仓品广告；company 保留全部）
+    excluded_wh_ad_jzt = 0.0
+    excluded_wh_ad_cps = 0.0
+    excluded_wh_ad_total = 0.0
+    wh_ad_split_missing = False
+    if bv in ("direct", "jd_deal") and (ad_jzt > 0.004 or ad_cps > 0.004):
+        wh_ad_split = _fetch_warehouse_sku_ad_spend(df, dt, wh_clean)
+        if isinstance(wh_ad_split, dict) and wh_ad_split.get("ok"):
+            if bv == "direct":
+                excluded_wh_ad_jzt = min(ad_jzt, round(float(wh_ad_split.get("jzt") or 0.0), 2))
+                excluded_wh_ad_cps = min(ad_cps, round(float(wh_ad_split.get("cps") or 0.0), 2))
+                excluded_wh_ad_total = round(excluded_wh_ad_jzt + excluded_wh_ad_cps, 2)
+                ad_jzt = round(ad_jzt - excluded_wh_ad_jzt, 2)
+                ad_cps = round(ad_cps - excluded_wh_ad_cps, 2)
+            else:  # jd_deal
+                ad_jzt = round(float(wh_ad_split.get("jzt") or 0.0), 2)
+                ad_cps = round(float(wh_ad_split.get("cps") or 0.0), 2)
+                ad_offline = 0.0
+        elif bv == "direct":
+            wh_ad_split_missing = True
+
     ad_spend = round(ad_jzt + ad_cps + ad_offline, 2)
     post_ad_profit = round(fulfillment_gross_profit - ad_spend, 2)
 
@@ -937,6 +1029,8 @@ def compute_profit_tree(
             gaps.append({"level": "warn", "text": f"广告消耗数据不完整：{'、'.join(ad_gap_parts)}，请前往「管理账中心 → 本地广告」同步或补抓缓存"})
         elif ad_days_covered < total_days:
             gaps.append({"level": "info", "text": f"广告消耗已覆盖 {ad_days_covered}/{total_days} 天"})
+    if wh_ad_split_missing:
+        gaps.append({"level": "info", "text": "暂未获取到按 SKU 广告明细，当前广告费暂未剔除入仓品广告"})
     if not is_full_months and (amort_total > 0 or exp_rec["has_express_settlement"] or has_pack_labor):
         gaps.append({"level": "info", "text": "当前为非完整自然月区间，月结账单与分摊费用按覆盖月份提示，看整月更精准"})
     if bv == "company" and not (jd_deal_info and jd_deal_info.get("available")):
@@ -1144,6 +1238,15 @@ def compute_profit_tree(
         }
         for i, a in enumerate(ad_info.get("by_account") or [])
     ]
+    if bv == "direct" and excluded_wh_ad_total > 0.004:
+        ad_children.append({
+            "id": "ad.excluded_wh",
+            "label": "减：其中入仓品 SKU 广告（已从直发口径剔除）",
+            "amount": excluded_wh_ad_total,
+            "share_pct": pct(excluded_wh_ad_total),
+            "note": f"京准通 ¥{excluded_wh_ad_jzt:,.2f} + CPS ¥{excluded_wh_ad_cps:,.2f}，归入「广告利润」合并口径",
+            "children": [],
+        })
 
     # 期间费用与待摊子节点
     opex_children: list[dict[str, Any]] = []
@@ -1278,12 +1381,14 @@ def compute_profit_tree(
             "kind": "subtotal", "note": "看商品+包材+快递+人工后的真实经营毛利", "children": [],
         },
         {
-            "id": "ad_spend", "label": "减：广告实际消耗（京准通 + CPS + 线下）", "amount": -ad_spend,
+            "id": "ad_spend",
+            "label": "减：直发广告实际消耗（已排除入仓品广告）" if (bv == "direct" and excluded_wh_ad_total > 0.004) else "减：广告实际消耗（京准通 + CPS + 线下）",
+            "amount": -ad_spend,
             "share_pct": pct(-ad_spend), "kind": "expense",
             "note": (
                 f"京准通 ¥{ad_jzt:,.2f} + CPS ¥{ad_cps:,.2f}"
                 + (f" + 线下 ¥{ad_offline:,.2f}" if ad_offline > 0.004 else "")
-                + f"（已隔离充值/押金 ¥{asset_transfer_total:,.2f}）"
+                + (f"（已剔除入仓品广告 ¥{excluded_wh_ad_total:,.2f} · 隔离充值 ¥{asset_transfer_total:,.2f}）" if (bv == "direct" and excluded_wh_ad_total > 0.004) else f"（已隔离充值/押金 ¥{asset_transfer_total:,.2f}）")
             ),
             "children": ad_children,
         },
@@ -1352,11 +1457,19 @@ def compute_profit_tree(
             "ad_jzt": ad_jzt,
             "ad_cps": ad_cps,
             "ad_offline": ad_offline,
+            "excluded_wh_ad_spend": excluded_wh_ad_total,
+            "excluded_wh_ad_jzt": excluded_wh_ad_jzt,
+            "excluded_wh_ad_cps": excluded_wh_ad_cps,
             "ad_jzt_days": ad_jzt_days,
             "ad_cps_days": ad_cps_days,
             "ad_rate": pct(ad_spend),
             "post_ad_profit": post_ad_profit,
             "post_ad_margin": pct(post_ad_profit),
+            "opex_total": opex_total,
+            "recon_diff": recon_diff,
+            "express_recon_diff": exp_rec["express_diff"],
+            "labor_recon_diff": labor_diff,
+            "other_net": other_net,
             "operating_net_profit": operating_net_profit,
             "operating_net_margin": pct(operating_net_profit),
             "quality": quality,

@@ -223,7 +223,7 @@ function renderProfitTreeKpis(d) {
         <span class="pt-tag">费率 ${Number(k.ad_rate || 0).toFixed(1)}%</span>
       </div>
       <div class="rep-pt-kpi-val" style="color:${postAd >= 0 ? "var(--text)" : "var(--red)"}">${fmtMoney(postAd)}</div>
-      <div class="rep-pt-kpi-sub">广告消耗 ${fmtMoney(ad)}（不含充值预付）<br>京准通 ${fmtMoney(k.ad_jzt || 0)} + CPS ${fmtMoney(k.ad_cps || 0)}${Number(k.ad_offline || 0) > 0.004 ? ` + 线下 ${fmtMoney(k.ad_offline)}` : ""}</div>
+      <div class="rep-pt-kpi-sub">${Number(k.excluded_wh_ad_spend || 0) > 0.004 ? `直发广告 ${fmtMoney(ad)}（已剔除入仓广告 ${fmtMoney(k.excluded_wh_ad_spend)}）` : `广告消耗 ${fmtMoney(ad)}（不含充值预付）`}<br>京准通 ${fmtMoney(k.ad_jzt || 0)} + CPS ${fmtMoney(k.ad_cps || 0)}${Number(k.ad_offline || 0) > 0.004 ? ` + 线下 ${fmtMoney(k.ad_offline)}` : ""}</div>
     </div>
     <div class="rep-pt-kpi ${net >= 0 ? "kpi-green" : "kpi-red"}">
       <div class="rep-pt-kpi-head">

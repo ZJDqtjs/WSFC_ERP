@@ -1468,9 +1468,7 @@ def ad_profit_summary(
     direct_cogs = round(direct_rev - direct_gross, 2)
     direct_pt_ad = round(float(pt_kpis.get("ad_spend") or 0.0), 2)
     direct_offline_ad = round(float(pt_kpis.get("ad_offline") or 0.0), 2)
-    direct_net_after_pt = round(float(pt_kpis.get("operating_net_profit") or 0.0), 2)
-    direct_net_before_ads = round(direct_net_after_pt + direct_pt_ad, 2)
-    opex_and_other_net = round(direct_gross - direct_net_before_ads, 2)
+    direct_post_ad_profit = round(float(pt_kpis.get("post_ad_profit") or 0.0), 2)
 
     # 2) 入仓品实际销售（jdfenxi 月度利润缓存，排除已在 ERP 直发出库中计入的 SKU）
     deal = _warehouse_deal_actuals(start, end, wh_key, db, base, bool(refresh))
@@ -1500,14 +1498,14 @@ def ad_profit_summary(
 
     ads_total = round(cps_total + jzt_total + direct_offline_ad, 2)
 
-    # 4) 合并口径：财务报表（直发经营）＋ 入仓品实际销售
+    # 4) 合并口径：纯粹「财务报表（直发经营）＋ 入仓品实际销售 − 广告费」（不含期间费用、估实调差与营业外）
     total_volume = round(direct_orders + deal["qty"], 2)
     combined_revenue = round(direct_rev + deal["revenue"], 2)
     combined_cogs = round(direct_cogs + deal["cogs"], 2)
     combined_gross_before = round(direct_gross + deal["gross_profit"], 2)
     combined_gross_after = round(combined_gross_before - ads_total, 2)
-    combined_net_before = round(direct_net_before_ads + deal["gross_profit"], 2)
-    combined_net_after = round(combined_net_before - ads_total, 2)
+    combined_net_before = combined_gross_before
+    combined_net_after = combined_gross_after
     days = (end - start).days + 1
 
     # ---- 入仓台账（备货结算）单独成表（仅在 Tab 2「入仓送货台账」展示，不混入 Tab 1 收入/毛利/利润）----
@@ -1589,7 +1587,7 @@ def ad_profit_summary(
             "goods_cogs": round(float(base.get("goods_cogs") or 0), 2),
             "brush_cost": round(float(base.get("brush_cost") or 0), 2),
             "gross_profit": combined_gross_before,
-            "expense": opex_and_other_net,
+            "expense": 0.0,
             "manual_expense": round(float(base.get("manual_expense") or 0), 2),
             "other_expense": round(float(base.get("other_expense") or 0), 2),
             "ad_prepay_expense": round(float(base.get("ad_prepay_expense") or 0), 2),
@@ -1610,9 +1608,9 @@ def ad_profit_summary(
                 "revenue": direct_rev,
                 "cogs": direct_cogs,
                 "gross_profit": direct_gross,
-                "opex_and_other_net": opex_and_other_net,
-                "net_before_ads": direct_net_before_ads,
-                "net_after_ads_pt": direct_net_after_pt,
+                "ad_spend": direct_pt_ad,
+                "excluded_wh_ad_spend": round(float(pt_kpis.get("excluded_wh_ad_spend") or 0.0), 2),
+                "post_ad_profit": direct_post_ad_profit,
                 "quality": pt_kpis.get("quality", "estimated"),
             },
             "warehouse_deal": {
