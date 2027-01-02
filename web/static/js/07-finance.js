@@ -1141,13 +1141,27 @@ function renderReportGoods() {
   const filters = sharedGoodsFilters();
   const scopedRows = businessRows.filter(p => (!filters.goodsOnly || p.is_goods_category)
     && (!filters.excludeDelivery || !p.is_warehouse_in));
-  const hit = (kws.length ? scopedRows.filter((p) =>
-    searchHit(`${p.name || ""} ${p.spec || ""} ${p.source || ""}`, kws, prodCatsOf(p))) : scopedRows)
+  const goodsTagListOf = (p) => {
+    const way = wayTextOf(p);
+    const tags = [way];
+    if (way === "库存出库") tags.push("自发");
+    if (p.source) tags.push(...String(p.source).split("＋").map((s) => s.trim()).filter(Boolean));
+    return [...tags, ...prodCatsOf(p)];
+  };
+  const hit = (kws.length ? scopedRows.filter((p) => {
+    const way = wayTextOf(p);
+    return searchHit(
+      `${p.name || ""} ${p.spec || ""} ${way}${way === "库存出库" ? " 自发" : ""} ${p.source || ""}`,
+      kws,
+      goodsTagListOf(p)
+    );
+  }) : scopedRows)
     .map((p) => (p._way === undefined ? { ...p, _way: wayTextOf(p) } : p));
   const prodRows = applyTableSort(pt, hit);
+  const isFiltered = kws.length > 0 || filters.business !== "all" || filters.goodsOnly || filters.excludeDelivery;
   const hint = $("repGoodsHint");
   if (hint) {
-    const base = all.length ? (kws.length ? `匹配 ${prodRows.length} / ${all.length} 个商品` : `共 ${all.length} 个商品`) : "";
+    const base = all.length ? (isFiltered ? `匹配 ${prodRows.length} / ${all.length} 个商品` : `共 ${all.length} 个商品`) : "";
     // 刷单单不出货、商品成本恒为 0，混进来会把销量做大、成本占比拉低 → 已从商品维度排除，这里说明被排除的量
     const be = REP_BRUSH_EXCLUDED;
     const extra = (be && be.orders)
@@ -1177,7 +1191,7 @@ function renderReportGoods() {
     return `<div class="muted" style="font-size:11px;font-weight:400;" title="每件均值 = 金额 ÷ 销量">${fmtMoney((Number(v) || 0) / n)}/件</div>`;
   };
   if (!prodRows.length) {
-    pt.innerHTML = `<tr><td class="empty" colspan="10">${all.length ? `没有匹配「${esc(kw)}」的商品，换个关键词试试` : "本期无销售"}</td></tr>`;
+    pt.innerHTML = `<tr><td class="empty" colspan="10">${all.length ? (kw ? `没有匹配「${esc(kw)}」的商品，换个关键词试试` : "当前筛选条件下没有匹配的商品") : "本期无销售"}</td></tr>`;
     pt._rows = [];
     pt._render = renderReportGoods;
     REP_GOODS_EXPORT = null;
@@ -1255,7 +1269,7 @@ function renderReportGoods() {
       <td class="num mono" style="color:${color}">${gpRateOf(p)}</td></tr>`;
     }).join("") + `</tbody>
     <tfoot><tr>
-      <td><b>${kws.length ? "筛选合计" : "本期合计"}</b> <span class="muted">${prodRows.length} 个商品</span>
+      <td><b>${isFiltered ? "筛选合计" : "本期合计"}</b> <span class="muted">${prodRows.length} 个商品</span>
         <div class="muted" style="font-size:11px;font-weight:400;margin-top:2px;">打包人工 <span class="mono">${fmtMoney(sum.labor)}</span> ＋ 耗材 <span class="mono">${fmtMoney(sum.material)}</span> ＋ 快递费 <span class="mono">${fmtMoney(sum.express)}</span></div></td>
       <td></td>
       <td class="num mono"><b>${fmtNum(sum.qty)}</b></td>
@@ -1533,7 +1547,8 @@ function renderConsumeView() {
   const kws = splitSearchKeywords(kw);
   const items = (kws.length
     ? kindFiltered.filter((it) => searchHit(
-        consumeSearchText(it), kws, prodCatsOf(it)))
+        consumeSearchText(it), kws,
+        [it.kind || "", ...(it.kind === "商品库存" ? ["库存出库", "自发"] : []), ...prodCatsOf(it)]))
     : kindFiltered
   ).slice().sort((a, b) => {
     if (REP_CONSUME_KIND === "all") {
@@ -1676,8 +1691,8 @@ function renderSpecView() {
     if (REP_SPEC_TYPE === "self" && selfQty <= 0) return false;
     if (REP_SPEC_TYPE === "dropship" && dropQty <= 0) return false;
     if (kws.length) {
-      const wayText = dropQty > 0 ? (selfQty > 0 ? "自发 代发" : "代发") : "自发 库存出库";
-      if (!searchHit(`${s.name || ""} ${wayText}`, kws, prodCatsOf(s.product_id, s.name, s.category))) return false;
+      const wayText = dropQty > 0 ? (selfQty > 0 ? "自发 代发" : "纯代发 代发") : "自发 库存出库";
+      if (!searchHit(`${s.name || ""} ${wayText}`, kws, [wayText, ...prodCatsOf(s.product_id, s.name, s.category)])) return false;
     }
     return true;
   };

@@ -1503,7 +1503,7 @@
                   </select>
                   <label class="goods-filter-check"><input id="repGoodsOnly" type="checkbox" onchange="repApplyGoodsFilters()" /> 仅商品本体</label>
                   <label class="goods-filter-check" id="repGoodsNoDeliveryLabel"><input id="repGoodsNoDelivery" type="checkbox" onchange="repApplyGoodsFilters()" /> 排除入仓送货</label>
-                  <input id="repGoodsKw" placeholder="搜索本表商品 / 规格 / 来源…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:240px;" />
+                  <input id="repGoodsKw" placeholder="筛选商品 / 规格 / #刷单 / #代发…" title="支持商品名、规格、出库方式（库存出库/自发/代发/入仓送货/刷单/货款回收）、来源及分类（加 # 仅按标签/分类精确筛，如 #代发、#库存、#蔬菜）；多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:250px;" />
                   <button class="btn sm ghost" onclick="clearRepGoodsKw()">清除</button>
                   <button class="btn sm ghost" onclick="repExportGoodsCsv()" title="导出当前筛选与排序后的表格（CSV，Excel 可直接打开）">导出 CSV</button>
                 </div>

@@ -36,7 +36,7 @@
             v-if="tab === 'goods'"
             v-model="gkw"
             clearable
-            placeholder="筛选商品 / 规格…"
+            placeholder="筛选商品 / 规格 / #刷单 / #代发…"
             class="m-input grow"
           />
           <button v-if="scope === 'one'" type="button" class="chip-btn active" @click="whShow = true">
@@ -696,6 +696,7 @@ import OperatorField from '../components/OperatorField.vue'
 import { fmtMoney, fmtNum, num, todayStr, yesterdayStr, lastMonthRangeStr, curMonthStr } from '../utils/format'
 import { userName, ensureUserName } from '../utils/user'
 import { getExcludeOther, setExcludeOther, excludeOtherQs } from '../utils/reportPref'
+import { splitSearchKeywords, searchHit } from '../utils/search'
 
 const router = useRouter()
 const route = useRoute()
@@ -751,14 +752,20 @@ const businessOptions = [
   { value: 'brush', label: '刷单' }, { value: 'recovery', label: '货款回收' },
 ]
 
-/** 商品名称 / 规格 / 出库方式任一包含关键词即命中（输入「入仓」即筛出入仓品） */
+/** 商品名称 / 规格 / 出库方式 / 来源任一命中即可（直接搜或加 # 按大标签/分类筛，如 #代发 #刷单 #库存 #入仓 #蔬菜） */
 const byProduct = computed(() => {
-  const s = gkwQ.value
+  const kws = splitSearchKeywords(gkwTrim.value)
   const labels = { stock: '库存出库', dropship: '代发', delivery: '入仓', brush: '刷单', recovery: '货款回收' }
-  return byProductAll.value.filter(p => (goodsBusiness.value === 'all' || wayOf(p) === labels[goodsBusiness.value])
-    && (!goodsOnly.value || p.is_goods_category)
-    && (!(goodsBusiness.value === 'all' && excludeDelivery.value) || !isWarehouseIn(p))
-    && (!s || `${p.name || ''} ${p.spec || ''}`.toLowerCase().includes(s)))
+  return byProductAll.value.filter(p => {
+    if (goodsBusiness.value !== 'all' && wayOf(p) !== labels[goodsBusiness.value]) return false
+    if (goodsOnly.value && !p.is_goods_category) return false
+    if (goodsBusiness.value === 'all' && excludeDelivery.value && isWarehouseIn(p)) return false
+    if (!kws.length) return true
+    const way = wayOf(p)
+    const wayExtra = isWarehouseIn(p) ? '入仓送货' : (way === '库存出库' ? '自发' : '')
+    const tags = [way, wayExtra, ...(p.source ? String(p.source).split('＋') : []), p.category || ''].filter(Boolean)
+    return searchHit(`${p.name || ''} ${p.spec || ''} ${way} ${wayExtra} ${p.source || ''}`, kws, tags)
+  })
 })
 /** 筛选结果的合计：销量 / 销售额 / 总成本 / 毛利 / 毛利率 */
 const gTotal = computed(() => {
