@@ -272,6 +272,7 @@
                 <option value="finance">财务核对</option>
                 <option value="stock">库存盘点</option>
                 <option value="fresh">鲜货现采</option>
+                <option value="data">数据缺失</option>
                 <option value="general">日常待办</option>
               </select>
               <div class="seg" id="sysTodoStatusSeg" style="margin:0;">
@@ -1367,6 +1368,7 @@
                       <div class="muted" id="repPtViewDesc" style="font-size:12px;margin-top:2px;"></div>
                     </div>
                     <div class="grow"></div>
+                    <button type="button" class="btn sm ghost" onclick="ptExpandAllDeductions(true)">展开扣点</button>
                     <button type="button" class="btn sm ghost" onclick="ptExpandAllMaterials(true)">展开耗材</button>
                     <button type="button" class="btn sm ghost" onclick="ptExpandAllMaterials(false)">全部折叠</button>
                   </div>

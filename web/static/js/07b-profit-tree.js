@@ -192,15 +192,22 @@ function renderProfitTreeKpis(d) {
   const postAd = Number(k.post_ad_profit || 0);
   const rev = Number(k.revenue || 0);
   const ad = Number(k.ad_spend || 0);
+  const jstGross = Number(k.jst_gross_revenue || 0);
+  const showJstGross = q.business_view !== "jd_deal" && jstGross > 0.004;
+  const revCardTitle = showJstGross ? "聚水潭出库收入（未扣点）" : (q.business_view === "jd_deal" ? "主营业务收入" : "主营业务收入（未扣点）");
+  const revCardVal = showJstGross ? jstGross : Number(k.gross_revenue != null ? k.gross_revenue : rev);
+  const revCardSub = showJstGross
+    ? `聚水潭 ${fmtNum(k.jst_order_count || 0)} 单 · 扣点 ${fmtMoney(k.jst_deduction || 0)}（${Number(k.jst_deduction_rate || 0).toFixed(2)}%）<br>全渠道未扣点 ${fmtMoney(k.gross_revenue || rev)} → 净实收 ${fmtMoney(rev)}`
+    : `出库 ${fmtNum(k.order_count || 0)} 单${k.return_count ? ` · 退货 ${fmtNum(k.return_count)} 单` : ""}${q.business_view === "direct" ? " · 不含入仓送货" : ""}`;
 
   box.innerHTML = `
     <div class="rep-pt-kpi kpi-blue">
       <div class="rep-pt-kpi-head">
-        <span>主营业务收入</span>
+        <span>${revCardTitle}</span>
         <span class="pt-tag">${esc(bv.title)}</span>
       </div>
-      <div class="rep-pt-kpi-val">${fmtMoney(rev)}</div>
-      <div class="rep-pt-kpi-sub">出库 ${fmtNum(k.order_count || 0)} 单${k.return_count ? ` · 退货 ${fmtNum(k.return_count)} 单` : ""}${q.business_view === "direct" ? " · 不含入仓送货" : ""}</div>
+      <div class="rep-pt-kpi-val">${fmtMoney(revCardVal)}</div>
+      <div class="rep-pt-kpi-sub">${revCardSub}</div>
     </div>
     <div class="rep-pt-kpi kpi-indigo">
       <div class="rep-pt-kpi-head">
@@ -275,6 +282,26 @@ function ptToggleNode(id) {
   if (REP_PT_DATA) renderProfitTreeTable(REP_PT_DATA);
 }
 
+function ptExpandAllDeductions(open) {
+  if (!REP_PT_DATA) return;
+  const dedNode = (REP_PT_DATA.nodes || []).find((n) => n.id === "platform_deduction");
+  if (!dedNode) return;
+  if (open) {
+    REP_PT_EXPANDED.add("platform_deduction");
+    (dedNode.children || []).forEach((c) => {
+      if (c.children && c.children.length) REP_PT_EXPANDED.add(c.id);
+    });
+  } else {
+    REP_PT_EXPANDED.delete("platform_deduction");
+    (dedNode.children || []).forEach((c) => REP_PT_EXPANDED.delete(c.id));
+  }
+  renderProfitTreeTable(REP_PT_DATA);
+  if (open) {
+    const row = document.querySelector('tr[data-pt-id="platform_deduction"]');
+    if (row) row.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+}
+
 function ptExpandAllMaterials(open) {
   if (!REP_PT_DATA) return;
   const matNode = (REP_PT_DATA.nodes || []).find((n) => n.id === "material");
@@ -301,15 +328,21 @@ function ptExpandMaterial(code) {
   if (row) row.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
-function ptOpenGoodsTab(business, consumeKind, subCode) {
+function ptOpenGoodsTab(business, consumeKind, subCode, kw) {
   const btn = document.querySelector('#repSeg .seg-item[data-panel="rep-panel-goods"]');
   if (business && $("repGoodsBusiness")) $("repGoodsBusiness").value = business;
+  if ($("repGoodsKw") && kw !== undefined) $("repGoodsKw").value = kw;
   if (consumeKind) {
     REP_SPEC_VIEW = "consume";
     REP_CONSUME_KIND = consumeKind;
     REP_CONSUME_SUB = subCode || "all";
   }
   if (btn) repTab(btn);
+  if (kw !== undefined && !consumeKind) {
+    setTimeout(() => {
+      if (typeof renderReportGoods === "function") renderReportGoods();
+    }, 100);
+  }
   if (consumeKind) {
     setTimeout(() => {
       repSpecSetView("consume");
@@ -375,7 +408,7 @@ function renderProfitTreeTable(d) {
     if (dr && dr.type === "material_ledger") {
       actionBtn = `<button type="button" class="btn sm ghost" onclick="event.stopPropagation();openMaterialLedgerModal('${esc(dr.sub_category_code || "")}','${esc(dr.product_name || "")}','${esc(node.label || "")}')">流水</button>`;
     } else if (dr && dr.type === "goods") {
-      actionBtn = `<button type="button" class="btn sm ghost" onclick="event.stopPropagation();ptOpenGoodsTab('${esc(dr.business || "all")}')">明细</button>`;
+      actionBtn = `<button type="button" class="btn sm ghost" onclick="event.stopPropagation();ptOpenGoodsTab('${esc(dr.business || "all")}', '', '', ${dr.kw ? `'${esc(dr.kw)}'` : "undefined"})">明细</button>`;
     }
 
     const rowClasses = [
@@ -394,6 +427,7 @@ function renderProfitTreeTable(d) {
           <div>
             <div>${depth === 0 && !isSubtotal && !isTotal ? `<b>${esc(node.label)}</b>` : esc(node.label)}
               ${node.id && node.id.startsWith("material.") && depth === 1 ? `<span class="pt-tag tag-mat">${node.item_count || 0}种</span>` : ""}
+              ${node.id && node.id.startsWith("deduction.shop.") && node.rate_pct != null ? `<span class="pt-tag tag-est">扣点率 ${Number(node.rate_pct).toFixed(2)}%</span>` : ""}
             </div>
             ${node.note ? `<div class="pt-note">${esc(node.note)}</div>` : ""}
           </div>

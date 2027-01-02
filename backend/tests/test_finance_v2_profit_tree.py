@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -29,6 +29,7 @@ from app.finance.profit import (
     is_packing_labor_entry,
 )
 from app.finance.profit_tree import compute_profit_tree
+from app.initdb import _EXTRA_COLUMNS, ensure_columns
 from app.models import (
     AdDailySpend,
     ExpressBillBatch,
@@ -312,7 +313,9 @@ class TestFinanceV2ProfitTreeEndToEnd(unittest.TestCase):
             ob = Outbound(
                 code="CK-2026-10-001",
                 date="2026-10-15",
-                customer="线上客户",
+                customer="测试自营旗舰店",
+                import_group="JST-001",
+                remark="聚水潭导入",
                 pay_status="paid",
                 total_amount=1000.0,
                 total_cogs=625.0,
@@ -322,12 +325,30 @@ class TestFinanceV2ProfitTreeEndToEnd(unittest.TestCase):
             db.flush()
 
             db.add_all([
-                OutboundLine(outbound_id=ob.id, product_id=p_veg.id, line_type="sale", quantity=100, unit="公斤", quantity_base=100000, unit_price=10.0, amount=1000.0, cogs=400.0),
+                OutboundLine(outbound_id=ob.id, product_id=p_veg.id, line_type="sale", quantity=100, unit="公斤", quantity_base=100000, unit_price=10.0, amount=1000.0, gross_sales=1050.0, cogs=400.0),
                 OutboundLine(outbound_id=ob.id, product_id=p_box.id, line_type="pack", quantity=100, unit="个", quantity_base=100, unit_price=0.0, amount=0.0, cogs=90.0),
                 OutboundLine(outbound_id=ob.id, product_id=p_ice.id, line_type="pack", quantity=50, unit="个", quantity_base=50, unit_price=0.0, amount=0.0, cogs=25.0),
                 OutboundLine(outbound_id=ob.id, product_id=p_exp.id, line_type="pack", quantity=10, unit="单", quantity_base=10, unit_price=0.0, amount=0.0, cogs=80.0),
                 OutboundLine(outbound_id=ob.id, product_id=p_lab.id, line_type="pack", quantity=10, unit="单", quantity_base=10, unit_price=0.0, amount=0.0, cogs=30.0),
             ])
+
+            # 手动出库（gross_sales=0.0 兜底验证：不应算出负扣点）
+            ob_manual = Outbound(
+                code="CK-2026-10-002",
+                date="2026-10-16",
+                customer="线下客户",
+                import_group="",
+                remark="手动建单",
+                pay_status="paid",
+                total_amount=200.0,
+                total_cogs=80.0,
+                adjust_amount=0.0,
+            )
+            db.add(ob_manual)
+            db.flush()
+            db.add(
+                OutboundLine(outbound_id=ob_manual.id, product_id=p_veg.id, line_type="sale", quantity=20, unit="公斤", quantity_base=20000, unit_price=10.0, amount=200.0, gross_sales=0.0, cogs=80.0)
+            )
 
             # 库存流水（pack_out）
             db.add_all([
@@ -389,11 +410,11 @@ class TestFinanceV2ProfitTreeEndToEnd(unittest.TestCase):
             p_lab2 = Product(name="分仓打包人工", category="人工", product_type="stock", base_unit="单", default_unit="单", conversions={"单": 1})
             db.add_all([p_fries, p_lab2])
             db.flush()
-            ob2 = Outbound(code="CK2-2026-10-001", date="2026-10-15", customer="客户2", pay_status="paid", total_amount=500.0, total_cogs=250.0)
+            ob2 = Outbound(code="CK2-2026-10-001", date="2026-10-15", customer="测试自营旗舰店", import_group="JST-002", remark="聚水潭导入", pay_status="paid", total_amount=500.0, total_cogs=250.0)
             db.add(ob2)
             db.flush()
             db.add_all([
-                OutboundLine(outbound_id=ob2.id, product_id=p_fries.id, line_type="sale", quantity=50, unit="公斤", quantity_base=50000, unit_price=10.0, amount=500.0, cogs=200.0),
+                OutboundLine(outbound_id=ob2.id, product_id=p_fries.id, line_type="sale", quantity=50, unit="公斤", quantity_base=50000, unit_price=10.0, amount=500.0, gross_sales=520.0, cogs=200.0),
                 OutboundLine(outbound_id=ob2.id, product_id=p_lab2.id, line_type="pack", quantity=10, unit="单", quantity_base=10, unit_price=0.0, amount=0.0, cogs=50.0),
             ])
             db.commit()
@@ -466,22 +487,47 @@ class TestFinanceV2ProfitTreeEndToEnd(unittest.TestCase):
             # 1) direct（直发经营，默认）：彻底不含入仓送货 5000！
             d_direct = compute_profit_tree("2026-10-01", "2026-10-31", wh="all", business_view="direct")
             k = d_direct["kpis"]
-            # 收入 = wh01(1000) + wh02(500) = 1500（绝不含入仓送货 5000）
-            self.assertAlmostEqual(k["revenue"], 1500.0, places=2)
-            # 商品本体成本 = 400 + 200 = 600
+            # 净收入 = wh01(1000 + 手动200) + wh02(500) = 1700（绝不含入仓送货 5000）
+            self.assertAlmostEqual(k["revenue"], 1700.0, places=2)
+            # 未扣点收入拆分与守恒：聚水潭 1050+520=1570（扣点 70），手动 200（gross_sales=0 不产生负扣点）
+            self.assertAlmostEqual(k["jst_gross_revenue"], 1570.0, places=2)
+            self.assertAlmostEqual(k["jst_net_revenue"], 1500.0, places=2)
+            self.assertAlmostEqual(k["jst_deduction"], 70.0, places=2)
+            self.assertEqual(k["jst_order_count"], 2)
+            self.assertAlmostEqual(k["other_direct_gross_revenue"], 200.0, places=2)
+            self.assertAlmostEqual(k["platform_deduction"], 70.0, places=2)
+            self.assertAlmostEqual(k["gross_revenue"], 1770.0, places=2)
+            self.assertAlmostEqual(k["gross_revenue"] - k["platform_deduction"], k["revenue"], places=2)
+
+            # 平台扣点树检查（店铺 -> 品类）
+            ded_node = next(n for n in d_direct["nodes"] if n["id"] == "platform_deduction")
+            self.assertAlmostEqual(ded_node["amount"], -70.0, places=2)
+            self.assertEqual(len(ded_node["children"]), 1)
+            shop_node = ded_node["children"][0]
+            self.assertEqual(shop_node["label"], "测试自营旗舰店")
+            self.assertAlmostEqual(shop_node["amount"], -70.0, places=2)
+            cat_map = {c["label"]: c for c in shop_node["children"]}
+            self.assertIn("蔬菜", cat_map)
+            self.assertIn("干货", cat_map)
+            self.assertAlmostEqual(cat_map["蔬菜"]["amount"], -50.0, places=2)
+            self.assertAlmostEqual(cat_map["蔬菜"]["rate_pct"], round(50.0 / 1050.0 * 100.0, 2), places=2)
+            self.assertAlmostEqual(cat_map["干货"]["amount"], -20.0, places=2)
+            self.assertAlmostEqual(cat_map["干货"]["rate_pct"], round(20.0 / 520.0 * 100.0, 2), places=2)
+
+            # 商品本体成本 = 400 + 80 + 200 = 680
             # 履约成本 = 包材(90+25=115) + 快递(80) + 人工(30+50=80) = 275
-            # 履约后毛利 = 1500 - 600 - 275 = 625
-            self.assertAlmostEqual(k["fulfillment_gross_profit"], 625.0, places=2)
-            # 广告消耗 = 100（10,000 广告充值被隔离在 asset_transfer）-> 广告后贡献利润 = 525
+            # 履约后毛利 = 1700 - 680 - 275 = 745
+            self.assertAlmostEqual(k["fulfillment_gross_profit"], 745.0, places=2)
+            # 广告消耗 = 100（10,000 广告充值被隔离在 asset_transfer）-> 广告后贡献利润 = 645
             self.assertAlmostEqual(k["ad_spend"], 100.0, places=2)
-            self.assertAlmostEqual(k["post_ad_profit"], 525.0, places=2)
+            self.assertAlmostEqual(k["post_ad_profit"], 645.0, places=2)
             # 期间费用 = 水电 200 + 总部工资 3000 = 3200
             # 估实调差：
             #   - 快递：direct 视角不含 TC storage(120) 且无 delivery 账单 -> express_diff = 0
             #   - 打包人工：wh01 实发 40 vs wh01 预估 30 -> labor_diff = +10（wh02 预估 50 保持不被冲抵）
             # 其他经营净额：有效残次品变现 150（300采购退货退款已排除！） - 盘点 net_loss 300 = -150
-            # 经营核算净利 = 525 - 3200 - 10 - 150 = -2835
-            self.assertAlmostEqual(k["operating_net_profit"], -2835.0, places=2)
+            # 经营核算净利 = 645 - 3200 - 10 - 150 = -2715
+            self.assertAlmostEqual(k["operating_net_profit"], -2715.0, places=2)
 
             # 包材穿透节点检查：纸箱 100 个 ¥90，冰袋 50 个 ¥25
             mat_node = next(n for n in d_direct["nodes"] if n["id"] == "material")
@@ -498,21 +544,38 @@ class TestFinanceV2ProfitTreeEndToEnd(unittest.TestCase):
 
             # 2) company（公司合并）：未同步京东成交时绝不拿 5000 送货额冒充成交，同时计入 TC 仓储 120
             d_comp = compute_profit_tree("2026-10-01", "2026-10-31", wh="all", business_view="company")
-            self.assertAlmostEqual(d_comp["kpis"]["revenue"], 1500.0, places=2)
+            self.assertAlmostEqual(d_comp["kpis"]["revenue"], 1700.0, places=2)
             self.assertTrue(any("送货额冒充成交" in g["text"] for g in d_comp["gaps"]))
-            # company 视图含 TC storage 120，所以净利 = -2835 - 120 = -2955
-            self.assertAlmostEqual(d_comp["kpis"]["operating_net_profit"], -2955.0, places=2)
+            # company 视图含 TC storage 120，所以净利 = -2715 - 120 = -2835
+            self.assertAlmostEqual(d_comp["kpis"]["operating_net_profit"], -2835.0, places=2)
 
             # 3) delivery_reference（送货备查）：包含 5000 入仓送货额
             d_del = compute_profit_tree("2026-10-01", "2026-10-31", wh="all", business_view="delivery_reference")
-            self.assertAlmostEqual(d_del["kpis"]["revenue"], 6500.0, places=2)
+            self.assertAlmostEqual(d_del["kpis"]["revenue"], 6700.0, places=2)
 
-            # 4) jd_deal（京东入仓独立视角）：不混入直发 1500
+            # 4) jd_deal（京东入仓独立视角）：不混入直发 1700
             d_jd = compute_profit_tree("2026-10-01", "2026-10-31", wh="all", business_view="jd_deal")
             self.assertAlmostEqual(d_jd["kpis"]["revenue"], 5000.0, places=2)
+            self.assertAlmostEqual(d_jd["kpis"]["platform_deduction"], 0.0, places=2)
         finally:
             for p in patches:
                 p.stop()
+
+    def test_extra_columns_includes_sub_category_code_and_migrates_legacy_db(self):
+        col_names = [c[0] for c in _EXTRA_COLUMNS.get("products", ())]
+        self.assertIn("sub_category_code", col_names)
+        legacy_path = self.tmp_dir / "legacy_wh.db"
+        eng = create_engine(f"sqlite:///{legacy_path.as_posix()}", connect_args={"check_same_thread": False})
+        try:
+            with eng.begin() as conn:
+                conn.execute(text("CREATE TABLE products (id INTEGER PRIMARY KEY, name VARCHAR(128))"))
+            Base.metadata.create_all(bind=eng)
+            ensure_columns(eng)
+            with eng.connect() as conn:
+                cols = [r[1] for r in conn.execute(text("PRAGMA table_info(products)")).fetchall()]
+            self.assertIn("sub_category_code", cols)
+        finally:
+            eng.dispose()
 
 
 if __name__ == "__main__":

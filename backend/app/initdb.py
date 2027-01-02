@@ -565,7 +565,9 @@ _EXTRA_COLUMNS = {
                  # 仓储方：聚水潭出库单的「仓储方」列，用于区分同名但不同渠道的商品（空=不限）
                  ("warehouse_party", "VARCHAR(128) DEFAULT ''"),
                  # 订单商品自带的按单人工打包费（元/单，默认单位「单」）
-                 ("labor_cost", "FLOAT DEFAULT 0")),
+                 ("labor_cost", "FLOAT DEFAULT 0"),
+                 # 包材/耗材二级分类编码（carton/foam_box/coolant/...；空=自动关键词归类）
+                 ("sub_category_code", "VARCHAR(32) DEFAULT ''")),
     # 库存流水：出库行 id（一单多货时一行出库明细对应多条流水）；
     # cost_locked：指定批次成本（货款回收按本次入库批次结转，FIFO 重放时优先消耗最新批次）；
     # adjust_reason：盘点原因分类（real_loss / book_correction / fresh_daily / "" 历史未分类）

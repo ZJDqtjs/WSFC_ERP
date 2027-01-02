@@ -105,7 +105,11 @@ def _query_wh_channels(db: Session, date_from: str, date_to: str) -> dict[str, A
         else_="stock",
     )
 
-    # 1) 出库销售行按通道聚合（收入、商品本体成本、零成本行计数）
+    # 1) 出库销售行按通道聚合（收入、未扣点金额、商品本体成本、零成本行计数）
+    gross_eff = case(
+        (func.abs(func.coalesce(OutboundLine.gross_sales, 0.0)) > 1e-9, OutboundLine.gross_sales),
+        else_=OutboundLine.amount,
+    )
     channels: dict[str, dict[str, Any]] = {
         k: {"revenue": 0.0, "gross_sales": 0.0, "goods_cogs": 0.0, "line_count": 0, "zero_cost_lines": 0}
         for k in ("stock", "dropship", "brush", "recovery")
@@ -115,7 +119,7 @@ def _query_wh_channels(db: Session, date_from: str, date_to: str) -> dict[str, A
             channel_expr,
             func.count(OutboundLine.id),
             func.coalesce(func.sum(OutboundLine.amount), 0.0),
-            func.coalesce(func.sum(func.coalesce(OutboundLine.gross_sales, OutboundLine.amount)), 0.0),
+            func.coalesce(func.sum(gross_eff), 0.0),
             func.coalesce(func.sum(OutboundLine.cogs), 0.0),
             func.coalesce(
                 func.sum(
@@ -144,6 +148,70 @@ def _query_wh_channels(db: Session, date_from: str, date_to: str) -> dict[str, A
             slot["gross_sales"] = round(float(gross or 0.0), 2)
             slot["goods_cogs"] = round(float(cogs or 0.0), 2)
             slot["zero_cost_lines"] = int(zcnt or 0)
+
+    # 1b) 正常直发销售按来源拆分未扣点收入/扣点额/净收入（严格复用 report.py 同款来源判定）
+    normal_sale_conds = (*ob_conds, OutboundLine.line_type == "sale", ~brush_cond, ~recovery_cond)
+    source_expr = case(
+        (func.lower(func.coalesce(Product.warehouse_party, "")).like("%沛沛佳pop%"), "沛沛佳pop"),
+        (func.coalesce(Outbound.import_group, "") == "", "手动出库"),
+        (func.coalesce(Outbound.remark, "").like("%聚水潭%"), "聚水潭出库"),
+        else_="导入出库",
+    )
+    sources: dict[str, dict[str, Any]] = {}
+    for src, lcnt, ocnt, gross_s, net_s in db.execute(
+        select(
+            source_expr,
+            func.count(OutboundLine.id),
+            func.count(func.distinct(case((Outbound.is_return == True, None), else_=Outbound.id))),  # noqa: E712
+            func.coalesce(func.sum(gross_eff), 0.0),
+            func.coalesce(func.sum(OutboundLine.amount), 0.0),
+        )
+        .select_from(OutboundLine)
+        .join(Outbound, Outbound.id == OutboundLine.outbound_id)
+        .join(Product, Product.id == OutboundLine.product_id, isouter=True)
+        .where(*normal_sale_conds)
+        .group_by(source_expr)
+    ).all():
+        g_val = float(gross_s or 0.0)
+        n_val = float(net_s or 0.0)
+        sources[str(src)] = {
+            "line_count": int(lcnt or 0),
+            "order_count": int(ocnt or 0),
+            "gross_sales": g_val,
+            "net_sales": n_val,
+            "deduction": g_val - n_val,
+        }
+
+    # 1c) 平台扣点按「店铺 → 品类」聚合（仅正常直发销售行）
+    shop_expr = func.coalesce(func.nullif(func.trim(func.coalesce(Outbound.customer, "")), ""), "未填店铺")
+    cat_expr = func.coalesce(func.nullif(func.trim(func.coalesce(Product.category, "")), ""), "未分类")
+    deduction_rows: list[dict[str, Any]] = []
+    for sh, ct, lcnt, gross_s, net_s in db.execute(
+        select(
+            shop_expr,
+            cat_expr,
+            func.count(OutboundLine.id),
+            func.coalesce(func.sum(gross_eff), 0.0),
+            func.coalesce(func.sum(OutboundLine.amount), 0.0),
+        )
+        .select_from(OutboundLine)
+        .join(Outbound, Outbound.id == OutboundLine.outbound_id)
+        .join(Product, Product.id == OutboundLine.product_id, isouter=True)
+        .where(*normal_sale_conds)
+        .group_by(shop_expr, cat_expr)
+    ).all():
+        g_val = float(gross_s or 0.0)
+        n_val = float(net_s or 0.0)
+        ded_val = g_val - n_val
+        if abs(ded_val) > 0.004:
+            deduction_rows.append({
+                "shop": str(sh),
+                "category": str(ct),
+                "line_count": int(lcnt or 0),
+                "gross_sales": g_val,
+                "net_sales": n_val,
+                "deduction": ded_val,
+            })
 
     # 2) 出库单头级汇总：单数、退货单数、客户代收关联结算、抹零调整、刷单调整、固定费
     order_cnt, ret_cnt, settle_inc, adj_sum, brush_adj, ob_fee_sum, rec_order_cnt = db.execute(
@@ -245,6 +313,8 @@ def _query_wh_channels(db: Session, date_from: str, date_to: str) -> dict[str, A
 
     return {
         "channels": channels,
+        "sources": sources,
+        "deduction_rows": deduction_rows,
         "order_count": int(order_cnt or 0),
         "return_count": int(ret_cnt or 0),
         "recovery_count": int(rec_order_cnt or 0),
@@ -319,6 +389,8 @@ def compute_profit_tree(
         k: {"revenue": 0.0, "gross_sales": 0.0, "goods_cogs": 0.0, "line_count": 0, "zero_cost_lines": 0}
         for k in ("stock", "dropship", "brush", "recovery")
     }
+    agg_sources: dict[str, dict[str, Any]] = {}
+    agg_ded_map: dict[tuple[str, str], dict[str, Any]] = {}
     pack_normal = {"包材耗材": 0.0, "快递运费": 0.0, "人工打包费": 0.0, "其他关联结算": 0.0}
     pack_special = {"brush": 0.0, "recovery": 0.0}
     wi_agg = {"count": 0, "revenue": 0.0, "goods_cogs": 0.0, "freight": 0.0, "pack": 0.0, "fixed": 0.0, "total_cogs": 0.0}
@@ -340,6 +412,24 @@ def compute_profit_tree(
                     agg_channels[k][f] = round(agg_channels[k][f] + slot[f], 2)
                 agg_channels[k]["line_count"] += slot["line_count"]
                 agg_channels[k]["zero_cost_lines"] += slot["zero_cost_lines"]
+            for sname, sslot in (part.get("sources") or {}).items():
+                cur = agg_sources.setdefault(
+                    sname, {"line_count": 0, "order_count": 0, "gross_sales": 0.0, "net_sales": 0.0, "deduction": 0.0}
+                )
+                cur["line_count"] += sslot["line_count"]
+                cur["order_count"] += sslot["order_count"]
+                cur["gross_sales"] += sslot["gross_sales"]
+                cur["net_sales"] += sslot["net_sales"]
+                cur["deduction"] += sslot["deduction"]
+            for drow in (part.get("deduction_rows") or []):
+                dk = (drow["shop"], drow["category"])
+                cur_d = agg_ded_map.setdefault(
+                    dk, {"shop": drow["shop"], "category": drow["category"], "line_count": 0, "gross_sales": 0.0, "net_sales": 0.0, "deduction": 0.0}
+                )
+                cur_d["line_count"] += drow["line_count"]
+                cur_d["gross_sales"] += drow["gross_sales"]
+                cur_d["net_sales"] += drow["net_sales"]
+                cur_d["deduction"] += drow["deduction"]
             order_count += part["order_count"]
             return_count += part["return_count"]
             recovery_count += part["recovery_count"]
@@ -633,6 +723,67 @@ def compute_profit_tree(
 
     pct = lambda v: round(v / rev_total * 100.0, 2) if abs(rev_total) > 1e-9 else 0.0
 
+    # 汇总按来源的未扣点收入与按「店铺 → 品类」的平台扣点树
+    sources_list: list[dict[str, Any]] = []
+    sources_by_name: dict[str, dict[str, Any]] = {}
+    for sname, sv in agg_sources.items():
+        gs_r = round(sv["gross_sales"], 2)
+        ns_r = round(sv["net_sales"], 2)
+        ded_r = round(gs_r - ns_r, 2)
+        rate_r = round(ded_r / gs_r * 100.0, 2) if abs(gs_r) > 1e-9 else 0.0
+        item = {
+            "source": sname,
+            "line_count": sv["line_count"],
+            "order_count": sv["order_count"],
+            "gross_sales": gs_r,
+            "net_sales": ns_r,
+            "deduction": ded_r,
+            "deduction_rate": rate_r,
+        }
+        sources_list.append(item)
+        sources_by_name[sname] = item
+    sources_list.sort(key=lambda x: -x["gross_sales"])
+
+    ded_by_shop_raw: dict[str, dict[str, Any]] = {}
+    for (_sh, _ct), dv in agg_ded_map.items():
+        g_r = round(dv["gross_sales"], 2)
+        n_r = round(dv["net_sales"], 2)
+        d_r = round(g_r - n_r, 2)
+        if abs(d_r) < 0.005:
+            continue
+        sh_slot = ded_by_shop_raw.setdefault(
+            _sh, {"shop": _sh, "line_count": 0, "gross_sales": 0.0, "net_sales": 0.0, "deduction": 0.0, "categories": []}
+        )
+        sh_slot["line_count"] += dv["line_count"]
+        sh_slot["gross_sales"] = round(sh_slot["gross_sales"] + g_r, 2)
+        sh_slot["net_sales"] = round(sh_slot["net_sales"] + n_r, 2)
+        sh_slot["deduction"] = round(sh_slot["deduction"] + d_r, 2)
+        sh_slot["categories"].append({
+            "category": _ct,
+            "line_count": dv["line_count"],
+            "gross_sales": g_r,
+            "net_sales": n_r,
+            "deduction": d_r,
+            "rate_pct": round(d_r / g_r * 100.0, 2) if abs(g_r) > 1e-9 else 0.0,
+        })
+
+    deduction_shops: list[dict[str, Any]] = []
+    for sh_slot in ded_by_shop_raw.values():
+        sh_slot["rate_pct"] = round(sh_slot["deduction"] / sh_slot["gross_sales"] * 100.0, 2) if abs(sh_slot["gross_sales"]) > 1e-9 else 0.0
+        sh_slot["categories"].sort(key=lambda c: -abs(c["deduction"]))
+        deduction_shops.append(sh_slot)
+    deduction_shops.sort(key=lambda s: -abs(s["deduction"]))
+
+    platform_deduction = round(sum(s["deduction"] for s in sources_list), 2) if bv != "jd_deal" else 0.0
+    gross_rev_total = round(rev_total + platform_deduction, 2)
+    deduction_rate = round(platform_deduction / gross_rev_total * 100.0, 2) if (bv != "jd_deal" and abs(gross_rev_total) > 1e-9) else 0.0
+    pct_gross = lambda v: round(v / gross_rev_total * 100.0, 2) if abs(gross_rev_total) > 1e-9 else 0.0
+
+    jst_slot = sources_by_name.get("聚水潭出库") or {"gross_sales": 0.0, "net_sales": 0.0, "deduction": 0.0, "deduction_rate": 0.0, "order_count": 0}
+    other_direct_gross = round(
+        sum(s["gross_sales"] for s in sources_list if s["source"] != "聚水潭出库"), 2
+    ) if bv != "jd_deal" else 0.0
+
     # 数据可信度与缺口提醒
     zero_cost_total = agg_channels["stock"]["zero_cost_lines"] + agg_channels["dropship"]["zero_cost_lines"]
     gaps: list[dict[str, str]] = []
@@ -713,42 +864,79 @@ def compute_profit_tree(
             "children": [],
         })
 
-    # 构建收入子节点
+    # 构建收入子节点（未扣点按来源拆分）
     rev_children: list[dict[str, Any]] = []
     if bv != "jd_deal":
-        rev_children.append({
-            "id": "rev.stock", "label": "自发库存出库销售", "amount": agg_channels["stock"]["revenue"],
-            "share_pct": pct(agg_channels["stock"]["revenue"]),
-            "note": f"{agg_channels['stock']['line_count']} 条销售行（含退货/折让净额）",
-            "drilldown": {"type": "goods", "business": "stock"}, "children": [],
-        })
-        rev_children.append({
-            "id": "rev.dropship", "label": "产地代发销售", "amount": agg_channels["dropship"]["revenue"],
-            "share_pct": pct(agg_channels["dropship"]["revenue"]),
-            "note": f"{agg_channels['dropship']['line_count']} 条代发行",
-            "drilldown": {"type": "goods", "business": "dropship"}, "children": [],
-        })
+        source_meta = [
+            ("聚水潭出库", "rev.source.jst", "聚水潭出库（未扣点）"),
+            ("手动出库", "rev.source.manual", "手动出库"),
+            ("沛沛佳pop", "rev.source.pop", "沛沛佳pop（未扣点）"),
+            ("导入出库", "rev.source.import", "导入出库"),
+        ]
+        for sname, nid, label in source_meta:
+            ss = sources_by_name.get(sname)
+            if not ss or (abs(ss["gross_sales"]) < 0.005 and abs(ss["net_sales"]) < 0.005):
+                continue
+            note_parts = [f"{ss['order_count']} 单 · {ss['line_count']} 行"]
+            if abs(ss["deduction"]) >= 0.005:
+                note_parts.append(f"扣点 ¥{ss['deduction']:,.2f}（{ss['deduction_rate']:.2f}%）→ 净实收 ¥{ss['net_sales']:,.2f}")
+            rev_children.append({
+                "id": nid,
+                "label": label,
+                "amount": ss["gross_sales"],
+                "share_pct": pct_gross(ss["gross_sales"]),
+                "note": " · ".join(note_parts),
+                "drilldown": {"type": "goods", "kw": sname},
+                "children": [],
+            })
         if abs(settle_income) >= 0.01 or abs(adjust_amount) >= 0.01:
             rev_children.append({
                 "id": "rev.settle_adj", "label": "客户代收关联费及抹零调整",
                 "amount": round(settle_income + adjust_amount, 2),
-                "share_pct": pct(settle_income + adjust_amount),
+                "share_pct": pct_gross(settle_income + adjust_amount),
                 "note": f"代收关联费 ¥{settle_income:,.2f} · 抹零调整 ¥{adjust_amount:,.2f}",
                 "children": [],
             })
     if bv == "delivery_reference" or (bv == "jd_deal" and not (jd_deal_info and jd_deal_info.get("available"))):
         rev_children.append({
             "id": "rev.delivery", "label": "入仓送货台账（备货口径）", "amount": wi_agg["revenue"],
-            "share_pct": pct(wi_agg["revenue"]),
+            "share_pct": pct_gross(wi_agg["revenue"]),
             "note": f"{wi_agg['count']} 条送仓记录（非京东实际成交）",
             "drilldown": {"type": "goods", "business": "delivery"}, "children": [],
         })
     elif bv in ("company", "jd_deal") and jd_deal_info and jd_deal_info.get("available"):
         rev_children.append({
             "id": "rev.jd_deal", "label": "京东入仓实际成交（外部估算）", "amount": round(float(jd_deal_info.get("revenue") or 0.0), 2),
-            "share_pct": pct(float(jd_deal_info.get("revenue") or 0.0)),
+            "share_pct": pct_gross(float(jd_deal_info.get("revenue") or 0.0)),
             "note": "来自外部成交口径", "children": [],
         })
+
+    # 构建平台扣点二级穿透节点（店铺 → 品类）
+    deduction_children: list[dict[str, Any]] = []
+    if bv != "jd_deal":
+        for si, sh in enumerate(deduction_shops):
+            cat_nodes = [
+                {
+                    "id": f"deduction.shop.{si}.cat.{ci}",
+                    "label": c["category"],
+                    "amount": -c["deduction"],
+                    "share_pct": pct_gross(-c["deduction"]),
+                    "rate_pct": c["rate_pct"],
+                    "note": f"{c['line_count']} 行 · 未扣点 ¥{c['gross_sales']:,.2f} · 扣点率 {c['rate_pct']:.2f}%",
+                    "children": [],
+                }
+                for ci, c in enumerate(sh["categories"])
+            ]
+            deduction_children.append({
+                "id": f"deduction.shop.{si}",
+                "label": sh["shop"],
+                "amount": -sh["deduction"],
+                "share_pct": pct_gross(-sh["deduction"]),
+                "rate_pct": sh["rate_pct"],
+                "category_count": len(cat_nodes),
+                "note": f"{len(cat_nodes)} 个品类 · {sh['line_count']} 行 · 未扣点 ¥{sh['gross_sales']:,.2f}",
+                "children": cat_nodes,
+            })
 
     # 商品本体成本子节点
     goods_children: list[dict[str, Any]] = []
@@ -878,9 +1066,35 @@ def compute_profit_tree(
 
     nodes = [
         {
-            "id": "revenue", "label": "一、主营业务收入", "amount": rev_total, "share_pct": 100.0 if abs(rev_total) > 1e-9 else 0.0,
-            "kind": "section", "note": f"{order_count} 单（退货 {return_count} 单）", "children": rev_children,
+            "id": "revenue",
+            "label": "一、主营业务收入（未扣点）" if bv != "jd_deal" else "一、主营业务收入",
+            "amount": gross_rev_total if bv != "jd_deal" else rev_total,
+            "share_pct": 100.0 if abs(gross_rev_total if bv != "jd_deal" else rev_total) > 1e-9 else 0.0,
+            "kind": "section",
+            "note": f"{order_count} 单（退货 {return_count} 单）" + (f" · 其中聚水潭未扣点 ¥{jst_slot['gross_sales']:,.2f}" if (bv != "jd_deal" and abs(jst_slot["gross_sales"]) > 0.004) else ""),
+            "children": rev_children,
         },
+    ]
+    if bv != "jd_deal":
+        nodes.append({
+            "id": "platform_deduction",
+            "label": "减：平台扣点（点击展开店铺 / 品类）",
+            "amount": -platform_deduction,
+            "share_pct": pct_gross(-platform_deduction),
+            "kind": "expense",
+            "note": f"{len(deduction_shops)} 个店铺 · 综合扣点率 {deduction_rate:.2f}%" if deduction_shops else "本期无平台扣点记录",
+            "children": deduction_children,
+        })
+        nodes.append({
+            "id": "net_revenue",
+            "label": "＝ 扣点后净收入",
+            "amount": rev_total,
+            "share_pct": 100.0 if abs(rev_total) > 1e-9 else 0.0,
+            "kind": "subtotal",
+            "note": "未扣点收入 − 平台扣点（以下毛利率/净利率仍按净收入口径计算）",
+            "children": [],
+        })
+    nodes.extend([
         {
             "id": "goods_cost", "label": "二、减：商品本体成本", "amount": -goods_cogs, "share_pct": pct(-goods_cogs),
             "kind": "expense", "note": "纯商品结转成本（不含包材/快递/人工）", "children": goods_children,
@@ -904,7 +1118,7 @@ def compute_profit_tree(
             "note": f"出库估算打包人工 ¥{lab_est:,.2f}" + (f" · 其他关联结算 ¥{pack_other_cogs:,.2f}" if pack_other_cogs > 0 else ""),
             "children": [],
         },
-    ]
+    ])
     if include_special and special_children:
         nodes.append({
             "id": "special_ops", "label": "六、特殊经营（刷单 & 货款回收净影响）", "amount": special_net,
@@ -971,6 +1185,15 @@ def compute_profit_tree(
         },
         "kpis": {
             "revenue": rev_total,
+            "gross_revenue": gross_rev_total,
+            "platform_deduction": platform_deduction,
+            "deduction_rate": deduction_rate,
+            "jst_gross_revenue": jst_slot["gross_sales"],
+            "jst_net_revenue": jst_slot["net_sales"],
+            "jst_deduction": jst_slot["deduction"],
+            "jst_deduction_rate": jst_slot["deduction_rate"],
+            "jst_order_count": jst_slot["order_count"],
+            "other_direct_gross_revenue": other_direct_gross,
             "order_count": order_count,
             "return_count": return_count,
             "fulfillment_gross_profit": fulfillment_gross_profit,
@@ -985,6 +1208,8 @@ def compute_profit_tree(
         },
         "gaps": gaps,
         "nodes": nodes,
+        "revenue_by_source": sources_list,
+        "deduction_by_shop": deduction_shops,
         "material_highlights": material_groups[:8],
         "material_consumption_total": material_consumption_total,
         "warehouse_in_memo": wi_agg,
