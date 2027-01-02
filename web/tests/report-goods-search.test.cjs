@@ -21,6 +21,7 @@ function makeHarness(rows) {
   };
   const ctx = vm.createContext({
     PRODUCTS: [],
+    REP_CONSUME_SUB: "all",
     localStorage: { getItem() {}, removeItem() {} },
     sessionStorage: { getItem() {}, setItem() {} },
     document: { querySelector() {}, querySelectorAll: () => [] },
@@ -82,6 +83,22 @@ test("repGoodsKw matches way tags (刷单 / 代发 / 库存 / 入仓送货 / 货
   assert.deepEqual(run("#蔬菜：#代发"), ["高山土豆5斤"]);
   assert.deepEqual(run("", "brush"), ["葫芦中果2个"]);
   assert.equal(elements.repGoodsHint.textContent, "匹配 1 / 5 个商品");
+});
+
+test("repProductTable tfoot displays pre-deduction revenue, deduction amount/rate, and way counts", () => {
+  const rows = [
+    { name: "商品A", spec: "3斤", source: "聚水潭出库", qty: 10, weight_kg: 15, amount: 970, gross_sales: 1000, total_cogs: 700, goods_cogs: 500, labor_cogs: 50, material_cogs: 50, express_cogs: 100 },
+    { name: "商品B", spec: "5斤", is_dropship: true, source: "聚水潭出库", qty: 20, weight_kg: 50, amount: 1940, gross_sales: 2000, total_cogs: 1500, goods_cogs: 1200, express_cogs: 300 },
+    { name: "商品C", spec: "2斤", is_brush: true, source: "聚水潭出库", qty: 5, weight_kg: 0, amount: 485, gross_sales: 500, total_cogs: 510, goods_cogs: 0, brush_cogs: 510 },
+  ];
+  const { ctx, elements } = makeHarness(rows);
+  ctx.renderReportGoods();
+  const html = elements.repProductTable.innerHTML;
+  assert.match(html, /库存出库 1 · 代发 1 · 刷单 1/);
+  assert.match(html, /刷单成本.*¥510\.00/);
+  assert.match(html, /采购收入\(未扣点\) ¥3500\.00/);
+  assert.match(html, /扣点 ¥105\.00 \(3\.00%\)/);
+  assert.match(html, /未扣点 48\.6%/);
 });
 
 test("repSpecKw also matches #tag in spec rank and inventory consumption views", () => {

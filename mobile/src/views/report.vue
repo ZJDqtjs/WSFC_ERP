@@ -559,7 +559,11 @@
           <div class="divider"></div>
           <div class="row">
             <span class="grow bold">{{ gkwQ ? '筛选合计' : '本期合计' }}（{{ gTotal.n }} 个商品）</span>
-            <span class="bold">{{ fmtMoney(gTotal.amount) }}</span>
+            <span class="bold">{{ fmtMoney(gTotal.revenue) }}</span>
+          </div>
+          <div class="row" style="margin-top:2px;">
+            <span class="grow muted">采购收入(未扣点) {{ fmtMoney(gTotal.grossSales) }}</span>
+            <span class="muted">扣点 {{ fmtMoney(gTotal.deduction) }}<template v-if="gTotal.deducRate != null">（{{ gTotal.deducRate.toFixed(2) }}%）</template></span>
           </div>
           <div class="row" style="margin-top:2px;">
             <span class="grow muted">销量 {{ fmtNum(gTotal.qty) }} · 总成本 {{ fmtMoney(gTotal.cogs) }}</span>
@@ -767,14 +771,22 @@ const byProduct = computed(() => {
     return searchHit(`${p.name || ''} ${p.spec || ''} ${way} ${wayExtra} ${p.source || ''}`, kws, tags)
   })
 })
-/** 筛选结果的合计：销量 / 销售额 / 总成本 / 毛利 / 毛利率 */
+/** 筛选结果的合计：销量 / 销售额（含未扣点采购收入与扣点）/ 总成本 / 毛利 / 毛利率 */
 const gTotal = computed(() => {
   const rows = byProduct.value
   const amount = rows.reduce((a, p) => a + num(p.amount), 0)
+  const settle = rows.reduce((a, p) => a + num(p.settle_income), 0)
+  const revenue = amount + settle
+  const grossSales = rows.reduce((a, p) => a + (num(p.gross_sales) || num(p.amount)), 0)
+  const deduction = grossSales - amount
   const qty = rows.reduce((a, p) => a + num(p.qty), 0)
   const cogs = rows.reduce((a, p) => a + totalCogsOf(p), 0)
-  const gross = amount - cogs
-  return { n: rows.length, qty, amount, cogs, gross, rate: amount ? (gross / amount) * 100 : null }
+  const gross = revenue - cogs
+  return {
+    n: rows.length, qty, amount, revenue, grossSales, deduction,
+    deducRate: grossSales ? (deduction / grossSales) * 100 : null,
+    cogs, gross, rate: revenue ? (gross / revenue) * 100 : null,
+  }
 })
 
 const COST_COLORS = { 包材耗材: '#ff976a', 人工打包费: '#7232dd', 快递运费: '#07c160', 其他关联结算: '#969799', 入仓运费: '#00b8d9', 入仓包材: '#ffc400' }

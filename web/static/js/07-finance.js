@@ -1235,22 +1235,49 @@ function renderReportGoods() {
     return;
   }
   const sum = prodRows.reduce((a, p) => {
+    const amt = Number(p.amount) || 0;
+    const gross = Number(p.gross_sales) || amt;
     a.qty += Number(p.qty) || 0;
     a.weight += Number(p.weight_kg) || 0;
-    a.amount += Number(p.amount) || 0;
+    a.amount += amt;
+    a.grossSales += gross;
     a.settle += settleOf(p);
     a.cogs += Number(p.total_cogs != null ? p.total_cogs : p.cogs) || 0;
     a.goods += Number(p.goods_cogs) || 0;
     a.fee += Number(p.freight_fee) || 0;
     a.labor += Number(p.labor_cogs) || 0;
     a.material += Number(p.material_cogs) || 0;
+    a.other += Number(p.other_cogs) || 0;
     a.express += Number(p.express_cogs) || 0;
+    a.brush += Number(p.brush_cogs) || 0;
+    a.fixed += Number(p.fixed_cogs) || 0;
+    const w = wayTextOf(p);
+    a.ways[w] = (a.ways[w] || 0) + 1;
     return a;
-  }, { qty: 0, weight: 0, amount: 0, settle: 0, cogs: 0, goods: 0, fee: 0, labor: 0, material: 0, express: 0 });
-  const sumGp = sum.amount + sum.settle - sum.cogs;
-  const sumColor = sumGp >= 0 ? "var(--green)" : "var(--red)";
+  }, { qty: 0, weight: 0, amount: 0, grossSales: 0, settle: 0, cogs: 0, goods: 0, fee: 0, labor: 0, material: 0, other: 0, express: 0, brush: 0, fixed: 0, ways: {} });
   const sumRevenue = sum.amount + sum.settle;
+  const sumGrossRevenue = sum.grossSales + sum.settle;
+  const sumDeduction = sum.grossSales - sum.amount;
+  const sumDeducRate = sum.grossSales ? (sumDeduction / sum.grossSales) * 100 : null;
+  const sumGp = sumRevenue - sum.cogs;
+  const sumColor = sumGp >= 0 ? "var(--green)" : "var(--red)";
   const sumGoodsRate = sumRevenue ? (sum.goods / sumRevenue) * 100 : null;
+  const sumGrossGoodsRate = sum.grossSales ? (sum.goods / sum.grossSales) * 100 : null;
+  const sumCostRate = sumRevenue ? (sum.cogs / sumRevenue) * 100 : null;
+  const sumGpRate = sumRevenue ? (sumGp / sumRevenue) * 100 : null;
+  const sumGrossGpRate = sumGrossRevenue ? (sumGp / sumGrossRevenue) * 100 : null;
+  const waySummary = ["库存出库", "代发", "入仓送货", "刷单", "货款回收"]
+    .filter((w) => sum.ways[w])
+    .map((w) => `${w} ${sum.ways[w]}`)
+    .join(" · ");
+  const costParts = [
+    `打包人工 <span class="mono">${fmtMoney(sum.labor)}</span>`,
+    `耗材 <span class="mono">${fmtMoney(sum.material)}</span>`,
+    ...(sum.other ? [`其他关联 <span class="mono">${fmtMoney(sum.other)}</span>`] : []),
+    `快递费 <span class="mono">${fmtMoney(sum.express)}</span>`,
+    ...(sum.brush ? [`刷单成本 <span class="mono">${fmtMoney(sum.brush)}</span>`] : []),
+    ...(sum.fixed ? [`固定成本 <span class="mono">${fmtMoney(sum.fixed)}</span>`] : []),
+  ];
   const exportRows = [];
   pt.innerHTML = `<thead><tr>
     <th data-key="name">商品${sortArrow("repProductTable", "name")}</th>
@@ -1266,11 +1293,14 @@ function renderReportGoods() {
     prodRows.map((p) => {
       const total = Number(p.total_cogs != null ? p.total_cogs : p.cogs) || 0;
       const settle = settleOf(p);   // 客户代收的关联结算（包材/人工/快递费）：成本里含它，收入也要含
-      const gp = (Number(p.amount) || 0) + settle - total;
+      const rowAmt = Number(p.amount) || 0;
+      const rowGross = Number(p.gross_sales) || rowAmt;
+      const rowDeduc = rowGross - rowAmt;
+      const gp = rowAmt + settle - total;
       const color = gp >= 0 ? "var(--green)" : "var(--red)";
       // 商品成本（纯货款）与货款占比：占比分母用本行展示的收入（含客户代收的关联结算）
       const goods = Number(p.goods_cogs) || 0;
-      const rowRevenue = (Number(p.amount) || 0) + settle;
+      const rowRevenue = rowAmt + settle;
       const goodsRate = rowRevenue ? (goods / rowRevenue) * 100 : null;
       // 成本构成：代发行也要列出来（代发成本/商品成本 ＋ 打包人工 ＋ 耗材 ＋ 其他关联结算 ＋ 快递费）
       const splitText = costSplitText(p);
@@ -1287,7 +1317,7 @@ function renderReportGoods() {
       exportRows.push([
         p.name || "", p.spec || "", wayTextOf(p), p.source || "",
         Number(p.qty) || 0, p.unit || "", Number(p.weight_kg) || 0,
-        Number(rowRevenue.toFixed(2)), Number(settle.toFixed(2)),
+        Number(rowRevenue.toFixed(2)), Number(rowGross.toFixed(2)), Number(rowDeduc.toFixed(2)), Number(settle.toFixed(2)),
         Number(total.toFixed(2)), Number(goods.toFixed(2)), Number((Number(p.freight_fee) || 0).toFixed(2)),
         splitText, goodsRate == null ? "" : Number(goodsRate.toFixed(2)),
         Number(gp.toFixed(2)), gpRateOf(p) === "—" ? "" : gpRateOf(p).replace("%", ""),
@@ -1297,7 +1327,7 @@ function renderReportGoods() {
       <td>${wayCell}</td>
       <td class="num mono">${fmtNum(p.qty)}${p.unit ? esc(p.unit) : ""}</td>
       <td class="num mono">${fmtKg(p.weight_kg)}</td>
-      <td class="num mono">${fmtMoney((Number(p.amount) || 0) + settle)}${settle ? `<div class="muted" style="font-size:11px;" title="客户随货款一起付的包材/人工/快递费（成本里已含，收入侧也计一笔）">含代收 ${fmtMoney(settle)}</div>` : ""}${perPiece(rowRevenue, p.qty)}</td>
+      <td class="num mono">${fmtMoney(rowRevenue)}${settle ? `<div class="muted" style="font-size:11px;" title="客户随货款一起付的包材/人工/快递费（成本里已含，收入侧也计一笔）">含代收 ${fmtMoney(settle)}</div>` : ""}${perPiece(rowRevenue, p.qty)}</td>
       <td class="num mono">${fmtMoney(total)}${perPiece(total, p.qty)}</td>
       <td class="num mono">${fmtMoney(goods)}${perPiece(goods, p.qty)}${(Number(p.freight_fee) || 0) ? `<div class="muted" style="font-size:11px;" title="本期该商品自己的入库单上的运费/装卸费/手续费：已计入批次成本、随销量结转，不重复扣毛利；原料被加工成其它商品时，费用随原料成本进成品毛利，不显示在成品行">本商品运卸费 ${fmtMoney(p.freight_fee)}</div>` : ""}</td>
       <td class="num muted">${goodsRate == null ? "—" : goodsRate.toFixed(1) + "%"}</td>
@@ -1305,23 +1335,51 @@ function renderReportGoods() {
       <td class="num mono" style="color:${color}">${gpRateOf(p)}</td></tr>`;
     }).join("") + `</tbody>
     <tfoot><tr>
-      <td><b>${isFiltered ? "筛选合计" : "本期合计"}</b> <span class="muted">${prodRows.length} 个商品</span>
-        <div class="muted" style="font-size:11px;font-weight:400;margin-top:2px;">打包人工 <span class="mono">${fmtMoney(sum.labor)}</span> ＋ 耗材 <span class="mono">${fmtMoney(sum.material)}</span> ＋ 快递费 <span class="mono">${fmtMoney(sum.express)}</span></div></td>
+      <td>
+        <b>${isFiltered ? "筛选合计" : "本期合计"}</b> <span class="muted">${prodRows.length} 个商品</span>
+        ${waySummary ? `<div class="rep-foot-sub">${esc(waySummary)}</div>` : ""}
+        <div class="rep-foot-sub">${costParts.join(" ＋ ")}</div>
+      </td>
       <td></td>
       <td class="num mono"><b>${fmtNum(sum.qty)}</b></td>
-      <td class="num mono"><b>${fmtKg(sum.weight)}</b></td>
-      <td class="num mono"><b>${fmtMoney(sum.amount + sum.settle)}</b>${sum.settle ? `<div class="muted" style="font-size:11px;">含代收 ${fmtMoney(sum.settle)}</div>` : ""}${perPiece(sum.amount + sum.settle, sum.qty)}</td>
-      <td class="num mono"><b>${fmtMoney(sum.cogs)}</b>${perPiece(sum.cogs, sum.qty)}</td>
-      <td class="num mono"><b>${fmtMoney(sum.goods)}</b>${perPiece(sum.goods, sum.qty)}${sum.fee ? `<div class="muted" style="font-size:11px;">本商品运卸费 ${fmtMoney(sum.fee)}</div>` : ""}</td>
-      <td class="num mono"><b>${sumGoodsRate == null ? "—" : sumGoodsRate.toFixed(1) + "%"}</b></td>
-      <td class="num mono" style="color:${sumColor}"><b>${fmtMoney(sumGp)}</b>${perPiece(sumGp, sum.qty)}</td>
-      <td class="num mono" style="color:${sumColor}"><b>${sum.amount + sum.settle ? ((sumGp / (sum.amount + sum.settle)) * 100).toFixed(1) + "%" : "—"}</b></td>
+      <td class="num mono">
+        <b>${fmtKg(sum.weight)}</b>
+        ${sum.qty && sum.weight ? `<div class="rep-foot-sub">${(sum.weight / sum.qty).toFixed(2)}kg/件</div>` : ""}
+      </td>
+      <td class="num mono">
+        <b title="扣点后实收收入（含客户代收关联结算）">${fmtMoney(sumRevenue)}</b>
+        <div class="rep-foot-sub" title="采购/销售收入（未扣点前原始金额）">采购收入(未扣点) ${fmtMoney(sum.grossSales)}</div>
+        <div class="rep-foot-sub rep-foot-deduc" title="扣点产生金额 = 采购收入(未扣点) − 扣点后货款">扣点 ${fmtMoney(sumDeduction)}${sumDeducRate != null ? ` (${sumDeducRate.toFixed(2)}%)` : ""}</div>
+        <div class="rep-foot-sub">${sum.qty ? `${fmtMoney(sumRevenue / sum.qty)}/件` : ""}${sum.settle ? `${sum.qty ? " · " : ""}含代收 ${fmtMoney(sum.settle)}` : ""}</div>
+      </td>
+      <td class="num mono">
+        <b>${fmtMoney(sum.cogs)}</b>
+        ${perPiece(sum.cogs, sum.qty)}
+        ${sumCostRate != null ? `<div class="rep-foot-sub">占实收 ${sumCostRate.toFixed(1)}%</div>` : ""}
+      </td>
+      <td class="num mono">
+        <b>${fmtMoney(sum.goods)}</b>
+        ${perPiece(sum.goods, sum.qty)}
+        ${sum.fee ? `<div class="rep-foot-sub">本商品运卸费 ${fmtMoney(sum.fee)}</div>` : ""}
+      </td>
+      <td class="num mono">
+        <b>${sumGoodsRate == null ? "—" : sumGoodsRate.toFixed(1) + "%"}</b>
+        ${sumGrossGoodsRate != null && Math.abs(sumDeduction) >= 0.005 ? `<div class="rep-foot-sub" title="商品成本 ÷ 采购收入(未扣点)">未扣点 ${sumGrossGoodsRate.toFixed(1)}%</div>` : ""}
+      </td>
+      <td class="num mono" style="color:${sumColor}">
+        <b>${fmtMoney(sumGp)}</b>
+        ${perPiece(sumGp, sum.qty)}
+      </td>
+      <td class="num mono" style="color:${sumColor}">
+        <b>${sumGpRate == null ? "—" : sumGpRate.toFixed(1) + "%"}</b>
+        ${sumGrossGpRate != null && Math.abs(sumDeduction) >= 0.005 ? `<div class="rep-foot-sub" title="毛利 ÷ (采购收入(未扣点) + 代收)，与单行毛利率同口径">未扣点 ${sumGrossGpRate.toFixed(1)}%</div>` : ""}
+      </td>
     </tr></tfoot>`;
   pt._rows = prodRows;
   pt._render = renderReportGoods;   // 点表头排序 / 再输入关键词都只重渲染这张表
   REP_GOODS_EXPORT = {
     headers: ["商品名称", "规格", "出库方式", "来源", "销量", "单位", "重量(kg)", "收入",
-      "其中代收关联结算", "总成本", "商品成本", "本商品运卸费", "成本构成", "货款占比(%)", "毛利", "毛利率(%)"],
+      "采购收入(未扣点)", "扣点金额", "其中代收关联结算", "总成本", "商品成本", "本商品运卸费", "成本构成", "货款占比(%)", "毛利", "毛利率(%)"],
     rows: exportRows,
   };
   if (REP_SPEC_DATA || REP_CONS_DATA) renderSpecView();

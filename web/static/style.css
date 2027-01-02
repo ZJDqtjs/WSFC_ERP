@@ -887,6 +887,27 @@ th {
   border-bottom: 1px solid var(--border);
 }
 .table-wrap thead th { position: sticky; top: 0; z-index: 2; }
+.rep-goods-table-wrap { max-height: calc(100vh - 260px); min-height: 320px; }
+#repProductTable tfoot td {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  background: var(--bg-soft);
+  border-top: 2px solid var(--border);
+  border-bottom: none;
+  padding: 14px 12px;
+  vertical-align: top;
+  line-height: 1.5;
+  box-shadow: 0 -4px 12px rgba(15, 23, 42, 0.08);
+}
+.rep-foot-sub {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-top: 3px;
+}
+#repProductTable tfoot td.num .rep-foot-sub { white-space: nowrap; }
+.rep-foot-deduc { color: var(--amber); font-weight: 500; }
 tbody tr:hover td { background: var(--primary-50); }
 tbody tr:last-child td { border-bottom: none; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
