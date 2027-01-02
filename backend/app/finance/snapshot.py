@@ -58,8 +58,10 @@ _STOP_EVENT = threading.Event()
 _THREAD_STARTED = False
 _THREAD: threading.Thread | None = None
 
-# 分仓内存级脏标记与 data_version 监视状态（写后立即标脏，读前极速核对）
-_DIRTY_WH: set[str] = set()
+# 分仓内存级脏标记（按领域独立追踪 op/basis/cash，刷新单领域绝不误清其他领域脏标记）与 data_version 监视
+_ALL_DOMAINS = ("op", "basis", "cash")
+_DIRTY_DOMAINS: dict[str, set[str]] = {}
+_DIRTY_WH = _DIRTY_DOMAINS  # 兼容旧引用（list() 得脏仓列表，clear() 同步清空）
 _LAST_DV: dict[str, int] = {}
 _CHECK_CONNS: dict[str, sqlite3.Connection] = {}
 
@@ -212,11 +214,13 @@ def _wh_db_file(wh_key: str) -> Path | None:
     return None
 
 
-def _source_data_version_changed(wh_key: str) -> bool:
-    """用每仓独立只读监视连接检查 PRAGMA data_version（跨连接写入立即察觉）。"""
+def _source_data_version_changed(wh_key: str, domain: str = "") -> bool:
+    """用每仓独立只读监视连接检查 PRAGMA data_version，并按领域独立核对脏标记。"""
     with _LOCK:
-        if wh_key in _DIRTY_WH:
-            return True
+        dirty_set = _DIRTY_DOMAINS.get(wh_key)
+        if dirty_set:
+            if not domain or domain in dirty_set:
+                return True
     p = _wh_db_file(wh_key)
     if p is None:
         return True
@@ -234,24 +238,25 @@ def _source_data_version_changed(wh_key: str) -> bool:
                 return False
             if dv != prev:
                 _LAST_DV[wh_key] = dv
-                _DIRTY_WH.add(wh_key)
+                _DIRTY_DOMAINS.setdefault(wh_key, set()).update(_ALL_DOMAINS)
                 return True
             return False
     except Exception:
         return True
 
 
-def mark_warehouse_dirty(warehouse_key: str = "all") -> None:
-    """财务写入提交后调用：标记分仓脏数据并唤醒后台同步线程。"""
+def mark_warehouse_dirty(warehouse_key: str = "all", domains: tuple[str, ...] | None = None) -> None:
+    """财务写入提交后调用：按领域标记分仓脏数据并唤醒后台同步线程。"""
     wk = (warehouse_key or "all").strip() or "all"
+    doms = tuple(d for d in (domains or _ALL_DOMAINS) if d in _ALL_DOMAINS) or _ALL_DOMAINS
     with _LOCK:
         if wk in ("all", "hq", ""):
             for w in get_warehouses():
                 k = str(w.get("key") or "")
                 if k:
-                    _DIRTY_WH.add(k)
+                    _DIRTY_DOMAINS.setdefault(k, set()).update(doms)
         else:
-            _DIRTY_WH.add(wk)
+            _DIRTY_DOMAINS.setdefault(wk, set()).update(doms)
     _WAKE_EVENT.set()
 
 
@@ -845,15 +850,22 @@ def sync_warehouse(wh_key: str, *, domains: tuple[str, ...] = ("op", "basis", "c
             con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (f"ready:{wh_key}",))
             con.commit()
             with _LOCK:
-                _DIRTY_WH.discard(wh_key)
-                p = _wh_db_file(wh_key)
-                if p is not None and wh_key in _CHECK_CONNS:
-                    try:
-                        r = _CHECK_CONNS[wh_key].execute("PRAGMA data_version").fetchone()
-                        if r:
-                            _LAST_DV[wh_key] = int(r[0])
-                    except Exception:
-                        pass
+                dset = _DIRTY_DOMAINS.get(wh_key)
+                if dset:
+                    for dom in domains:
+                        dset.discard(dom)
+                    if not dset:
+                        _DIRTY_DOMAINS.pop(wh_key, None)
+                # 仅当全部 3 个领域均已干净时才推进 _LAST_DV，避免未刷新的其他领域错过 data_version 变动
+                if wh_key not in _DIRTY_DOMAINS:
+                    p = _wh_db_file(wh_key)
+                    if p is not None and wh_key in _CHECK_CONNS:
+                        try:
+                            r = _CHECK_CONNS[wh_key].execute("PRAGMA data_version").fetchone()
+                            if r:
+                                _LAST_DV[wh_key] = int(r[0])
+                        except Exception:
+                            pass
         finally:
             con.close()
             sess.close()
@@ -894,7 +906,7 @@ def _ensure_fresh_for_read(wh_key: str, domain: str) -> bool:
         return False
     if not snapshot_ready(wh_key):
         return False
-    if _source_data_version_changed(wh_key):
+    if _source_data_version_changed(wh_key, domain):
         try:
             sync_warehouse(wh_key, domains=(domain,))
         except Exception:

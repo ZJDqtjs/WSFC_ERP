@@ -3279,6 +3279,145 @@ def inventory_goods_ledger(date_from: str = "", date_to: str = "", wh: str = "",
     return {"items": rows, "next_cursor": cursor, "failed": failed}
 
 
+def _material_ledger_page(
+    db: Session,
+    key: str,
+    date_from: str,
+    date_to: str,
+    cursor_date: str,
+    cursor_wh: str,
+    cursor_id: int,
+    limit: int,
+    *,
+    business: str = "all",
+    exclude_delivery: bool = True,
+    product_name: str = "",
+    sub_category_code: str = "",
+) -> list[dict]:
+    from ..finance.classification import classify_material_subcategory
+
+    conds = [
+        StockMovement.move_type == "pack_out",
+        StockMovement.quantity_base < 0,
+        StockMovement.ref_type.in_(("outbound", "warehouse_in", "warehouse_in_goods")),
+        _shared_consumption_condition(business or "all", exclude_delivery),
+    ]
+    if date_from:
+        conds.append(StockMovement.date >= date_from)
+    if date_to:
+        conds.append(StockMovement.date <= date_to)
+    if product_name:
+        conds.append(func.trim(Product.name) == product_name.strip())
+    if cursor_date:
+        same_day = (literal(key) < cursor_wh) if key != cursor_wh else StockMovement.id < cursor_id
+        conds.append(or_(StockMovement.date < cursor_date, and_(StockMovement.date == cursor_date, same_day)))
+
+    q = (
+        select(
+            StockMovement.id,
+            StockMovement.date,
+            StockMovement.ref_type,
+            StockMovement.ref_id,
+            StockMovement.quantity_base,
+            StockMovement.amount,
+            StockMovement.remark,
+            Product.name,
+            Product.category,
+            Product.sub_category_code,
+            Product.default_unit,
+            Product.base_unit,
+            Product.conversions,
+        )
+        .select_from(StockMovement)
+        .join(Product, Product.id == StockMovement.product_id)
+        .where(*conds)
+        .order_by(StockMovement.date.desc(), StockMovement.id.desc())
+        .limit(limit * 3 if sub_category_code else limit)
+    )
+    rows_raw = db.execute(q).all()
+    ob_ids = {int(r[3]) for r in rows_raw if r[2] == "outbound" and r[3]}
+    wi_ids = {int(r[3]) for r in rows_raw if r[2] in ("warehouse_in", "warehouse_in_goods") and r[3]}
+    ob_codes = dict(db.execute(select(Outbound.id, Outbound.code).where(Outbound.id.in_(ob_ids))).all()) if ob_ids else {}
+    wi_codes = dict(db.execute(select(WarehouseIn.id, WarehouseIn.code).where(WarehouseIn.id.in_(wi_ids))).all()) if wi_ids else {}
+
+    out: list[dict] = []
+    for mid, day, rtype, rid, qbase, amt, rmk, pname, pcat, psub, dunit, bunit, conv in rows_raw:
+        cls = classify_material_subcategory(pname or "", pcat or "", psub or "")
+        if sub_category_code and cls["code"] != sub_category_code:
+            continue
+        du = (dunit or "").strip() or (bunit or "").strip()
+        factor = 1.0
+        if du and du != (bunit or "").strip():
+            try:
+                factor = float((conv or {}).get(du) or 1.0) or 1.0
+            except Exception:
+                factor = 1.0
+        qty_disp = round(abs(float(qbase or 0.0)) / factor, 4)
+        code = ob_codes.get(int(rid or 0), "") if rtype == "outbound" else wi_codes.get(int(rid or 0), "")
+        out.append({
+            "warehouse": current_warehouse_name(key),
+            "warehouse_key": key,
+            "id": int(mid),
+            "date": day,
+            "ref_type": rtype,
+            "code": code or f"#{rid or mid}",
+            "product": (pname or "").strip(),
+            "product_name": (pname or "").strip(),
+            "sub_category_code": cls["code"],
+            "sub_category_name": cls["name"],
+            "unit": du,
+            "quantity": qty_disp,
+            "amount": round(float(amt or 0.0), 2),
+            "remark": (rmk or "").strip(),
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+@router.get("/report/inventory-material-ledger")
+def inventory_material_ledger(
+    date_from: str = "",
+    date_to: str = "",
+    wh: str = "",
+    business: str = "all",
+    exclude_delivery: bool = True,
+    product_name: str = "",
+    sub_category_code: str = "",
+    cursor_date: str = "",
+    cursor_wh: str = "",
+    cursor_id: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db_wh),
+    user: User = Depends(get_current_user),
+):
+    """包材/耗材实物扣减逐笔流水（支持按二级分组如 carton 纸箱或具体型号穿透，严格遵循排除入仓送货）。"""
+    if limit < 1 or limit > 500 or (cursor_date and (not cursor_wh or cursor_id < 1)):
+        raise HTTPException(status_code=400, detail="分页参数无效")
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
+    if business not in ("all", "stock", "dropship", "delivery", "brush", "recovery"):
+        raise HTTPException(status_code=400, detail="未知业务来源")
+
+    def page(session, key):
+        return _material_ledger_page(
+            session, key, date_from, date_to, cursor_date, cursor_wh, cursor_id, limit + 1,
+            business=business, exclude_delivery=exclude_delivery,
+            product_name=product_name, sub_category_code=sub_category_code,
+        )
+
+    if wh == ALL_WH:
+        parts, failed = _each_warehouse(lambda session, key, name: page(session, key))
+        rows = sorted((r for part in parts for r in part), key=lambda r: (r["date"], r["warehouse_key"], r["id"]), reverse=True)
+    else:
+        rows, failed = page(db, resolve_key(wh)), []
+    more = len(rows) > limit
+    rows = rows[:limit]
+    last = rows[-1] if more else None
+    cursor = {"cursor_date": last["date"], "cursor_wh": last["warehouse_key"], "cursor_id": last["id"]} if last else None
+    return {"items": rows, "next_cursor": cursor, "failed": failed}
+
+
 _CONSUME_KIND_ORDER = {"包材": 0, "快递费": 1, "商品库存": 2, "人工": 3}
 
 
@@ -3593,6 +3732,8 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
             func.coalesce(Outbound.remark, "").like("货款回收%"),
         ).correlate(StockMovement).exists()
         conds.extend([StockMovement.ref_type == "outbound", recovery_order])
+    elif exclude_delivery:
+        conds.append(StockMovement.ref_type == "outbound")
     if date_from:
         conds.append(StockMovement.date >= date_from)
     if date_to:
@@ -3603,6 +3744,7 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
             StockMovement.move_type,
             Product.name,
             Product.category,
+            Product.sub_category_code,
             Product.default_unit,
             Product.base_unit,
             Product.conversions,
@@ -3616,14 +3758,21 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
         .where(*conds)
         .group_by(
             StockMovement.product_id, StockMovement.move_type,
-            Product.name, Product.category,
+            Product.name, Product.category, Product.sub_category_code,
             Product.default_unit, Product.base_unit, Product.conversions, Product.product_type,
         )
     ).all()
 
+    from ..finance.classification import (
+        aggregate_material_groups,
+        classify_material_subcategory,
+        list_material_subcategories,
+        summarize_unit_quantities,
+    )
+
     items: list[dict] = []
     excluded = {}
-    for pid, move_type, name, cat, default_unit, base_unit, conversions, product_type, cnt, qty_base, amount in agg:
+    for pid, move_type, name, cat, sub_code, default_unit, base_unit, conversions, product_type, cnt, qty_base, amount in agg:
         if goods_only:
             reason = _pure_goods_exclusion(move_type, cat, product_type)
             if reason:
@@ -3644,12 +3793,16 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
         if qty <= 0 and abs(amt) < 0.005:
             continue
         kind = _consume_kind_of(move_type, cat)
+        sub_info = classify_material_subcategory(name or "", cat or "", sub_code or "") if kind == "包材" else None
         items.append({
             "product_id": int(pid),
             "kind": kind,
             "move_type": move_type,
             "name": (name or "").strip() or f"商品#{pid}",
             "category": (cat or "").strip(),
+            "sub_category_code": sub_info["code"] if sub_info else "",
+            "sub_category_name": sub_info["name"] if sub_info else "",
+            "sub_category_source": sub_info["source"] if sub_info else "",
             "unit": du,
             "qty": round(qty, 4),
             "amount": round(amt, 2),
@@ -3658,6 +3811,7 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
             "movement_count": int(cnt or 0),
         })
     items.sort(key=lambda x: (_consume_kind_order(x["kind"]), -x["qty"], -x["amount"], x["name"]))
+    mat_groups = aggregate_material_groups(items)
     return {
         "date_from": date_from,
         "date_to": date_to,
@@ -3665,6 +3819,9 @@ def _inventory_consumption_of(db: Session, date_from: str, date_to: str, key: st
         "sales_goods_cost": sales_cost,
         "excluded": {k: {"count": v["count"], "amount": round(v["amount"], 2)} for k, v in excluded.items()},
         "items": items,
+        "material_groups": mat_groups,
+        "material_catalog": list_material_subcategories(),
+        "unit_totals": summarize_unit_quantities(items),
         "totals": {
             "item_count": len(items),
             "amount": round(sum(x.get("amount_raw", x["amount"]) for x in items), 2),
@@ -3679,6 +3836,12 @@ def _inventory_consumption_all(date_from: str, date_to: str, scope: str = "all",
     parts, failed = _each_warehouse(
         lambda db, key, name: _inventory_consumption_of(db, date_from, date_to, key, scope, business, goods_only, exclude_delivery)
     )
+    from ..finance.classification import (
+        aggregate_material_groups,
+        list_material_subcategories,
+        summarize_unit_quantities,
+    )
+
     acc: dict[tuple, dict] = {}
     excluded = {}
     for p in parts:
@@ -3692,8 +3855,15 @@ def _inventory_consumption_all(date_from: str, date_to: str, scope: str = "all",
             if not a:
                 a = acc[k] = {
                     "name": k[0], "category": k[1], "unit": k[2], "kind": k[3],
+                    "sub_category_code": it.get("sub_category_code") or "",
+                    "sub_category_name": it.get("sub_category_name") or "",
+                    "sub_category_source": it.get("sub_category_source") or "",
                     "qty": 0.0, "amount": 0.0, "movement_count": 0,
                 }
+            elif it.get("sub_category_source") == "manual" and a.get("sub_category_source") != "manual":
+                a["sub_category_code"] = it.get("sub_category_code") or ""
+                a["sub_category_name"] = it.get("sub_category_name") or ""
+                a["sub_category_source"] = "manual"
             a["qty"] += float(it.get("qty") or 0.0)
             a["amount"] += float(it.get("amount_raw", it.get("amount")) or 0.0)
             a["movement_count"] += int(it.get("movement_count") or 0)
@@ -3706,6 +3876,9 @@ def _inventory_consumption_all(date_from: str, date_to: str, scope: str = "all",
             "kind": a["kind"],
             "name": a["name"],
             "category": a["category"],
+            "sub_category_code": a["sub_category_code"],
+            "sub_category_name": a["sub_category_name"],
+            "sub_category_source": a["sub_category_source"],
             "unit": a["unit"],
             "qty": qty,
             "amount": amt,
@@ -3714,6 +3887,7 @@ def _inventory_consumption_all(date_from: str, date_to: str, scope: str = "all",
             "movement_count": a["movement_count"],
         })
     items.sort(key=lambda x: (_consume_kind_order(x["kind"]), -x["qty"], -x["amount"], x["name"]))
+    mat_groups = aggregate_material_groups(items)
     return {
         "date_from": date_from,
         "date_to": date_to,
@@ -3724,6 +3898,9 @@ def _inventory_consumption_all(date_from: str, date_to: str, scope: str = "all",
         "sales_goods_cost": round(sum(p.get("sales_goods_cost") or 0 for p in parts), 2) if scope == "normal_outbound" else None,
         "excluded": {k: {"count": v["count"], "amount": round(v["amount"], 2)} for k, v in excluded.items()},
         "items": items,
+        "material_groups": mat_groups,
+        "material_catalog": list_material_subcategories(),
+        "unit_totals": summarize_unit_quantities(items),
         "totals": {
             "item_count": len(items),
             "amount": round(sum(x.get("amount_raw", x["amount"]) for x in items), 2),
@@ -4319,6 +4496,7 @@ def compute_management_profit_statement(
     amort_total = 0.0
     amort_items: list[dict] = []
     defect_income = 0.0
+    defect_income_valid = 0.0
     defect_items: list[dict] = []
     asset_memo_total = 0.0
     asset_memo_by_cat: dict[str, float] = {}
@@ -4374,10 +4552,16 @@ def compute_management_profit_statement(
                     "remark": e.remark or "",
                 })
         elif e.nature == "defect_recovery" and in_date:
+            from ..finance.profit import is_purchase_refund_entry
+
+            is_pur_ref = is_purchase_refund_entry(e)
             defect_income = round(defect_income + amt, 2)
+            if not is_pur_ref:
+                defect_income_valid = round(defect_income_valid + amt, 2)
             defect_items.append({
                 "id": e.id, "date": e.date, "category": e.category, "amount": amt,
                 "ref_product_name": e.ref_product_name or "",
+                "is_purchase_refund": is_pur_ref,
                 "warehouse_key": e.warehouse_key,
                 "warehouse_name": "公司总部" if e.warehouse_key == HQ_KEY else current_warehouse_name(e.warehouse_key),
                 "remark": e.remark or "",
@@ -4580,7 +4764,7 @@ def compute_management_profit_statement(
         closure_q = closure_q.where(StockLossClosure.warehouse_key == wh_key)
     closures = list(central_db.execute(closure_q).scalars())
     stock_loss_closed = round(sum(float(c.net_loss or 0.0) for c in closures), 2)
-    stock_net_impact = round(defect_income - stock_loss_closed, 2)
+    stock_net_impact = round(defect_income_valid - stock_loss_closed, 2)
 
     # 6) 广告实际消耗（本地 ad_daily_spends，不含充值）
     ad_info = local_ad_spend_for_range(

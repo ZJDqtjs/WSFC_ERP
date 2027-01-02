@@ -64,7 +64,7 @@ function toggleExcludeOther(chk) {
   loadReport();
 }
 
-let REP_SCOPE = "one";   // all 全仓总览 / one 单仓总览
+let REP_SCOPE = "all";   // all 全仓总览 / one 单仓总览
 let REP_WH = "";         // 单仓总览查看的分仓 key；"" = 当前分仓
 let repWhLoaded = false;
 
@@ -499,8 +499,8 @@ function repCurrentCtx() {
 }
 
 function repActivePanelId() {
-  const btn = document.querySelector("#page-report .seg .seg-item.active[data-panel]");
-  return (btn && btn.dataset && btn.dataset.panel) || "rep-panel-basis";
+  const btn = document.querySelector("#repSeg .seg-item.active[data-panel]");
+  return (btn && btn.dataset && btn.dataset.panel) || "rep-panel-profit";
 }
 
 function repRenderSummaryHeader(rep, ctx) {
@@ -597,16 +597,25 @@ async function _repEnsureFullSummary(ctx, seq) {
   }
 }
 
-async function _repLoadPanel(panelId, seq, force) {
+async function _repLoadSubPanel(subId, seq, force) {
   const ctx = repCurrentCtx();
-  if (!force && REP_TAB_LOADED.has(panelId) && REP_CTX_KEY === ctx.key) return;
-  if (panelId === "rep-panel-basis") {
-    // 总览只依赖 basis 快照。经营汇总切换到对应页签时再加载。
+  if (!force && REP_TAB_LOADED.has(subId) && REP_CTX_KEY === ctx.key) return;
+  if (subId === "rep-panel-basis") {
     const ok = await loadFinancialBasis(ctx, seq);
-    if (ok && seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId);
+    if (ok && seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(subId);
     return;
   }
-  if (panelId === "rep-panel-summary") {
+  if (subId === "rep-panel-health") {
+    if (typeof loadReportHealth === "function") await loadReportHealth(ctx, seq);
+    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(subId);
+    return;
+  }
+  if (subId === "rep-panel-aging") {
+    if (typeof loadReportAging === "function") await loadReportAging(ctx, seq);
+    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(subId);
+    return;
+  }
+  if (subId === "rep-panel-summary") {
     await _repEnsureCompact(ctx, seq);
     if (seq !== REP_REQ_SEQ || ctx.key !== REP_CTX_KEY) return;
     if (ctx.all) loadAllWarehouses(ctx.from, ctx.to, seq);
@@ -614,46 +623,38 @@ async function _repLoadPanel(panelId, seq, force) {
       $("repRevBreak").innerHTML = `<div class="muted" style="padding:14px 0;">正在计算渠道与商品构成…</div>`;
     }
     _repEnsureFullSummary(ctx, seq)
-      .then((ok) => { if (ok && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId); })
+      .then((ok) => { if (ok && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(subId); })
       .catch((e) => {
         if (seq === REP_REQ_SEQ && $("repRevBreak")) {
           $("repRevBreak").innerHTML = `<div class="alert warn">收入构成加载失败：${esc(e.message)}</div>`;
         }
       });
-    REP_TAB_LOADED.add(panelId);
+    REP_TAB_LOADED.add(subId);
     return;
   }
-  if (panelId === "rep-panel-cash") {
+  if (subId === "rep-panel-cash") {
     await loadCashflow(force);
-    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId);
+    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(subId);
     return;
   }
-  if (panelId === "rep-panel-bal") {
+  if (subId === "rep-panel-bal") {
     const balSeq = ++REP_BAL_REQ_SEQ;
     try {
       const bal = await api(`/api/report/balances?date_from=${ctx.from || ""}&date_to=${ctx.to || ""}${ctx.whQs}`);
       if (seq !== REP_REQ_SEQ || balSeq !== REP_BAL_REQ_SEQ) return;
       renderBalances(bal, ctx.all);
-      REP_TAB_LOADED.add(panelId);
+      REP_TAB_LOADED.add(subId);
     } catch (e) {
       if (seq === REP_REQ_SEQ) console.warn("余额表加载失败", e);
     }
     return;
   }
-  if (panelId === "rep-panel-expense") {
+  if (subId === "rep-panel-expense") {
     await _repEnsureFullSummary(ctx, seq);
-    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId);
+    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(subId);
     return;
   }
-  if (panelId === "rep-panel-goods") {
-    await Promise.all([
-      _repEnsureFullSummary(ctx, seq),
-      renderSalesBySpec(ctx.from, ctx.to, ctx.whQs),
-    ]);
-    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId);
-    return;
-  }
-  if (panelId === "rep-panel-flow") {
+  if (subId === "rep-panel-flow") {
     const finance = await api(`/api/finance?date_from=${ctx.from || ""}&date_to=${ctx.to || ""}${ctx.whQs}&limit=${FIN_PAGE}&offset=0`);
     if (seq !== REP_REQ_SEQ || ctx.key !== REP_CTX_KEY) return;
     FIN.rows = finance.rows || finance;
@@ -662,14 +663,47 @@ async function _repLoadPanel(panelId, seq, force) {
     FIN.qs = `date_from=${ctx.from || ""}&date_to=${ctx.to || ""}${ctx.whQs}`;
     FIN.limit = FIN_PAGE;
     renderFinanceTable();
-    REP_TAB_LOADED.add(panelId);
+    REP_TAB_LOADED.add(subId);
   }
 }
 
-/** 报表加载遮罩：不禁用筛选与切换按钮，避免用户切换条件时最新查询被吞掉 */
+async function _repLoadPanel(panelId, seq, force) {
+  const ctx = repCurrentCtx();
+  if (panelId === "rep-panel-profit") {
+    if (!force && REP_TAB_LOADED.has(panelId) && REP_CTX_KEY === ctx.key) return;
+    const ok = typeof loadProfitTreePanel === "function"
+      ? await loadProfitTreePanel(ctx, seq, force)
+      : false;
+    if (ok && seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId);
+    return;
+  }
+  if (panelId === "rep-panel-goods") {
+    if (!force && REP_TAB_LOADED.has(panelId) && REP_CTX_KEY === ctx.key) return;
+    await Promise.all([
+      _repEnsureFullSummary(ctx, seq),
+      renderSalesBySpec(ctx.from, ctx.to, ctx.whQs),
+    ]);
+    if (seq === REP_REQ_SEQ && ctx.key === REP_CTX_KEY) REP_TAB_LOADED.add(panelId);
+    return;
+  }
+  if (panelId === "rep-panel-funds") {
+    const sub = typeof REP_FUNDS_SUB !== "undefined" ? REP_FUNDS_SUB : "rep-panel-cash";
+    await _repLoadSubPanel(sub, seq, force);
+    return;
+  }
+  if (panelId === "rep-panel-audit") {
+    const sub = typeof REP_AUDIT_SUB !== "undefined" ? REP_AUDIT_SUB : "rep-panel-basis";
+    await _repLoadSubPanel(sub, seq, force);
+    return;
+  }
+  await _repLoadSubPanel(panelId, seq, force);
+}
+
+/** 报表加载遮罩：不禁用筛选与切换按钮，利润总览与口径核对采用非阻塞内联加载 */
 function repShowLoading(on) {
   const el = $("repLoading");
-  if (el) el.style.display = on && repActivePanelId() !== "rep-panel-basis" ? "flex" : "none";
+  const p = repActivePanelId();
+  if (el) el.style.display = on && p !== "rep-panel-profit" && p !== "rep-panel-audit" ? "flex" : "none";
   document.querySelectorAll("#page-report .toolbar .btn").forEach((b) => {
     if ((b.getAttribute("onclick") || "").indexOf("loadReport()") >= 0) {
       b.textContent = on ? "查询中…" : "查询";
@@ -693,8 +727,10 @@ async function _loadReportInner(seq) {
   if (!reportInited) {
     reportInited = true;
     const saved = savedReportRange();
-    if (!$("repDateFrom").value) $("repDateFrom").value = saved ? saved[0] : yesterday();
-    if (!$("repDateTo").value) $("repDateTo").value = saved ? saved[1] : yesterday();
+    if (!$("repDateFrom").value) $("repDateFrom").value = saved ? saved[0] : monthStart();
+    if (!$("repDateTo").value) $("repDateTo").value = saved ? saved[1] : today();
+    if (typeof repSyncBizViewUi === "function") repSyncBizViewUi();
+    applyRepScopeUi();
   }
   if (!repWhLoaded) await repEnsureWhOptions();
   if (seq !== REP_REQ_SEQ) return;
@@ -1420,6 +1456,8 @@ function repSpecSetView(v) {
   if (typeSeg) typeSeg.style.display = REP_SPEC_VIEW === "consume" ? "none" : "";
   const kindSeg = $("repConsumeKindSeg");
   if (kindSeg) kindSeg.style.display = REP_SPEC_VIEW === "consume" ? "" : "none";
+  const subSeg = $("repConsumeSubSeg");
+  if (subSeg && REP_SPEC_VIEW !== "consume") subSeg.style.display = "none";
   const scopeEl = $("repConsumeFollow");
   if (scopeEl) scopeEl.style.display = REP_SPEC_VIEW === "consume" ? "" : "none";
   const titleEl = $("repSpecTitle");
@@ -1511,21 +1549,30 @@ async function loadInventoryConsumption(force) {
 }
 
 /** 库存消耗排行视图：列出关联结算所关联的库存商品，按被扣减数量排行（附平均成本、总金额） */
+function repConsumeSetSub(code) {
+  REP_CONSUME_SUB = code || "all";
+  if (REP_CONSUME_SUB !== "all" && REP_CONSUME_KIND !== "包材") {
+    REP_CONSUME_KIND = "包材";
+  }
+  renderSpecView();
+}
+
 function renderConsumeView() {
   const t = $("repSpecTable");
   const sb = $("repSpecSumBar");
   const kindSeg = $("repConsumeKindSeg");
+  const subSeg = $("repConsumeSubSeg");
   if (!t) return;
   const d = REP_CONS_DATA;
   if (!d) {
     if (sb) sb.style.display = "none";
     if (kindSeg) { kindSeg.style.display = "none"; kindSeg.innerHTML = ""; }
+    if (subSeg) { subSeg.style.display = "none"; subSeg.innerHTML = ""; }
     t.innerHTML = `<tr><td class="empty">正在汇总库存消耗排行…</td></tr>`;
     REP_SPEC_EXPORT = null;
     return;
   }
   const allItems = d.items || [];
-  // 细分类型（包材 / 快递费 / 商品库存 / 人工…）+ 数量 → 顶部页签
   const kindCounts = {};
   for (const it of allItems) { const k = it.kind || "其他"; kindCounts[k] = (kindCounts[k] || 0) + 1; }
   const kinds = Object.keys(kindCounts).sort((a, b) => {
@@ -1533,47 +1580,82 @@ function renderConsumeView() {
     return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
   });
   if (REP_CONSUME_KIND !== "all" && !kinds.includes(REP_CONSUME_KIND)) REP_CONSUME_KIND = "all";
+  if (REP_CONSUME_KIND !== "all" && REP_CONSUME_KIND !== "包材") REP_CONSUME_SUB = "all";
   if (kindSeg) {
     kindSeg.style.display = "";
     kindSeg.innerHTML =
-      `<button class="seg-item${REP_CONSUME_KIND === "all" ? " active" : ""}" onclick="repConsumeSetKind('all')">全部</button>` +
-      kinds.map((k) => `<button class="seg-item${REP_CONSUME_KIND === k ? " active" : ""}" onclick="repConsumeSetKind('${esc(k)}')">${esc(k)} <span class="muted" style="font-weight:400;">${kindCounts[k]}</span></button>`).join("");
+      `<button class="seg-item${REP_CONSUME_KIND === "all" ? " active" : ""}" onclick="REP_CONSUME_SUB='all';repConsumeSetKind('all')">全部</button>` +
+      kinds.map((k) => `<button class="seg-item${REP_CONSUME_KIND === k ? " active" : ""}" onclick="if('${esc(k)}'!=='包材')REP_CONSUME_SUB='all';repConsumeSetKind('${esc(k)}')">${esc(k)} <span class="muted" style="font-weight:400;">${kindCounts[k]}</span></button>`).join("");
   }
-  const kindFiltered = REP_CONSUME_KIND === "all"
+
+  // 包材二级分组快捷胶囊（纸箱 / 泡沫箱 / 冰袋冷媒 / 保温材料… 直接看数量与金额）
+  const matGroups = Array.isArray(d.material_groups) ? d.material_groups : [];
+  const showMatSubs = matGroups.length > 0 && (REP_CONSUME_KIND === "包材" || REP_CONSUME_KIND === "all");
+  if (subSeg) {
+    if (showMatSubs) {
+      const matTotalAmt = matGroups.reduce((a, g) => a + (Number(g.amount) || 0), 0);
+      subSeg.style.display = "";
+      subSeg.innerHTML =
+        `<span class="muted" style="font-size:12px;font-weight:600;">包材细分：</span>` +
+        `<button type="button" class="rep-sub-pill${REP_CONSUME_SUB === "all" ? " active" : ""}" onclick="repConsumeSetSub('all')">全部包材 <span class="pill-sub">${fmtMoney(matTotalAmt)}</span></button>` +
+        matGroups.map((g) => {
+          const qTxt = g.primary_quantity != null ? `${fmtNum(g.primary_quantity)}${g.primary_unit || ""}` : "";
+          return `<button type="button" class="rep-sub-pill${REP_CONSUME_SUB === g.code ? " active" : ""}" onclick="repConsumeSetSub('${esc(g.code)}')" title="${esc(g.name)} · ${g.item_count || 0}种">${esc(g.name)} <span class="pill-sub">${qTxt ? esc(qTxt) + " · " : ""}${fmtMoney(g.amount)}</span></button>`;
+        }).join("");
+    } else {
+      subSeg.style.display = "none";
+      subSeg.innerHTML = "";
+    }
+  }
+
+  let kindFiltered = REP_CONSUME_KIND === "all"
     ? allItems
     : allItems.filter((it) => (it.kind || "其他") === REP_CONSUME_KIND);
+  if (REP_CONSUME_SUB !== "all") {
+    kindFiltered = kindFiltered.filter((it) => (it.sub_category_code || "") === REP_CONSUME_SUB);
+  }
+
   const kwEl = $("repSpecKw");
   const kw = ((kwEl && kwEl.value) || "").trim();
   const kws = splitSearchKeywords(kw);
   const items = (kws.length
     ? kindFiltered.filter((it) => searchHit(
-        consumeSearchText(it), kws,
-        [it.kind || "", ...(it.kind === "商品库存" ? ["库存出库", "自发"] : []), ...prodCatsOf(it)]))
+        `${consumeSearchText(it)} ${it.sub_category_name || ""}`, kws,
+        [it.kind || "", it.sub_category_name || "", ...(it.kind === "商品库存" ? ["库存出库", "自发"] : []), ...prodCatsOf(it)]))
     : kindFiltered
   ).slice().sort((a, b) => {
     if (REP_CONSUME_KIND === "all") {
       const ia = CONS_KIND_ORDER.indexOf(a.kind), ib = CONS_KIND_ORDER.indexOf(b.kind);
-      const d = (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
-      if (d) return d;
+      const dd = (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+      if (dd) return dd;
     }
     return (Number(b.qty) || 0) - (Number(a.qty) || 0) || (Number(b.amount) || 0) - (Number(a.amount) || 0);
   });
+
   const listAmt = items.reduce((a, it) => a + (Number(it.amount_raw ?? it.amount) || 0), 0);
   const listMoves = items.reduce((a, it) => a + (Number(it.movement_count) || 0), 0);
+  const unitSum = typeof summarizeUnitQuantitiesClient === "function"
+    ? summarizeUnitQuantitiesClient(items)
+    : { single: null, text: "—", list: [] };
+  const weightedAvgTxt = unitSum.single && unitSum.single.qty > 0
+    ? `¥${(listAmt / unitSum.single.qty).toFixed(4)}/${unitSum.single.unit}`
+    : "";
+
   const kindBreak = kinds.map((k) => {
     const arr = allItems.filter((it) => (it.kind || "其他") === k);
     const amt = arr.reduce((a, it) => a + (Number(it.amount_raw ?? it.amount) || 0), 0);
     return `${k} ${fmtMoney(amt)}`;
   }).join(" · ");
   const salesCost = d.sales_goods_cost;
-  const stockMovementCost = allItems.filter(it => it.kind === "商品库存")
+  const stockMovementCost = allItems.filter((it) => it.kind === "商品库存")
     .reduce((sum, it) => sum + (Number(it.amount) || 0), 0);
   const costDifference = Number(salesCost) - stockMovementCost;
 
   if (sb) {
     sb.style.display = "";
     sb.innerHTML =
-      `<span>消耗项 <b>${items.length}</b>${(kws.length || REP_CONSUME_KIND !== "all") ? ` / 共 ${allItems.length} 项` : " 项"}</span>` +
+      `<span>消耗项 <b>${items.length}</b>${(kws.length || REP_CONSUME_KIND !== "all" || REP_CONSUME_SUB !== "all") ? ` / 共 ${allItems.length} 项` : " 项"}</span>` +
+      `<span>数量合计 <b style="color:var(--primary)">${esc(unitSum.text)}</b>${weightedAvgTxt ? ` <span class="muted">(加权均价 ${esc(weightedAvgTxt)})</span>` : ""}</span>` +
       `<span>消耗总金额 <b style="color:var(--red)">${fmtMoney(listAmt)}</b></span>` +
       `<span>扣减流水 <b>${fmtNum(listMoves)}</b> 笔</span>` +
       (salesCost != null ? `<span>本范围销售商品成本 <b>${fmtMoney(salesCost)}</b> · 商品库存流水 ${fmtMoney(stockMovementCost)} · 差额 ${fmtMoney(costDifference)}</span>` : "") +
@@ -1600,12 +1682,19 @@ function renderConsumeView() {
     const unit = it.unit || "";
     const pct = (amt / baseAmt) * 100;
     const kind = it.kind || "其他";
+    const subName = (it.sub_category_name || "").trim();
     const rawCat = (it.category || "").trim();
     const showRaw = rawCat && rawCat !== kind && !kind.includes(rawCat);
-    const kindHtml = esc(kind) + (showRaw ? `<div class="muted" style="font-size:11px;">${esc(rawCat)}</div>` : "");
-    exportRows.push([rank, it.name || "", kind, showRaw ? rawCat : "", qty, unit, avg, amt]);
-    const detail = sharedGoodsFilters().business === "stock" && sharedGoodsFilters().goodsOnly && it.kind === "商品库存"
-      ? ` <button class="btn sm ghost" onclick="toggleConsumeLedger(${idx})">流水</button>` : "";
+    const kindHtml = esc(kind)
+      + (subName ? ` <span class="pt-tag tag-mat">${esc(subName)}</span>` : "")
+      + (showRaw ? `<div class="muted" style="font-size:11px;">${esc(rawCat)}</div>` : "");
+    exportRows.push([rank, it.name || "", kind, subName || (showRaw ? rawCat : ""), qty, unit, avg, amt]);
+    let detail = "";
+    if (sharedGoodsFilters().business === "stock" && sharedGoodsFilters().goodsOnly && it.kind === "商品库存") {
+      detail = ` <button class="btn sm ghost" onclick="toggleConsumeLedger(${idx})">流水</button>`;
+    } else if (kind === "包材" && typeof openMaterialLedgerModal === "function") {
+      detail = ` <button class="btn sm ghost" onclick="openMaterialLedgerModal('${esc(it.sub_category_code || "")}','${esc(it.name || "")}','${esc(it.name || "")}')">流水</button>`;
+    }
     return `<tr id="repConsumeRow${idx}">
       <td><span class="rank-num${rankCls}">${rank}</span></td>
       <td><b>${esc(it.name || "")}</b>${detail}</td>
@@ -1619,7 +1708,7 @@ function renderConsumeView() {
   t.innerHTML = `<thead><tr>
     <th style="width:48px;">#</th>
     <th>库存商品 / 费用项</th>
-    <th>分类</th>
+    <th>分类 / 耗材分组</th>
     <th class="num">消耗量</th>
     <th class="num">平均成本</th>
     <th class="num">总金额</th>
@@ -1627,15 +1716,15 @@ function renderConsumeView() {
   </tr></thead><tbody>${bodyHtml}</tbody>
   <tfoot><tr>
     <td></td>
-    <td><b>合计</b> <span class="muted">${items.length} 项</span></td>
+    <td><b>合计</b> <span class="muted">${items.length} 项 · ${fmtNum(listMoves)} 笔流水</span></td>
     <td></td>
-    <td></td>
-    <td class="muted" style="font-size:12px;">平均成本 = 总金额 ÷ 消耗量</td>
+    <td class="num mono"><b style="color:var(--primary)">${esc(unitSum.text)}</b></td>
+    <td class="num mono muted" style="font-size:12px;">${weightedAvgTxt ? esc(weightedAvgTxt) : "同单位可算加权均价"}</td>
     <td class="num mono"><b>${fmtMoney(totalAmt)}</b></td>
-    <td></td>
+    <td class="mono">100.0%</td>
   </tr></tfoot>`;
   REP_SPEC_EXPORT = {
-    headers: ["排名", "库存商品/费用项", "分类", "原始分类", "扣减数量", "单位", "平均成本", "总金额"],
+    headers: ["排名", "库存商品/费用项", "分类", "耗材分组/原始分类", "扣减数量", "单位", "平均成本", "总金额"],
     rows: exportRows,
   };
 }
@@ -2051,11 +2140,15 @@ async function loadBasisDifferences(source) {
   }
 }
 
-const REP_PANELS = ["rep-panel-basis", "rep-panel-summary", "rep-panel-cash", "rep-panel-bal", "rep-panel-expense", "rep-panel-goods", "rep-panel-flow"];
+const REP_PANELS = ["rep-panel-profit", "rep-panel-goods", "rep-panel-funds", "rep-panel-audit"];
 function repTab(btn) {
   btn.closest(".seg").querySelectorAll(".seg-item").forEach((x) => x.classList.toggle("active", x === btn));
   const p = btn.dataset.panel;
   REP_PANELS.forEach((id) => { const el = $(id); if (el) el.style.display = id === p ? "" : "none"; });
+  const bizSeg = $("repBizViewSeg");
+  if (bizSeg) bizSeg.style.display = (p === "rep-panel-profit" || p === "rep-panel-goods") ? "" : "none";
+  const exWrap = $("repExcludeOtherWrap");
+  if (exWrap) exWrap.style.display = p === "rep-panel-audit" ? "" : "none";
   if (reportInited) {
     _repLoadPanel(p, REP_REQ_SEQ, false).catch((e) => {
       toast("加载分区失败：" + e.message);

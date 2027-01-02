@@ -591,6 +591,7 @@ def compute_monthly_operating_totals(
                     **{f: 0.0 for f in num_fields},
                     **{f: 0 for f in int_fields},
                     "pack_costs": {},
+                    "by_warehouse": {},
                 }
             for f in num_fields:
                 acc[f] = round(float(acc[f]) + float(row.get(f) or 0.0), 2)
@@ -598,6 +599,11 @@ def compute_monthly_operating_totals(
                 acc[f] = int(acc[f]) + int(row.get(f) or 0)
             for pk, pv in (row.get("pack_costs") or {}).items():
                 acc["pack_costs"][pk] = round(acc["pack_costs"].get(pk, 0.0) + float(pv or 0.0), 2)
+            acc["by_warehouse"][key] = {
+                "est_labor": round(float((row.get("pack_costs") or {}).get("人工打包费") or 0.0), 2),
+                "est_ob_express": round(float((row.get("pack_costs") or {}).get("快递运费") or 0.0), 2),
+                "est_wi_freight": round(float(row.get("warehouse_in_freight") or 0.0), 2),
+            }
 
     return {
         "date_from": date_from,

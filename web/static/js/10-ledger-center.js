@@ -447,19 +447,36 @@ function lgOpenEntriesForMonth(ym, nature = "", wh = "") {
   lgSwitchTab("entries");
 }
 
+function lgGoToProfitReport(month, wh) {
+  const ym = month
+    || ($("lgEntryMonth") && $("lgEntryMonth").value)
+    || ($("lgExpMonth") && $("lgExpMonth").value)
+    || ($("lgAdMonth") && $("lgAdMonth").value)
+    || lgDefaultMonth();
+  const whKey = wh || "all";
+  if (typeof openProfitReportForMonth === "function") {
+    openProfitReportForMonth(ym, whKey);
+  } else {
+    goPage("report");
+  }
+}
+
 function lgSwitchTab(tab) {
-  LG_TAB = tab || "ai";
+  const target = tab || "ai";
+  if (target === "overview" || target === "profit") {
+    lgGoToProfitReport();
+    return;
+  }
+  LG_TAB = target;
   document.querySelectorAll("#lgTabSeg .lg-tab").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === LG_TAB);
   });
   if ($("lgHeroOtherExpBtn")) $("lgHeroOtherExpBtn").classList.toggle("is-active", LG_TAB === "otherexp");
-  if ($("lgHeroProfitBtn")) $("lgHeroProfitBtn").classList.toggle("is-active", LG_TAB === "profit");
+  if ($("lgHeroProfitBtn")) $("lgHeroProfitBtn").classList.remove("is-active");
   document.querySelectorAll("#page-ledger .lg-panel").forEach((p) => {
     p.style.display = p.dataset.panel === LG_TAB ? "" : "none";
   });
   if (LG_TAB === "ai") lgLoadRecentEntries();
-  if (LG_TAB === "overview") lgLoadOverview();
-  if (LG_TAB === "profit") lgLoadProfitStatement();
   if (LG_TAB === "entries") lgLoadEntries();
   if (LG_TAB === "otherexp") {
     lgUpdateOtherExpWhBadge();

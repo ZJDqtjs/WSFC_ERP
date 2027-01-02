@@ -913,20 +913,18 @@
                 <div class="lg-hero-ico"><svg class="ic"><use href="#i-receipt"/></svg></div>
                 <div>
                   <h2>管理账中心 <span class="lg-badge lg-b-hq">公司总部 + 全部分仓</span></h2>
-                  <div class="lg-hero-sub">全公司日常记账 · 月度管理利润表 · 快递回冲 · 本地广告</div>
+                  <div class="lg-hero-sub">全公司日常记账与结算 · AI 随手记 · 快递回冲 · 本地广告（经营利润请看「财务报表」）</div>
                 </div>
               </div>
               <div class="lg-hero-actions">
                 <button class="btn secondary sm" id="lgHeroOtherExpBtn" onclick="lgSwitchTab('otherexp')" title="只读查看当前分仓的历史及实时同步其他收支"><svg class="ic"><use href="#i-wallet"/></svg> 其他收支</button>
-                <button class="btn secondary sm" id="lgHeroProfitBtn" onclick="lgSwitchTab('profit')"><svg class="ic"><use href="#i-chart"/></svg> 看本月利润</button>
+                <button class="btn secondary sm" id="lgHeroProfitBtn" onclick="lgGoToProfitReport()" title="前往统一「财务报表 → 利润总览」"><svg class="ic"><use href="#i-chart"/></svg> 看本月利润 →</button>
                 <button class="btn secondary sm" id="lgHeroExportBtn" onclick="lgExportFinanceExcel()" title="导出包含经营总览、利润表、分仓贡献、应收应付账龄与明细的 6 Sheet 标准财务 Excel"><svg class="ic"><use href="#i-download"/></svg> 导出财务 Excel</button>
                 <button class="btn sm" onclick="lgOpenEntryModal()"><svg class="ic"><use href="#i-plus"/></svg> 手工记一笔</button>
               </div>
             </div>
             <div class="lg-tabs" id="lgTabSeg" role="tablist">
               <button class="lg-tab active" data-tab="ai" onclick="lgSwitchTab('ai')"><svg class="ic"><use href="#i-ai"/></svg> AI 随手记</button>
-              <button class="lg-tab" data-tab="overview" onclick="lgSwitchTab('overview')"><svg class="ic"><use href="#i-home"/></svg> 经营总览</button>
-              <button class="lg-tab" data-tab="profit" onclick="lgSwitchTab('profit')"><svg class="ic"><use href="#i-chart"/></svg> 月度管理利润表</button>
               <button class="lg-tab" data-tab="entries" onclick="lgSwitchTab('entries')"><svg class="ic"><use href="#i-list"/></svg> 公司台账明细</button>
               <button class="lg-tab" data-tab="reconcile" onclick="lgSwitchTab('reconcile')"><svg class="ic"><use href="#i-truck"/></svg> 快递账单回冲</button>
               <button class="lg-tab" data-tab="ads" onclick="lgSwitchTab('ads')"><svg class="ic"><use href="#i-activity"/></svg> 本地广告</button>
@@ -1316,34 +1314,38 @@
           <div class="card filter-card">
             <div class="toolbar" style="margin-bottom:10px;">
               <div class="seg" id="repSeg" style="margin-bottom:0;">
-                <button class="seg-item active" data-panel="rep-panel-basis" onclick="repTab(this)">口径总览</button>
-                <button class="seg-item" data-panel="rep-panel-summary" onclick="repTab(this)">经营汇总 · 含送货</button>
-                <button class="seg-item" data-panel="rep-panel-cash" onclick="repTab(this)">现金流量表</button>
-                <button class="seg-item" data-panel="rep-panel-bal" onclick="repTab(this)">余额表</button>
-                <button class="seg-item" data-panel="rep-panel-expense" onclick="repTab(this)">支出</button>
-                <button class="seg-item" data-panel="rep-panel-goods" onclick="repTab(this)">商品</button>
-                <button class="seg-item" data-panel="rep-panel-flow" onclick="repTab(this)">流水</button>
+                <button class="seg-item active" data-panel="rep-panel-profit" onclick="repTab(this)">利润总览</button>
+                <button class="seg-item" data-panel="rep-panel-goods" onclick="repTab(this)">商品与耗材</button>
+                <button class="seg-item" data-panel="rep-panel-funds" onclick="repTab(this)">资金与往来</button>
+                <button class="seg-item" data-panel="rep-panel-audit" onclick="repTab(this)">核对与明细</button>
               </div>
               <div class="grow"></div>
-              <label class="rep-switch" title="开启后不计入其他收支，只看商品售卖利润">
+              <label class="rep-switch" id="repExcludeOtherWrap" style="display:none;" title="开启后旧汇总不计入其他收支，只看商品售卖利润">
                 <input type="checkbox" id="excludeOtherChk" checked onchange="toggleExcludeOther(this)" />
                 <span>排除其他收支</span>
               </label>
               <div class="seg" id="repScopeSeg" style="margin-bottom:0;">
-                <button class="seg-item" data-scope="all" onclick="repScope(this)">全仓</button>
-                <button class="seg-item active" data-scope="one" onclick="repScope(this)">单仓</button>
+                <button class="seg-item active" data-scope="all" onclick="repScope(this)">全仓</button>
+                <button class="seg-item" data-scope="one" onclick="repScope(this)">单仓</button>
               </div>
+              <button class="btn sm secondary" id="repExportXlsxBtn" onclick="repExportFinanceExcel()" title="导出包含经营总览、利润表、分仓贡献、应收应付账龄与明细的 6 Sheet 标准财务 Excel"><svg class="ic"><use href="#i-download"/></svg> 导出 Excel</button>
             </div>
-            <div class="toolbar" style="margin-bottom:0;">
+            <div class="toolbar" style="margin-bottom:0;flex-wrap:wrap;gap:8px;">
               <input id="repDateFrom" type="date" /><span class="muted">至</span><input id="repDateTo" type="date" />
               <button class="btn sm" onclick="loadReport()">查询</button>
               <button class="btn sm ghost" onclick="quickRange('yesterday')">昨天</button>
               <button class="btn sm ghost" onclick="quickRange('month')">本月</button>
               <button class="btn sm ghost" onclick="quickRange('lastmonth')">上月</button>
               <button class="btn sm ghost" onclick="quickRange('all')">全部</button>
-              <span id="repWhBar" class="inline-wh">
+              <span id="repWhBar" class="inline-wh" style="display:none;">
                 <select id="repWhSel" onchange="repWhChange()" title="仅切换报表查看分仓，不改变当前工作分仓"></select>
               </span>
+              <div class="seg rep-biz-seg" id="repBizViewSeg" style="margin-bottom:0;" title="切换业务口径视角（默认直发经营，彻底不含入仓送货）">
+                <button class="seg-item active" data-view="direct" onclick="repSetBizView('direct')">直发经营</button>
+                <button class="seg-item" data-view="company" onclick="repSetBizView('company')">公司合并</button>
+                <button class="seg-item" data-view="jd_deal" onclick="repSetBizView('jd_deal')">京东入仓</button>
+                <button class="seg-item" data-view="delivery_reference" onclick="repSetBizView('delivery_reference')">送货备查</button>
+              </div>
               <div class="grow"></div>
               <span class="hint" id="repRangeHint"></span>
               <span id="repWhHint" style="display:none;"></span>
@@ -1351,66 +1353,112 @@
           </div>
 
           <div id="rep-one">
-            <div id="rep-panel-basis" class="card">
-              <div class="card-head"><h3>业务口径核对</h3></div>
-              <p class="muted">按业务来源分别统计。商品成本取单据商品行成本，销售货款取销售行金额。入仓送货按送货日期统计，京东实际成交见广告利润。</p>
-              <div id="repBasisContent" aria-live="polite"></div>
+            <!-- Tab 1: 利润总览（固定阶梯可展开利润树 + 主要耗材速览 + 资金健康校验条） -->
+            <div id="rep-panel-profit">
+              <div id="repPtMetaWarn" class="alert danger" style="display:none;margin-bottom:12px;"></div>
+              <div class="rep-pt-kpis" id="repPtKpis"></div>
+              <div class="rep-pt-gaps" id="repPtGaps" style="display:none;"></div>
+
+              <div class="rep-pt-grid">
+                <div class="card" style="margin-bottom:0;">
+                  <div class="card-head compact">
+                    <div>
+                      <h3>经营利润树（点击行逐层穿透）</h3>
+                      <div class="muted" id="repPtViewDesc" style="font-size:12px;margin-top:2px;"></div>
+                    </div>
+                    <div class="grow"></div>
+                    <button type="button" class="btn sm ghost" onclick="ptExpandAllMaterials(true)">展开耗材</button>
+                    <button type="button" class="btn sm ghost" onclick="ptExpandAllMaterials(false)">全部折叠</button>
+                  </div>
+                  <div id="repPtTreeBox"><div class="muted" style="padding:18px 0;">加载中…</div></div>
+                </div>
+
+                <div class="rep-pt-side">
+                  <div class="card" style="margin-bottom:0;">
+                    <div class="card-head compact">
+                      <h3>主要耗材速览</h3>
+                      <span class="muted" id="repPtMatHint" style="font-size:12px;"></span>
+                      <div class="grow"></div>
+                      <button type="button" class="btn-link" onclick="ptJumpToConsume('all')">完整排行 →</button>
+                    </div>
+                    <div id="repPtMatBox"><div class="muted" style="padding:14px 0;">加载中…</div></div>
+                  </div>
+
+                  <div class="card" style="margin-bottom:0;">
+                    <div class="card-head compact">
+                      <h3>近 6 月趋势 & 分仓贡献</h3>
+                      <span class="muted" style="font-size:11.5px;">点击月份或分仓切换</span>
+                    </div>
+                    <div id="repPtTrendBox"><div class="muted" style="padding:12px 0;">加载中…</div></div>
+                    <div id="repPtWhBox" style="margin-top:10px;"></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pt-cash-bar" id="repPtCashHealth"></div>
             </div>
-            <!-- 利润表 -->
-            <div id="rep-panel-summary" style="display:none;">
-              <div id="repSummaryMetaWarn" class="alert danger" style="display:none;margin-bottom:12px;"></div>
-              <div class="stat-grid" id="repStats"></div>
-              <div class="alert info" id="repCaliberNote">
-                <b>口径说明：</b>「销售收入」＝ 已付款出库单实收（出库销售：库存出库 / 代发 / 货款回收 / 刷单）＋ 已付款入仓记录金额。
-                本页的「入仓」都是<b>入仓送货口径</b>（来自「入仓」页的备货台账：按送仓日期、袋数 × 采购价扣点确认，成本含入仓货品成本 ＋ 运费 ＋ 随货包材 ＋ 固定成本），
-                <b>不等于京东实际卖出的成交额</b>；<b>入仓销售口径（京东实际成交）</b>只在「广告利润 → 成交口径 / SKU 明细」中统计，不重复计入本页。
+
+            <!-- Tab 2: 商品与耗材 -->
+            <!-- 商品 -->
+            <div id="rep-panel-goods" style="display:none;">
+              <div class="card">
+                <div class="card-head">
+                  <h3>商品业务明细</h3>
+                  <span class="muted" id="repGoodsHint"></span>
+                  <div class="grow"></div>
+                  <select id="repGoodsBusiness" onchange="repApplyGoodsFilters()" title="同时筛选商品和库存消耗的业务来源">
+                    <option value="all">全部业务</option><option value="stock">库存出库</option><option value="dropship">代发</option>
+                    <option value="delivery">入仓送货</option><option value="brush">刷单</option><option value="recovery">货款回收</option>
+                  </select>
+                  <label class="goods-filter-check"><input id="repGoodsOnly" type="checkbox" onchange="repApplyGoodsFilters()" /> 仅商品本体</label>
+                  <label class="goods-filter-check" id="repGoodsNoDeliveryLabel"><input id="repGoodsNoDelivery" type="checkbox" onchange="repApplyGoodsFilters()" /> 排除入仓送货</label>
+                  <input id="repGoodsKw" placeholder="筛选商品 / 规格 / #刷单 / #代发…" title="支持商品名、规格、出库方式（库存出库/自发/代发/入仓送货/刷单/货款回收）、来源及分类（加 # 仅按标签/分类精确筛，如 #代发、#库存、#蔬菜）；多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:250px;" />
+                  <button class="btn sm ghost" onclick="clearRepGoodsKw()">清除</button>
+                  <button class="btn sm ghost" onclick="repExportGoodsCsv()" title="导出当前筛选与排序后的表格（CSV，Excel 可直接打开）">导出 CSV</button>
+                </div>
+                <p class="muted">业务来源与商品范围同时作用于商品明细和库存消耗排行。商品成本列为商品结转成本，总成本仍包含关联费用。混合单中无法归属的费用仅在全部业务下显示。</p>
+                <div class="table-wrap"><table id="repProductTable"></table></div>
               </div>
               <div class="card">
                 <div class="card-head">
-                  <h3>
-                    利润桥
-                    <button type="button" class="help-btn" data-help="收入 → 结转成本 → 毛利 → 期间费用 → 净利润。销售收入 = 已付款出库单实收（库存出库/代发/货款回收/刷单）+ 已付款入仓送货记录（备货台账，按送仓日期确认，不是京东实际成交）。结转成本 = 出库商品成本 + 出库关联结算 + 入仓送货成本（入仓货品成本 + 运费 + 随货包材 + 固定成本）；刷单成本单列；本页不含广告费（广告费见「广告利润」）。">?</button>
-                  </h3>
-                </div>
-                <div class="table-wrap"><table id="repBridge"></table></div>
-              </div>
-              <div class="grid-2">
-                <div class="card">
-                  <div class="card-head">
-                    <h3>收入构成
-                      <button type="button" class="help-btn" data-help="按渠道拆分销售收入：库存出库 / 代发 / 入仓送货 / 货款回收 / 刷单。其中「入仓送货」是入仓送货口径（备货台账），不是京东实际成交（入仓销售口径见「广告利润 → 成交口径」）。">?</button>
-                    </h3>
-                    <span class="muted" id="repRevHint"></span>
+                  <h3 id="repSpecTitle">规格出库排行</h3>
+                  <div class="seg" id="repSpecViewSeg" style="margin-bottom:0;">
+                    <button class="seg-item active" data-view="rank" onclick="repSpecSetView('rank')">规格排行</button>
+                    <button class="seg-item" data-view="day" onclick="repSpecSetView('day')">按日汇总</button>
+                    <button class="seg-item" data-view="consume" onclick="repSpecSetView('consume')">库存消耗排行</button>
                   </div>
-                  <div id="repRevBreak"></div>
-                </div>
-                <div class="card">
-                  <div class="card-head">
-                    <h3>销售成本构成
-                      <button type="button" class="help-btn" data-help="出库商品成本 + 出库关联结算（包材/人工/快递）+ 入仓送货成本（入仓货品成本 + 入仓运费 + 随货包材 + 固定成本）+ 刷单成本。入仓送货成本来自备货台账，按送仓记录结转。">?</button>
-                    </h3>
-                    <span class="muted" id="repCostHint"></span>
+                  <div class="seg" id="repSpecTypeSeg" style="margin-bottom:0;">
+                    <button class="seg-item active" data-type="all" onclick="repSpecSetType('all')">全部</button>
+                    <button class="seg-item" data-type="self" onclick="repSpecSetType('self')">自发</button>
+                    <button class="seg-item" data-type="dropship" onclick="repSpecSetType('dropship')">代发</button>
                   </div>
-                  <div id="repCostBreak"></div>
+                  <div class="seg" id="repConsumeKindSeg" style="display:none;margin-bottom:0;"></div>
+                  <div class="grow"></div>
+                  <span class="muted" id="repSpecHint" style="display:none;"></span>
+                  <span id="repConsumeFollow" class="muted" style="display:none;">跟随上方业务与商品筛选</span>
+                  <input id="repSpecKw" placeholder="筛选本表商品…" title="仅筛选下方排行" oninput="renderSpecView()" style="width:150px;" />
+                  <button class="btn sm ghost" onclick="goPage('outbound')">出库记录 →</button>
+                  <button class="btn sm ghost" onclick="repExportSpecCsv()" title="导出当前视图（当前页签 + 筛选后的表格，CSV，Excel 可直接打开）">导出 CSV</button>
                 </div>
-              </div>
-              <div id="rep-panel-all" style="display:none;">
-                <div class="stat-grid" id="repAllStats"></div>
-                <div class="card">
-                  <div class="card-head">
-                    <h3>各分仓收入 / 支出 / 利润</h3>
-                    <span class="muted" id="repAllHint"></span>
-                    <div class="grow"></div>
-                    <button class="btn sm ghost" onclick="loadReport()"><svg class="ic"><use href="#i-refresh"/></svg></button>
-                  </div>
-                  <div id="repAllWarn" class="alert warn" style="display:none;"></div>
-                  <div class="table-wrap"><table id="repAllTable"></table></div>
-                </div>
+                <div class="rep-sub-pills" id="repConsumeSubSeg" style="display:none;"></div>
+                <div class="pay-sum" id="repSpecSumBar" style="display:none;"></div>
+                <div class="table-wrap"><table id="repSpecTable"></table></div>
               </div>
             </div>
 
+
+            <!-- Tab 3: 资金与往来 -->
+            <div id="rep-panel-funds" style="display:none;">
+              <div class="rep-sub-bar">
+                <div class="seg" id="repFundsSeg" style="margin-bottom:0;">
+                  <button class="seg-item active" data-sub="rep-panel-cash" onclick="repFundsTab(this)">现金流量表</button>
+                  <button class="seg-item" data-sub="rep-panel-bal" onclick="repFundsTab(this)">余额表</button>
+                  <button class="seg-item" data-sub="rep-panel-expense" onclick="repFundsTab(this)">支出汇总</button>
+                  <button class="seg-item" data-sub="rep-panel-aging" onclick="repFundsTab(this)">应收应付账龄</button>
+                </div>
+              </div>
             <!-- 现金流量表 -->
-            <div id="rep-panel-cash" style="display:none;">
+            <div id="rep-panel-cash">
               <div class="stat-grid" id="repCashStats"></div>
               <div class="card">
                 <div class="card-head">
@@ -1490,52 +1538,47 @@
               </div>
             </div>
 
-            <!-- 商品 -->
-            <div id="rep-panel-goods" style="display:none;">
-              <div class="card">
-                <div class="card-head">
-                  <h3>商品业务明细</h3>
-                  <span class="muted" id="repGoodsHint"></span>
-                  <div class="grow"></div>
-                  <select id="repGoodsBusiness" onchange="repApplyGoodsFilters()" title="同时筛选商品和库存消耗的业务来源">
-                    <option value="all">全部业务</option><option value="stock">库存出库</option><option value="dropship">代发</option>
-                    <option value="delivery">入仓送货</option><option value="brush">刷单</option><option value="recovery">货款回收</option>
-                  </select>
-                  <label class="goods-filter-check"><input id="repGoodsOnly" type="checkbox" onchange="repApplyGoodsFilters()" /> 仅商品本体</label>
-                  <label class="goods-filter-check" id="repGoodsNoDeliveryLabel"><input id="repGoodsNoDelivery" type="checkbox" onchange="repApplyGoodsFilters()" /> 排除入仓送货</label>
-                  <input id="repGoodsKw" placeholder="筛选商品 / 规格 / #刷单 / #代发…" title="支持商品名、规格、出库方式（库存出库/自发/代发/入仓送货/刷单/货款回收）、来源及分类（加 # 仅按标签/分类精确筛，如 #代发、#库存、#蔬菜）；多词筛选：「；」任一命中，「：」同时命中" oninput="renderReportGoods()" style="width:250px;" />
-                  <button class="btn sm ghost" onclick="clearRepGoodsKw()">清除</button>
-                  <button class="btn sm ghost" onclick="repExportGoodsCsv()" title="导出当前筛选与排序后的表格（CSV，Excel 可直接打开）">导出 CSV</button>
-                </div>
-                <p class="muted">业务来源与商品范围同时作用于商品明细和库存消耗排行。商品成本列为商品结转成本，总成本仍包含关联费用。混合单中无法归属的费用仅在全部业务下显示。</p>
-                <div class="table-wrap"><table id="repProductTable"></table></div>
-              </div>
-              <div class="card">
-                <div class="card-head">
-                  <h3 id="repSpecTitle">规格出库排行</h3>
-                  <div class="seg" id="repSpecViewSeg" style="margin-bottom:0;">
-                    <button class="seg-item active" data-view="rank" onclick="repSpecSetView('rank')">规格排行</button>
-                    <button class="seg-item" data-view="day" onclick="repSpecSetView('day')">按日汇总</button>
-                    <button class="seg-item" data-view="consume" onclick="repSpecSetView('consume')">库存消耗排行</button>
+              <div id="rep-panel-aging" style="display:none;">
+                <div class="card">
+                  <div class="card-head">
+                    <h3>应收 / 应付账龄分析</h3>
+                    <div class="seg" id="repAgingDirSeg" style="margin-bottom:0;">
+                      <button class="seg-item active" data-dir="payable" onclick="repSwitchAgingDir('payable')">待付应付</button>
+                      <button class="seg-item" data-dir="receivable" onclick="repSwitchAgingDir('receivable')">待收应收</button>
+                    </div>
+                    <div class="grow"></div>
+                    <button class="btn sm ghost" onclick="loadReportAging(repCurrentCtx(), REP_REQ_SEQ)"><svg class="ic"><use href="#i-refresh"/></svg> 刷新</button>
                   </div>
-                  <div class="seg" id="repSpecTypeSeg" style="margin-bottom:0;">
-                    <button class="seg-item active" data-type="all" onclick="repSpecSetType('all')">全部</button>
-                    <button class="seg-item" data-type="self" onclick="repSpecSetType('self')">自发</button>
-                    <button class="seg-item" data-type="dropship" onclick="repSpecSetType('dropship')">代发</button>
-                  </div>
-                  <div class="seg" id="repConsumeKindSeg" style="display:none;margin-bottom:0;"></div>
-                  <div class="grow"></div>
-                  <span class="muted" id="repSpecHint" style="display:none;"></span>
-                  <span id="repConsumeFollow" class="muted" style="display:none;">跟随上方业务与商品筛选</span>
-                  <input id="repSpecKw" placeholder="筛选本表商品…" title="仅筛选下方排行" oninput="renderSpecView()" style="width:150px;" />
-                  <button class="btn sm ghost" onclick="goPage('outbound')">出库记录 →</button>
-                  <button class="btn sm ghost" onclick="repExportSpecCsv()" title="导出当前视图（当前页签 + 筛选后的表格，CSV，Excel 可直接打开）">导出 CSV</button>
+                  <div id="repAgingBox"><div class="muted" style="padding:18px 0;">点击查询加载账龄分析…</div></div>
                 </div>
-                <div class="pay-sum" id="repSpecSumBar" style="display:none;"></div>
-                <div class="table-wrap"><table id="repSpecTable"></table></div>
               </div>
             </div>
 
+            <!-- Tab 4: 核对与明细 -->
+            <div id="rep-panel-audit" style="display:none;">
+              <div class="rep-sub-bar">
+                <div class="seg" id="repAuditSeg" style="margin-bottom:0;">
+                  <button class="seg-item active" data-sub="rep-panel-basis" onclick="repAuditTab(this)">业务口径核对</button>
+                  <button class="seg-item" data-sub="rep-panel-health" onclick="repAuditTab(this)">财务体检</button>
+                  <button class="seg-item" data-sub="rep-panel-flow" onclick="repAuditTab(this)">财务流水</button>
+                  <button class="seg-item" data-sub="rep-panel-summary" onclick="repAuditTab(this)">经营汇总·含送货(旧)</button>
+                </div>
+              </div>
+            <div id="rep-panel-basis" class="card">
+              <div class="card-head"><h3>业务口径核对</h3></div>
+              <p class="muted">按业务来源分别统计。商品成本取单据商品行成本，销售货款取销售行金额。入仓送货按送货日期统计，京东实际成交见广告利润。</p>
+              <div id="repBasisContent" aria-live="polite"></div>
+            </div>
+              <div id="rep-panel-health" style="display:none;">
+                <div class="card">
+                  <div class="card-head">
+                    <h3>财务数据体检报告</h3>
+                    <div class="grow"></div>
+                    <button class="btn sm ghost" onclick="loadReportHealth(repCurrentCtx(), REP_REQ_SEQ)"><svg class="ic"><use href="#i-refresh"/></svg> 重新体检</button>
+                  </div>
+                  <div id="repHealthBox"><div class="muted" style="padding:18px 0;">点击刷新执行月度体检…</div></div>
+                </div>
+              </div>
             <!-- 财务流水 -->
             <div id="rep-panel-flow" style="display:none;">
               <div class="card">
@@ -1560,6 +1603,60 @@
                 <span id="repFinHint" class="muted" style="display:none;"></span>
                 <div class="table-wrap"><table id="financeTable"></table></div>
               </div>
+            </div>
+            <!-- 利润表 -->
+            <div id="rep-panel-summary" style="display:none;">
+              <div id="repSummaryMetaWarn" class="alert danger" style="display:none;margin-bottom:12px;"></div>
+              <div class="stat-grid" id="repStats"></div>
+              <div class="alert info" id="repCaliberNote">
+                <b>口径说明：</b>「销售收入」＝ 已付款出库单实收（出库销售：库存出库 / 代发 / 货款回收 / 刷单）＋ 已付款入仓记录金额。
+                本页的「入仓」都是<b>入仓送货口径</b>（来自「入仓」页的备货台账：按送仓日期、袋数 × 采购价扣点确认，成本含入仓货品成本 ＋ 运费 ＋ 随货包材 ＋ 固定成本），
+                <b>不等于京东实际卖出的成交额</b>；<b>入仓销售口径（京东实际成交）</b>只在「广告利润 → 成交口径 / SKU 明细」中统计，不重复计入本页。
+              </div>
+              <div class="card">
+                <div class="card-head">
+                  <h3>
+                    利润桥
+                    <button type="button" class="help-btn" data-help="收入 → 结转成本 → 毛利 → 期间费用 → 净利润。销售收入 = 已付款出库单实收（库存出库/代发/货款回收/刷单）+ 已付款入仓送货记录（备货台账，按送仓日期确认，不是京东实际成交）。结转成本 = 出库商品成本 + 出库关联结算 + 入仓送货成本（入仓货品成本 + 运费 + 随货包材 + 固定成本）；刷单成本单列；本页不含广告费（广告费见「广告利润」）。">?</button>
+                  </h3>
+                </div>
+                <div class="table-wrap"><table id="repBridge"></table></div>
+              </div>
+              <div class="grid-2">
+                <div class="card">
+                  <div class="card-head">
+                    <h3>收入构成
+                      <button type="button" class="help-btn" data-help="按渠道拆分销售收入：库存出库 / 代发 / 入仓送货 / 货款回收 / 刷单。其中「入仓送货」是入仓送货口径（备货台账），不是京东实际成交（入仓销售口径见「广告利润 → 成交口径」）。">?</button>
+                    </h3>
+                    <span class="muted" id="repRevHint"></span>
+                  </div>
+                  <div id="repRevBreak"></div>
+                </div>
+                <div class="card">
+                  <div class="card-head">
+                    <h3>销售成本构成
+                      <button type="button" class="help-btn" data-help="出库商品成本 + 出库关联结算（包材/人工/快递）+ 入仓送货成本（入仓货品成本 + 入仓运费 + 随货包材 + 固定成本）+ 刷单成本。入仓送货成本来自备货台账，按送仓记录结转。">?</button>
+                    </h3>
+                    <span class="muted" id="repCostHint"></span>
+                  </div>
+                  <div id="repCostBreak"></div>
+                </div>
+              </div>
+              <div id="rep-panel-all" style="display:none;">
+                <div class="stat-grid" id="repAllStats"></div>
+                <div class="card">
+                  <div class="card-head">
+                    <h3>各分仓收入 / 支出 / 利润</h3>
+                    <span class="muted" id="repAllHint"></span>
+                    <div class="grow"></div>
+                    <button class="btn sm ghost" onclick="loadReport()"><svg class="ic"><use href="#i-refresh"/></svg></button>
+                  </div>
+                  <div id="repAllWarn" class="alert warn" style="display:none;"></div>
+                  <div class="table-wrap"><table id="repAllTable"></table></div>
+                </div>
+              </div>
+            </div>
+
             </div>
           </div>
         </section>
@@ -2496,6 +2593,7 @@
   <script src="js/05-inbound.js"></script>
   <script src="js/06-outbound.js"></script>
   <script src="js/07-finance.js"></script>
+  <script src="js/07b-profit-tree.js"></script>
   <script src="js/08-integrations.js"></script>
   <script src="js/09-wechat-todos.js"></script>
   <script src="js/10-ledger-center.js"></script>

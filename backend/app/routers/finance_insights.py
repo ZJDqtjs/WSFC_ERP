@@ -19,6 +19,7 @@ from ..finance.overview import (
     compute_executive_overview,
     compute_finance_trends,
 )
+from ..finance.profit_tree import VALID_VIEWS, compute_profit_tree
 from ..models import User
 
 router = APIRouter(prefix="/api/report", tags=["finance-insights"])
@@ -116,6 +117,43 @@ def report_trends(
     return heavy_cached(
         ("finance_trends", ym, n, wh_scope),
         lambda: compute_finance_trends(end_month=ym, months=n, wh=wh_scope),
+        warehouse_key=wh_scope,
+    )
+
+
+@router.get("/v2/profit-tree")
+def report_v2_profit_tree(
+    date_from: str = "",
+    date_to: str = "",
+    wh: str = "all",
+    business_view: str = "direct",
+    user: User = Depends(get_current_user),
+):
+    """统一财务报表 v2：固定阶梯可展开利润树（4 视角 + 包材二级穿透 + 缺口告警 + 资金健康校验）。"""
+    wh_scope = _resolve_scope(wh)
+    bv = (business_view or "direct").strip().lower()
+    if bv not in VALID_VIEWS:
+        raise HTTPException(
+            400,
+            f"无效 business_view：{business_view}，可选值：{', '.join(VALID_VIEWS)}",
+        )
+    df = (date_from or "").strip()
+    dt = (date_to or "").strip()
+    try:
+        df_iso = clamp_iso_date(df) if df else ""
+        dt_iso = clamp_iso_date(dt) if dt else ""
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if df_iso and dt_iso and df_iso > dt_iso:
+        raise HTTPException(400, "开始日期不能晚于结束日期")
+    return heavy_cached(
+        ("profit_tree_v2", df_iso, dt_iso, wh_scope, bv),
+        lambda: compute_profit_tree(
+            date_from=df_iso,
+            date_to=dt_iso,
+            wh=wh_scope,
+            business_view=bv,
+        ),
         warehouse_key=wh_scope,
     )
 

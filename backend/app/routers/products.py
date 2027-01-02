@@ -82,6 +82,7 @@ class ProductIn(BaseModel):
     code: str = ""
     name: str
     category: str = ""
+    sub_category_code: str | None = None  # 二级材料/耗材分组编码（空=自动归类）
     product_type: str = "stock"  # stock 库存商品 / order 订单商品
     base_unit: str = "克"
     default_unit: str = ""
@@ -215,6 +216,7 @@ def _to_dict(p: Product, db: Session | None = None, last_in: dict[int, dict] | N
         "warehouse_party": getattr(p, "warehouse_party", "") or "",
         "name": p.name,
         "category": p.category,
+        "sub_category_code": getattr(p, "sub_category_code", "") or "",
         "product_type": p.product_type,
         "base_unit": p.base_unit,
         "default_unit": p.default_unit,
@@ -644,6 +646,7 @@ def create_product(data: ProductIn, db: Session = Depends(get_db), user: User = 
         warehouse_party=(data.warehouse_party or "").strip(),
         name=data.name.strip(),
         category=data.category.strip(),
+        sub_category_code=(data.sub_category_code or "").strip(),
         product_type=data.product_type,
         base_unit=data.base_unit,
         default_unit=(data.default_unit or data.base_unit),
@@ -860,6 +863,8 @@ def update_product(pid: int, data: ProductIn, db: Session = Depends(get_db), use
     p.warehouse_party = wp
     p.name = data.name.strip()
     p.category = data.category.strip()
+    if data.sub_category_code is not None:
+        p.sub_category_code = data.sub_category_code.strip()
     p.product_type = data.product_type
     p.base_unit = data.base_unit
     p.default_unit = data.default_unit or data.base_unit

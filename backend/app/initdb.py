@@ -48,6 +48,8 @@ def migrate(engine: Engine, maker: sessionmaker, key: str = "") -> None:
             conn.execute(text("ALTER TABLE products ADD COLUMN stock_links JSON"))
         if "stock_schemes" not in cols:
             conn.execute(text("ALTER TABLE products ADD COLUMN stock_schemes JSON"))
+        if "sub_category_code" not in cols:
+            conn.execute(text("ALTER TABLE products ADD COLUMN sub_category_code VARCHAR(32) DEFAULT ''"))
         conn.commit()
 
     # 库存流水：出库行 id（多扣减时一行出库明细对应多条流水，成本回写用）

@@ -47,6 +47,7 @@ class Product(Base):
     codes: Mapped[list] = mapped_column(JSON, default=list)
     name: Mapped[str] = mapped_column(String(128), index=True)
     category: Mapped[str] = mapped_column(String(64), default="")  # 商品类型/分类
+    sub_category_code: Mapped[str] = mapped_column(String(32), default="")  # 包材/耗材二级分类编码（空=按规则自动归类）
     product_type: Mapped[str] = mapped_column(String(8), default="stock")  # stock 库存 / order 订单
     base_unit: Mapped[str] = mapped_column(String(32))  # 基础单位：通常 克 或 个
     default_unit: Mapped[str] = mapped_column(String(32), default="")  # 默认出库/展示单位，如 斤

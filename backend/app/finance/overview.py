@@ -36,8 +36,10 @@ from .contracts import build_report_meta
 from .health import compute_finance_health
 from .operating import compute_monthly_operating_totals
 from .profit import (
+    compute_express_reconciliation_delta,
     compute_operating_net_profit,
     compute_purchase_coverage,
+    is_packing_labor_entry,
     is_purchase_refund_entry,
     split_express_ledger_against_batches,
 )
@@ -487,15 +489,21 @@ def compute_finance_trends(
 
     # 中央库聚合
     m_gp = {m: 0.0 for m in month_keys}
-    m_labor = {m: 0.0 for m in month_keys}
-    m_has_labor = {m: False for m in month_keys}
+    m_labor_pack = {m: 0.0 for m in month_keys}        # 分仓直发打包实发工资（参与打包人工回冲）
+    m_labor_pack_whs: dict[str, set[str]] = {m: set() for m in month_keys}
+    m_labor_nonpack = {m: 0.0 for m in month_keys}     # 总部/运营/入仓工资（归入期间费用，绝不冲抵未结算分仓打包人工）
     m_period = {m: 0.0 for m in month_keys}
     m_amort = {m: 0.0 for m in month_keys}
     m_defect_all = {m: 0.0 for m in month_keys}
     m_defect_valid = {m: 0.0 for m in month_keys}
     m_exp_entries: dict[str, list[LedgerEntry]] = {m: [] for m in month_keys}
-    m_exp_bill = {m: 0.0 for m in month_keys}
-    m_has_bill = {m: False for m in month_keys}
+    # 按物流科目拆分账单实付（delivery/transfer/storage/generic），严禁 TC 仓储误冲出库快递预估
+    m_bill_by_type: dict[str, dict[str, float]] = {
+        m: {"delivery": 0.0, "transfer": 0.0, "storage": 0.0, "generic": 0.0} for m in month_keys
+    }
+    m_bill_has_type: dict[str, dict[str, bool]] = {
+        m: {"delivery": False, "transfer": False, "storage": False, "generic": False} for m in month_keys
+    }
     m_ad = {m: 0.0 for m in month_keys}
     m_adj = {m: 0.0 for m in month_keys}
     m_loss_closed = {m: 0.0 for m in month_keys}
@@ -513,9 +521,12 @@ def compute_finance_trends(
             ym_settle = (e.settle_month or ym_date).strip()
             if e.nature == "goods_purchase" and ym_date in m_gp:
                 m_gp[ym_date] += amt
-            elif e.nature == "labor_settle" and ym_settle in m_labor:
-                m_labor[ym_settle] += amt
-                m_has_labor[ym_settle] = True
+            elif e.nature == "labor_settle" and ym_settle in m_labor_pack:
+                if is_packing_labor_entry(e):
+                    m_labor_pack[ym_settle] += amt
+                    m_labor_pack_whs[ym_settle].add(str(e.warehouse_key or ""))
+                else:
+                    m_labor_nonpack[ym_settle] += amt
             elif e.nature == "period_expense" and ym_date in m_period:
                 m_period[ym_date] += amt
             elif e.nature == "defect_recovery" and ym_date in m_defect_all:
@@ -531,11 +542,12 @@ def compute_finance_trends(
                     if share > 0:
                         m_amort[ym] += share
 
-        # 2) ExpressBillBatch（按承运商粒度与顺丰等非京东台账共存）
+        # 2) ExpressBillBatch（按费用科目 delivery/transfer/storage/generic 精准分桶）
         if is_all:
-            for ym, cnt, tot in cdb.execute(
+            for ym, btype, cnt, tot in cdb.execute(
                 select(
                     ExpressBillBatch.settle_month,
+                    func.coalesce(ExpressBillBatch.bill_type, "delivery"),
                     func.count(),
                     func.coalesce(func.sum(ExpressBillBatch.total_actual), 0.0),
                 )
@@ -543,15 +555,19 @@ def compute_finance_trends(
                     ExpressBillBatch.status == "active",
                     ExpressBillBatch.settle_month.in_(month_keys),
                 )
-                .group_by(ExpressBillBatch.settle_month)
+                .group_by(ExpressBillBatch.settle_month, ExpressBillBatch.bill_type)
             ).all():
-                if ym in m_exp_bill and int(cnt or 0) > 0:
-                    m_has_bill[ym] = True
-                    m_exp_bill[ym] = float(tot or 0.0)
+                bt = str(btype or "delivery").strip().lower()
+                if bt not in ("delivery", "transfer", "storage", "generic"):
+                    bt = "generic"
+                if ym in m_bill_by_type and int(cnt or 0) > 0:
+                    m_bill_has_type[ym][bt] = True
+                    m_bill_by_type[ym][bt] = round(m_bill_by_type[ym][bt] + float(tot or 0.0), 2)
         else:
-            for ym, tot in cdb.execute(
+            for ym, btype, tot in cdb.execute(
                 select(
                     ExpressBillBatch.settle_month,
+                    func.coalesce(ExpressBillBatch.bill_type, "delivery"),
                     func.coalesce(func.sum(ExpressBillItem.actual_fee), 0.0),
                 )
                 .select_from(ExpressBillItem)
@@ -561,11 +577,14 @@ def compute_finance_trends(
                     ExpressBillBatch.settle_month.in_(month_keys),
                     ExpressBillItem.warehouse_key == wh_scope,
                 )
-                .group_by(ExpressBillBatch.settle_month)
+                .group_by(ExpressBillBatch.settle_month, ExpressBillBatch.bill_type)
             ).all():
-                if ym in m_exp_bill and abs(float(tot or 0.0)) > 1e-9:
-                    m_has_bill[ym] = True
-                    m_exp_bill[ym] = float(tot or 0.0)
+                bt = str(btype or "delivery").strip().lower()
+                if bt not in ("delivery", "transfer", "storage", "generic"):
+                    bt = "generic"
+                if ym in m_bill_by_type and abs(float(tot or 0.0)) > 1e-9:
+                    m_bill_has_type[ym][bt] = True
+                    m_bill_by_type[ym][bt] = round(m_bill_by_type[ym][bt] + float(tot or 0.0), 2)
 
         # 3) AdDailySpend 按月分组
         ad_ym = func.substr(AdDailySpend.date, 1, 7)
@@ -580,8 +599,8 @@ def compute_finance_trends(
             if ym in m_ad:
                 m_ad[ym] = float(spend_v or 0.0)
 
-        # 4) StockLossClosure 已结转盘点净损（经营核算口径扣减真实盘亏）
-        cl_q = select(StockLossClosure.month, func.coalesce(func.sum(StockLossClosure.loss_value), 0.0)).where(
+        # 4) StockLossClosure 已结转盘点净损（统一使用 net_loss，与 report.py 完全一致）
+        cl_q = select(StockLossClosure.month, func.coalesce(func.sum(StockLossClosure.net_loss), 0.0)).where(
             StockLossClosure.month.in_(month_keys),
             StockLossClosure.status == "closed",
         )
@@ -620,21 +639,65 @@ def compute_finance_trends(
         brush = round(float(op_m.get("brush_cost") or 0.0), 2)
         packs = op_m.get("pack_costs") or {}
         est_labor = round(float(packs.get("人工打包费") or 0.0), 2)
-        est_express = round(float(packs.get("快递运费") or 0.0) + float(op_m.get("warehouse_in_freight") or 0.0), 2)
+        est_ob_express = round(float(packs.get("快递运费") or 0.0), 2)
+        est_wi_freight = round(float(op_m.get("warehouse_in_freight") or 0.0), 2)
+        est_express = round(est_ob_express + est_wi_freight, 2)
         goods_cogs = round(float(op_m.get("goods_cogs") or 0.0), 2)
 
         goods_purchase = round(m_gp[ym], 2)
-        kept_exp, _skipped_exp = split_express_ledger_against_batches(m_exp_entries[ym], m_has_bill[ym])
-        non_jd_exp = sum(float(e.amount or 0.0) for e in kept_exp)
-        has_express_settle = m_has_bill[ym] or (len(kept_exp) > 0 and is_all)
-        if m_has_bill[ym]:
-            logistics_actual = round(m_exp_bill[ym] + (non_jd_exp if is_all else 0.0), 2)
-        else:
-            logistics_actual = round(non_jd_exp, 2) if is_all else 0.0
+        b_has = m_bill_has_type[ym]
+        b_amt = m_bill_by_type[ym]
+        has_any_jd_bill = any(b_has.values())
+        kept_exp, skipped_exp = split_express_ledger_against_batches(m_exp_entries[ym], has_any_jd_bill)
+        # 区分京东/通用台账与非京东承运商（顺丰/德邦等）台账
+        non_jd_ledger = 0.0
+        jd_ledger = 0.0
+        if is_all:
+            if has_any_jd_bill:
+                non_jd_ledger = round(sum(float(e.amount or 0.0) for e in kept_exp), 2)
+            else:
+                for e in kept_exp:
+                    cat_rmk = f"{e.category or ''} {e.remark or ''}"
+                    if any(k in cat_rmk for k in ("顺丰", "顺风", "德邦", "中通", "圆通", "韵达", "申通", "极兔", "跨越", "邮政", "ems", "EMS")) and "京东" not in cat_rmk:
+                        non_jd_ledger = round(non_jd_ledger + float(e.amount or 0.0), 2)
+                    else:
+                        jd_ledger = round(jd_ledger + float(e.amount or 0.0), 2)
 
-        labor_actual = round(m_labor[ym], 2)
+        exp_rec = compute_express_reconciliation_delta(
+            est_outbound_express=est_ob_express,
+            est_warehouse_in_freight=est_wi_freight,
+            delivery_actual=b_amt["delivery"],
+            has_delivery_bill=b_has["delivery"],
+            transfer_actual=b_amt["transfer"],
+            has_transfer_bill=b_has["transfer"],
+            storage_actual=b_amt["storage"],
+            has_storage_bill=b_has["storage"],
+            generic_bill_actual=b_amt["generic"],
+            has_generic_bill=b_has["generic"],
+            jd_ledger_actual=jd_ledger,
+            non_jd_ledger_actual=non_jd_ledger,
+        )
+        logistics_actual = exp_rec["logistics_actual"]
+        has_express_settle = exp_rec["has_express_settlement"]
+
+        # 人工回冲：仅分仓直发打包工资参与打包估实回冲；总部/运营/入仓工资计入期间费用，不冲抵未结算分仓打包人工
+        has_pack_labor = bool(m_labor_pack_whs[ym])
+        pack_labor_actual = round(m_labor_pack[ym], 2)
+        nonpack_labor_actual = round(m_labor_nonpack[ym], 2)
+        labor_actual = round(pack_labor_actual + nonpack_labor_actual, 2)
+        # 全公司视图下仅扣减「已录入打包工资的分仓」的预估打包人工（避免 A 仓录工资误冲 B 仓未结预估）
+        covered_est_labor = est_labor
+        if is_all and has_pack_labor:
+            by_wh_m = op_m.get("by_warehouse") or {}
+            if by_wh_m:
+                covered_est_labor = round(
+                    sum(float((by_wh_m.get(wk) or {}).get("est_labor") or 0.0) for wk in m_labor_pack_whs[ym]),
+                    2,
+                )
+        labor_diff_val = round(pack_labor_actual - covered_est_labor, 2) if has_pack_labor else 0.0
+
         ad_spend = round(m_ad[ym], 2)
-        operating_expense = round(m_period[ym] + m_amort[ym], 2)
+        operating_expense = round(m_period[ym] + m_amort[ym] + nonpack_labor_actual, 2)
         defect_all = round(m_defect_all[ym], 2)
         defect_valid = round(m_defect_valid[ym], 2)
         inventory_adjust = round(m_adj[ym], 2)
@@ -646,12 +709,15 @@ def compute_finance_trends(
             ad_spend=ad_spend,
             operating_expense=operating_expense,
             valid_defect_recovery=defect_valid,
-            estimated_labor=est_labor,
-            actual_labor=labor_actual if m_has_labor[ym] else None,
-            has_labor_settlement=m_has_labor[ym],
+            estimated_labor=covered_est_labor,
+            actual_labor=pack_labor_actual if has_pack_labor else None,
+            has_labor_settlement=has_pack_labor,
+            labor_diff_override=labor_diff_val,
             estimated_express=est_express,
             actual_express=logistics_actual if has_express_settle else None,
             has_express_settlement=has_express_settle,
+            express_diff_override=exp_rec["express_diff"],
+            express_fully_covered=exp_rec["express_fully_covered"],
             stock_loss_closed=m_loss_closed[ym],
         )
 
@@ -661,7 +727,7 @@ def compute_finance_trends(
             + defect_all
             - goods_purchase
             - logistics_actual
-            - labor_actual
+            - pack_labor_actual
             - brush
             - ad_spend
             - operating_expense
@@ -772,12 +838,18 @@ def _compute_warehouse_contributions(
             "gross_profit": 0.0,
             "gross_margin": 0.0,
             "est_labor": 0.0,
+            "est_ob_express": 0.0,
+            "est_wi_freight": 0.0,
             "est_express": 0.0,
             "goods_purchase": 0.0,
             "logistics_actual": 0.0,
             "labor_actual": 0.0,
             "has_labor": False,
             "has_express": False,
+            "_bill_by_type": {"delivery": 0.0, "transfer": 0.0, "storage": 0.0, "generic": 0.0},
+            "_bill_has_type": {"delivery": False, "transfer": False, "storage": False, "generic": False},
+            "_jd_ledger": 0.0,
+            "_non_jd_ledger": 0.0,
             "brush_cost": 0.0,
             "ad_spend": 0.0,
             "operating_expense": 0.0,
@@ -813,7 +885,9 @@ def _compute_warehouse_contributions(
             row["gross_profit"] = row["operating_gross_profit"]
             row["gross_margin"] = round(row["operating_gross_profit"] / row["revenue"] * 100, 2) if abs(row["revenue"]) > 1e-9 else 0.0
             row["est_labor"] = round(float(packs.get("人工打包费") or 0.0), 2)
-            row["est_express"] = round(float(packs.get("快递运费") or 0.0) + float(op_w.get("warehouse_in_freight") or 0.0), 2)
+            row["est_ob_express"] = round(float(packs.get("快递运费") or 0.0), 2)
+            row["est_wi_freight"] = round(float(op_w.get("warehouse_in_freight") or 0.0), 2)
+            row["est_express"] = round(row["est_ob_express"] + row["est_wi_freight"], 2)
             row["inventory_value"] = round(inv_val, 2)
             total_inv = round(total_inv + row["inventory_value"], 2)
             loaded_whs += 1
@@ -858,8 +932,11 @@ def _compute_warehouse_contributions(
         if e.nature == "goods_purchase" and in_date:
             rows_map[wk]["goods_purchase"] = round(rows_map[wk]["goods_purchase"] + amt, 2)
         elif e.nature == "labor_settle" and eff_ym == ym:
-            rows_map[wk]["labor_actual"] = round(rows_map[wk]["labor_actual"] + amt, 2)
-            rows_map[wk]["has_labor"] = True
+            if is_packing_labor_entry(e):
+                rows_map[wk]["labor_actual"] = round(rows_map[wk]["labor_actual"] + amt, 2)
+                rows_map[wk]["has_labor"] = True
+            else:
+                rows_map[wk]["operating_expense"] = round(rows_map[wk]["operating_expense"] + amt, 2)
         elif e.nature == "period_expense" and in_date:
             rows_map[wk]["operating_expense"] = round(rows_map[wk]["operating_expense"] + amt, 2)
         elif e.nature == "amortize":
@@ -876,28 +953,35 @@ def _compute_warehouse_contributions(
     for wk, elist in exp_entries_by_wh.items():
         kept, _ = split_express_ledger_against_batches(elist, has_active_bills)
         if kept and is_all:
-            rows_map[wk]["logistics_actual"] = round(
-                rows_map[wk]["logistics_actual"] + sum(float(x.amount or 0.0) for x in kept), 2
-            )
-            rows_map[wk]["has_express"] = True
+            for x in kept:
+                cat_rmk = f"{x.category or ''} {x.remark or ''}"
+                if has_active_bills or (any(k in cat_rmk for k in ("顺丰", "顺风", "德邦", "中通", "圆通", "韵达", "申通", "极兔", "跨越", "邮政", "ems", "EMS")) and "京东" not in cat_rmk):
+                    rows_map[wk]["_non_jd_ledger"] = round(rows_map[wk]["_non_jd_ledger"] + float(x.amount or 0.0), 2)
+                else:
+                    rows_map[wk]["_jd_ledger"] = round(rows_map[wk]["_jd_ledger"] + float(x.amount or 0.0), 2)
 
     if has_active_bills:
         eq = (
-            select(ExpressBillItem.warehouse_key, func.coalesce(func.sum(ExpressBillItem.actual_fee), 0.0))
+            select(
+                ExpressBillItem.warehouse_key,
+                func.coalesce(ExpressBillBatch.bill_type, "delivery"),
+                func.coalesce(func.sum(ExpressBillItem.actual_fee), 0.0),
+            )
             .select_from(ExpressBillItem)
             .join(ExpressBillBatch, ExpressBillBatch.id == ExpressBillItem.batch_id)
             .where(ExpressBillBatch.settle_month == ym, ExpressBillBatch.status == "active")
-            .group_by(ExpressBillItem.warehouse_key)
+            .group_by(ExpressBillItem.warehouse_key, ExpressBillBatch.bill_type)
         )
         if not is_all:
             eq = eq.where(ExpressBillItem.warehouse_key == wh_scope)
-        for wk, fee in cdb.execute(eq).all():
+        for wk, btype, fee in cdb.execute(eq).all():
             target_k = wk if wk in rows_map else (HQ_KEY if is_all else "")
-            if target_k:
-                rows_map[target_k]["logistics_actual"] = round(
-                    rows_map[target_k]["logistics_actual"] + float(fee or 0.0), 2
-                )
-                rows_map[target_k]["has_express"] = True
+            if target_k and abs(float(fee or 0.0)) > 1e-9:
+                bt = str(btype or "delivery").strip().lower()
+                if bt not in ("delivery", "transfer", "storage", "generic"):
+                    bt = "generic"
+                rows_map[target_k]["_bill_by_type"][bt] = round(rows_map[target_k]["_bill_by_type"][bt] + float(fee or 0.0), 2)
+                rows_map[target_k]["_bill_has_type"][bt] = True
 
     ad_q = (
         select(AdDailySpend.warehouse_key, func.coalesce(func.sum(AdDailySpend.spend), 0.0))
@@ -911,7 +995,7 @@ def _compute_warehouse_contributions(
         if target_k:
             rows_map[target_k]["ad_spend"] = round(rows_map[target_k]["ad_spend"] + float(sp or 0.0), 2)
 
-    cl_q = select(StockLossClosure.warehouse_key, func.coalesce(func.sum(StockLossClosure.loss_value), 0.0)).where(
+    cl_q = select(StockLossClosure.warehouse_key, func.coalesce(func.sum(StockLossClosure.net_loss), 0.0)).where(
         StockLossClosure.month == ym, StockLossClosure.status == "closed"
     )
     if not is_all:
@@ -925,8 +1009,28 @@ def _compute_warehouse_contributions(
 
     contributions: list[dict[str, Any]] = []
     for wk, row in rows_map.items():
-        # 分仓行使用统一经营核算净利（严禁再用 revenue - goods_purchase）
+        b_amt = row.pop("_bill_by_type", {})
+        b_has = row.pop("_bill_has_type", {})
+        jd_led = row.pop("_jd_ledger", 0.0)
+        non_jd_led = row.pop("_non_jd_ledger", 0.0)
+        # 分仓行使用统一经营核算净利（分科目回冲物流，绝不用 TC 仓储冲出库预估）
         if row.get("quality_status") != "failed":
+            exp_rec = compute_express_reconciliation_delta(
+                est_outbound_express=row["est_ob_express"],
+                est_warehouse_in_freight=row["est_wi_freight"],
+                delivery_actual=b_amt.get("delivery", 0.0),
+                has_delivery_bill=b_has.get("delivery", False),
+                transfer_actual=b_amt.get("transfer", 0.0),
+                has_transfer_bill=b_has.get("transfer", False),
+                storage_actual=b_amt.get("storage", 0.0),
+                has_storage_bill=b_has.get("storage", False),
+                generic_bill_actual=b_amt.get("generic", 0.0),
+                has_generic_bill=b_has.get("generic", False),
+                jd_ledger_actual=jd_led,
+                non_jd_ledger_actual=non_jd_led,
+            )
+            row["logistics_actual"] = exp_rec["logistics_actual"]
+            row["has_express"] = exp_rec["has_express_settlement"]
             op_p = compute_operating_net_profit(
                 revenue=row["revenue"],
                 cogs=row["cogs"],
@@ -940,6 +1044,8 @@ def _compute_warehouse_contributions(
                 estimated_express=row["est_express"],
                 actual_express=row["logistics_actual"] if row["has_express"] else None,
                 has_express_settlement=row["has_express"],
+                express_diff_override=exp_rec["express_diff"],
+                express_fully_covered=exp_rec["express_fully_covered"],
                 stock_loss_closed=row["stock_loss_closed"],
             )
             row["recon_diff"] = op_p["recon_diff"]
